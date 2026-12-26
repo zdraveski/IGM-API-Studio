@@ -219,10 +219,22 @@
       "theme": "dark"
     },
     {
+      "path": "images/screenshot-light.png",
+      "alt": "API Studio visual .http editor in Light Mode showing live 200 OK JSON response, Tests 2/2, Agent menu, and sidebar panel",
+      "caption": "Visual .http custom editor and sidebar panel in Light Mode",
+      "theme": "light"
+    },
+    {
       "path": "images/screenshot-graphql-dark.png",
       "alt": "GraphQL Studio custom editor for .graphql files with query editor, variables JSON, headers, and live schema introspection",
       "caption": "Dedicated GraphQL Studio custom editor with live __schema introspection",
       "theme": "dark"
+    },
+    {
+      "path": "images/screenshot-graphql-light.png",
+      "alt": "GraphQL Studio custom editor in Light Mode with query editor, variables JSON, live response, and sidebar panel",
+      "caption": "GraphQL Studio custom editor and sidebar panel in Light Mode",
+      "theme": "light"
     }
   ]
 }

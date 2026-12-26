@@ -38,7 +38,7 @@ export function mountStudioStyles(title: string): void {
   --as-border: var(--orca-border, light-dark(#cbd5e1, #2e3340));
   --as-input: var(--orca-input, light-dark(#64748b, #6b7489));
   --as-primary: var(--orca-primary, light-dark(#2563eb, #2563eb));
-  --as-primary-hover: light-dark(#1d4ed8, #1d4ed8);
+  --as-primary-hover: color-mix(in srgb, var(--as-primary) 86%, black);
   --as-primary-fg: var(--orca-primary-foreground, #ffffff);
   --as-secondary: var(--orca-secondary, light-dark(#f1f5f9, #222630));
   --as-secondary-fg: var(--orca-secondary-foreground, light-dark(#0f172a, #e5e7eb));
@@ -67,7 +67,7 @@ export function mountStudioStyles(title: string): void {
   --as-tok-num: light-dark(#92400e, #fcd34d);
   --as-tok-bool: light-dark(#5b21b6, #d8b4fe);
 
-  --as-selection-bg: light-dark(rgba(37, 99, 235, 0.18), rgba(147, 197, 253, 0.25));
+  --as-selection-bg: color-mix(in srgb, var(--as-primary) 22%, transparent);
   --as-shadow-md: light-dark(0 8px 24px rgba(15, 23, 42, 0.14), 0 10px 28px rgba(0, 0, 0, 0.45));
   --as-shadow-lg: light-dark(0 18px 48px rgba(15, 23, 42, 0.2), 0 20px 52px rgba(0, 0, 0, 0.58));
   --as-backdrop: light-dark(rgba(15, 23, 42, 0.32), rgba(0, 0, 0, 0.58));
