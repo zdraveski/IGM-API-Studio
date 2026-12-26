@@ -27,7 +27,15 @@ const IGNORED_DIRS = new Set([
 ])
 
 const OPENAPI_FILE_RE = /(?:^|[-_.])(openapi|swagger)\.(json|ya?ml)$/i
-const VALID_METHODS = new Set<HttpMethod>(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'])
+const VALID_METHODS = new Set<HttpMethod>([
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS'
+])
 
 function normalizeRoutePath(p: string): string {
   const clean = p.trim()
@@ -35,37 +43,60 @@ function normalizeRoutePath(p: string): string {
   return clean.startsWith('/') ? clean : `/${clean}`
 }
 
+function normalizeNextSegments(raw: string): string {
+  const withoutGroups = raw
+    .split('/')
+    .filter((seg) => !(seg.startsWith('(') && seg.endsWith(')')))
+    .join('/')
+  return normalizeRoutePath(
+    withoutGroups
+      .replace(/\[\[\.\.\.([^\]]+)\]\]/g, '{{$1}}')
+      .replace(/\[\.\.\.([^\]]+)\]/g, '{{$1}}')
+      .replace(/\[([^\]]+)\]/g, '{{$1}}')
+  )
+}
+
 function scanNextJsRoute(relPath: string, content: string): DiscoveredRoute[] {
   const out: DiscoveredRoute[] = []
-  // App Router: (src/)?app/api/.../route.(ts|js|tsx|jsx)
-  const appMatch = relPath.match(/^(?:src\/)?app(\/api(?:\/[^/]+)*)\/route\.(?:[cm]?[jt]sx?)$/i)
+  // App Router: (src/)?app/.../route.(ts|js|tsx|jsx)
+  const appMatch = relPath.match(/^(?:src\/)?app((?:\/[^/]+)*)\/route\.(?:[cm]?[jt]sx?)$/i)
   if (appMatch) {
-    const routePath = appMatch[1].replace(/\[(?:\.\.\.)?([^\]]+)\]/g, '{{$1}}')
-    const exportRe = /export\s+(?:async\s+)?(?:function|const|let)\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/g
-    let m: RegExpExecArray | null
+    const routePath = normalizeNextSegments(appMatch[1] || '/')
     const found = new Set<HttpMethod>()
-    while ((m = exportRe.exec(content)) !== null) {
+    const declRe =
+      /export\s+(?:async\s+)?(?:function|const|let|var)\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b/g
+    let m: RegExpExecArray | null
+    while ((m = declRe.exec(content)) !== null) {
       found.add(m[1] as HttpMethod)
+    }
+    const namedExportRe = /export\s*\{([^}]+)\}/g
+    while ((m = namedExportRe.exec(content)) !== null) {
+      for (const part of m[1].split(',')) {
+        const asMatch = part.trim().match(/(?:as\s+)?(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/)
+        if (asMatch) found.add(asMatch[1] as HttpMethod)
+      }
     }
     for (const method of found) {
       out.push({
         framework: 'Next.js',
         method,
-        path: normalizeRoutePath(routePath),
+        path: routePath,
         sourceFile: relPath,
         name: `${method} ${routePath}`
       })
     }
     return out
   }
-  // Pages API: (src/)?pages/api/...
-  const pagesMatch = relPath.match(/^(?:src\/)?pages(\/api\/.+?)(?:\/index)?\.(?:[cm]?[jt]sx?)$/i)
+  // Pages API: (src/)?pages/api(/...)?.(ts|js|tsx|jsx)
+  const pagesMatch = relPath.match(
+    /^(?:src\/)?pages(\/api(?:\/.*?)?)(?:\/index)?\.(?:[cm]?[jt]sx?)$/i
+  )
   if (pagesMatch) {
-    const routePath = pagesMatch[1].replace(/\[(?:\.\.\.)?([^\]]+)\]/g, '{{$1}}')
+    const routePath = normalizeNextSegments(pagesMatch[1])
     out.push({
       framework: 'Next.js',
       method: 'GET',
-      path: normalizeRoutePath(routePath),
+      path: routePath,
       sourceFile: relPath,
       name: `GET ${routePath}`
     })
@@ -75,8 +106,9 @@ function scanNextJsRoute(relPath: string, content: string): DiscoveredRoute[] {
 
 function scanJsTsRoutes(relPath: string, content: string): DiscoveredRoute[] {
   const out: DiscoveredRoute[] = []
+  // Require leading '/' on route string so app.get('port') / app.get('env') are ignored
   const re =
-    /\b(?:app|router|fastify|server|api|hono|route)\.(get|post|put|patch|delete|head|options)\s*\(\s*['"`]([^'"`\n]{1,180})['"`]/gi
+    /\b(?:app|router|fastify|server|api|hono|route)\.(get|post|put|patch|delete|head|options)\s*\(\s*['"`](\/[^'"`\n]{0,180})['"`]/gi
   let m: RegExpExecArray | null
   while ((m = re.exec(content)) !== null) {
     const method = m[1].toUpperCase() as HttpMethod
@@ -95,9 +127,8 @@ function scanJsTsRoutes(relPath: string, content: string): DiscoveredRoute[] {
 
 function scanPythonRoutes(relPath: string, content: string): DiscoveredRoute[] {
   const out: DiscoveredRoute[] = []
-  // FastAPI: @app.get("/items/{id}") / @router.post("/items")
   const fastRe =
-    /@[A-Za-z_][A-Za-z0-9_.]*\.(get|post|put|patch|delete|head|options)\s*\(\s*['"]([^'"\n]{1,180})['"]/gi
+    /@[A-Za-z_][A-Za-z0-9_.]*\.(get|post|put|patch|delete|head|options)\s*\(\s*['"](\/[^'"\n]{0,180})['"]/gi
   let m: RegExpExecArray | null
   while ((m = fastRe.exec(content)) !== null) {
     const method = m[1].toUpperCase() as HttpMethod
@@ -110,9 +141,8 @@ function scanPythonRoutes(relPath: string, content: string): DiscoveredRoute[] {
       name: `${method} ${routePath}`
     })
   }
-  // Flask: @app.route("/items", methods=["GET", "POST"])
   const flaskRe =
-    /@[A-Za-z_][A-Za-z0-9_.]*\.route\s*\(\s*['"]([^'"\n]{1,180})['"]([^)]*)\)/gi
+    /@[A-Za-z_][A-Za-z0-9_.]*\.route\s*\(\s*['"](\/[^'"\n]{0,180})['"]([^)]*)\)/gi
   while ((m = flaskRe.exec(content)) !== null) {
     const routePath = m[1].replace(/<(?:[^:>]+:)?([^>]+)>/g, '{{$1}}')
     const opts = m[2] || ''
@@ -140,8 +170,9 @@ function scanPythonRoutes(relPath: string, content: string): DiscoveredRoute[] {
 
 function scanGoRoutes(relPath: string, content: string): DiscoveredRoute[] {
   const out: DiscoveredRoute[] = []
+  // Require leading '/' on route literal so req.Header.Get("Authorization") is never matched
   const re =
-    /\b[A-Za-z_][A-Za-z0-9_]*\.(GET|POST|PUT|PATCH|DELETE|Get|Post|Put|Patch|Delete)\s*\(\s*"([^"\n]{1,180})"/g
+    /\b[A-Za-z_][A-Za-z0-9_]*\.(GET|POST|PUT|PATCH|DELETE|Get|Post|Put|Patch|Delete)\s*\(\s*"(\/[^"\n]{0,180})"/g
   let m: RegExpExecArray | null
   while ((m = re.exec(content)) !== null) {
     const method = m[1].toUpperCase() as HttpMethod
@@ -160,7 +191,7 @@ function scanGoRoutes(relPath: string, content: string): DiscoveredRoute[] {
   }
   const handleRe = /\.HandleFunc\s*\(\s*"(?:(GET|POST|PUT|PATCH|DELETE)\s+)?(\/[^"\n]{0,180})"/g
   while ((m = handleRe.exec(content)) !== null) {
-    const method = ((m[1] || 'GET').toUpperCase()) as HttpMethod
+    const method = (m[1] || 'GET').toUpperCase() as HttpMethod
     const routePath = m[2].replace(/\{([^}]+)\}/g, '{{$1}}')
     out.push({
       framework: 'Go',
@@ -175,7 +206,7 @@ function scanGoRoutes(relPath: string, content: string): DiscoveredRoute[] {
 
 function scanCSharpRoutes(relPath: string, content: string): DiscoveredRoute[] {
   const out: DiscoveredRoute[] = []
-  const mapRe = /\bMap(Get|Post|Put|Patch|Delete)\s*\(\s*"([^"\n]{1,180})"/g
+  const mapRe = /\bMap(Get|Post|Put|Patch|Delete)\s*\(\s*"(\/[^"\n]{0,180})"/g
   let m: RegExpExecArray | null
   while ((m = mapRe.exec(content)) !== null) {
     const method = m[1].toUpperCase() as HttpMethod

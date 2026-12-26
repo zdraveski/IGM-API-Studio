@@ -54,9 +54,18 @@ export function renderHighlightedJson(container: HTMLElement, text: string): voi
 }
 
 /**
- * Adds WAI-ARIA arrow-key navigation (Left, Right, Home, End) to any role="tablist".
+ * Adds WAI-ARIA arrow-key navigation (Left, Right, Home, End) and roving tabindex
+ * to any role="tablist", preserving keyboard focus across click-triggered re-renders.
  */
 export function enableTablistKeyboard(tablist: HTMLElement): void {
+  const syncRovingTabindex = () => {
+    const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+    for (const tab of tabs) {
+      tab.tabIndex = tab.getAttribute('aria-selected') === 'true' ? 0 : -1
+    }
+  }
+  syncRovingTabindex()
+
   tablist.addEventListener('keydown', (e) => {
     const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
     if (tabs.length < 2) return
@@ -69,8 +78,17 @@ export function enableTablistKeyboard(tablist: HTMLElement): void {
     else if (e.key === 'End') nextIdx = tabs.length - 1
     if (nextIdx >= 0) {
       e.preventDefault()
-      tabs[nextIdx].focus()
+      const parent = tablist.parentElement
       tabs[nextIdx].click()
+      // Click handlers often rebuild the tablist DOM; restore focus to the newly selected tab
+      const liveTablist = tablist.isConnected
+        ? tablist
+        : parent?.querySelector<HTMLElement>('[role="tablist"]') || null
+      const active = liveTablist?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')
+      if (active) {
+        active.tabIndex = 0
+        active.focus()
+      }
     }
   })
 }

@@ -22,12 +22,57 @@ const HTTP_METHODS = new Set<HttpMethod>([
 
 const REQUEST_LINE_RE =
   /^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(\S+)(?:\s+HTTP\/[\d.]+)?\s*$/i
+const BARE_URL_LINE_RE = /^(?:https?:\/\/\S+|\{\{[^}]+\}\}\S*)$/i
 const VAR_LINE_RE = /^@([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$/
+const DISABLED_VAR_LINE_RE = /^#\s*@var-disabled\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$/i
 const EXPECT_RE = /^#\s*@expect\s+(.+)$/i
 const SET_CAPTURE_RE = /^#\s*@set\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(\S+)\s*$/i
+const AUTH_APIKEY_RE = /^#\s*@auth\s+apikey\s+(header|query)\s+(\S+)\s*$/i
 const NAME_TAG_RE = /^#\s*@name\s+(.+)$/i
 const HEADER_RE = /^([A-Za-z0-9!#$%&'*+.^_`|~-]+)\s*:\s*(.*)$/
 const DEFAULT_MULTIPART_BOUNDARY = '----ApiStudioFormBoundary'
+
+export function encodeBase64Utf8(str: string): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(str, 'utf8').toString('base64')
+  }
+  const bytes = new TextEncoder().encode(str)
+  let bin = ''
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
+  return btoa(bin)
+}
+
+export function decodeBase64Utf8(b64: string): string {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(b64, 'base64').toString('utf8')
+  }
+  const bin = atob(b64)
+  const bytes = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+  return new TextDecoder().decode(bytes)
+}
+
+export function encodePreservingTemplates(val: string): string {
+  if (!val) return ''
+  if (!val.includes('{{')) return encodeURIComponent(val)
+  return val
+    .split(/(\{\{[^}]+\}\})/g)
+    .map((part, idx) => (idx % 2 === 1 ? part : encodeURIComponent(part)))
+    .join('')
+}
+
+export function appendQueryParamSafe(url: string, key: string, value: string): string {
+  const cleanKey = key.trim()
+  if (!cleanKey) return url
+  const { baseUrl, params, hash } = parseQueryParams(url)
+  const exists = params.some((p) => p.enabled && p.key === cleanKey)
+  if (exists) return url
+  return buildUrlWithParams(
+    baseUrl,
+    [...params, { key: cleanKey, value, enabled: true }],
+    hash
+  )
+}
 
 function makeStableId(name: string, method: string, url: string, idx: number): string {
   const base = (name || `${method}-${url}`)
@@ -39,8 +84,9 @@ function makeStableId(name: string, method: string, url: string, idx: number): s
 }
 
 export function createEmptyRequest(idx = 1): HttpRequestBlock {
+  const rand = Math.random().toString(36).slice(2, 6)
   return {
-    id: `request-${idx}`,
+    id: `request-${idx}-${rand}`,
     name: `Request ${idx}`,
     method: 'GET',
     url: 'http://localhost:3000/',
@@ -84,7 +130,7 @@ export function parseExpectRule(raw: string): ExpectRule {
       expected: stripQuotes(headerMatch[3].trim())
     }
   }
-  const jsonMatch = trimmed.match(/^json\s+(\S+)\s*(==|!=|contains|exists|<|<=|>|>=)?\s*(.*)$/i)
+  const jsonMatch = trimmed.match(/^json\s+(\S+)\s*(==|!=|<=|>=|<|>|contains|exists)?\s*(.*)$/i)
   if (jsonMatch) {
     return {
       raw: trimmed,
@@ -121,21 +167,66 @@ function stripQuotes(s: string): string {
   return s
 }
 
-function extractAuthFromHeaders(headers: KeyValueRow[]): {
+function extractAuthFromHeaders(
+  headers: KeyValueRow[],
+  url: string,
+  apiKeyHint?: { in: 'header' | 'query'; key: string }
+): {
   auth: AuthConfig
   headers: KeyValueRow[]
+  url: string
 } {
+  if (apiKeyHint) {
+    if (apiKeyHint.in === 'header') {
+      const idx = headers.findIndex(
+        (h) => h.enabled && h.key.toLowerCase() === apiKeyHint.key.toLowerCase()
+      )
+      if (idx >= 0) {
+        const value = headers[idx].value
+        const rest = headers.filter((_, i) => i !== idx)
+        return {
+          auth: { type: 'apikey', in: 'header', key: apiKeyHint.key, value },
+          headers: rest,
+          url
+        }
+      }
+      return {
+        auth: { type: 'apikey', in: 'header', key: apiKeyHint.key, value: '' },
+        headers,
+        url
+      }
+    }
+    if (apiKeyHint.in === 'query') {
+      const { baseUrl, params, hash } = parseQueryParams(url)
+      const pIdx = params.findIndex((p) => p.key === apiKeyHint.key)
+      if (pIdx >= 0) {
+        const value = params[pIdx].value
+        const remaining = params.filter((_, i) => i !== pIdx)
+        return {
+          auth: { type: 'apikey', in: 'query', key: apiKeyHint.key, value },
+          headers,
+          url: buildUrlWithParams(baseUrl, remaining, hash)
+        }
+      }
+      return {
+        auth: { type: 'apikey', in: 'query', key: apiKeyHint.key, value: '' },
+        headers,
+        url
+      }
+    }
+  }
+
   const authIdx = headers.findIndex(
     (h) => h.enabled && h.key.toLowerCase() === 'authorization'
   )
   if (authIdx === -1) {
-    return { auth: { type: 'none' }, headers }
+    return { auth: { type: 'none' }, headers, url }
   }
   const val = headers[authIdx].value.trim()
   if (/^Bearer\s+/i.test(val)) {
     const token = val.replace(/^Bearer\s+/i, '').trim()
     const rest = headers.filter((_, i) => i !== authIdx)
-    return { auth: { type: 'bearer', token }, headers: rest }
+    return { auth: { type: 'bearer', token }, headers: rest, url }
   }
   if (/^Basic\s+/i.test(val)) {
     const raw = val.replace(/^Basic\s+/i, '').trim()
@@ -147,10 +238,7 @@ function extractAuthFromHeaders(headers: KeyValueRow[]): {
       password = raw.slice(sep + 1)
     } else {
       try {
-        const decoded =
-          typeof atob === 'function'
-            ? atob(raw)
-            : Buffer.from(raw, 'base64').toString('utf8')
+        const decoded = decodeBase64Utf8(raw)
         const sep = decoded.indexOf(':')
         if (sep >= 0) {
           username = decoded.slice(0, sep)
@@ -159,13 +247,13 @@ function extractAuthFromHeaders(headers: KeyValueRow[]): {
           username = decoded
         }
       } catch {
-        return { auth: { type: 'none' }, headers }
+        return { auth: { type: 'none' }, headers, url }
       }
     }
     const rest = headers.filter((_, i) => i !== authIdx)
-    return { auth: { type: 'basic', username, password }, headers: rest }
+    return { auth: { type: 'basic', username, password }, headers: rest, url }
   }
-  return { auth: { type: 'none' }, headers }
+  return { auth: { type: 'none' }, headers, url }
 }
 
 function parseFormUrlEncoded(body: string): FormFieldRow[] {
@@ -208,7 +296,8 @@ function parseMultipartBodyText(body: string, contentType: string): FormFieldRow
     const nameMatch = partHeaders.match(/name="([^"]+)"/i)
     if (!nameMatch) continue
     const key = nameMatch[1]
-    const fileDirective = partBody.trim().match(/^<\s*(.+)$/)
+    const hasFilename = /;\s*filename=/i.test(partHeaders)
+    const fileDirective = hasFilename ? partBody.trim().match(/^<\s+(.+)$/) : null
     if (fileDirective) {
       fields.push({ key, value: fileDirective[1].trim(), kind: 'file', enabled: true })
     } else {
@@ -216,6 +305,10 @@ function parseMultipartBodyText(body: string, contentType: string): FormFieldRow
     }
   }
   return fields
+}
+
+function looksLikeGraphqlQuery(str: string): boolean {
+  return /^\s*(?:query|mutation|subscription|fragment|\{)/i.test(str)
 }
 
 function detectBodyKindAndFields(
@@ -239,6 +332,9 @@ function detectBodyKindAndFields(
       formFields: parsed.length > 0 ? parsed : [{ key: '', value: '', kind: 'text', enabled: true }]
     }
   }
+  if (ct.includes('application/graphql')) {
+    return { bodyKind: 'graphql' }
+  }
   const trimmed = body.trim()
   if (trimmed.startsWith('{')) {
     try {
@@ -247,6 +343,7 @@ function detectBodyKindAndFields(
         obj &&
         typeof obj === 'object' &&
         typeof obj.query === 'string' &&
+        looksLikeGraphqlQuery(obj.query) &&
         Object.keys(obj).every((k) => k === 'query' || k === 'variables' || k === 'operationName')
       ) {
         return { bodyKind: 'graphql' }
@@ -258,8 +355,13 @@ function detectBodyKindAndFields(
   return { bodyKind: 'raw' }
 }
 
+function isRequestStartLine(trimmed: string): boolean {
+  return REQUEST_LINE_RE.test(trimmed) || BARE_URL_LINE_RE.test(trimmed)
+}
+
 export function parseHttpDocument(text: string): HttpDocument {
-  const lines = text.replace(/\r\n/g, '\n').split('\n')
+  const cleanText = text.replace(/^\uFEFF/, '')
+  const lines = cleanText.replace(/\r\n/g, '\n').split('\n')
   const variables: KeyValueRow[] = []
   const preamble: string[] = []
   const requests: HttpRequestBlock[] = []
@@ -273,6 +375,7 @@ export function parseHttpDocument(text: string): HttpDocument {
   let seenRequestOrDivider = false
 
   for (const line of lines) {
+    const trimmed = line.trim()
     if (line.startsWith('###')) {
       if (current.lines.length > 0 || current.title) {
         sections.push(current)
@@ -288,30 +391,44 @@ export function parseHttpDocument(text: string): HttpDocument {
         variables.push({ key: varMatch[1], value: varMatch[2].trim(), enabled: true })
         continue
       }
-      if (REQUEST_LINE_RE.test(line.trim())) {
+      const disVarMatch = trimmed.match(DISABLED_VAR_LINE_RE)
+      if (disVarMatch) {
+        variables.push({ key: disVarMatch[1], value: disVarMatch[2].trim(), enabled: false })
+        continue
+      }
+      if (isRequestStartLine(trimmed)) {
         seenRequestOrDivider = true
         current.lines.push(line)
         continue
       }
-      if (line.trim() === '' || line.trim().startsWith('#') || line.trim().startsWith('//')) {
+      if (trimmed === '' || trimmed.startsWith('#') || trimmed.startsWith('//')) {
         if (
-          EXPECT_RE.test(line.trim()) ||
-          SET_CAPTURE_RE.test(line.trim()) ||
-          NAME_TAG_RE.test(line.trim())
+          EXPECT_RE.test(trimmed) ||
+          SET_CAPTURE_RE.test(trimmed) ||
+          AUTH_APIKEY_RE.test(trimmed) ||
+          NAME_TAG_RE.test(trimmed)
         ) {
           seenRequestOrDivider = true
           current.lines.push(line)
-        } else if (line.trim() !== '') {
+        } else if (trimmed !== '') {
           preamble.push(line)
         }
         continue
       }
     }
 
-    const inlineVar = line.match(VAR_LINE_RE)
-    if (inlineVar && !current.lines.some((l) => REQUEST_LINE_RE.test(l.trim()))) {
-      variables.push({ key: inlineVar[1], value: inlineVar[2].trim(), enabled: true })
-      continue
+    const hasRequestLineYet = current.lines.some((l) => isRequestStartLine(l.trim()))
+    if (!hasRequestLineYet) {
+      const inlineVar = line.match(VAR_LINE_RE)
+      if (inlineVar) {
+        variables.push({ key: inlineVar[1], value: inlineVar[2].trim(), enabled: true })
+        continue
+      }
+      const inlineDisVar = trimmed.match(DISABLED_VAR_LINE_RE)
+      if (inlineDisVar) {
+        variables.push({ key: inlineDisVar[1], value: inlineDisVar[2].trim(), enabled: false })
+        continue
+      }
     }
 
     current.lines.push(line)
@@ -327,6 +444,7 @@ export function parseHttpDocument(text: string): HttpDocument {
     const expects: ExpectRule[] = []
     const captures: CaptureRule[] = []
     const comments: string[] = []
+    let apiKeyHint: { in: 'header' | 'query'; key: string } | undefined
     let method: HttpMethod | null = null
     let url = ''
     const rawHeaders: KeyValueRow[] = []
@@ -349,6 +467,11 @@ export function parseHttpDocument(text: string): HttpDocument {
           captures.push({ raw: `${cap[1]} = ${cap[2]}`, varName: cap[1], jsonPath: cap[2] })
           continue
         }
+        const ak = trimmed.match(AUTH_APIKEY_RE)
+        if (ak) {
+          apiKeyHint = { in: ak[1].toLowerCase() as 'header' | 'query', key: ak[2].trim() }
+          continue
+        }
         const nameTag = trimmed.match(NAME_TAG_RE)
         if (nameTag) {
           name = nameTag[1].trim()
@@ -366,7 +489,7 @@ export function parseHttpDocument(text: string): HttpDocument {
           phase = 'headers'
           continue
         }
-        if (/^https?:\/\//i.test(trimmed) || /^\{\{[^}]+\}\}/.test(trimmed)) {
+        if (BARE_URL_LINE_RE.test(trimmed)) {
           method = 'GET'
           url = trimmed
           phase = 'headers'
@@ -385,16 +508,11 @@ export function parseHttpDocument(text: string): HttpDocument {
           url += trimmed
           continue
         }
+        if (trimmed.startsWith('//')) {
+          comments.push(line)
+          continue
+        }
         if (trimmed.startsWith('#')) {
-          const disabledHdr = trimmed.slice(1).trim().match(HEADER_RE)
-          if (disabledHdr && !trimmed.toLowerCase().startsWith('# @')) {
-            rawHeaders.push({
-              key: disabledHdr[1].trim(),
-              value: disabledHdr[2].trim(),
-              enabled: false
-            })
-            continue
-          }
           const exp = trimmed.match(EXPECT_RE)
           if (exp) {
             expects.push(parseExpectRule(exp[1]))
@@ -405,6 +523,21 @@ export function parseHttpDocument(text: string): HttpDocument {
             captures.push({ raw: `${cap[1]} = ${cap[2]}`, varName: cap[1], jsonPath: cap[2] })
             continue
           }
+          const ak = trimmed.match(AUTH_APIKEY_RE)
+          if (ak) {
+            apiKeyHint = { in: ak[1].toLowerCase() as 'header' | 'query', key: ak[2].trim() }
+            continue
+          }
+          const disabledHdr = trimmed.slice(1).trim().match(HEADER_RE)
+          if (disabledHdr && !trimmed.toLowerCase().startsWith('# @')) {
+            rawHeaders.push({
+              key: disabledHdr[1].trim(),
+              value: disabledHdr[2].trim(),
+              enabled: false
+            })
+            continue
+          }
+          comments.push(line)
           continue
         }
         const hdr = line.match(HEADER_RE)
@@ -429,20 +562,20 @@ export function parseHttpDocument(text: string): HttpDocument {
     reqIdx += 1
     const resolvedMethod: HttpMethod = method || 'GET'
     const resolvedName = name || `${resolvedMethod} ${shortenUrlForName(url || '/')}`
-    const { auth, headers } = extractAuthFromHeaders(rawHeaders)
+    const extracted = extractAuthFromHeaders(rawHeaders, url || '', apiKeyHint)
     const body = bodyLines.join('\n').replace(/\n+$/, '')
-    const { bodyKind, formFields } = detectBodyKindAndFields(body, headers)
+    const { bodyKind, formFields } = detectBodyKindAndFields(body, extracted.headers)
 
     requests.push({
-      id: makeStableId(resolvedName, resolvedMethod, url, reqIdx),
+      id: makeStableId(resolvedName, resolvedMethod, extracted.url, reqIdx),
       name: resolvedName,
       method: resolvedMethod,
-      url: url || '',
-      headers,
+      url: extracted.url,
+      headers: extracted.headers,
       body,
       bodyKind,
       ...(formFields ? { formFields } : {}),
-      auth,
+      auth: extracted.auth,
       expects,
       captures,
       comments
@@ -461,11 +594,11 @@ function serializeMultipartFields(fields: FormFieldRow[]): string {
   const lines: string[] = []
   for (const f of fields) {
     if (!f.enabled || !f.key.trim()) continue
-    const cleanKey = f.key.trim().replace(/"/g, '')
+    const cleanKey = f.key.trim().replace(/["\r\n]/g, '')
     lines.push(`--${DEFAULT_MULTIPART_BOUNDARY}`)
     if (f.kind === 'file') {
       const filePath = f.value.replace(/^@/, '').trim()
-      const fileName = filePath.split(/[\\/]/).pop() || 'upload'
+      const fileName = (filePath.split(/[\\/]/).pop() || 'upload').replace(/["\r\n]/g, '')
       lines.push(`Content-Disposition: form-data; name="${cleanKey}"; filename="${fileName}"`)
       lines.push('')
       lines.push(`< ${filePath}`)
@@ -487,10 +620,11 @@ export function serializeHttpDocument(doc: HttpDocument): string {
     out.push('')
   }
 
-  const enabledVars = doc.variables.filter((v) => v.key.trim() !== '')
-  if (enabledVars.length > 0) {
-    for (const v of enabledVars) {
+  const nonEmptyVars = doc.variables.filter((v) => v.key.trim() !== '')
+  if (nonEmptyVars.length > 0) {
+    for (const v of nonEmptyVars) {
       if (v.enabled) out.push(`@${v.key.trim()} = ${v.value}`)
+      else out.push(`# @var-disabled ${v.key.trim()} = ${v.value}`)
     }
     out.push('')
   }
@@ -510,14 +644,13 @@ export function serializeHttpDocument(doc: HttpDocument): string {
         out.push(`# @set ${cap.varName.trim()} = ${cap.jsonPath.trim()}`)
       }
     }
+    if (req.auth.type === 'apikey' && req.auth.key.trim()) {
+      out.push(`# @auth apikey ${req.auth.in} ${req.auth.key.trim()}`)
+    }
 
     let finalUrl = req.url.trim()
     if (req.auth.type === 'apikey' && req.auth.in === 'query' && req.auth.key.trim()) {
-      const sep = finalUrl.includes('?') ? '&' : '?'
-      const encoded = `${encodeURIComponent(req.auth.key.trim())}=${encodeURIComponent(req.auth.value)}`
-      if (!finalUrl.includes(`${req.auth.key.trim()}=`)) {
-        finalUrl = `${finalUrl}${sep}${encoded}`
-      }
+      finalUrl = appendQueryParamSafe(finalUrl, req.auth.key.trim(), req.auth.value)
     }
 
     out.push(`${req.method} ${finalUrl}`)
@@ -525,28 +658,31 @@ export function serializeHttpDocument(doc: HttpDocument): string {
     if (req.auth.type === 'bearer' && req.auth.token.trim()) {
       out.push(`Authorization: Bearer ${req.auth.token.trim()}`)
     } else if (req.auth.type === 'basic' && (req.auth.username || req.auth.password)) {
-      const pair = `${req.auth.username}:${req.auth.password}`
-      const b64 =
-        typeof btoa === 'function'
-          ? btoa(pair)
-          : Buffer.from(pair, 'utf8').toString('base64')
-      out.push(`Authorization: Basic ${b64}`)
+      if (req.auth.username.includes('{{') || req.auth.password.includes('{{')) {
+        out.push(`Authorization: Basic ${req.auth.username}:${req.auth.password}`)
+      } else {
+        const pair = `${req.auth.username}:${req.auth.password}`
+        out.push(`Authorization: Basic ${encodeBase64Utf8(pair)}`)
+      }
     } else if (req.auth.type === 'apikey' && req.auth.in === 'header' && req.auth.key.trim()) {
       out.push(`${req.auth.key.trim()}: ${req.auth.value}`)
     }
 
-    // Prepare effective body + Content-Type so form & multipart persist losslessly into .http!
+    const apiKeyHeaderLower =
+      req.auth.type === 'apikey' && req.auth.in === 'header' && req.auth.key.trim()
+        ? req.auth.key.trim().toLowerCase()
+        : null
+
     let bodyToWrite = req.body.replace(/\r\n/g, '\n')
     let overrideContentType: string | null = null
     if (req.bodyKind === 'form' && req.formFields) {
       overrideContentType = 'application/x-www-form-urlencoded'
       bodyToWrite = req.formFields
         .filter((f) => f.enabled && f.key.trim())
-        .map((f) => {
-          const k = f.key.includes('{{') ? f.key.trim() : encodeURIComponent(f.key.trim())
-          const v = f.value.includes('{{') ? f.value : encodeURIComponent(f.value)
-          return `${k}=${v}`
-        })
+        .map(
+          (f) =>
+            `${encodePreservingTemplates(f.key.trim())}=${encodePreservingTemplates(f.value)}`
+        )
         .join('&')
     } else if (req.bodyKind === 'multipart' && req.formFields) {
       overrideContentType = `multipart/form-data; boundary=${DEFAULT_MULTIPART_BOUNDARY}`
@@ -557,7 +693,11 @@ export function serializeHttpDocument(doc: HttpDocument): string {
     let wroteCt = false
     for (const h of req.headers) {
       if (!h.key.trim()) continue
-      if (overrideContentType && h.key.toLowerCase() === 'content-type' && h.enabled) {
+      const lower = h.key.trim().toLowerCase()
+      if (apiKeyHeaderLower && lower === apiKeyHeaderLower && h.enabled) {
+        continue
+      }
+      if (overrideContentType && lower === 'content-type' && h.enabled) {
         out.push(`Content-Type: ${overrideContentType}`)
         wroteCt = true
         continue
@@ -614,13 +754,19 @@ export function resolveTemplate(
   })
 }
 
-export function parseQueryParams(url: string): { baseUrl: string; params: KeyValueRow[] } {
-  const qIdx = url.indexOf('?')
-  if (qIdx === -1) return { baseUrl: url, params: [] }
-  const hashIdx = url.indexOf('#', qIdx)
-  const baseUrl = url.slice(0, qIdx)
-  const queryStr = hashIdx === -1 ? url.slice(qIdx + 1) : url.slice(qIdx + 1, hashIdx)
-  if (!queryStr) return { baseUrl, params: [] }
+export function parseQueryParams(url: string): {
+  baseUrl: string
+  params: KeyValueRow[]
+  hash: string
+} {
+  const hashIdx = url.indexOf('#')
+  const beforeHash = hashIdx === -1 ? url : url.slice(0, hashIdx)
+  const hash = hashIdx === -1 ? '' : url.slice(hashIdx)
+  const qIdx = beforeHash.indexOf('?')
+  if (qIdx === -1) return { baseUrl: beforeHash, params: [], hash }
+  const baseUrl = beforeHash.slice(0, qIdx)
+  const queryStr = beforeHash.slice(qIdx + 1)
+  if (!queryStr) return { baseUrl, params: [], hash }
   const params: KeyValueRow[] = []
   for (const part of queryStr.split('&')) {
     if (!part) continue
@@ -635,24 +781,42 @@ export function parseQueryParams(url: string): { baseUrl: string; params: KeyVal
       })
     }
   }
-  return { baseUrl, params }
+  return { baseUrl, params, hash }
 }
 
-export function buildUrlWithParams(baseUrl: string, params: KeyValueRow[]): string {
+export function buildUrlWithParams(
+  baseUrl: string,
+  params: KeyValueRow[],
+  hash = ''
+): string {
+  const hashIdx = baseUrl.indexOf('#')
+  const cleanBase = hashIdx === -1 ? baseUrl : baseUrl.slice(0, hashIdx)
+  const effectiveHash = hash || (hashIdx === -1 ? '' : baseUrl.slice(hashIdx))
   const active = params.filter((p) => p.enabled && p.key.trim() !== '')
-  if (active.length === 0) return baseUrl
+  if (active.length === 0) return `${cleanBase}${effectiveHash}`
   const qs = active
-    .map((p) => {
-      const k = p.key.includes('{{') ? p.key : encodeURIComponent(p.key)
-      const v = p.value.includes('{{') ? p.value : encodeURIComponent(p.value)
-      return `${k}=${v}`
-    })
+    .map(
+      (p) => `${encodePreservingTemplates(p.key)}=${encodePreservingTemplates(p.value)}`
+    )
     .join('&')
-  return `${baseUrl}?${qs}`
+  return `${cleanBase}?${qs}${effectiveHash}`
 }
 
 function safeDecode(v: string): string {
-  if (v.includes('{{')) return v
+  if (!v) return ''
+  if (v.includes('{{')) {
+    return v
+      .split(/(\{\{[^}]+\}\})/g)
+      .map((part, idx) => {
+        if (idx % 2 === 1) return part
+        try {
+          return decodeURIComponent(part.replace(/\+/g, ' '))
+        } catch {
+          return part
+        }
+      })
+      .join('')
+  }
   try {
     return decodeURIComponent(v.replace(/\+/g, ' '))
   } catch {
@@ -665,24 +829,25 @@ export function buildEffectiveHeaders(
   variables: Record<string, string>
 ): Record<string, string> {
   const result: Record<string, string> = {}
-  for (const h of req.headers) {
+  for (const h of req.headers || []) {
     if (!h.enabled || !h.key.trim()) continue
     result[h.key.trim()] = resolveTemplate(h.value, variables)
   }
-  if (req.auth.type === 'bearer' && req.auth.token.trim()) {
-    result['Authorization'] = `Bearer ${resolveTemplate(req.auth.token.trim(), variables)}`
-  } else if (req.auth.type === 'basic' && (req.auth.username || req.auth.password)) {
-    const u = resolveTemplate(req.auth.username, variables)
-    const p = resolveTemplate(req.auth.password, variables)
-    const b64 =
-      typeof btoa === 'function'
-        ? btoa(`${u}:${p}`)
-        : Buffer.from(`${u}:${p}`, 'utf8').toString('base64')
-    result['Authorization'] = `Basic ${b64}`
-  } else if (req.auth.type === 'apikey' && req.auth.in === 'header' && req.auth.key.trim()) {
-    result[req.auth.key.trim()] = resolveTemplate(req.auth.value, variables)
+  const auth = req.auth || { type: 'none' }
+  if (auth.type === 'bearer' && auth.token.trim()) {
+    result['Authorization'] = `Bearer ${resolveTemplate(auth.token.trim(), variables)}`
+  } else if (auth.type === 'basic' && (auth.username || auth.password)) {
+    const u = resolveTemplate(auth.username, variables)
+    const p = resolveTemplate(auth.password, variables)
+    result['Authorization'] = `Basic ${encodeBase64Utf8(`${u}:${p}`)}`
+  } else if (auth.type === 'apikey' && auth.in === 'header' && auth.key.trim()) {
+    result[auth.key.trim()] = resolveTemplate(auth.value, variables)
   }
   return result
+}
+
+function escShellSingle(s: string): string {
+  return s.replace(/'/g, "'\\''")
 }
 
 export function toCurlCommand(
@@ -691,38 +856,76 @@ export function toCurlCommand(
 ): string {
   let url = resolveTemplate(req.url.trim(), variables)
   if (req.auth.type === 'apikey' && req.auth.in === 'query' && req.auth.key.trim()) {
-    const sep = url.includes('?') ? '&' : '?'
-    url += `${sep}${encodeURIComponent(req.auth.key.trim())}=${encodeURIComponent(resolveTemplate(req.auth.value, variables))}`
+    url = appendQueryParamSafe(
+      url,
+      req.auth.key.trim(),
+      resolveTemplate(req.auth.value, variables)
+    )
   }
   const headers = buildEffectiveHeaders(req, variables)
-  const parts = [`curl -X ${req.method} '${url.replace(/'/g, "'\\''")}'`]
+  const parts = [`curl -X ${req.method} '${escShellSingle(url)}'`]
   for (const [k, v] of Object.entries(headers)) {
     if (req.bodyKind === 'multipart' && k.toLowerCase() === 'content-type') continue
-    parts.push(`  -H '${k}: ${v.replace(/'/g, "'\\''")}'`)
+    parts.push(`  -H '${escShellSingle(k)}: ${escShellSingle(v)}'`)
   }
   if (req.bodyKind === 'multipart' && req.formFields) {
     for (const f of req.formFields) {
       if (!f.enabled || !f.key.trim()) continue
+      const k = escShellSingle(resolveTemplate(f.key.trim(), variables))
       const val = resolveTemplate(f.value, variables)
       if (f.kind === 'file') {
-        parts.push(`  -F '${f.key.trim()}=@${val.replace(/^@/, '').replace(/'/g, "'\\''")}'`)
+        parts.push(`  -F '${k}=@${escShellSingle(val.replace(/^@/, ''))}'`)
       } else {
-        parts.push(`  -F '${f.key.trim()}=${val.replace(/'/g, "'\\''")}'`)
+        parts.push(`  -F '${k}=${escShellSingle(val)}'`)
       }
     }
   } else if (req.bodyKind === 'form' && req.formFields) {
     for (const f of req.formFields) {
       if (!f.enabled || !f.key.trim()) continue
+      const k = escShellSingle(resolveTemplate(f.key.trim(), variables))
       const val = resolveTemplate(f.value, variables)
-      parts.push(`  --data-urlencode '${f.key.trim()}=${val.replace(/'/g, "'\\''")}'`)
+      parts.push(`  --data-urlencode '${k}=${escShellSingle(val)}'`)
     }
   } else {
     const body = resolveTemplate(req.body, variables)
     if (body.trim()) {
-      parts.push(`  -d '${body.replace(/'/g, "'\\''")}'`)
+      parts.push(`  -d '${escShellSingle(body)}'`)
     }
   }
   return parts.join(' \\\n')
+}
+
+function reqSignature(r: HttpRequestBlock): string {
+  return `${r.method}|${r.url.trim()}|${r.name.trim()}`
+}
+
+function mergeRequestFields(
+  base: HttpRequestBlock,
+  outside: HttpRequestBlock,
+  mine: HttpRequestBlock
+): HttpRequestBlock {
+  const pick = <K extends keyof HttpRequestBlock>(field: K): HttpRequestBlock[K] => {
+    const bStr = JSON.stringify(base[field])
+    const mStr = JSON.stringify(mine[field])
+    const oStr = JSON.stringify(outside[field])
+    if (mStr !== bStr && oStr === bStr) return mine[field]
+    if (oStr !== bStr && mStr === bStr) return outside[field]
+    return mine[field]
+  }
+  return {
+    id: outside.id,
+    name: pick('name'),
+    method: pick('method'),
+    url: pick('url'),
+    headers: pick('headers'),
+    body: pick('body'),
+    bodyKind: pick('bodyKind'),
+    ...(pick('formFields') !== undefined ? { formFields: pick('formFields') } : {}),
+    auth: pick('auth'),
+    expects: pick('expects'),
+    captures: pick('captures'),
+    comments: pick('comments')
+  }
 }
 
 export function mergeHttpDocuments(
@@ -736,6 +939,18 @@ export function mergeHttpDocuments(
   if (mineText === baseText) return outside
   if (outsideText === baseText) return mine
 
+  // 3-way preamble merge
+  const basePre = base.preamble.join('\n')
+  const outPre = outside.preamble.join('\n')
+  const myPre = mine.preamble.join('\n')
+  const preamble =
+    myPre !== basePre && outPre === basePre
+      ? mine.preamble
+      : outPre !== basePre && myPre === basePre
+        ? outside.preamble
+        : outside.preamble
+
+  // 3-way variables merge (respecting external deletes & enabled toggles)
   const baseVarMap = new Map(base.variables.map((v) => [v.key, v]))
   const outVarMap = new Map(outside.variables.map((v) => [v.key, v]))
   const myVarMap = new Map(mine.variables.map((v) => [v.key, v]))
@@ -747,64 +962,106 @@ export function mergeHttpDocuments(
     const mv = myVarMap.get(v.key)
     if (!mv) {
       if (!bv) mergedVars.push(v)
-    } else if (bv && mv.value !== bv.value) {
+    } else if (bv && (mv.value !== bv.value || mv.enabled !== bv.enabled)) {
       mergedVars.push(mv)
     } else {
       mergedVars.push(v)
     }
   }
   for (const v of mine.variables) {
-    if (!seenVars.has(v.key) && !outVarMap.has(v.key)) mergedVars.push(v)
+    if (!seenVars.has(v.key) && !outVarMap.has(v.key) && !baseVarMap.has(v.key)) {
+      mergedVars.push(v)
+    }
   }
 
-  const baseReqMap = new Map(base.requests.map((r) => [r.id, r]))
-  const myReqMap = new Map(mine.requests.map((r) => [r.id, r]))
-  const outReqMap = new Map(outside.requests.map((r) => [r.id, r]))
-  const mergedReqs: HttpRequestBlock[] = []
-  const seenReqs = new Set<string>()
+  // 3-way requests merge with signature fallback so positional ID shifts / renames don't duplicate
+  const usedBase = new Set<number>()
+  const usedMine = new Set<number>()
 
-  for (const r of outside.requests) {
-    seenReqs.add(r.id)
-    const br = baseReqMap.get(r.id)
-    const mr = myReqMap.get(r.id)
+  const findMatch = (
+    target: HttpRequestBlock,
+    list: HttpRequestBlock[],
+    used: Set<number>
+  ): number => {
+    const exactId = list.findIndex((x, i) => !used.has(i) && x.id === target.id)
+    if (exactId >= 0) return exactId
+    const sig = reqSignature(target)
+    const exactSig = list.findIndex((x, i) => !used.has(i) && reqSignature(x) === sig)
+    if (exactSig >= 0) return exactSig
+    const methodUrl = list.findIndex(
+      (x, i) => !used.has(i) && x.method === target.method && x.url.trim() === target.url.trim()
+    )
+    if (methodUrl >= 0) return methodUrl
+    return list.findIndex((x, i) => !used.has(i) && x.name.trim() === target.name.trim())
+  }
+
+  const mergedReqs: HttpRequestBlock[] = []
+  for (const outReq of outside.requests) {
+    const bIdx = findMatch(outReq, base.requests, usedBase)
+    const br = bIdx >= 0 ? base.requests[bIdx] : undefined
+    if (bIdx >= 0) usedBase.add(bIdx)
+
+    const mIdx = br
+      ? findMatch(br, mine.requests, usedMine)
+      : findMatch(outReq, mine.requests, usedMine)
+    const mr = mIdx >= 0 ? mine.requests[mIdx] : undefined
+    if (mIdx >= 0) usedMine.add(mIdx)
+
     if (!mr) {
-      if (!br) mergedReqs.push(r)
+      // Only keep if genuinely added externally (not locally deleted from base)
+      if (!br) mergedReqs.push(outReq)
       continue
     }
-    const baseSer = br ? JSON.stringify(br) : ''
-    const outSer = JSON.stringify(r)
-    const mySer = JSON.stringify(mr)
-    if (mySer !== baseSer && outSer === baseSer) mergedReqs.push(mr)
-    else if (outSer !== baseSer && mySer === baseSer) mergedReqs.push(r)
-    else mergedReqs.push(mr)
+    if (!br) {
+      mergedReqs.push(mr)
+      continue
+    }
+    mergedReqs.push(mergeRequestFields(br, outReq, mr))
   }
 
-  for (const r of mine.requests) {
-    if (!seenReqs.has(r.id) && !outReqMap.has(r.id)) mergedReqs.push(r)
+  // Append requests newly added locally (skip ones that existed in base and were deleted externally)
+  for (let i = 0; i < mine.requests.length; i++) {
+    if (usedMine.has(i)) continue
+    const mr = mine.requests[i]
+    const bIdx = findMatch(mr, base.requests, usedBase)
+    if (bIdx >= 0) {
+      usedBase.add(bIdx)
+      continue
+    }
+    mergedReqs.push(mr)
   }
 
   return {
-    preamble: outside.preamble.length > 0 ? outside.preamble : mine.preamble,
+    preamble,
     variables: mergedVars,
     requests: mergedReqs
   }
 }
 
 /**
- * Lightweight bounded Undo/Redo stack for Orca custom editors (Orca delegates Cmd/Ctrl+Z to frames).
+ * Lightweight bounded Undo/Redo stack with optional time-based coalescing for rapid typing.
  */
 export function createUndoHistory<T>(initial: T, maxDepth = 60) {
   let stack: T[] = [structuredClone(initial)]
   let cursor = 0
+  let lastPushAt = 0
 
   return {
     reset(next: T): void {
       stack = [structuredClone(next)]
       cursor = 0
+      lastPushAt = 0
     },
-    push(next: T): void {
+    push(next: T, opts?: { coalesceMs?: number }): void {
       const snap = structuredClone(next)
       if (JSON.stringify(stack[cursor]) === JSON.stringify(snap)) return
+      const now = Date.now()
+      const coalesceMs = opts?.coalesceMs ?? 0
+      if (coalesceMs > 0 && cursor > 0 && cursor === stack.length - 1 && now - lastPushAt <= coalesceMs) {
+        stack[cursor] = snap
+        lastPushAt = now
+        return
+      }
       stack = stack.slice(0, cursor + 1)
       stack.push(snap)
       if (stack.length > maxDepth) {
@@ -812,6 +1069,7 @@ export function createUndoHistory<T>(initial: T, maxDepth = 60) {
       } else {
         cursor += 1
       }
+      lastPushAt = now
     },
     canUndo(): boolean {
       return cursor > 0
@@ -822,11 +1080,13 @@ export function createUndoHistory<T>(initial: T, maxDepth = 60) {
     undo(): T | null {
       if (cursor <= 0) return null
       cursor -= 1
+      lastPushAt = 0
       return structuredClone(stack[cursor])
     },
     redo(): T | null {
       if (cursor >= stack.length - 1) return null
       cursor += 1
+      lastPushAt = 0
       return structuredClone(stack[cursor])
     }
   }

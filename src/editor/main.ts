@@ -51,9 +51,9 @@ let reqTab: ReqTab = 'headers'
 let resTab: ResTab = 'body'
 let prettyJson = true
 let responseSearch = ''
-let sending = false
+let sendingReqId: string | null = null
 let runningAll = false
-let benchmarking = false
+let benchmarkingReqId: string | null = null
 let activeSendAbort: AbortController | null = null
 let activeBenchAbort: AbortController | null = null
 let benchCount = 20
@@ -67,10 +67,20 @@ let workspace: WorkspaceSnapshot | null = null
 let history: HistoryEntry[] = []
 let runResults = new Map<string, { status: number; totalMs: number; ok: boolean }>()
 let chainedVars: Record<string, string> = {}
-let gqlSchema: GraphqlSchemaSummary | null = null
-let introspecting = false
+let gqlSchemaByReqId = new Map<string, GraphqlSchemaSummary>()
+let gqlVarsDraftByReqId = new Map<string, string>()
+let introspectingReqId: string | null = null
+let introspectAbort: AbortController | null = null
+let introspectGen = 0
 let diffCompareId = ''
 let isReadOnly = false
+
+let envSelEl: HTMLSelectElement | null = null
+let undoBtnEl: HTMLButtonElement | null = null
+let redoBtnEl: HTMLButtonElement | null = null
+let sendBtnEl: HTMLButtonElement | null = null
+let urlPreviewEl: HTMLDivElement | null = null
+let introspectBtnEl: HTMLButtonElement | null = null
 
 // Build root DOM once
 const shell = document.createElement('div')
@@ -169,10 +179,86 @@ function activeRequest(): HttpRequestBlock {
   return httpDoc.requests[selectedReqIdx]
 }
 
-function commitDoc(next: HttpDocument, recordUndo = true): void {
+function isTextInputFocused(): boolean {
+  const el = document.activeElement
+  if (!el) return false
+  if (el.tagName === 'TEXTAREA') return true
+  if (el.tagName === 'INPUT') {
+    const t = (el as HTMLInputElement).type.toLowerCase()
+    return !['checkbox', 'radio', 'button', 'submit', 'reset'].includes(t)
+  }
+  return false
+}
+
+function syncHistoryButtons(): void {
+  if (undoBtnEl) undoBtnEl.disabled = isReadOnly || !undoStack.canUndo()
+  if (redoBtnEl) redoBtnEl.disabled = isReadOnly || !undoStack.canRedo()
+}
+
+function updateUrlPreview(): void {
+  if (!urlPreviewEl) return
+  const req = activeRequest()
+  if (!req.url.includes('{{')) {
+    urlPreviewEl.style.display = 'none'
+    urlPreviewEl.textContent = ''
+    return
+  }
+  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const previewVars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
+  const resolvedPreview = resolveTemplate(req.url, previewVars)
+  urlPreviewEl.style.display = ''
+  urlPreviewEl.title = resolvedPreview
+  urlPreviewEl.textContent = `Resolved -> ${resolvedPreview}`
+}
+
+function syncEnvDropdown(): void {
+  if (!envSelEl) return
+  const envNames = workspace?.environments.map((e) => e.name) || ['default']
+  const active = workspace?.activeEnv || 'default'
+  if (!envNames.includes(active)) envNames.unshift(active)
+  envSelEl.textContent = ''
+  for (const name of envNames) {
+    const opt = document.createElement('option')
+    opt.value = name
+    opt.textContent = `Env: ${name}`
+    opt.selected = name === active
+    envSelEl.append(opt)
+  }
+  updateUrlPreview()
+}
+
+function syncSendButton(): void {
+  if (!sendBtnEl) return
+  const isSendingActive = sendingReqId !== null && sendingReqId === activeRequest().id
+  sendBtnEl.className = isSendingActive ? 'danger' : 'primary'
+  sendBtnEl.textContent = isSendingActive ? 'Cancel' : 'Send'
+  sendBtnEl.title = isSendingActive
+    ? 'Cancel in-flight request'
+    : 'Run request (Ctrl/Cmd + Enter)'
+  sendBtnEl.disabled = runningAll || (sendingReqId !== null && !isSendingActive)
+}
+
+function normalizeDocAndSelection(prevReqId?: string): void {
+  if (httpDoc.requests.length === 0) {
+    httpDoc = { ...httpDoc, requests: [createEmptyRequest(1)] }
+    selectedReqIdx = 0
+  } else if (prevReqId) {
+    const idx = httpDoc.requests.findIndex((r) => r.id === prevReqId)
+    if (idx >= 0) selectedReqIdx = idx
+    else selectedReqIdx = Math.min(selectedReqIdx, httpDoc.requests.length - 1)
+  } else if (selectedReqIdx >= httpDoc.requests.length) {
+    selectedReqIdx = httpDoc.requests.length - 1
+  }
+  if (selectedReqIdx < 0) selectedReqIdx = 0
+  restoreMatchingResponse()
+}
+
+function commitDoc(next: HttpDocument, recordUndo = true, coalesceMs = 0): void {
+  if (isReadOnly) return
   httpDoc = next
-  if (recordUndo) undoStack.push(next)
-  if (!isReadOnly && session) {
+  if (recordUndo) undoStack.push(next, coalesceMs ? { coalesceMs } : undefined)
+  syncHistoryButtons()
+  if (session) {
     session.change(next)
   }
 }
@@ -181,11 +267,16 @@ function activeRun(): { entry: HistoryEntry; response: HttpResponseRecord } | nu
   return responseByReqId.get(activeRequest().id) || null
 }
 
-function updateActiveRequest(mutator: (req: HttpRequestBlock) => HttpRequestBlock, rerenderAll = false): void {
+function updateActiveRequest(
+  mutator: (req: HttpRequestBlock) => HttpRequestBlock,
+  rerenderAll = false,
+  coalesceMs = 0
+): void {
+  if (isReadOnly) return
   const req = activeRequest()
   const updated = mutator(structuredClone(req))
   const nextReqs = httpDoc.requests.map((r, i) => (i === selectedReqIdx ? updated : r))
-  commitDoc({ ...httpDoc, requests: nextReqs })
+  commitDoc({ ...httpDoc, requests: nextReqs }, true, coalesceMs)
   if (rerenderAll) render()
 }
 
@@ -197,16 +288,25 @@ function fileVarsMap(): Record<string, string> {
   return { ...out, ...chainedVars }
 }
 
-function parseGraphqlBody(raw: string): { query: string; variables: string } {
+function parseGraphqlBody(raw: string): {
+  query: string
+  variables: string
+  operationName?: string
+} {
   try {
-    const p = JSON.parse(raw) as { query?: unknown; variables?: unknown }
+    const p = JSON.parse(raw) as {
+      query?: unknown
+      variables?: unknown
+      operationName?: unknown
+    }
     if (typeof p?.query === 'string') {
       return {
         query: p.query,
         variables:
           p.variables && typeof p.variables === 'object'
             ? JSON.stringify(p.variables, null, 2)
-            : '{}'
+            : '{}',
+        ...(typeof p.operationName === 'string' ? { operationName: p.operationName } : {})
       }
     }
   } catch {
@@ -215,7 +315,11 @@ function parseGraphqlBody(raw: string): { query: string; variables: string } {
   return { query: raw, variables: '{}' }
 }
 
-function serializeGraphqlBody(query: string, variablesText: string): string {
+function serializeGraphqlBody(
+  query: string,
+  variablesText: string,
+  operationName?: string
+): string {
   let variables: unknown = undefined
   const trimmed = variablesText.trim()
   if (trimmed && trimmed !== '{}') {
@@ -225,7 +329,10 @@ function serializeGraphqlBody(query: string, variablesText: string): string {
       variables = undefined
     }
   }
-  return JSON.stringify(variables !== undefined ? { query, variables } : { query }, null, 2)
+  const obj: Record<string, unknown> = { query }
+  if (operationName) obj.operationName = operationName
+  if (variables !== undefined) obj.variables = variables
+  return JSON.stringify(obj, null, 2)
 }
 
 async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Promise<void> {
@@ -234,7 +341,7 @@ async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Pr
     {
       request: req,
       fileVariables: fileVarsMap(),
-      envName: workspace?.activeEnv
+      ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
     },
     signal ? { signal } : undefined
   )
@@ -247,6 +354,7 @@ async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Pr
   })
   if (res.response.capturedVars) {
     chainedVars = { ...chainedVars, ...res.response.capturedVars }
+    updateUrlPreview()
   }
   history = [res.entry, ...history.filter((h) => h.id !== res.entry.id)].slice(0, 50)
   if (!diffCompareId && history.length > 1) {
@@ -255,37 +363,38 @@ async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Pr
 }
 
 async function sendCurrentRequest(): Promise<void> {
-  if (sending) {
-    activeSendAbort?.abort()
+  const req = activeRequest()
+  if (sendingReqId !== null) {
+    if (sendingReqId === req.id) activeSendAbort?.abort()
     return
   }
   if (runningAll) return
-  const req = activeRequest()
   if (!req.url.trim()) {
     showToast('Enter a URL first.')
     return
   }
-  sending = true
+  sendingReqId = req.id
   activeSendAbort = new AbortController()
-  renderTopBar()
+  syncSendButton()
   renderResponsePane()
   try {
     await runSingleRequest(req, activeSendAbort.signal)
     const cur = responseByReqId.get(req.id)
-    if (cur?.response.assertions.some((a) => !a.passed)) {
+    if (activeRequest().id === req.id && cur?.response.assertions.some((a) => !a.passed)) {
       resTab = 'tests'
     }
     if (cur?.response.capturedVars) {
       const keys = Object.keys(cur.response.capturedVars)
       showToast(`Captured ${keys.map((k) => `{{${k}}}`).join(', ')}`)
+      if (reqTab === 'tests') renderRequestPane()
     }
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Request cancelled or failed')
   } finally {
-    sending = false
+    sendingReqId = null
     activeSendAbort = null
     renderRail()
-    renderTopBar()
+    syncSendButton()
     renderResponsePane()
   }
 }
@@ -295,27 +404,33 @@ async function runAllRequests(): Promise<void> {
     activeSendAbort?.abort()
     return
   }
-  if (sending || httpDoc.requests.length === 0) return
+  if (sendingReqId !== null || httpDoc.requests.length === 0) return
   runningAll = true
   activeSendAbort = new AbortController()
   chainedVars = {}
   runResults.clear()
+  // Snapshot requests so structural edits or syncs mid-run cannot skip/double-run items
+  const snapshotReqs = structuredClone(httpDoc.requests)
   renderRail()
+  syncSendButton()
   let passed = 0
   let ran = 0
   try {
-    for (let i = 0; i < httpDoc.requests.length; i++) {
+    for (let i = 0; i < snapshotReqs.length; i++) {
       if (activeSendAbort.signal.aborted) break
-      selectedReqIdx = i
-      const req = httpDoc.requests[i]
+      const req = snapshotReqs[i]
       if (!req.url.trim()) continue
+      const liveIdx = httpDoc.requests.findIndex((r) => r.id === req.id)
+      if (liveIdx >= 0) selectedReqIdx = liveIdx
       renderRail()
       renderTopBar()
+      renderRequestPane()
       await runSingleRequest(req, activeSendAbort.signal)
       ran += 1
       const outcome = runResults.get(req.id)
       if (outcome?.ok) passed += 1
       renderRail()
+      if (reqTab === 'tests') renderRequestPane()
       renderResponsePane()
     }
     showToast(`Ran ${ran} requests: ${passed}/${ran} passed`)
@@ -326,6 +441,7 @@ async function runAllRequests(): Promise<void> {
     activeSendAbort = null
     renderRail()
     renderTopBar()
+    renderRequestPane()
     renderResponsePane()
   }
 }
@@ -390,7 +506,7 @@ function renderRail(): void {
   runAllBtn.style.flex = '1 1 0'
   runAllBtn.textContent = runningAll ? 'Stop Run' : 'Run All'
   runAllBtn.title = 'Run all requests in order (supports # @set variable chaining)'
-  runAllBtn.disabled = sending || httpDoc.requests.length === 0
+  runAllBtn.disabled = sendingReqId !== null || httpDoc.requests.length === 0
   runAllBtn.addEventListener('click', () => void runAllRequests())
 
   const curlBtn = document.createElement('button')
@@ -434,6 +550,7 @@ function renderRail(): void {
       item.append(dot)
     }
     item.addEventListener('click', () => {
+      if (runningAll) return
       selectedReqIdx = idx
       restoreMatchingResponse()
       render()
@@ -472,7 +589,8 @@ function renderRail(): void {
         const nextVars = httpDoc.variables.map((item, j) =>
           j === i ? { ...item, key: k.value } : item
         )
-        commitDoc({ ...httpDoc, variables: nextVars })
+        commitDoc({ ...httpDoc, variables: nextVars }, true, 450)
+        updateUrlPreview()
       })
       const val = document.createElement('input')
       val.type = 'text'
@@ -484,7 +602,8 @@ function renderRail(): void {
         const nextVars = httpDoc.variables.map((item, j) =>
           j === i ? { ...item, value: val.value } : item
         )
-        commitDoc({ ...httpDoc, variables: nextVars })
+        commitDoc({ ...httpDoc, variables: nextVars }, true, 450)
+        updateUrlPreview()
       })
       const del = document.createElement('button')
       del.type = 'button'
@@ -494,6 +613,7 @@ function renderRail(): void {
       del.addEventListener('click', () => {
         commitDoc({ ...httpDoc, variables: httpDoc.variables.filter((_, j) => j !== i) })
         renderRail()
+        updateUrlPreview()
       })
       r.append(k, val, del)
       box.append(r)
@@ -517,45 +637,36 @@ function renderRail(): void {
 }
 
 function renderTopBar(): void {
-  topBar.innerHTML = ''
+  topBar.textContent = ''
   const req = activeRequest()
 
-  // Row 1: Request Name, Env selector, Duplicate/Delete/Copy cURL
+  // Row 1: Request Name, Env selector, Undo/Redo, Code, Duplicate, Delete
   const row1 = document.createElement('div')
-  row1.className = 'row'
+  row1.className = 'row wrap'
 
   const nameInput = document.createElement('input')
   nameInput.type = 'text'
   nameInput.value = req.name
   nameInput.placeholder = 'Request title'
-  nameInput.disabled = isReadOnly
+  nameInput.disabled = isReadOnly || runningAll
   nameInput.style.cssText = 'flex:1 1 160px;font-weight:600;border-color:transparent;padding-inline:4px;'
   nameInput.addEventListener('input', () => {
-    updateActiveRequest((r) => ({ ...r, name: nameInput.value }))
+    updateActiveRequest((r) => ({ ...r, name: nameInput.value }), false, 450)
     renderRail()
   })
 
   const envSel = document.createElement('select')
   envSel.setAttribute('aria-label', 'Active environment')
   envSel.title = 'Worktree environment (.env / http-client.env.json / custom)'
-  const envNames = workspace?.environments.map((e) => e.name) || ['default']
-  if (!envNames.includes(workspace?.activeEnv || 'default')) {
-    envNames.unshift(workspace?.activeEnv || 'default')
-  }
-  for (const name of envNames) {
-    const opt = document.createElement('option')
-    opt.value = name
-    opt.textContent = `Env: ${name}`
-    opt.selected = name === (workspace?.activeEnv || 'default')
-    envSel.append(opt)
-  }
+  envSelEl = envSel
   envSel.addEventListener('change', async () => {
     try {
       await orca.plugin.request('env.select', { name: envSel.value })
       if (workspace) workspace = { ...workspace, activeEnv: envSel.value }
+      updateUrlPreview()
       showToast(`Environment switched to ${envSel.value}`)
-    } catch {
-      // ignore
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to switch environment')
     }
   })
 
@@ -570,12 +681,13 @@ function renderTopBar(): void {
   dupBtn.type = 'button'
   dupBtn.className = 'sm ghost'
   dupBtn.textContent = 'Duplicate'
-  dupBtn.disabled = isReadOnly
+  dupBtn.disabled = isReadOnly || runningAll
   dupBtn.addEventListener('click', () => {
+    const liveReq = activeRequest()
     const copy: HttpRequestBlock = {
-      ...structuredClone(req),
-      id: `${req.id}-copy-${Date.now().toString(36)}`,
-      name: `${req.name} (copy)`
+      ...structuredClone(liveReq),
+      id: `${liveReq.id}-copy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      name: `${liveReq.name} (copy)`
     }
     const next = [...httpDoc.requests]
     next.splice(selectedReqIdx + 1, 0, copy)
@@ -588,12 +700,19 @@ function renderTopBar(): void {
   delBtn.type = 'button'
   delBtn.className = 'sm danger'
   delBtn.textContent = 'Delete'
-  delBtn.disabled = isReadOnly || httpDoc.requests.length <= 1
+  delBtn.disabled = isReadOnly || runningAll || httpDoc.requests.length <= 1
   delBtn.addEventListener('click', () => {
     if (httpDoc.requests.length <= 1) return
+    const removed = activeRequest()
+    responseByReqId.delete(removed.id)
+    benchmarkByReqId.delete(removed.id)
+    runResults.delete(removed.id)
+    gqlSchemaByReqId.delete(removed.id)
+    gqlVarsDraftByReqId.delete(removed.id)
     const next = httpDoc.requests.filter((_, i) => i !== selectedReqIdx)
     selectedReqIdx = Math.max(0, selectedReqIdx - 1)
     commitDoc({ ...httpDoc, requests: next })
+    restoreMatchingResponse()
     render()
   })
 
@@ -602,11 +721,14 @@ function renderTopBar(): void {
   undoBtn.className = 'sm ghost'
   undoBtn.textContent = '↶'
   undoBtn.title = 'Undo (Ctrl/Cmd + Z)'
-  undoBtn.disabled = isReadOnly || !undoStack.canUndo()
+  undoBtnEl = undoBtn
   undoBtn.addEventListener('click', () => {
+    if (isReadOnly) return
+    const prevId = activeRequest().id
     const prev = undoStack.undo()
     if (prev) {
       commitDoc(prev, false)
+      normalizeDocAndSelection(prevId)
       render()
     }
   })
@@ -616,11 +738,14 @@ function renderTopBar(): void {
   redoBtn.className = 'sm ghost'
   redoBtn.textContent = '↷'
   redoBtn.title = 'Redo (Ctrl/Cmd + Shift + Z)'
-  redoBtn.disabled = isReadOnly || !undoStack.canRedo()
+  redoBtnEl = redoBtn
   redoBtn.addEventListener('click', () => {
+    if (isReadOnly) return
+    const prevId = activeRequest().id
     const next = undoStack.redo()
     if (next) {
       commitDoc(next, false)
+      normalizeDocAndSelection(prevId)
       render()
     }
   })
@@ -635,7 +760,7 @@ function renderTopBar(): void {
   methodSel.setAttribute('aria-label', 'HTTP Method')
   methodSel.className = 'mono'
   methodSel.style.fontWeight = '700'
-  methodSel.disabled = isReadOnly
+  methodSel.disabled = isReadOnly || runningAll
   for (const m of METHODS) {
     const opt = document.createElement('option')
     opt.value = m
@@ -653,41 +778,36 @@ function renderTopBar(): void {
   urlInput.className = 'mono'
   urlInput.value = req.url
   urlInput.placeholder = 'https://api.example.com/v1/items or {{baseUrl}}/health'
-  urlInput.disabled = isReadOnly
+  urlInput.disabled = isReadOnly || runningAll
   urlInput.style.flex = '1 1 auto'
   urlInput.addEventListener('input', () => {
-    updateActiveRequest((r) => ({ ...r, url: urlInput.value }))
-    if (reqTab === 'params') renderRequestPane()
-  })
-  urlInput.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault()
-      void sendCurrentRequest()
+    updateActiveRequest((r) => ({ ...r, url: urlInput.value }), false, 450)
+    updateUrlPreview()
+    if (introspectBtnEl) {
+      introspectBtnEl.disabled =
+        (introspectingReqId !== null && introspectingReqId !== activeRequest().id) ||
+        (!urlInput.value.trim() && introspectingReqId === null)
     }
+    if (!activeRequest().name.trim()) renderRail()
+    if (reqTab === 'params') renderRequestPane()
   })
 
   const sendBtn = document.createElement('button')
   sendBtn.type = 'button'
-  sendBtn.className = sending ? 'danger' : 'primary'
-  sendBtn.textContent = sending ? 'Cancel' : 'Send'
-  sendBtn.title = sending ? 'Cancel in-flight request' : 'Run request (Ctrl/Cmd + Enter)'
-  sendBtn.disabled = runningAll
+  sendBtnEl = sendBtn
   sendBtn.addEventListener('click', () => void sendCurrentRequest())
 
   row2.append(methodSel, urlInput, sendBtn)
-  topBar.append(row1, row2)
 
-  // Live resolved URL preview whenever {{variables}} are used
-  if (req.url.includes('{{')) {
-    const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
-    const previewVars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
-    const resolvedPreview = resolveTemplate(req.url, previewVars)
-    const previewEl = document.createElement('div')
-    previewEl.className = 'url-preview'
-    previewEl.title = resolvedPreview
-    previewEl.textContent = `Resolved -> ${resolvedPreview}`
-    topBar.append(previewEl)
-  }
+  const previewEl = document.createElement('div')
+  previewEl.className = 'url-preview'
+  urlPreviewEl = previewEl
+
+  topBar.append(row1, row2, previewEl)
+  syncEnvDropdown()
+  syncHistoryButtons()
+  syncSendButton()
+  updateUrlPreview()
 }
 
 function renderRequestPane(): void {
@@ -695,11 +815,17 @@ function renderRequestPane(): void {
   const req = activeRequest()
   const parsedQuery = parseQueryParams(req.url)
 
+  const hasBodyContent =
+    Boolean(req.body.trim()) ||
+    Boolean(
+      (req.bodyKind === 'form' || req.bodyKind === 'multipart') &&
+        req.formFields?.some((f) => f.enabled && f.key.trim())
+    )
   const tabs: { id: ReqTab; label: string }[] = [
     { id: 'params', label: `Params (${parsedQuery.params.length})` },
     { id: 'headers', label: `Headers (${req.headers.filter((h) => h.enabled).length})` },
     { id: 'auth', label: `Auth${req.auth.type !== 'none' ? ` · ${req.auth.type}` : ''}` },
-    { id: 'body', label: `Body${req.body.trim() ? ' •' : ''}` },
+    { id: 'body', label: `Body${hasBodyContent ? ' •' : ''}` },
     {
       id: 'tests',
       label: `Tests (${req.expects.length + (req.captures?.length || 0)})`
@@ -731,7 +857,7 @@ function renderRequestPane(): void {
   content.style.cssText = 'flex:1 1 auto;padding:10px;display:flex;flex-direction:column;gap:8px;'
 
   if (reqTab === 'params') {
-    const { baseUrl, params } = parsedQuery
+    const { baseUrl, params, hash } = parsedQuery
     const grid = document.createElement('div')
     grid.className = 'kv-table'
     params.forEach((p, idx) => {
@@ -755,25 +881,28 @@ function renderRequestPane(): void {
       del.textContent = '×'
       del.disabled = isReadOnly
 
-      const syncParams = (nextParams = params) => {
-        const nextUrl = buildUrlWithParams(baseUrl, nextParams)
-        updateActiveRequest((r) => ({ ...r, url: nextUrl }))
+      const syncParams = (nextParams = params, coalesce = 450) => {
+        const nextUrl = buildUrlWithParams(baseUrl, nextParams, hash)
+        updateActiveRequest((r) => ({ ...r, url: nextUrl }), false, coalesce)
         renderTopBar()
       }
       cb.addEventListener('change', () => {
         p.enabled = cb.checked
-        syncParams()
+        syncParams(params, 0)
       })
       k.addEventListener('input', () => {
         p.key = k.value
-        syncParams()
+        syncParams(params, 450)
       })
       v.addEventListener('input', () => {
         p.value = v.value
-        syncParams()
+        syncParams(params, 450)
       })
       del.addEventListener('click', () => {
-        syncParams(params.filter((_, j) => j !== idx))
+        syncParams(
+          params.filter((_, j) => j !== idx),
+          0
+        )
         renderRequestPane()
       })
       grid.append(cb, k, v, del)
@@ -787,10 +916,11 @@ function renderRequestPane(): void {
     add.textContent = '+ Add Param'
     add.disabled = isReadOnly
     add.addEventListener('click', () => {
-      const nextUrl = buildUrlWithParams(baseUrl, [
-        ...params,
-        { key: 'param', value: '', enabled: true }
-      ])
+      const nextUrl = buildUrlWithParams(
+        baseUrl,
+        [...params, { key: 'param', value: '', enabled: true }],
+        hash
+      )
       updateActiveRequest((r) => ({ ...r, url: nextUrl }), true)
     })
     content.append(add)
@@ -989,6 +1119,7 @@ function renderRequestPane(): void {
     content.append(hint)
   } else if (reqTab === 'body') {
     const activeKind: BodyKind = req.bodyKind || 'raw'
+    introspectBtnEl = null
     const tools = document.createElement('div')
     tools.className = 'row wrap'
 
@@ -1002,15 +1133,62 @@ function renderRequestPane(): void {
       mBtn.type = 'button'
       mBtn.className = `sm${activeKind === mode ? ' primary' : ''}`
       mBtn.textContent = label
+      mBtn.disabled = isReadOnly
       mBtn.addEventListener('click', () => {
-        updateActiveRequest((r) => ({
-          ...r,
-          bodyKind: mode,
-          ...(mode === 'graphql' && r.method === 'GET' ? { method: 'POST' as HttpMethod } : {}),
-          ...((mode === 'form' || mode === 'multipart') && !r.formFields
-            ? { formFields: [{ key: '', value: '', kind: 'text' as const, enabled: true }] }
-            : {})
-        }))
+        if (isReadOnly) return
+        updateActiveRequest((r) => {
+          const prevKind = r.bodyKind || 'raw'
+          let nextHeaders = [...r.headers]
+          let nextBody = r.body
+          let nextFields = r.formFields
+
+          if (mode === 'raw') {
+            // Strip stale form/multipart Content-Type so reloading never forces back to Form/Multipart
+            nextHeaders = nextHeaders.filter((h) => {
+              if (h.key.trim().toLowerCase() !== 'content-type') return true
+              const low = h.value.toLowerCase()
+              return (
+                !low.includes('application/x-www-form-urlencoded') &&
+                !low.includes('multipart/form-data')
+              )
+            })
+            if (prevKind === 'form' && !nextBody.trim() && nextFields?.length) {
+              nextBody = nextFields
+                .filter((f) => f.enabled && f.key.trim())
+                .map((f) => `${encodeURIComponent(f.key.trim())}=${encodeURIComponent(f.value)}`)
+                .join('&')
+            }
+          } else if (mode === 'form') {
+            nextHeaders = [
+              ...nextHeaders.filter((h) => h.key.trim().toLowerCase() !== 'content-type'),
+              { key: 'Content-Type', value: 'application/x-www-form-urlencoded', enabled: true }
+            ]
+            if (!nextFields || nextFields.length === 0) {
+              nextFields = [{ key: '', value: '', kind: 'text' as const, enabled: true }]
+            }
+          } else if (mode === 'multipart') {
+            nextHeaders = nextHeaders.filter(
+              (h) => h.key.trim().toLowerCase() !== 'content-type'
+            )
+            if (!nextFields || nextFields.length === 0) {
+              nextFields = [{ key: '', value: '', kind: 'text' as const, enabled: true }]
+            }
+          } else if (mode === 'graphql') {
+            nextHeaders = [
+              ...nextHeaders.filter((h) => h.key.trim().toLowerCase() !== 'content-type'),
+              { key: 'Content-Type', value: 'application/json', enabled: true }
+            ]
+          }
+
+          return {
+            ...r,
+            bodyKind: mode,
+            headers: nextHeaders,
+            body: nextBody,
+            ...(nextFields ? { formFields: nextFields } : {}),
+            ...(mode === 'graphql' && r.method === 'GET' ? { method: 'POST' as HttpMethod } : {})
+          }
+        })
         renderTopBar()
         renderRail()
         renderRequestPane()
@@ -1019,23 +1197,6 @@ function renderRequestPane(): void {
     }
 
     if (activeKind === 'raw') {
-      const fmtBtn = document.createElement('button')
-      fmtBtn.type = 'button'
-      fmtBtn.className = 'sm'
-      fmtBtn.textContent = 'Format JSON'
-      fmtBtn.disabled = isReadOnly
-      fmtBtn.addEventListener('click', () => {
-        const res = tryFormatJson(req.body)
-        if (!res.isJson) {
-          showToast('Body is not valid JSON.')
-          return
-        }
-        updateActiveRequest((r) => ({ ...r, body: res.formatted }))
-        renderRequestPane()
-      })
-      tools.append(fmtBtn)
-      content.append(tools)
-
       const ta = document.createElement('textarea')
       ta.className = 'code'
       ta.rows = 12
@@ -1044,22 +1205,41 @@ function renderRequestPane(): void {
       ta.disabled = isReadOnly
       ta.placeholder = '{\n  "example": "{{$isoTimestamp}}"\n}'
       ta.addEventListener('input', () => {
-        updateActiveRequest((r) => ({ ...r, body: ta.value }))
+        updateActiveRequest((r) => ({ ...r, body: ta.value }), false, 450)
       })
-      content.append(ta)
+
+      const fmtBtn = document.createElement('button')
+      fmtBtn.type = 'button'
+      fmtBtn.className = 'sm'
+      fmtBtn.textContent = 'Format JSON'
+      fmtBtn.disabled = isReadOnly
+      fmtBtn.addEventListener('click', () => {
+        const res = tryFormatJson(ta.value)
+        if (!res.isJson) {
+          showToast('Body is not valid JSON.')
+          return
+        }
+        ta.value = res.formatted
+        updateActiveRequest((r) => ({ ...r, body: res.formatted }))
+      })
+      tools.append(fmtBtn)
+      content.append(tools, ta)
     } else if (activeKind === 'form' || activeKind === 'multipart') {
       content.append(tools)
-      const fields = req.formFields || [{ key: '', value: '', kind: 'text' as const, enabled: true }]
+      const initialFields =
+        req.formFields && req.formFields.length > 0
+          ? req.formFields
+          : [{ key: '', value: '', kind: 'text' as const, enabled: true }]
       const note = document.createElement('p')
       note.className = 'muted'
       note.style.margin = '0'
       note.textContent =
         activeKind === 'multipart'
-          ? 'Multipart form-data: choose File and enter a workspace-relative or absolute file path (e.g. ./sample.png) to upload.'
+          ? 'Multipart form-data: choose File and enter a workspace-relative path (e.g. ./sample.png) to upload.'
           : 'Encoded as application/x-www-form-urlencoded automatically.'
       content.append(note)
 
-      fields.forEach((f, idx) => {
+      initialFields.forEach((f, idx) => {
         const r = document.createElement('div')
         r.className = 'row'
         const cb = document.createElement('input')
@@ -1104,31 +1284,46 @@ function renderRequestPane(): void {
         del.textContent = '×'
         del.disabled = isReadOnly
 
-        const sync = () => {
-          const next = fields.map((item, j) =>
-            j === idx
-              ? {
-                  key: k.value,
-                  value: v.value,
-                  kind: (kindSel?.value === 'file' ? 'file' : 'text') as 'text' | 'file',
-                  enabled: cb.checked
-                }
-              : item
+        const sync = (coalesce = 450) => {
+          updateActiveRequest(
+            (reqItem) => {
+              const liveFields =
+                reqItem.formFields && reqItem.formFields.length > 0
+                  ? reqItem.formFields
+                  : [{ key: '', value: '', kind: 'text' as const, enabled: true }]
+              const next = liveFields.map((item, j) =>
+                j === idx
+                  ? {
+                      key: k.value,
+                      value: v.value,
+                      kind: (kindSel ? (kindSel.value === 'file' ? 'file' : 'text') : item.kind) as
+                        | 'text'
+                        | 'file',
+                      enabled: cb.checked
+                    }
+                  : item
+              )
+              return { ...reqItem, formFields: next }
+            },
+            false,
+            coalesce
           )
-          updateActiveRequest((reqItem) => ({ ...reqItem, formFields: next }))
         }
-        cb.addEventListener('change', sync)
-        k.addEventListener('input', sync)
-        v.addEventListener('input', sync)
+        cb.addEventListener('change', () => sync(0))
+        k.addEventListener('input', () => sync(450))
+        v.addEventListener('input', () => sync(450))
         kindSel?.addEventListener('change', () => {
-          sync()
+          sync(0)
           renderRequestPane()
         })
         del.addEventListener('click', () => {
-          updateActiveRequest((reqItem) => ({
-            ...reqItem,
-            formFields: fields.filter((_, j) => j !== idx)
-          }))
+          updateActiveRequest((reqItem) => {
+            const liveFields = reqItem.formFields || []
+            return {
+              ...reqItem,
+              formFields: liveFields.filter((_, j) => j !== idx)
+            }
+          })
           renderRequestPane()
         })
 
@@ -1145,37 +1340,72 @@ function renderRequestPane(): void {
       addField.textContent = '+ Add Field'
       addField.disabled = isReadOnly
       addField.addEventListener('click', () => {
-        updateActiveRequest((reqItem) => ({
-          ...reqItem,
-          formFields: [...fields, { key: '', value: '', kind: 'text', enabled: true }]
-        }))
+        updateActiveRequest((reqItem) => {
+          const liveFields =
+            reqItem.formFields && reqItem.formFields.length > 0
+              ? reqItem.formFields
+              : [{ key: '', value: '', kind: 'text' as const, enabled: true }]
+          return {
+            ...reqItem,
+            formFields: [...liveFields, { key: '', value: '', kind: 'text', enabled: true }]
+          }
+        })
         renderRequestPane()
       })
       content.append(addField)
     } else {
+      const isIntroHere = introspectingReqId === req.id
       const introspectBtn = document.createElement('button')
       introspectBtn.type = 'button'
-      introspectBtn.className = 'sm'
-      introspectBtn.textContent = introspecting ? 'Introspecting…' : 'Introspect Schema'
-      introspectBtn.disabled = introspecting || !req.url.trim()
+      introspectBtn.className = isIntroHere ? 'sm danger' : 'sm'
+      introspectBtn.textContent = isIntroHere ? 'Cancel Introspect' : 'Introspect Schema'
+      introspectBtn.disabled =
+        (introspectingReqId !== null && !isIntroHere) || (!req.url.trim() && !isIntroHere)
+      introspectBtnEl = introspectBtn
       introspectBtn.addEventListener('click', async () => {
-        introspecting = true
+        const liveReq = activeRequest()
+        if (introspectingReqId === liveReq.id) {
+          introspectAbort?.abort()
+          return
+        }
+        if (introspectingReqId !== null || !liveReq.url.trim()) return
+        const myGen = ++introspectGen
+        const targetReqId = liveReq.id
+        introspectingReqId = targetReqId
+        introspectAbort = new AbortController()
         renderRequestPane()
         try {
-          gqlSchema = await orca.plugin.request('graphql.introspect', {
-            url: req.url,
-            headers: buildEffectiveHeaders(req, fileVarsMap()),
-            envName: workspace?.activeEnv,
-            fileVariables: fileVarsMap()
-          })
+          const rawHdrs: Record<string, string> = {}
+          for (const h of liveReq.headers) {
+            if (h.enabled && h.key.trim()) rawHdrs[h.key.trim()] = h.value
+          }
+          const loaded = await orca.plugin.request(
+            'graphql.introspect',
+            {
+              url: liveReq.url,
+              headers: rawHdrs,
+              auth: liveReq.auth,
+              ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {}),
+              fileVariables: fileVarsMap()
+            },
+            { signal: introspectAbort.signal }
+          )
+          if (myGen !== introspectGen) return
+          gqlSchemaByReqId.set(targetReqId, loaded)
           showToast(
-            `Loaded schema: ${gqlSchema.queries.length} queries, ${gqlSchema.mutations.length} mutations`
+            `Loaded schema: ${loaded.queries.length} queries, ${loaded.mutations.length} mutations`
           )
         } catch (err) {
+          if (myGen !== introspectGen) return
           showToast(err instanceof Error ? err.message : 'Introspection failed')
         } finally {
-          introspecting = false
-          renderRequestPane()
+          if (myGen === introspectGen) {
+            introspectingReqId = null
+            introspectAbort = null
+            if (activeRequest().id === targetReqId && reqTab === 'body') {
+              renderRequestPane()
+            }
+          }
         }
       })
       tools.append(introspectBtn)
@@ -1197,52 +1427,98 @@ function renderRequestPane(): void {
       const vTa = document.createElement('textarea')
       vTa.className = 'code'
       vTa.rows = 3
-      vTa.value = parsedGql.variables
+      vTa.value = gqlVarsDraftByReqId.get(req.id) ?? parsedGql.variables
       vTa.disabled = isReadOnly
       vTa.placeholder = '{\n  "id": "1"\n}'
 
-      const syncGql = () => {
-        updateActiveRequest((r) => {
-          const hasJsonCt = r.headers.some((h) => h.key.toLowerCase() === 'content-type')
-          return {
-            ...r,
-            headers: hasJsonCt
-              ? r.headers
-              : [...r.headers, { key: 'Content-Type', value: 'application/json', enabled: true }],
-            body: serializeGraphqlBody(qTa.value, vTa.value)
-          }
-        })
+      const syncGql = (coalesce = 450) => {
+        const reqId = activeRequest().id
+        gqlVarsDraftByReqId.set(reqId, vTa.value)
+        updateActiveRequest(
+          (r) => {
+            const hasEnabledJsonCt = r.headers.some(
+              (h) =>
+                h.enabled &&
+                h.key.trim().toLowerCase() === 'content-type' &&
+                h.value.toLowerCase().includes('json')
+            )
+            return {
+              ...r,
+              headers: hasEnabledJsonCt
+                ? r.headers
+                : [
+                    ...r.headers.filter((h) => h.key.trim().toLowerCase() !== 'content-type'),
+                    { key: 'Content-Type', value: 'application/json', enabled: true }
+                  ],
+              body: serializeGraphqlBody(qTa.value, vTa.value, parsedGql.operationName)
+            }
+          },
+          false,
+          coalesce
+        )
       }
-      qTa.addEventListener('input', syncGql)
-      vTa.addEventListener('input', syncGql)
+      qTa.addEventListener('input', () => syncGql(450))
+      vTa.addEventListener('input', () => syncGql(450))
       content.append(qTa, vLbl, vTa)
 
+      const gqlSchema = gqlSchemaByReqId.get(req.id)
       if (gqlSchema) {
         const sCard = document.createElement('div')
         sCard.className = 'card'
-        sCard.style.cssText = 'display:flex;flex-direction:column;gap:5px;max-block-size:170px;overflow:auto;'
+        sCard.style.cssText =
+          'display:flex;flex-direction:column;gap:5px;max-block-size:170px;overflow:auto;'
         const sHead = document.createElement('strong')
         sHead.style.fontSize = '12px'
         sHead.textContent = `Schema Explorer (${gqlSchema.queries.length} queries, ${gqlSchema.mutations.length} mutations)`
         sCard.append(sHead)
 
+        const SCALAR_SET = new Set(['String', 'Int', 'Float', 'Boolean', 'ID'])
         const renderOps = (kind: 'query' | 'mutation', ops: typeof gqlSchema.queries) => {
           for (const f of ops.slice(0, 25)) {
             const b = document.createElement('button')
             b.type = 'button'
             b.className = 'list-item sm'
+            b.disabled = isReadOnly
             const argsStr = f.args.map((a) => `${a.name}: ${a.type}`).join(', ')
-            b.innerHTML = `<span class="badge ${kind === 'query' ? 'm-GET' : 'm-POST'}">${kind === 'query' ? 'Q' : 'M'}</span><span class="mono truncate" style="flex:1 1 auto"></span><span class="mono muted">${f.returnType}</span>`
-            b.querySelector('.truncate')!.textContent = argsStr ? `${f.name}(${argsStr})` : f.name
+            const kindBadge = document.createElement('span')
+            kindBadge.className = `badge ${kind === 'query' ? 'm-GET' : 'm-POST'}`
+            kindBadge.textContent = kind === 'query' ? 'Q' : 'M'
+            const nameSpan = document.createElement('span')
+            nameSpan.className = 'mono truncate'
+            nameSpan.style.flex = '1 1 auto'
+            nameSpan.textContent = argsStr ? `${f.name}(${argsStr})` : f.name
+            const retSpan = document.createElement('span')
+            retSpan.className = 'mono muted'
+            retSpan.textContent = f.returnType
+            b.append(kindBadge, nameSpan, retSpan)
+
             b.addEventListener('click', () => {
+              if (isReadOnly) return
               const callArgs = f.args.length
                 ? `(${f.args.map((a) => `${a.name}: $${a.name}`).join(', ')})`
                 : ''
               const opDef = f.args.length
                 ? `(${f.args.map((a) => `$${a.name}: ${a.type}`).join(', ')})`
                 : ''
-              qTa.value = `${kind} ${f.name}${opDef} {\n  ${f.name}${callArgs}\n}`
-              syncGql()
+              const baseRet = f.returnType.replace(/[[\]!]/g, '').trim()
+              const retTypeDef = gqlSchema.types.find((t) => t.name === baseRet)
+              const needsSel =
+                baseRet &&
+                !SCALAR_SET.has(baseRet) &&
+                retTypeDef?.kind !== 'ENUM' &&
+                retTypeDef?.kind !== 'SCALAR'
+              const sel = needsSel
+                ? ` {\n    ${
+                    retTypeDef && retTypeDef.fields.length > 0
+                      ? retTypeDef.fields
+                          .slice(0, 4)
+                          .map((x) => x.split(':')[0].trim())
+                          .join('\n    ')
+                      : '__typename'
+                  }\n  }`
+                : ''
+              qTa.value = `${kind} ${f.name}${opDef} {\n  ${f.name}${callArgs}${sel}\n}`
+              syncGql(0)
             })
             sCard.append(b)
           }
@@ -1399,6 +1675,7 @@ function renderRequestPane(): void {
       clrVars.textContent = 'Clear'
       clrVars.addEventListener('click', () => {
         chainedVars = {}
+        updateUrlPreview()
         renderRequestPane()
       })
       lHead.append(lTitle, clrVars)
@@ -1417,9 +1694,9 @@ function renderRequestPane(): void {
 }
 
 function renderResponsePane(): void {
-  resPane.innerHTML = ''
+  resPane.textContent = ''
 
-  if (sending) {
+  if (sendingReqId !== null && sendingReqId === activeRequest().id) {
     const empty = document.createElement('div')
     empty.className = 'empty-state'
     empty.textContent = 'Sending HTTP request… (click Cancel to abort)'
@@ -1574,12 +1851,26 @@ function renderResponsePane(): void {
       binCard.style.cssText = 'display:flex;flex-direction:column;gap:8px;align-items:flex-start;'
       const bMeta = document.createElement('div')
       bMeta.className = 'row wrap'
-      bMeta.innerHTML = `<span class="badge m-PUT">BINARY</span><strong class="mono">${r.contentType || 'application/octet-stream'}</strong><span class="mono muted">${formatBytes(r.sizeBytes)}</span>`
+      const binBadge = document.createElement('span')
+      binBadge.className = 'badge m-PUT'
+      binBadge.textContent = 'BINARY'
+      const ctEl = document.createElement('strong')
+      ctEl.className = 'mono'
+      const cleanMime = (r.contentType || 'application/octet-stream').split(';')[0].trim().toLowerCase()
+      ctEl.textContent = cleanMime || 'application/octet-stream'
+      const szEl = document.createElement('span')
+      szEl.className = 'mono muted'
+      szEl.textContent = formatBytes(r.sizeBytes)
+      bMeta.append(binBadge, ctEl, szEl)
       binCard.append(bMeta)
-      if (r.bodyBase64 && r.contentType.toLowerCase().startsWith('image/')) {
+
+      const isRasterImg = /^image\/(png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)$/i.test(
+        cleanMime
+      )
+      if (r.bodyBase64 && isRasterImg) {
         const img = document.createElement('img')
         img.alt = 'Response image preview'
-        img.src = `data:${r.contentType.split(';')[0]};base64,${r.bodyBase64}`
+        img.src = `data:${cleanMime};base64,${r.bodyBase64}`
         img.style.cssText =
           'max-inline-size:100%;max-block-size:360px;border-radius:var(--as-radius);border:1px solid var(--as-border);display:block;'
         binCard.append(img)
@@ -1590,16 +1881,26 @@ function renderResponsePane(): void {
         dlBtn.className = 'sm primary'
         dlBtn.textContent = 'Save Binary File…'
         dlBtn.addEventListener('click', async () => {
-          const raw = atob(r.bodyBase64!)
-          const arr = new Uint8Array(raw.length)
-          for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i)
-          await orca.files!.saveAs({
-            suggestedName: 'response.bin',
-            mimeType: r.contentType || 'application/octet-stream',
-            data: arr
-          })
+          try {
+            const raw = atob(r.bodyBase64!)
+            const arr = new Uint8Array(raw.length)
+            for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i)
+            await orca.files!.saveAs({
+              suggestedName: 'response.bin',
+              mimeType: cleanMime || 'application/octet-stream',
+              data: arr
+            })
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Failed to save binary file')
+          }
         })
         binCard.append(dlBtn)
+      } else if (!r.bodyBase64) {
+        const capNote = document.createElement('div')
+        capNote.className = 'muted'
+        capNote.textContent =
+          'Binary response exceeds 256 KB inline preview cap (or was restored from compact history).'
+        binCard.append(capNote)
       }
       content.append(binCard)
     } else {
@@ -1630,12 +1931,16 @@ function renderResponsePane(): void {
           showToast('Save dialog is available in Orca desktop.')
           return
         }
-        const isJson = r.contentType.includes('json')
-        await orca.files.saveAs({
-          suggestedName: isJson ? 'response.json' : 'response.txt',
-          mimeType: isJson ? 'application/json' : 'text/plain',
-          data: prettyJson ? tryFormatJson(r.body).formatted : r.body
-        })
+        try {
+          const isJson = r.contentType.toLowerCase().includes('json')
+          await orca.files.saveAs({
+            suggestedName: isJson ? 'response.json' : 'response.txt',
+            mimeType: isJson ? 'application/json' : 'text/plain',
+            data: prettyJson ? tryFormatJson(r.body).formatted : r.body
+          })
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Failed to save response')
+        }
       })
       const searchInp = document.createElement('input')
       searchInp.type = 'search'
@@ -1869,8 +2174,17 @@ function renderResponsePane(): void {
       for (const c of contractReport.changes) {
         const row = document.createElement('div')
         row.className = 'card row wrap'
-        row.innerHTML = `<span class="badge ${c.severity === 'breaking' ? 'st-5xx' : 'st-3xx'}">${c.kind}</span><code class="mono" style="flex:1 1 auto"></code><span class="mono muted">${c.expected} -> ${c.actual}</span>`
-        row.querySelector('code')!.textContent = c.path
+        const kb = document.createElement('span')
+        kb.className = `badge ${c.severity === 'breaking' ? 'st-5xx' : 'st-3xx'}`
+        kb.textContent = c.kind
+        const code = document.createElement('code')
+        code.className = 'mono'
+        code.style.flex = '1 1 auto'
+        code.textContent = c.path
+        const diffSpan = document.createElement('span')
+        diffSpan.className = 'mono muted'
+        diffSpan.textContent = `${c.expected} -> ${c.actual}`
+        row.append(kb, code, diffSpan)
         content.append(row)
       }
     }
@@ -1905,36 +2219,44 @@ function renderResponsePane(): void {
       benchConcurrency = Number(wInp.value)
     })
 
+    const activeReqNow = activeRequest()
+    const isBenchHere = benchmarkingReqId === activeReqNow.id
     const runBench = document.createElement('button')
     runBench.type = 'button'
-    runBench.className = benchmarking ? 'sm danger' : 'sm primary'
-    runBench.textContent = benchmarking ? 'Cancel' : 'Run Benchmark'
+    runBench.className = isBenchHere ? 'sm danger' : 'sm primary'
+    runBench.textContent = isBenchHere ? 'Cancel' : 'Run Benchmark'
+    runBench.disabled = benchmarkingReqId !== null && !isBenchHere
     runBench.addEventListener('click', async () => {
-      if (benchmarking) {
+      const reqNow = activeRequest()
+      if (benchmarkingReqId === reqNow.id) {
         activeBenchAbort?.abort()
         return
       }
-      benchmarking = true
+      if (benchmarkingReqId !== null) return
+      if (!reqNow.url.trim()) {
+        showToast('Enter a URL first.')
+        return
+      }
+      benchmarkingReqId = reqNow.id
       activeBenchAbort = new AbortController()
       renderResponsePane()
       try {
-        const reqNow = activeRequest()
         const bRes = await orca.plugin.request(
           'http.benchmark',
           {
             request: reqNow,
             fileVariables: fileVarsMap(),
-            envName: workspace?.activeEnv,
+            ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {}),
             count: benchCount,
             concurrency: benchConcurrency
           },
-          { signal: activeBenchAbort.signal }
+          { signal: activeBenchAbort.signal, timeoutMs: 120_000 }
         )
         benchmarkByReqId.set(reqNow.id, bRes)
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Benchmark cancelled or failed')
       } finally {
-        benchmarking = false
+        benchmarkingReqId = null
         activeBenchAbort = null
         renderResponsePane()
       }
@@ -2010,28 +2332,31 @@ curlDialog.addEventListener('close', () => {
 
 // Keyboard shortcuts: Ctrl/Cmd + Enter sends, Ctrl/Cmd + Z undo, Ctrl/Cmd + Shift + Z redo
 window.addEventListener('keydown', (e) => {
+  if (curlDialog.open || codeDialog.open) return
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     e.preventDefault()
     void sendCurrentRequest()
   } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
-    const tag = document.activeElement?.tagName
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return
+    if (isReadOnly || isTextInputFocused()) return
+    const prevId = activeRequest().id
     const prev = undoStack.undo()
     if (prev) {
       e.preventDefault()
       commitDoc(prev, false)
+      normalizeDocAndSelection(prevId)
       render()
     }
   } else if (
     (e.ctrlKey || e.metaKey) &&
     ((e.shiftKey && e.key.toLowerCase() === 'z') || e.key.toLowerCase() === 'y')
   ) {
-    const tag = document.activeElement?.tagName
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return
+    if (isReadOnly || isTextInputFocused()) return
+    const prevId = activeRequest().id
     const next = undoStack.redo()
     if (next) {
       e.preventDefault()
       commitDoc(next, false)
+      normalizeDocAndSelection(prevId)
       render()
     }
   }
@@ -2040,9 +2365,11 @@ window.addEventListener('keydown', (e) => {
 function restoreMatchingResponse(): void {
   const req = activeRequest()
   if (responseByReqId.has(req.id)) return
-  const match = history.find(
-    (h) => h.method === req.method && (h.url === req.url || h.name === req.name)
-  )
+  const match =
+    history.find((h) => h.method === req.method && h.url === req.url && h.name === req.name) ||
+    history.find(
+      (h) => h.method === req.method && (h.url === req.url || h.resolvedUrl === req.url)
+    )
   if (match) {
     responseByReqId.set(req.id, { entry: match, response: match.response })
   }
@@ -2052,39 +2379,41 @@ async function boot(): Promise<void> {
   session = await startHttpEditorSession()
   isReadOnly = session.readOnly
   httpDoc = session.value
-  if (httpDoc.requests.length === 0) {
-    httpDoc = { ...httpDoc, requests: [createEmptyRequest(1)] }
-  }
+  normalizeDocAndSelection()
   undoStack.reset(httpDoc)
   session.onReplace((next) => {
+    const prevId = httpDoc.requests[selectedReqIdx]?.id
     httpDoc = next
-    undoStack.reset(next)
+    normalizeDocAndSelection(prevId)
+    undoStack.reset(httpDoc)
     render()
   })
 
-  try {
-    const [snap, hist, gList] = await Promise.all([
-      orca.plugin.request('workspace.snapshot', {}),
-      orca.plugin.request('history.list', { limit: 30 }),
-      orca.plugin.request('golden.list', undefined)
-    ])
-    workspace = snap
-    history = hist.entries
-    goldens = gList.snapshots
-    restoreMatchingResponse()
-  } catch {
-    // Worker may be initializing
-  }
+  render()
 
   orca.plugin.on('workspace.updated', (snap) => {
     workspace = snap
-    renderTopBar()
+    syncEnvDropdown()
   })
   orca.plugin.on('history.updated', ({ latest }) => {
     history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 50)
   })
+  orca.plugin.on('history.cleared', () => {
+    history = []
+  })
 
-  render()
+  const [snapRes, histRes, goldRes] = await Promise.allSettled([
+    orca.plugin.request('workspace.snapshot', {}),
+    orca.plugin.request('history.list', { limit: 30 }),
+    orca.plugin.request('golden.list', undefined)
+  ])
+  if (snapRes.status === 'fulfilled') workspace = snapRes.value
+  if (histRes.status === 'fulfilled') history = histRes.value.entries
+  if (goldRes.status === 'fulfilled') goldens = goldRes.value.snapshots
+
+  restoreMatchingResponse()
+  syncEnvDropdown()
+  renderResponsePane()
 }
 
 void boot()

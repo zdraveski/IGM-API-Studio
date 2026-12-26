@@ -45,6 +45,14 @@ export function mountStudioStyles(title: string): void {
   scrollbar-color: var(--as-input) transparent;
 }
 
+html.light {
+  color-scheme: light;
+}
+
+html.dark {
+  color-scheme: dark;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -440,8 +448,8 @@ dialog::backdrop {
 /* Toast Banner */
 .toast {
   position: fixed;
-  inset-block-end: 12px;
-  inset-inline-end: 12px;
+  inset: auto 12px 12px auto;
+  margin: 0;
   background: var(--as-card);
   border: 1px solid var(--as-primary);
   color: var(--as-fg);
@@ -612,7 +620,17 @@ export function showToast(message: string): void {
   el.className = 'toast'
   el.setAttribute('role', 'status')
   el.textContent = message
+  try {
+    el.setAttribute('popover', 'manual')
+  } catch {
+    // fallback to normal fixed positioning
+  }
   document.body.append(el)
+  try {
+    ;(el as HTMLElement & { showPopover?: () => void }).showPopover?.()
+  } catch {
+    // fallback if popover unsupported
+  }
   window.setTimeout(() => el.remove(), 2600)
 }
 

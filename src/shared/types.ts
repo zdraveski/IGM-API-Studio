@@ -130,6 +130,8 @@ export interface HistoryEntry {
   requestBody: string
   envName: string
   workspaceName?: string
+  sourceFile?: string
+  requestIndex?: number
   response: HttpResponseRecord
 }
 
@@ -154,6 +156,7 @@ export interface WorkspaceSnapshot {
   rootPath: string | null
   files: WorkspaceHttpFile[]
   environments: EnvironmentProfile[]
+  customEnvs?: Record<string, Record<string, string>>
   activeEnv: string
   secretKeys: string[]
   secretsAvailable: boolean
@@ -217,6 +220,7 @@ export interface CookieEntry {
   value: string
   secure: boolean
   httpOnly: boolean
+  hostOnly?: boolean
   expiresAt?: number
 }
 

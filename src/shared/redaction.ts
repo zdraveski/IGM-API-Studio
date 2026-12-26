@@ -1,15 +1,29 @@
 import type { AgentHandoffGoal, HistoryEntry } from './types'
 
 const SENSITIVE_HEADER_RE =
-  /^(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|x-access-token|x-csrf-token|x-xsrf-token|x-secret|x-signature|token|secret)$/i
+  /(auth|token|secret|api[-_]?key|signature|cookie|session|password|credential|private[-_]?key|subscription[-_]?key|functions[-_]?key)/i
 
 const SENSITIVE_PARAM_RE =
-  /^(api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth|secret|password|passwd|key|sig|signature|client[_-]?secret)$/i
+  /^(api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth|secret|password|passwd|key|sig|signature|client[_-]?secret|session[_-]?id)$/i
 
 const SENSITIVE_JSON_KEY_RE =
-  /(^token$|[_-]token$|password|passwd|secret|api[_-]?key|private[_-]?key|bearer|jwt)/i
+  /(token|password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|auth(?:orization)?|bearer|jwt|cookie|credential|session[_-]?id)/i
+
+const FORM_SECRET_RE =
+  /(^|[&\n])((?:client[_-]?secret|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|auth|signature|sig)=)([^&\n]+)/gi
+
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g
 
 const REDACTED = '[REDACTED]'
+
+export function redactTextSecrets(text: string): string {
+  if (!text) return text
+  return text
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, `$1${REDACTED}`)
+    .replace(/\b(Basic\s+)[A-Za-z0-9+/=]{4,}/gi, `$1${REDACTED}`)
+    .replace(JWT_RE, REDACTED)
+    .replace(FORM_SECRET_RE, `$1$2${REDACTED}`)
+}
 
 export function redactHeaders(headers: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {}
@@ -29,6 +43,7 @@ export function redactHeaders(headers: Record<string, string>): Record<string, s
 }
 
 export function redactUrl(url: string): string {
+  if (!url) return url
   try {
     const u = new URL(url)
     let changed = false
@@ -41,33 +56,48 @@ export function redactUrl(url: string): string {
     if (u.password) {
       u.password = REDACTED
       changed = true
+    } else if (u.username) {
+      // Redact passwordless userinfo tokens (e.g. https://sk_live_SECRET:@api.stripe.com or https://ghp_SECRET@github.com)
+      u.username = REDACTED
+      changed = true
     }
     return changed ? u.toString() : url
   } catch {
-    return url.replace(
-      /([?&](?:api[_-]?key|token|access[_-]?token|secret|password|key)=)([^&]+)/gi,
-      `$1${REDACTED}`
-    )
+    return url
+      .replace(/(:\/\/)([^/@\s]+)(@)/g, (_m, p1: string, userinfo: string, p3: string) => {
+        const sep = userinfo.indexOf(':')
+        if (sep >= 0) {
+          const user = userinfo.slice(0, sep)
+          const pass = userinfo.slice(sep + 1)
+          return pass ? `${p1}${user}:${REDACTED}${p3}` : `${p1}${REDACTED}:${p3}`
+        }
+        return `${p1}${REDACTED}${p3}`
+      })
+      .replace(
+        /([?&](?:api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth|secret|password|passwd|key|sig|signature|client[_-]?secret|session[_-]?id)=)([^&#]+)/gi,
+        `$1${REDACTED}`
+      )
   }
 }
 
-function redactJsonValue(value: unknown, depth = 0): unknown {
-  if (depth > 8 || value === null || value === undefined) return value
+function redactJsonValue(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (value === null || value === undefined) return value
+  if (typeof value === 'string') return redactTextSecrets(value)
+  if (typeof value !== 'object') return value
+  if (seen.has(value)) return '[Circular]'
+  seen.add(value)
   if (Array.isArray(value)) {
-    return value.map((item) => redactJsonValue(item, depth + 1))
+    return value.map((item) => redactJsonValue(item, seen))
   }
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_JSON_KEY_RE.test(k) && (typeof v === 'string' || typeof v === 'number')) {
-        out[k] = REDACTED
-      } else {
-        out[k] = redactJsonValue(v, depth + 1)
-      }
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_JSON_KEY_RE.test(k) && (typeof v === 'string' || typeof v === 'number')) {
+      out[k] = REDACTED
+    } else {
+      out[k] = redactJsonValue(v, seen)
     }
-    return out
   }
-  return value
+  return out
 }
 
 export function redactBody(body: string, maxChars = 6000): string {
@@ -77,11 +107,7 @@ export function redactBody(body: string, maxChars = 6000): string {
     const parsed = JSON.parse(body)
     text = JSON.stringify(redactJsonValue(parsed), null, 2)
   } catch {
-    // Redact obvious Bearer/JWT tokens inside plain text
-    text = body.replace(
-      /\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi,
-      `$1${REDACTED}`
-    )
+    text = redactTextSecrets(body)
   }
   if (text.length > maxChars) {
     return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`
@@ -91,6 +117,24 @@ export function redactBody(body: string, maxChars = 6000): string {
 
 export function redactHistoryEntry(entry: HistoryEntry): HistoryEntry {
   const { bodyBase64: _stripBin, ...restResp } = entry.response
+  const safeRedirects = (entry.response.redirects || []).map((hop) => ({
+    status: hop.status,
+    from: redactUrl(hop.from),
+    to: redactUrl(hop.to)
+  }))
+  const safeAssertions = (entry.response.assertions || []).map((a) => ({
+    rule: a.rule,
+    passed: a.passed,
+    actual: redactTextSecrets(a.actual)
+  }))
+  let safeCaptured: Record<string, string> | undefined
+  if (entry.response.capturedVars) {
+    safeCaptured = {}
+    for (const [k, v] of Object.entries(entry.response.capturedVars)) {
+      safeCaptured[k] = SENSITIVE_JSON_KEY_RE.test(k) ? REDACTED : redactTextSecrets(v)
+    }
+  }
+
   return {
     ...entry,
     url: redactUrl(entry.url),
@@ -101,7 +145,10 @@ export function redactHistoryEntry(entry: HistoryEntry): HistoryEntry {
       ...restResp,
       url: redactUrl(entry.response.url),
       headers: redactHeaders(entry.response.headers),
-      body: redactBody(entry.response.body, 32000)
+      body: redactBody(entry.response.body, 32000),
+      redirects: safeRedirects,
+      assertions: safeAssertions,
+      ...(safeCaptured ? { capturedVars: safeCaptured } : {})
     }
   }
 }

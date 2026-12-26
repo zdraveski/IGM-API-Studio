@@ -3,13 +3,14 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseHttpDocument, resolveTemplate } from './shared/http-parser'
-import { buildAgentBrief, redactHistoryEntry } from './shared/redaction'
+import { buildAgentBrief, redactBody, redactHistoryEntry } from './shared/redaction'
 import type {
   EnvironmentProfile,
   GoldenSnapshot,
   GraphqlFieldSummary,
   GraphqlSchemaSummary,
   HistoryEntry,
+  HttpRequestBlock,
   MockRouteRule,
   WorkspaceSnapshot
 } from './shared/types'
@@ -34,6 +35,10 @@ const STORAGE_GOLDENS = 'goldens.v1'
 
 let activeStreams: StreamManager | null = null
 let activeWebhook: WebhookCatcherServer | null = null
+let statusBarTimer: ReturnType<typeof setTimeout> | null = null
+
+const TYPE_REF_FRAGMENT =
+  'kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }'
 
 const INTROSPECTION_QUERY = `query IntrospectionQuery {
   __schema {
@@ -47,9 +52,16 @@ const INTROSPECTION_QUERY = `query IntrospectionQuery {
         description
         args {
           name
-          type { kind name ofType { kind name ofType { kind name } } }
+          type { ${TYPE_REF_FRAGMENT} }
         }
-        type { kind name ofType { kind name ofType { kind name } } }
+        type { ${TYPE_REF_FRAGMENT} }
+      }
+      inputFields {
+        name
+        type { ${TYPE_REF_FRAGMENT} }
+      }
+      enumValues(includeDeprecated: false) {
+        name
       }
     }
   }
@@ -64,28 +76,97 @@ function formatGqlType(
   return t.name || t.kind || 'Unknown'
 }
 
+function clampInt(val: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(val)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.round(n)))
+}
+
+function normalizeRequestInput(raw: unknown): HttpRequestBlock {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Request payload is required.')
+  }
+  const r = raw as Partial<HttpRequestBlock>
+  const url = typeof r.url === 'string' ? r.url : ''
+  if (!url.trim()) {
+    throw new Error('Request URL is required.')
+  }
+  return {
+    id: typeof r.id === 'string' && r.id ? r.id : `req-${Date.now().toString(36)}`,
+    name: typeof r.name === 'string' ? r.name : `${r.method || 'GET'} ${url}`,
+    method: (r.method || 'GET') as HttpRequestBlock['method'],
+    url,
+    headers: Array.isArray(r.headers) ? r.headers : [],
+    body: typeof r.body === 'string' ? r.body : '',
+    ...(r.bodyKind ? { bodyKind: r.bodyKind } : {}),
+    ...(Array.isArray(r.formFields) ? { formFields: r.formFields } : {}),
+    auth: r.auth && typeof r.auth === 'object' ? r.auth : { type: 'none' },
+    expects: Array.isArray(r.expects) ? r.expects : [],
+    ...(Array.isArray(r.captures) ? { captures: r.captures } : {}),
+    comments: Array.isArray(r.comments) ? r.comments : []
+  }
+}
+
+function resolveVariablesMultiPass(raw: Record<string, string>): Record<string, string> {
+  const cur: Record<string, string> = { ...raw }
+  const MAX_PASSES = 5
+  const MAX_VAL_LEN = 32 * 1024
+  for (let pass = 0; pass < MAX_PASSES; pass++) {
+    let changed = false
+    for (const [k, v] of Object.entries(cur)) {
+      if (!v || !v.includes('{{')) continue
+      // Prevent direct self-reference amplification (@a = x{{a}})
+      const lookup: Record<string, string> = { ...cur }
+      delete lookup[k]
+      const next = resolveTemplate(v, lookup)
+      if (next !== v && next.length <= MAX_VAL_LEN) {
+        cur[k] = next
+        changed = true
+      }
+    }
+    if (!changed) break
+  }
+  return cur
+}
+
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let cachedSnapshot: WorkspaceSnapshot | null = null
+  let snapshotGen = 0
+
+  // Per-key async mutex to prevent concurrent read-modify-write lost updates on orca.storage
+  const storageLocks = new Map<string, Promise<unknown>>()
+  function withStorageLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = storageLocks.get(key) || Promise.resolve()
+    const next = prev.then(fn, fn)
+    storageLocks.set(
+      key,
+      next.catch(() => undefined)
+    )
+    return next
+  }
+
   const cookieJar = new CookieJar()
   cookieJar.load(await orca.storage.get(STORAGE_COOKIES))
 
   async function persistCookies(): Promise<void> {
-    const list = cookieJar.toJSON()
-    await orca.storage.set(STORAGE_COOKIES, list)
-    orca.panels.post('cookies.updated', { cookies: list })
+    await withStorageLock(STORAGE_COOKIES, async () => {
+      const list = cookieJar.toJSON()
+      await orca.storage.set(STORAGE_COOKIES, list)
+      orca.panels.post('cookies.updated', { cookies: list })
+    })
   }
 
   async function readSettings() {
     const raw = (await orca.settings.get()) || {}
     return {
-      defaultTimeoutMs: Number(raw.defaultTimeoutMs) || 30000,
+      defaultTimeoutMs: clampInt(raw.defaultTimeoutMs, 30000, 1000, 120000),
       followRedirects: raw.followRedirects !== false,
       allowInsecureLocalhost: raw.allowInsecureLocalhost !== false,
       useCookieJar: raw.useCookieJar !== false,
       defaultAgent:
         typeof raw.defaultAgent === 'string' && raw.defaultAgent ? raw.defaultAgent : 'claude',
-      maxHistory: Number(raw.maxHistory) || 50,
-      webhookPort: Number(raw.webhookPort) || 0
+      maxHistory: clampInt(raw.maxHistory, 50, 10, 200),
+      webhookPort: clampInt(raw.webhookPort, 0, 0, 65535)
     }
   }
 
@@ -132,13 +213,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (list && Array.isArray(list.workspaces)) {
         const match =
           (workspaceId && list.workspaces.find((w) => w.id === workspaceId)) ||
-          (branch && list.workspaces.find((w) => w.branch === branch && w.name === workspaceName)) ||
+          (branch &&
+            list.workspaces.find((w) => w.branch === branch && w.name === workspaceName)) ||
           list.workspaces[0]
         if (match) {
           workspaceId = match.id
           workspaceName = match.name || workspaceName
           branch = match.branch ?? branch
-          rootPath = match.path || null
+          const isLocal = !match.hostId || match.hostId === 'local'
+          rootPath = isLocal ? match.path || null : null
         }
       }
     } catch {
@@ -149,6 +232,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
 
   async function buildWorkspaceSnapshot(): Promise<WorkspaceSnapshot> {
+    const myGen = ++snapshotGen
     const ws = await resolveActiveWorkspace()
     const diskEnvs = loadWorkspaceEnvironments(ws.rootPath)
     const customEnvMap = await getCustomEnvs()
@@ -162,13 +246,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           variables: { ...environments[idx].variables, ...variables }
         }
       } else {
-        environments.push({ name, source: 'custom', variables })
+        environments.push({ name, source: 'custom', variables: { ...variables } })
       }
     }
 
     const storedActive = await orca.storage.get(STORAGE_ACTIVE_ENV)
     let activeEnv = typeof storedActive === 'string' ? storedActive : ''
-    if (!activeEnv || (environments.length > 0 && !environments.some((e) => e.name === activeEnv))) {
+    if (!activeEnv || !environments.some((e) => e.name === activeEnv)) {
       activeEnv = environments[0]?.name || 'default'
     }
 
@@ -190,22 +274,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       rootPath: ws.rootPath,
       files,
       environments,
+      customEnvs: customEnvMap,
       activeEnv,
       secretKeys,
       secretsAvailable
     }
-    cachedSnapshot = snapshot
-    await updateStatusBar(snapshot)
-    return snapshot
+
+    if (myGen === snapshotGen) {
+      cachedSnapshot = snapshot
+      scheduleStatusBarUpdate(snapshot)
+    }
+    return cachedSnapshot || snapshot
+  }
+
+  function scheduleStatusBarUpdate(snapshot?: WorkspaceSnapshot | null) {
+    if (statusBarTimer) clearTimeout(statusBarTimer)
+    statusBarTimer = setTimeout(() => {
+      statusBarTimer = null
+      void updateStatusBar(snapshot ?? cachedSnapshot)
+    }, 80)
   }
 
   async function updateStatusBar(snapshot?: WorkspaceSnapshot | null) {
     const envLabel = snapshot?.activeEnv || 'default'
     const wh = activeWebhook?.getStatus()
     const activeMocks = wh ? wh.mockRoutes.filter((r) => r.enabled).length : 0
-    const text = wh?.running
-      ? `API: ${envLabel} | Mock :${wh.port}`
-      : `API: ${envLabel}`
+    const text = wh?.running ? `API: ${envLabel} | Mock :${wh.port}` : `API: ${envLabel}`
     const tone = wh?.running ? 'accent' : 'neutral'
     const tooltip = wh?.running
       ? `API Studio — Env: ${envLabel} | Local Mock/Webhook server at ${wh.url} (${activeMocks} routes, ${wh.hits.length} hits)`
@@ -230,36 +324,42 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const targetEnv = envName || snap.activeEnv
     const profile = snap.environments.find((e) => e.name === targetEnv)
-    const merged: Record<string, string> = {}
+    const rawMerged: Record<string, string> = {}
 
-    if (profile) Object.assign(merged, profile.variables)
+    if (profile) Object.assign(rawMerged, profile.variables)
 
     for (const key of snap.secretKeys) {
       try {
         const val = await orca.secrets.get(key)
-        if (val !== null && val !== undefined) merged[key] = val
+        if (val !== null && val !== undefined) rawMerged[key] = val
       } catch {
         // ignore unreadable secret
       }
     }
 
-    if (fileVariables) {
+    if (fileVariables && typeof fileVariables === 'object') {
       for (const [k, v] of Object.entries(fileVariables)) {
-        merged[k] = resolveTemplate(v, merged)
+        if (typeof v === 'string') rawMerged[k] = v
       }
     }
 
-    return { merged, resolvedEnvName: targetEnv }
+    return {
+      merged: resolveVariablesMultiPass(rawMerged),
+      resolvedEnvName: targetEnv
+    }
   }
 
-  async function appendHistory(entry: HistoryEntry): Promise<void> {
-    const settings = await readSettings()
-    const stored = await orca.storage.get(STORAGE_HISTORY)
-    const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
+  async function appendHistory(entry: HistoryEntry): Promise<HistoryEntry> {
     const safeEntry = redactHistoryEntry(entry)
-    const next = [safeEntry, ...list].slice(0, settings.maxHistory)
-    await orca.storage.set(STORAGE_HISTORY, next)
-    orca.panels.post('history.updated', { latest: safeEntry, total: next.length })
+    await withStorageLock(STORAGE_HISTORY, async () => {
+      const settings = await readSettings()
+      const stored = await orca.storage.get(STORAGE_HISTORY)
+      const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
+      const next = [safeEntry, ...list].slice(0, settings.maxHistory)
+      await orca.storage.set(STORAGE_HISTORY, next)
+      orca.panels.post('history.updated', { latest: safeEntry, total: next.length })
+    })
+    return safeEntry
   }
 
   // Initialize stream & webhook/mock managers
@@ -271,11 +371,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   activeWebhook = new WebhookCatcherServer(
     (status) => {
       orca.panels.post('webhook.status', status)
-      void updateStatusBar(cachedSnapshot)
+      scheduleStatusBarUpdate(cachedSnapshot)
     },
     (hit) => {
       orca.panels.post('webhook.hit', hit)
-      void updateStatusBar(cachedSnapshot)
+      scheduleStatusBarUpdate(cachedSnapshot)
     }
   )
   const storedMocks = await orca.storage.get(STORAGE_MOCK_ROUTES)
@@ -291,8 +391,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.panels.handle('workspace.openFile', async (input) => {
+    if (!input || typeof input.relativePath !== 'string' || !input.relativePath.trim()) {
+      return { opened: false }
+    }
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    if (!snap.workspaceId || !input?.relativePath) return { opened: false }
+    if (!snap.workspaceId) return { opened: false }
     try {
       await orca.host.call('editor.open', {
         workspaceId: snap.workspaceId,
@@ -305,9 +408,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.panels.handle('workspace.createHttpFile', async (input) => {
+    if (!input || typeof input.fileName !== 'string') {
+      throw new Error('fileName and content are required.')
+    }
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.rootPath) throw new Error('No local workspace folder is focused.')
-    const relativePath = safeWriteWorkspaceFile(snap.rootPath, input.fileName, input.content)
+    const relativePath = safeWriteWorkspaceFile(
+      snap.rootPath,
+      input.fileName,
+      typeof input.content === 'string' ? input.content : '',
+      Boolean(input.overwrite)
+    )
     const updated = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', updated)
     let opened = false
@@ -328,6 +439,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.panels.handle('routes.exportHttp', async (input) => {
+    if (!input || !Array.isArray(input.routes)) {
+      throw new Error('routes array is required.')
+    }
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.rootPath) throw new Error('No local workspace folder is focused.')
     const content = discoveredRoutesToHttpText(
@@ -337,7 +451,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const relativePath = safeWriteWorkspaceFile(
       snap.rootPath,
       input.fileName || 'workspace-routes.http',
-      content
+      content,
+      Boolean(input.overwrite)
     )
     const updated = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', updated)
@@ -356,7 +471,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // --- Environment, Secrets & Cookies RPCs ---
 
   orca.panels.handle('env.select', async (input) => {
-    const name = (input?.name || 'default').trim()
+    const name = (typeof input?.name === 'string' ? input.name : 'default').trim() || 'default'
     await orca.storage.set(STORAGE_ACTIVE_ENV, name)
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
@@ -364,45 +479,63 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.panels.handle('env.saveCustom', async (input) => {
-    const name = input.name.trim()
+    const name = typeof input?.name === 'string' ? input.name.trim() : ''
     if (!name) throw new Error('Environment name is required.')
-    const all = await getCustomEnvs()
-    all[name] = input.variables || {}
-    await orca.storage.set(STORAGE_CUSTOM_ENVS, all)
+    await withStorageLock(STORAGE_CUSTOM_ENVS, async () => {
+      const all = await getCustomEnvs()
+      all[name] = input.variables && typeof input.variables === 'object' ? input.variables : {}
+      await orca.storage.set(STORAGE_CUSTOM_ENVS, all)
+    })
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
     return { ok: true }
   })
 
   orca.panels.handle('env.deleteCustom', async (input) => {
-    const all = await getCustomEnvs()
-    delete all[input.name]
-    await orca.storage.set(STORAGE_CUSTOM_ENVS, all)
+    const name = typeof input?.name === 'string' ? input.name.trim() : ''
+    if (!name) throw new Error('Environment name is required.')
+    await withStorageLock(STORAGE_CUSTOM_ENVS, async () => {
+      const all = await getCustomEnvs()
+      delete all[name]
+      await orca.storage.set(STORAGE_CUSTOM_ENVS, all)
+    })
+    const curActive = await orca.storage.get(STORAGE_ACTIVE_ENV)
+    if (curActive === name) {
+      await orca.storage.set(STORAGE_ACTIVE_ENV, 'default')
+    }
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
     return { ok: true }
   })
 
   orca.panels.handle('secret.set', async (input) => {
-    const key = input.key.trim()
+    const key = typeof input?.key === 'string' ? input.key.trim() : ''
     if (!key) throw new Error('Secret key is required.')
-    await orca.secrets.set(key, input.value)
-    const keys = await getSecretKeys()
-    if (!keys.includes(key)) {
-      keys.push(key)
-      keys.sort()
-      await orca.storage.set(STORAGE_SECRET_KEYS, keys)
-    }
+    const value = typeof input?.value === 'string' ? input.value : String(input?.value ?? '')
+    await orca.secrets.set(key, value)
+    const keys = await withStorageLock(STORAGE_SECRET_KEYS, async () => {
+      const current = await getSecretKeys()
+      if (!current.includes(key)) {
+        current.push(key)
+        current.sort()
+        await orca.storage.set(STORAGE_SECRET_KEYS, current)
+      }
+      return current
+    })
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
     return { ok: true, secretKeys: keys }
   })
 
   orca.panels.handle('secret.delete', async (input) => {
-    const key = input.key.trim()
+    const key = typeof input?.key === 'string' ? input.key.trim() : ''
+    if (!key) throw new Error('Secret key is required.')
     await orca.secrets.delete(key)
-    const keys = (await getSecretKeys()).filter((k) => k !== key)
-    await orca.storage.set(STORAGE_SECRET_KEYS, keys)
+    const keys = await withStorageLock(STORAGE_SECRET_KEYS, async () => {
+      const filtered = (await getSecretKeys()).filter((k) => k !== key)
+      await orca.storage.set(STORAGE_SECRET_KEYS, filtered)
+      return filtered
+    })
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
     return { ok: true, secretKeys: keys }
@@ -411,6 +544,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('cookies.list', async () => ({ cookies: cookieJar.list() }))
 
   orca.panels.handle('cookies.delete', async (input) => {
+    if (!input || typeof input.domain !== 'string' || typeof input.name !== 'string') {
+      throw new Error('Cookie domain and name are required.')
+    }
     cookieJar.delete(input.domain, input.name, input.path || '/')
     await persistCookies()
     return { cookies: cookieJar.list() }
@@ -425,37 +561,42 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // --- HTTP Execution & Benchmark RPCs ---
 
   orca.panels.handle('http.send', async (input, ctx) => {
+    if (!input || typeof input !== 'object') {
+      throw new Error('http.send requires an input object with request.')
+    }
+    const req = normalizeRequestInput(input.request)
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const { merged, resolvedEnvName } = await resolveVariables(
       input.envName,
       input.fileVariables
     )
-    const prelimUrl = resolveTemplate(input.request.url.trim(), merged)
-    const fullPrelim = /^https?:\/\//i.test(prelimUrl) ? prelimUrl : `http://${prelimUrl}`
-    const cookieHeader = settings.useCookieJar ? cookieJar.getCookieHeader(fullPrelim) : null
 
-    const exec = await executeHttpRequest(input.request, {
+    let cookiesChanged = false
+    const exec = await executeHttpRequest(req, {
       variables: merged,
-      timeoutMs: input.timeoutMs || settings.defaultTimeoutMs,
+      timeoutMs: clampInt(input.timeoutMs, settings.defaultTimeoutMs, 1000, 120000),
       followRedirects: settings.followRedirects,
       allowInsecureLocalhost: settings.allowInsecureLocalhost,
       workspaceRoot: snap.rootPath,
-      cookieHeader,
+      getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
+      storeSetCookies: settings.useCookieJar
+        ? (u, setCookies) => {
+            if (cookieJar.storeFromSetCookie(u, setCookies)) cookiesChanged = true
+          }
+        : undefined,
       signal: ctx.signal
     })
 
-    if (settings.useCookieJar && exec.setCookies.length > 0) {
-      if (cookieJar.storeFromSetCookie(exec.response.url || exec.resolvedUrl, exec.setCookies)) {
-        await persistCookies()
-      }
+    if (!ctx.signal.aborted && cookiesChanged) {
+      await persistCookies()
     }
 
     const entry: HistoryEntry = {
       id: `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      name: input.request.name || `${input.request.method} ${input.request.url}`,
-      method: input.request.method,
-      url: input.request.url,
+      name: req.name || `${req.method} ${req.url}`,
+      method: req.method,
+      url: req.url,
       resolvedUrl: exec.resolvedUrl,
       requestHeaders: exec.resolvedHeaders,
       requestBody: exec.resolvedBody,
@@ -464,19 +605,46 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       response: exec.response
     }
 
-    await appendHistory(entry)
-    return { entry: redactHistoryEntry(entry), response: exec.response }
+    if (ctx.signal.aborted) {
+      return { entry: redactHistoryEntry(entry), response: exec.response }
+    }
+    const safeEntry = await appendHistory(entry)
+    return { entry: safeEntry, response: exec.response }
   })
 
   orca.panels.handle('http.sendFromFile', async (input, ctx) => {
+    if (!input || typeof input.relativePath !== 'string') {
+      throw new Error('relativePath and requestIndex are required.')
+    }
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.rootPath) throw new Error('No local workspace folder is focused.')
-    const full = path.resolve(snap.rootPath, input.relativePath)
-    if (!full.startsWith(path.resolve(snap.rootPath))) throw new Error('Path outside workspace.')
-    const text = fs.readFileSync(full, 'utf8')
+
+    const realRoot = fs.realpathSync(snap.rootPath)
+    const candidate = path.resolve(realRoot, input.relativePath)
+    if (!fs.existsSync(candidate)) {
+      throw new Error(`File not found: ${input.relativePath}`)
+    }
+    const realTarget = fs.realpathSync(candidate)
+    const rel = path.relative(realRoot, realTarget)
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error('Path outside workspace.')
+    }
+    const lowerTarget = realTarget.toLowerCase()
+    if (!lowerTarget.endsWith('.http') && !lowerTarget.endsWith('.rest')) {
+      throw new Error('Only .http and .rest files can be executed.')
+    }
+    const stat = fs.statSync(realTarget)
+    if (!stat.isFile() || stat.size > 512 * 1024) {
+      throw new Error('Target must be a regular file under 512 KB.')
+    }
+
+    const text = fs.readFileSync(realTarget, 'utf8')
     const doc = parseHttpDocument(text)
-    const req = doc.requests[input.requestIndex]
-    if (!req) throw new Error(`Request #${input.requestIndex + 1} not found in ${input.relativePath}`)
+    const reqIdx = Number(input.requestIndex)
+    const req = Number.isInteger(reqIdx) ? doc.requests[reqIdx] : undefined
+    if (!req) {
+      throw new Error(`Request #${reqIdx + 1} not found in ${input.relativePath}`)
+    }
     const fileVars: Record<string, string> = {}
     for (const v of doc.variables) {
       if (v.enabled && v.key.trim()) fileVars[v.key.trim()] = v.value
@@ -484,24 +652,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const settings = await readSettings()
     const { merged, resolvedEnvName } = await resolveVariables(input.envName, fileVars)
-    const prelimUrl = resolveTemplate(req.url.trim(), merged)
-    const fullPrelim = /^https?:\/\//i.test(prelimUrl) ? prelimUrl : `http://${prelimUrl}`
-    const cookieHeader = settings.useCookieJar ? cookieJar.getCookieHeader(fullPrelim) : null
 
+    let cookiesChanged = false
     const exec = await executeHttpRequest(req, {
       variables: merged,
       timeoutMs: settings.defaultTimeoutMs,
       followRedirects: settings.followRedirects,
       allowInsecureLocalhost: settings.allowInsecureLocalhost,
       workspaceRoot: snap.rootPath,
-      cookieHeader,
+      getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
+      storeSetCookies: settings.useCookieJar
+        ? (u, setCookies) => {
+            if (cookieJar.storeFromSetCookie(u, setCookies)) cookiesChanged = true
+          }
+        : undefined,
       signal: ctx.signal
     })
 
-    if (settings.useCookieJar && exec.setCookies.length > 0) {
-      if (cookieJar.storeFromSetCookie(exec.response.url || exec.resolvedUrl, exec.setCookies)) {
-        await persistCookies()
-      }
+    if (!ctx.signal.aborted && cookiesChanged) {
+      await persistCookies()
     }
 
     const entry: HistoryEntry = {
@@ -514,29 +683,35 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       requestBody: exec.resolvedBody,
       envName: resolvedEnvName,
       workspaceName: snap.workspaceName,
+      sourceFile: input.relativePath,
+      requestIndex: reqIdx,
       response: exec.response
     }
-    await appendHistory(entry)
-    return { entry: redactHistoryEntry(entry), response: exec.response }
+    if (ctx.signal.aborted) {
+      return { entry: redactHistoryEntry(entry), response: exec.response }
+    }
+    const safeEntry = await appendHistory(entry)
+    return { entry: safeEntry, response: exec.response }
   })
 
   orca.panels.handle('http.benchmark', async (input, ctx) => {
+    if (!input || typeof input !== 'object') {
+      throw new Error('http.benchmark requires an input object with request.')
+    }
+    const req = normalizeRequestInput(input.request)
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const { merged } = await resolveVariables(input.envName, input.fileVariables)
-    const prelimUrl = resolveTemplate(input.request.url.trim(), merged)
-    const fullPrelim = /^https?:\/\//i.test(prelimUrl) ? prelimUrl : `http://${prelimUrl}`
-    const cookieHeader = settings.useCookieJar ? cookieJar.getCookieHeader(fullPrelim) : null
 
     return await runHttpBenchmark(
-      input.request,
+      req,
       {
         variables: merged,
         timeoutMs: settings.defaultTimeoutMs,
         followRedirects: settings.followRedirects,
         allowInsecureLocalhost: settings.allowInsecureLocalhost,
         workspaceRoot: snap.rootPath,
-        cookieHeader,
+        getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
         signal: ctx.signal
       },
       input.count,
@@ -547,54 +722,82 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // --- History & Golden Contract Snapshots ---
 
   orca.panels.handle('history.list', async (input) => {
+    const settings = await readSettings()
     const stored = await orca.storage.get(STORAGE_HISTORY)
     const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
-    return { entries: list.slice(0, input?.limit ?? 50) }
+    const limit = clampInt(input?.limit, settings.maxHistory, 1, 200)
+    return { entries: list.slice(0, limit) }
   })
 
   orca.panels.handle('history.clear', async () => {
-    await orca.storage.set(STORAGE_HISTORY, [])
+    await withStorageLock(STORAGE_HISTORY, async () => {
+      await orca.storage.set(STORAGE_HISTORY, [])
+    })
+    orca.panels.post('history.cleared', { ok: true })
     return { ok: true }
   })
 
   orca.panels.handle('history.delete', async (input) => {
-    const stored = await orca.storage.get(STORAGE_HISTORY)
-    const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
-    await orca.storage.set(STORAGE_HISTORY, list.filter((e) => e.id !== input.id))
+    const id = typeof input?.id === 'string' ? input.id : ''
+    await withStorageLock(STORAGE_HISTORY, async () => {
+      const stored = await orca.storage.get(STORAGE_HISTORY)
+      const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
+      await orca.storage.set(
+        STORAGE_HISTORY,
+        list.filter((e) => e.id !== id)
+      )
+    })
     return { ok: true }
   })
 
   orca.panels.handle('golden.list', async () => ({ snapshots: await getGoldens() }))
 
   orca.panels.handle('golden.save', async (input) => {
-    const existing = await getGoldens()
-    const next = [
-      input.snapshot,
-      ...existing.filter((g) => g.key !== input.snapshot.key)
-    ].slice(0, 100)
-    await orca.storage.set(STORAGE_GOLDENS, next)
+    if (!input?.snapshot || typeof input.snapshot.key !== 'string') {
+      throw new Error('Golden snapshot is required.')
+    }
+    const safeSnapshot: GoldenSnapshot = {
+      ...input.snapshot,
+      body: redactBody(input.snapshot.body || '', 64000)
+    }
+    const next = await withStorageLock(STORAGE_GOLDENS, async () => {
+      const existing = await getGoldens()
+      const updated = [
+        safeSnapshot,
+        ...existing.filter((g) => g.key !== safeSnapshot.key)
+      ].slice(0, 100)
+      await orca.storage.set(STORAGE_GOLDENS, updated)
+      return updated
+    })
     return { snapshots: next }
   })
 
   orca.panels.handle('golden.delete', async (input) => {
-    const existing = await getGoldens()
-    const next = existing.filter((g) => g.key !== input.key)
-    await orca.storage.set(STORAGE_GOLDENS, next)
+    const key = typeof input?.key === 'string' ? input.key : ''
+    const next = await withStorageLock(STORAGE_GOLDENS, async () => {
+      const existing = await getGoldens()
+      const updated = existing.filter((g) => g.key !== key)
+      await orca.storage.set(STORAGE_GOLDENS, updated)
+      return updated
+    })
     return { snapshots: next }
   })
 
   // --- WebSocket & SSE Stream Handlers ---
 
   orca.panels.handle('stream.connect', async (input) => {
+    if (!input || typeof input.url !== 'string' || !input.url.trim()) {
+      throw new Error('Stream URL is required.')
+    }
     const settings = await readSettings()
     const { merged } = await resolveVariables(input.envName)
     const resolvedUrl = resolveTemplate(input.url.trim(), merged)
     const resolvedHeaders: Record<string, string> = {}
     for (const [k, v] of Object.entries(input.headers || {})) {
-      resolvedHeaders[k] = resolveTemplate(v, merged)
+      if (k.trim()) resolvedHeaders[k.trim()] = resolveTemplate(String(v), merged)
     }
     return activeStreams!.connect({
-      kind: input.kind,
+      kind: input.kind === 'sse' ? 'sse' : 'ws',
       url: resolvedUrl,
       headers: resolvedHeaders,
       allowInsecureLocalhost: settings.allowInsecureLocalhost
@@ -602,12 +805,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.panels.handle('stream.send', async (input) => {
-    activeStreams!.send(input.connectionId, input.data)
+    if (!input || typeof input.connectionId !== 'string') {
+      throw new Error('connectionId and data are required.')
+    }
+    activeStreams!.send(input.connectionId, typeof input.data === 'string' ? input.data : '')
     return { ok: true }
   })
 
   orca.panels.handle('stream.disconnect', async (input) => {
-    activeStreams!.disconnect(input.connectionId)
+    if (input && typeof input.connectionId === 'string') {
+      activeStreams!.disconnect(input.connectionId)
+    }
     return { ok: true }
   })
 
@@ -629,14 +837,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('webhook.stop', async () => await activeWebhook!.stop())
 
-  orca.panels.handle('webhook.updateReply', async (input) =>
-    activeWebhook!.updateReply(input.replyStatus, input.replyContentType, input.replyBody)
-  )
+  orca.panels.handle('webhook.updateReply', async (input) => {
+    if (!input || typeof input !== 'object') {
+      throw new Error('Reply configuration is required.')
+    }
+    return activeWebhook!.updateReply(
+      input.replyStatus,
+      input.replyContentType,
+      input.replyBody
+    )
+  })
 
   orca.panels.handle('webhook.clearHits', async () => activeWebhook!.clearHits())
 
   orca.panels.handle('mock.setRoutes', async (input) => {
-    const status = activeWebhook!.setMockRoutes(input.routes || [])
+    const routes = Array.isArray(input?.routes) ? input.routes : []
+    const status = activeWebhook!.setMockRoutes(routes)
     await orca.storage.set(STORAGE_MOCK_ROUTES, status.mockRoutes)
     return status
   })
@@ -644,16 +860,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // --- GraphQL Introspection & Agent Handoff Handlers ---
 
   orca.panels.handle('graphql.introspect', async (input, ctx) => {
+    if (!input || typeof input.url !== 'string' || !input.url.trim()) {
+      throw new Error('GraphQL endpoint URL is required.')
+    }
     const settings = await readSettings()
     const { merged } = await resolveVariables(input.envName, input.fileVariables)
+    const userHeaders = Object.entries(input.headers || {}).filter(([k]) => k.trim())
+    const hasAccept = userHeaders.some(([k]) => k.trim().toLowerCase() === 'accept')
     const headers: { key: string; value: string; enabled: boolean }[] = [
       { key: 'Content-Type', value: 'application/json', enabled: true },
-      { key: 'Accept', value: 'application/json', enabled: true }
+      ...(hasAccept ? [] : [{ key: 'Accept', value: 'application/json', enabled: true }])
     ]
-    for (const [k, v] of Object.entries(input.headers || {})) {
-      if (k.toLowerCase() === 'content-type') continue
-      headers.push({ key: k, value: v, enabled: true })
+    for (const [k, v] of userHeaders) {
+      if (k.trim().toLowerCase() === 'content-type') continue
+      headers.push({ key: k.trim(), value: String(v), enabled: true })
     }
+
+    let cookiesChanged = false
     const exec = await executeHttpRequest(
       {
         id: 'gql-introspect',
@@ -662,7 +885,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         url: input.url,
         headers,
         body: JSON.stringify({ query: INTROSPECTION_QUERY }),
-        auth: { type: 'none' },
+        auth: input.auth && typeof input.auth === 'object' ? input.auth : { type: 'none' },
         expects: [],
         comments: []
       },
@@ -671,14 +894,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         timeoutMs: settings.defaultTimeoutMs,
         followRedirects: settings.followRedirects,
         allowInsecureLocalhost: settings.allowInsecureLocalhost,
+        getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
+        storeSetCookies: settings.useCookieJar
+          ? (u, setCookies) => {
+              if (cookieJar.storeFromSetCookie(u, setCookies)) cookiesChanged = true
+            }
+          : undefined,
         signal: ctx.signal
       }
     )
+    if (!ctx.signal.aborted && cookiesChanged) await persistCookies()
     if (exec.response.error) throw new Error(exec.response.error)
     if (exec.response.status >= 400) {
-      throw new Error(`Introspection failed: HTTP ${exec.response.status} ${exec.response.statusText}`)
+      throw new Error(
+        `Introspection failed: HTTP ${exec.response.status} ${exec.response.statusText}`
+      )
     }
-    const parsed = JSON.parse(exec.response.body) as {
+    let parsed: {
       data?: {
         __schema?: {
           queryType?: { name?: string } | null
@@ -686,20 +918,41 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           types?: {
             kind: string
             name: string
-            fields?: {
-              name: string
-              description?: string
-              args?: { name: string; type?: { kind?: string; name?: string | null; ofType?: unknown } }[]
-              type?: { kind?: string; name?: string | null; ofType?: unknown }
-            }[] | null
+            fields?:
+              | {
+                  name: string
+                  description?: string
+                  args?: {
+                    name: string
+                    type?: { kind?: string; name?: string | null; ofType?: unknown }
+                  }[]
+                  type?: { kind?: string; name?: string | null; ofType?: unknown }
+                }[]
+              | null
+            inputFields?:
+              | {
+                  name: string
+                  type?: { kind?: string; name?: string | null; ofType?: unknown }
+                }[]
+              | null
+            enumValues?: { name: string }[] | null
           }[]
         }
       }
       errors?: { message?: string }[]
     }
+    try {
+      parsed = JSON.parse(exec.response.body)
+    } catch {
+      const ct = exec.response.contentType || 'unknown'
+      throw new Error(`Introspection returned non-JSON response (${ct}).`)
+    }
+
     const schema = parsed?.data?.__schema
     if (!schema) {
-      throw new Error(parsed?.errors?.[0]?.message || 'Endpoint did not return a GraphQL __schema payload.')
+      throw new Error(
+        parsed?.errors?.[0]?.message || 'Endpoint did not return a GraphQL __schema payload.'
+      )
     }
     const qName = schema.queryType?.name || 'Query'
     const mName = schema.mutationType?.name || 'Mutation'
@@ -721,13 +974,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           !t.name.startsWith('__') &&
           t.name !== qName &&
           t.name !== mName &&
-          (t.fields?.length || 0) > 0
+          ((t.fields?.length || 0) > 0 ||
+            (t.inputFields?.length || 0) > 0 ||
+            (t.enumValues?.length || 0) > 0)
       )
-      .slice(0, 60)
+      .slice(0, 80)
       .map((t) => ({
         name: t.name,
         kind: t.kind,
-        fields: (t.fields || []).slice(0, 20).map((f) => f.name)
+        fields:
+          (t.fields?.length || 0) > 0
+            ? (t.fields || []).slice(0, 25).map((f) => f.name)
+            : (t.inputFields?.length || 0) > 0
+              ? (t.inputFields || [])
+                  .slice(0, 25)
+                  .map((f) => `${f.name}: ${formatGqlType(f.type)}`)
+              : (t.enumValues || []).slice(0, 25).map((e) => e.name)
       }))
 
     const summary: GraphqlSchemaSummary = {
@@ -739,12 +1001,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return summary
   })
 
-  orca.panels.handle('agent.buildBrief', async (input) => ({
-    prompt: buildAgentBrief(input.goal, input.entry, input.extraInstruction)
-  }))
+  orca.panels.handle('agent.buildBrief', async (input) => {
+    if (!input?.entry) throw new Error('History entry is required.')
+    return {
+      prompt: buildAgentBrief(input.goal || 'debug', input.entry, input.extraInstruction)
+    }
+  })
 
   orca.panels.handle('agent.handoff', async (input) => {
-    const prompt = buildAgentBrief(input.goal, input.entry, input.extraInstruction)
+    if (!input?.entry) throw new Error('History entry is required.')
+    const prompt = buildAgentBrief(input.goal || 'debug', input.entry, input.extraInstruction)
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.workspaceId) {
@@ -770,7 +1036,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       return {
         launched: true,
-        terminalId: res.terminalId,
+        ...(res?.terminalId ? { terminalId: res.terminalId } : {}),
         agent: settings.defaultAgent,
         prompt
       }
@@ -786,7 +1052,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // --- Workspace Events & Commands ---
 
-  orca.events.on('workspace.changed', async () => {
+  orca.events.on('workspace.changed', async (payload) => {
+    const incomingWsId =
+      payload && typeof payload === 'object' && 'context' in payload
+        ? (payload as { context?: { workspaceId?: string | null } }).context?.workspaceId
+        : undefined
+    // Skip redundant filesystem rescan when only terminal state changed inside same workspace
+    if (cachedSnapshot && incomingWsId && incomingWsId === cachedSnapshot.workspaceId) {
+      return
+    }
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
   })
@@ -817,7 +1091,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   })
 
   orca.commands.register('api-studio.clearHistory', async () => {
-    await orca.storage.set(STORAGE_HISTORY, [])
+    await withStorageLock(STORAGE_HISTORY, async () => {
+      await orca.storage.set(STORAGE_HISTORY, [])
+    })
+    orca.panels.post('history.cleared', { ok: true })
     return 'API Studio history cleared.'
   })
 
@@ -825,6 +1102,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 }
 
 export async function deactivate(): Promise<void> {
+  if (statusBarTimer) {
+    clearTimeout(statusBarTimer)
+    statusBarTimer = null
+  }
   activeStreams?.closeAll()
   activeStreams = null
   if (activeWebhook) {

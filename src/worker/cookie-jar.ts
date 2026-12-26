@@ -1,5 +1,50 @@
 import type { CookieEntry } from '../shared/types'
 
+const MAX_COOKIES = 500
+const IPV4_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/
+const MAX_AGE_RE = /^-?\d+$/
+
+function isIpLiteral(host: string): boolean {
+  return IPV4_RE.test(host) || host.includes(':')
+}
+
+function defaultCookiePath(pathname: string): string {
+  if (!pathname || !pathname.startsWith('/')) return '/'
+  const lastSlash = pathname.lastIndexOf('/')
+  if (lastSlash <= 0) return '/'
+  return pathname.slice(0, lastSlash)
+}
+
+function domainMatches(reqHost: string, cookieDomain: string, hostOnly: boolean): boolean {
+  if (hostOnly) return reqHost === cookieDomain
+  return reqHost === cookieDomain || reqHost.endsWith(`.${cookieDomain}`)
+}
+
+function pathMatches(reqPath: string, cookiePath: string): boolean {
+  if (reqPath === cookiePath) return true
+  if (reqPath.startsWith(cookiePath)) {
+    if (cookiePath.endsWith('/')) return true
+    if (reqPath[cookiePath.length] === '/') return true
+  }
+  return false
+}
+
+function validateCookieDomain(reqHost: string, rawDomain: string): string | null {
+  const candidate = rawDomain.trim().replace(/^\./, '').toLowerCase()
+  if (!candidate || candidate.endsWith('.') || candidate.includes('..')) return null
+  if (isIpLiteral(reqHost) || isIpLiteral(candidate)) {
+    return candidate === reqHost ? candidate : null
+  }
+  // Reject single-label TLD supercookies (e.g. Domain=com), allowing localhost only for localhost
+  if (!candidate.includes('.')) {
+    return candidate === 'localhost' && reqHost === 'localhost' ? candidate : null
+  }
+  if (reqHost === candidate || reqHost.endsWith(`.${candidate}`)) {
+    return candidate
+  }
+  return null
+}
+
 export class CookieJar {
   private entries: CookieEntry[] = []
 
@@ -9,7 +54,11 @@ export class CookieJar {
       return
     }
     this.entries = raw
-      .filter((x): x is CookieEntry => Boolean(x && typeof x === 'object' && 'name' in x && 'domain' in x))
+      .filter(
+        (x): x is CookieEntry =>
+          Boolean(x && typeof x === 'object' && 'name' in x && 'domain' in x)
+      )
+      .slice(-MAX_COOKIES)
       .map((c) => ({
         domain: String(c.domain).toLowerCase(),
         path: String(c.path || '/'),
@@ -17,7 +66,10 @@ export class CookieJar {
         value: String(c.value ?? ''),
         secure: Boolean(c.secure),
         httpOnly: Boolean(c.httpOnly),
-        ...(typeof c.expiresAt === 'number' ? { expiresAt: c.expiresAt } : {})
+        hostOnly: c.hostOnly === undefined ? false : Boolean(c.hostOnly),
+        ...(typeof c.expiresAt === 'number' && Number.isFinite(c.expiresAt)
+          ? { expiresAt: c.expiresAt }
+          : {})
       }))
     this.pruneExpired()
   }
@@ -31,7 +83,10 @@ export class CookieJar {
       value: c.value,
       secure: c.secure,
       httpOnly: c.httpOnly,
-      ...(typeof c.expiresAt === 'number' ? { expiresAt: c.expiresAt } : {})
+      hostOnly: Boolean(c.hostOnly),
+      ...(typeof c.expiresAt === 'number' && Number.isFinite(c.expiresAt)
+        ? { expiresAt: c.expiresAt }
+        : {})
     }))
   }
 
@@ -67,9 +122,8 @@ export class CookieJar {
 
     let changed = false
     const reqHost = parsedUrl.hostname.toLowerCase()
-    const defaultPath = parsedUrl.pathname.includes('/')
-      ? parsedUrl.pathname.slice(0, parsedUrl.pathname.lastIndexOf('/') + 1) || '/'
-      : '/'
+    const isHttps = parsedUrl.protocol === 'https:'
+    const defPath = defaultCookiePath(parsedUrl.pathname || '/')
 
     for (const rawHeader of setCookies) {
       const parts = rawHeader.split(';').map((s) => s.trim()).filter(Boolean)
@@ -81,7 +135,9 @@ export class CookieJar {
       if (!name) continue
 
       let domain = reqHost
-      let cookiePath = defaultPath
+      let hostOnly = true
+      let domainInvalid = false
+      let cookiePath = defPath
       let secure = false
       let httpOnly = false
       let expiresAt: number | undefined
@@ -91,17 +147,25 @@ export class CookieJar {
         const aKey = (aEq >= 0 ? attr.slice(0, aEq) : attr).trim().toLowerCase()
         const aVal = aEq >= 0 ? attr.slice(aEq + 1).trim() : ''
         if (aKey === 'domain' && aVal) {
-          domain = aVal.replace(/^\./, '').toLowerCase()
+          const valid = validateCookieDomain(reqHost, aVal)
+          if (!valid) {
+            domainInvalid = true
+            break
+          }
+          domain = valid
+          hostOnly = false
         } else if (aKey === 'path' && aVal) {
-          cookiePath = aVal
+          if (aVal.startsWith('/')) {
+            cookiePath = aVal
+          }
         } else if (aKey === 'secure') {
           secure = true
         } else if (aKey === 'httponly') {
           httpOnly = true
         } else if (aKey === 'max-age' && aVal) {
-          const secs = Number(aVal)
-          if (Number.isFinite(secs)) {
-            expiresAt = Date.now() + secs * 1000
+          if (MAX_AGE_RE.test(aVal)) {
+            const secs = Number(aVal)
+            expiresAt = secs <= 0 ? 0 : Date.now() + secs * 1000
           }
         } else if (aKey === 'expires' && aVal && expiresAt === undefined) {
           const ts = Date.parse(aVal)
@@ -109,7 +173,16 @@ export class CookieJar {
         }
       }
 
-      // Remove existing cookie with same (domain, path, name)
+      if (domainInvalid) continue
+
+      // Prevent non-HTTPS responses from setting or overwriting Secure cookies
+      const existing = this.entries.find(
+        (c) => c.domain === domain && c.path === cookiePath && c.name === name
+      )
+      if (!isHttps && (secure || existing?.secure)) {
+        continue
+      }
+
       this.entries = this.entries.filter(
         (c) => !(c.domain === domain && c.path === cookiePath && c.name === name)
       )
@@ -122,8 +195,12 @@ export class CookieJar {
           value,
           secure,
           httpOnly,
+          hostOnly,
           ...(expiresAt !== undefined ? { expiresAt } : {})
         })
+        if (this.entries.length > MAX_COOKIES) {
+          this.entries = this.entries.slice(-MAX_COOKIES)
+        }
       }
       changed = true
     }
@@ -144,12 +221,13 @@ export class CookieJar {
     const isHttps = parsed.protocol === 'https:'
     const reqPath = parsed.pathname || '/'
 
-    const matched = this.entries.filter((c) => {
-      if (c.secure && !isHttps) return false
-      const domainMatch = host === c.domain || host.endsWith(`.${c.domain}`)
-      if (!domainMatch) return false
-      return reqPath.startsWith(c.path)
-    })
+    const matched = this.entries
+      .filter((c) => {
+        if (c.secure && !isHttps) return false
+        if (!domainMatches(host, c.domain, Boolean(c.hostOnly))) return false
+        return pathMatches(reqPath, c.path)
+      })
+      .sort((a, b) => b.path.length - a.path.length)
 
     if (matched.length === 0) return null
     return matched.map((c) => `${c.name}=${c.value}`).join('; ')

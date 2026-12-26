@@ -1,6 +1,19 @@
-import { createEmptyRequest, serializeHttpDocument } from './http-parser'
+import {
+  createEmptyRequest,
+  decodeBase64Utf8,
+  encodePreservingTemplates,
+  serializeHttpDocument
+} from './http-parser'
 import { parseSimpleYaml } from './yaml-parser'
-import type { AuthConfig, HttpDocument, HttpMethod, HttpRequestBlock, KeyValueRow } from './types'
+import type {
+  AuthConfig,
+  BodyKind,
+  FormFieldRow,
+  HttpDocument,
+  HttpMethod,
+  HttpRequestBlock,
+  KeyValueRow
+} from './types'
 
 const VALID_METHODS = new Set<HttpMethod>([
   'GET',
@@ -12,6 +25,35 @@ const VALID_METHODS = new Set<HttpMethod>([
   'OPTIONS'
 ])
 
+const VALUE_SKIP_FLAGS = new Set([
+  '-o',
+  '--output',
+  '--connect-timeout',
+  '-m',
+  '--max-time',
+  '-x',
+  '--proxy',
+  '--proxy-user',
+  '-U',
+  '--resolve',
+  '--cacert',
+  '--cert',
+  '--key',
+  '-E',
+  '-w',
+  '--write-out',
+  '-e',
+  '--referer',
+  '-c',
+  '--cookie-jar',
+  '-D',
+  '--dump-header',
+  '--interface',
+  '--limit-rate',
+  '--retry',
+  '--retry-delay'
+])
+
 function tokenizeShell(command: string): string[] {
   const cleaned = command
     .replace(/\\\r?\n/g, ' ')
@@ -19,47 +61,80 @@ function tokenizeShell(command: string): string[] {
     .trim()
   const tokens: string[] = []
   let current = ''
-  let quote: "'" | '"' | null = null
+  let quote: "'" | '"' | "$'" | null = null
   let escaped = false
+  let hasToken = false
 
   for (let i = 0; i < cleaned.length; i++) {
     const ch = cleaned[i]
     if (escaped) {
-      current += ch
+      if (quote === "$'") {
+        if (ch === 'n') current += '\n'
+        else if (ch === 'r') current += '\r'
+        else if (ch === 't') current += '\t'
+        else current += ch
+      } else {
+        current += ch
+      }
       escaped = false
       continue
     }
     if (ch === '\\' && quote !== "'") {
       escaped = true
+      hasToken = true
       continue
     }
     if (quote) {
-      if (ch === quote) {
+      const endChar = quote === "$'" ? "'" : quote
+      if (ch === endChar) {
         quote = null
       } else {
         current += ch
       }
       continue
     }
+    if (ch === '$' && cleaned[i + 1] === "'") {
+      quote = "$'"
+      hasToken = true
+      i++
+      continue
+    }
     if (ch === "'" || ch === '"') {
       quote = ch
+      hasToken = true
       continue
     }
     if (/\s/.test(ch)) {
-      if (current.length > 0) {
+      if (hasToken) {
         tokens.push(current)
         current = ''
+        hasToken = false
       }
       continue
     }
     current += ch
+    hasToken = true
   }
-  if (current.length > 0) tokens.push(current)
+  if (hasToken) tokens.push(current)
   return tokens
+}
+
+function splitAttachedFlag(token: string): [string, string | null] {
+  if (token.startsWith('--') && token.includes('=')) {
+    const eq = token.indexOf('=')
+    return [token.slice(0, eq), token.slice(eq + 1)]
+  }
+  if (/^-[XHduFAbxmowecDU]/.test(token) && token.length > 2) {
+    return [token.slice(0, 2), token.slice(2)]
+  }
+  return [token, null]
 }
 
 export function importCurl(input: string): HttpRequestBlock {
   const tokens = tokenizeShell(input)
+  if (tokens.length === 0) {
+    throw new Error('Paste a cURL command or URL to import.')
+  }
   let i = 0
   if (tokens[0]?.toLowerCase() === 'curl') i = 1
 
@@ -67,12 +142,18 @@ export function importCurl(input: string): HttpRequestBlock {
   let url = ''
   const headers: KeyValueRow[] = []
   const dataParts: string[] = []
+  const formFields: FormFieldRow[] = []
+  let isUrlEncoded = false
+  let isMultipart = false
   let auth: AuthConfig = { type: 'none' }
   let forceGet = false
 
   for (; i < tokens.length; i++) {
-    const t = tokens[i]
-    const next = () => (i + 1 < tokens.length ? tokens[++i] : '')
+    const [t, inlineVal] = splitAttachedFlag(tokens[i])
+    const next = () => {
+      if (inlineVal !== null) return inlineVal
+      return i + 1 < tokens.length ? tokens[++i] : ''
+    }
 
     if (t === '-X' || t === '--request') {
       const m = next().toUpperCase() as HttpMethod
@@ -85,17 +166,54 @@ export function importCurl(input: string): HttpRequestBlock {
         const value = raw.slice(sep + 1).trim()
         if (key.toLowerCase() === 'authorization' && /^Bearer\s+/i.test(value)) {
           auth = { type: 'bearer', token: value.replace(/^Bearer\s+/i, '').trim() }
+        } else if (key.toLowerCase() === 'authorization' && /^Basic\s+/i.test(value)) {
+          const rawBasic = value.replace(/^Basic\s+/i, '').trim()
+          try {
+            const decoded = rawBasic.includes(':') ? rawBasic : decodeBase64Utf8(rawBasic)
+            const cSep = decoded.indexOf(':')
+            auth = {
+              type: 'basic',
+              username: cSep >= 0 ? decoded.slice(0, cSep) : decoded,
+              password: cSep >= 0 ? decoded.slice(cSep + 1) : ''
+            }
+          } catch {
+            headers.push({ key, value, enabled: true })
+          }
         } else {
           headers.push({ key, value, enabled: true })
         }
+      }
+    } else if (t === '-F' || t === '--form' || t === '--form-string') {
+      isMultipart = true
+      const raw = next()
+      const eq = raw.indexOf('=')
+      if (eq > 0) {
+        const k = raw.slice(0, eq).trim()
+        let v = raw.slice(eq + 1)
+        const isFile = t !== '--form-string' && (v.startsWith('@') || v.startsWith('<'))
+        if (isFile) {
+          v = v.slice(1).split(';')[0].trim()
+        }
+        formFields.push({ key: k, value: v, kind: isFile ? 'file' : 'text', enabled: true })
+      }
+    } else if (t === '--data-urlencode') {
+      isUrlEncoded = true
+      const raw = next()
+      const eq = raw.indexOf('=')
+      if (eq > 0) {
+        const k = raw.slice(0, eq)
+        const v = raw.slice(eq + 1)
+        formFields.push({ key: k, value: v, kind: 'text', enabled: true })
+        dataParts.push(`${encodePreservingTemplates(k)}=${encodePreservingTemplates(v)}`)
+      } else if (raw) {
+        dataParts.push(encodePreservingTemplates(raw))
       }
     } else if (
       t === '-d' ||
       t === '--data' ||
       t === '--data-raw' ||
       t === '--data-binary' ||
-      t === '--data-ascii' ||
-      t === '--data-urlencode'
+      t === '--data-ascii'
     ) {
       dataParts.push(next())
     } else if (t === '--json') {
@@ -122,19 +240,23 @@ export function importCurl(input: string): HttpRequestBlock {
       forceGet = true
     } else if (t === '--url') {
       url = next()
-    } else if (
-      t === '-o' ||
-      t === '--output' ||
-      t === '--connect-timeout' ||
-      t === '-m' ||
-      t === '--max-time'
-    ) {
+    } else if (VALUE_SKIP_FLAGS.has(t)) {
       next()
     } else if (t.startsWith('-')) {
       continue
-    } else if (!url && (/^https?:\/\//i.test(t) || t.includes('.') || t.startsWith('localhost'))) {
+    } else if (
+      !url &&
+      (/^https?:\/\//i.test(t) ||
+        t.startsWith('localhost') ||
+        t.startsWith('127.0.0.1') ||
+        /^[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?::\d+)?(?:\/|$)/.test(t))
+    ) {
       url = /^https?:\/\//i.test(t) ? t : `http://${t}`
     }
+  }
+
+  if (!url) {
+    throw new Error('Could not find a valid URL in the cURL command.')
   }
 
   let body = dataParts.join('&')
@@ -143,27 +265,73 @@ export function importCurl(input: string): HttpRequestBlock {
     url = `${url}${sep}${body}`
     body = ''
     method = 'GET'
+    isUrlEncoded = false
   }
-  const finalMethod: HttpMethod = method || (body ? 'POST' : 'GET')
-  const name = url
-    ? `${finalMethod} ${url.replace(/^https?:\/\/[^/]+/i, '').slice(0, 40) || '/'}`
-    : 'Imported cURL'
+
+  let bodyKind: BodyKind = 'raw'
+  let outFormFields: FormFieldRow[] | undefined
+  if (isMultipart) {
+    bodyKind = 'multipart'
+    outFormFields = formFields
+    body = ''
+  } else if (isUrlEncoded && formFields.length > 0 && !forceGet) {
+    bodyKind = 'form'
+    outFormFields = formFields
+  }
+
+  const finalMethod: HttpMethod =
+    method || (body || isMultipart || (isUrlEncoded && formFields.length > 0) ? 'POST' : 'GET')
+  const name = `${finalMethod} ${url.replace(/^https?:\/\/[^/]+/i, '').slice(0, 40) || '/'}`
 
   return {
     ...createEmptyRequest(1),
-    id: `curl-${Date.now().toString(36)}`,
+    id: `curl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
     name,
     method: finalMethod,
-    url: url || 'http://localhost:3000/',
+    url,
     headers,
     body,
+    bodyKind,
+    ...(outFormFields ? { formFields: outFormFields } : {}),
     auth
   }
+}
+
+function parsePostmanAuth(rawAuth: unknown): AuthConfig | null {
+  if (!rawAuth || typeof rawAuth !== 'object') return null
+  const a = rawAuth as {
+    type?: string
+    bearer?: { key: string; value: string }[]
+    basic?: { key: string; value: string }[]
+    apikey?: { key: string; value: string }[]
+  }
+  if (a.type === 'noauth') return { type: 'none' }
+  if (a.type === 'bearer' && Array.isArray(a.bearer)) {
+    const tok = a.bearer.find((x) => x.key === 'token')?.value || ''
+    return { type: 'bearer', token: tok }
+  }
+  if (a.type === 'basic' && Array.isArray(a.basic)) {
+    return {
+      type: 'basic',
+      username: a.basic.find((x) => x.key === 'username')?.value || '',
+      password: a.basic.find((x) => x.key === 'password')?.value || ''
+    }
+  }
+  if (a.type === 'apikey' && Array.isArray(a.apikey)) {
+    return {
+      type: 'apikey',
+      key: a.apikey.find((x) => x.key === 'key')?.value || 'X-API-Key',
+      value: a.apikey.find((x) => x.key === 'value')?.value || '',
+      in: a.apikey.find((x) => x.key === 'in')?.value === 'query' ? 'query' : 'header'
+    }
+  }
+  return null
 }
 
 export function importPostmanCollection(jsonText: string): HttpDocument {
   const parsed = JSON.parse(jsonText) as {
     info?: { name?: string }
+    auth?: unknown
     variable?: { key?: string; value?: string; disabled?: boolean }[]
     item?: unknown[]
   }
@@ -179,18 +347,20 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
       enabled: !v.disabled
     }))
 
+  const rootAuth: AuthConfig = parsePostmanAuth(parsed.auth) || { type: 'none' }
   const requests: HttpRequestBlock[] = []
   let idx = 0
 
-  function walk(items: unknown[], prefix: string) {
+  function walk(items: unknown[], prefix: string, inheritedAuth: AuthConfig) {
     for (const rawItem of items) {
       if (!rawItem || typeof rawItem !== 'object') continue
       const item = rawItem as Record<string, unknown>
       const itemName = typeof item.name === 'string' ? item.name.trim() : 'Request'
       const fullName = prefix ? `${prefix} / ${itemName}` : itemName
+      const itemAuth = parsePostmanAuth(item.auth) || inheritedAuth
 
       if (Array.isArray(item.item)) {
-        walk(item.item, fullName)
+        walk(item.item, fullName, itemAuth)
         continue
       }
 
@@ -203,10 +373,32 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
       if (typeof req.url === 'string') {
         url = req.url
       } else if (req.url && typeof req.url === 'object') {
-        const u = req.url as { raw?: string; protocol?: string; host?: string[]; path?: string[] }
-        url =
-          u.raw ||
-          `${u.protocol || 'https'}://${(u.host || []).join('.')}/${(u.path || []).join('/')}`
+        const u = req.url as {
+          raw?: string
+          protocol?: string
+          host?: string | string[]
+          port?: string
+          path?: string | string[]
+          query?: { key?: string; value?: string; disabled?: boolean }[]
+        }
+        if (u.raw) {
+          url = u.raw
+        } else {
+          const hostStr = Array.isArray(u.host) ? u.host.join('.') : String(u.host || '')
+          const pathStr = Array.isArray(u.path) ? u.path.join('/') : String(u.path || '')
+          const portStr = u.port ? `:${u.port}` : ''
+          url = `${u.protocol || 'https'}://${hostStr}${portStr}/${pathStr.replace(/^\/+/, '')}`
+          if (Array.isArray(u.query)) {
+            const qs = u.query
+              .filter((q) => q?.key && !q.disabled)
+              .map(
+                (q) =>
+                  `${encodePreservingTemplates(q.key!)}=${encodePreservingTemplates(q.value || '')}`
+              )
+              .join('&')
+            if (qs) url += `?${qs}`
+          }
+        }
       }
 
       const headers: KeyValueRow[] = []
@@ -217,46 +409,37 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
         }
       }
 
-      let auth: AuthConfig = { type: 'none' }
-      if (req.auth && typeof req.auth === 'object') {
-        const a = req.auth as {
-          type?: string
-          bearer?: { key: string; value: string }[]
-          basic?: { key: string; value: string }[]
-          apikey?: { key: string; value: string }[]
-        }
-        if (a.type === 'bearer' && Array.isArray(a.bearer)) {
-          const tok = a.bearer.find((x) => x.key === 'token')?.value || ''
-          auth = { type: 'bearer', token: tok }
-        } else if (a.type === 'basic' && Array.isArray(a.basic)) {
-          auth = {
-            type: 'basic',
-            username: a.basic.find((x) => x.key === 'username')?.value || '',
-            password: a.basic.find((x) => x.key === 'password')?.value || ''
-          }
-        } else if (a.type === 'apikey' && Array.isArray(a.apikey)) {
-          auth = {
-            type: 'apikey',
-            key: a.apikey.find((x) => x.key === 'key')?.value || 'X-API-Key',
-            value: a.apikey.find((x) => x.key === 'value')?.value || '',
-            in: a.apikey.find((x) => x.key === 'in')?.value === 'query' ? 'query' : 'header'
-          }
-        }
-      }
+      const auth: AuthConfig = parsePostmanAuth(req.auth) || itemAuth
 
       let body = ''
+      let bodyKind: BodyKind = 'raw'
+      let formFields: FormFieldRow[] | undefined
       if (req.body && typeof req.body === 'object') {
         const b = req.body as {
           mode?: string
           raw?: string
           urlencoded?: { key?: string; value?: string; disabled?: boolean }[]
+          formdata?: { key?: string; value?: string; src?: string; type?: string; disabled?: boolean }[]
+          graphql?: { query?: string; variables?: string }
         }
         if (b.mode === 'raw' && typeof b.raw === 'string') {
           body = b.raw
         } else if (b.mode === 'urlencoded' && Array.isArray(b.urlencoded)) {
-          body = b.urlencoded
-            .filter((x) => x.key && !x.disabled)
-            .map((x) => `${encodeURIComponent(x.key!)}=${encodeURIComponent(x.value || '')}`)
+          bodyKind = 'form'
+          formFields = b.urlencoded
+            .filter((x) => x.key)
+            .map((x) => ({
+              key: x.key!,
+              value: String(x.value ?? ''),
+              kind: 'text' as const,
+              enabled: !x.disabled
+            }))
+          body = formFields
+            .filter((x) => x.enabled)
+            .map(
+              (x) =>
+                `${encodePreservingTemplates(x.key)}=${encodePreservingTemplates(x.value)}`
+            )
             .join('&')
           if (!headers.some((h) => h.key.toLowerCase() === 'content-type')) {
             headers.push({
@@ -264,6 +447,36 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
               value: 'application/x-www-form-urlencoded',
               enabled: true
             })
+          }
+        } else if (b.mode === 'formdata' && Array.isArray(b.formdata)) {
+          bodyKind = 'multipart'
+          formFields = b.formdata
+            .filter((x) => x.key)
+            .map((x) => ({
+              key: x.key!,
+              value: x.type === 'file' ? String(x.src ?? x.value ?? '') : String(x.value ?? ''),
+              kind: (x.type === 'file' ? 'file' : 'text') as 'text' | 'file',
+              enabled: !x.disabled
+            }))
+        } else if (b.mode === 'graphql' && b.graphql) {
+          bodyKind = 'graphql'
+          let parsedVars: unknown = undefined
+          if (typeof b.graphql.variables === 'string' && b.graphql.variables.trim()) {
+            try {
+              parsedVars = JSON.parse(b.graphql.variables)
+            } catch {
+              parsedVars = undefined
+            }
+          }
+          body = JSON.stringify(
+            parsedVars !== undefined
+              ? { query: b.graphql.query || '', variables: parsedVars }
+              : { query: b.graphql.query || '' },
+            null,
+            2
+          )
+          if (!headers.some((h) => h.key.toLowerCase() === 'content-type')) {
+            headers.push({ key: 'Content-Type', value: 'application/json', enabled: true })
           }
         }
       }
@@ -276,15 +489,20 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
         url: url || '{{baseUrl}}/',
         headers,
         body,
+        bodyKind,
+        ...(formFields ? { formFields } : {}),
         auth,
         expects: [],
+        captures: [],
         comments: []
       })
     }
   }
 
-  walk(parsed.item, '')
-  const title = parsed.info?.name ? `# Imported from Postman: ${parsed.info.name}` : '# Imported from Postman'
+  walk(parsed.item, '', rootAuth)
+  const title = parsed.info?.name
+    ? `# Imported from Postman: ${parsed.info.name}`
+    : '# Imported from Postman'
   return { preamble: [title], variables, requests }
 }
 
@@ -335,15 +553,21 @@ function sampleFromSchema(
   }
   if (schema.example !== undefined) return schema.example
   if (Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0]
-  if (schema.type === 'string') {
+
+  // Support OpenAPI 3.1 nullable type arrays like ["string", "null"]
+  const rawType = Array.isArray(schema.type)
+    ? schema.type.find((t) => typeof t === 'string' && t !== 'null')
+    : schema.type
+
+  if (rawType === 'string') {
     if (schema.format === 'email') return 'user@example.com'
     if (schema.format === 'date-time') return '{{$isoTimestamp}}'
     if (schema.format === 'uuid') return '{{$guid}}'
     return 'string'
   }
-  if (schema.type === 'integer' || schema.type === 'number') return 0
-  if (schema.type === 'boolean') return true
-  if (schema.type === 'array') {
+  if (rawType === 'integer' || rawType === 'number') return 0
+  if (rawType === 'boolean') return true
+  if (rawType === 'array') {
     return [sampleFromSchema(schema.items as Record<string, unknown>, rootSpec, schemas, depth + 1)]
   }
   const props = schema.properties as Record<string, Record<string, unknown>> | undefined
@@ -437,7 +661,13 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
   const requests: HttpRequestBlock[] = []
   let idx = 0
 
-  type OaParam = { $ref?: string; name?: string; in?: string; example?: unknown; schema?: Record<string, unknown> }
+  type OaParam = {
+    $ref?: string
+    name?: string
+    in?: string
+    example?: unknown
+    schema?: Record<string, unknown>
+  }
   const resolveParams = (rawList: unknown): OaParam[] => {
     if (!Array.isArray(rawList)) return []
     return rawList
@@ -465,7 +695,14 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
       let urlPath = routePath.replace(/\{([^}]+)\}/g, '{{$1}}')
       const queryPairs = params
         .filter((p) => p.in === 'query' && p.name)
-        .map((p) => `${p.name}=${p.example !== undefined ? String(p.example) : `{{${p.name}}}`}`)
+        .map(
+          (p) =>
+            `${encodePreservingTemplates(p.name!)}=${
+              p.example !== undefined
+                ? encodePreservingTemplates(String(p.example))
+                : `{{${p.name}}}`
+            }`
+        )
       if (queryPairs.length > 0) urlPath += `?${queryPairs.join('&')}`
 
       const headers: KeyValueRow[] = [{ key: 'Accept', value: 'application/json', enabled: true }]
@@ -478,22 +715,62 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
       }
 
       let body = ''
+      let bodyKind: BodyKind = 'raw'
+      let formFields: FormFieldRow[] | undefined
       let reqBody = op.requestBody as
-        | { $ref?: string; content?: Record<string, { schema?: Record<string, unknown>; example?: unknown }> }
+        | {
+            $ref?: string
+            content?: Record<string, { schema?: Record<string, unknown>; example?: unknown }>
+          }
         | undefined
       if (reqBody && typeof reqBody.$ref === 'string') {
         reqBody = resolvePointer(spec, reqBody.$ref) as typeof reqBody
       }
-      const jsonContent = reqBody?.content?.['application/json']
+      const contentMap = reqBody?.content || {}
+      const jsonMimeKey = Object.keys(contentMap).find(
+        (k) => k === 'application/json' || /^application\/.+\+json$/i.test(k)
+      )
+      const jsonContent = jsonMimeKey ? contentMap[jsonMimeKey] : undefined
+      const formContent = contentMap['application/x-www-form-urlencoded']
+      const mpContent = contentMap['multipart/form-data']
+
       if (jsonContent) {
-        headers.push({ key: 'Content-Type', value: 'application/json', enabled: true })
+        headers.push({ key: 'Content-Type', value: jsonMimeKey!, enabled: true })
         const sample =
           jsonContent.example !== undefined
             ? jsonContent.example
             : sampleFromSchema(jsonContent.schema, spec, schemas)
         body = JSON.stringify(sample, null, 2)
+      } else if (formContent) {
+        bodyKind = 'form'
+        const sample = sampleFromSchema(formContent.schema, spec, schemas)
+        if (sample && typeof sample === 'object' && !Array.isArray(sample)) {
+          formFields = Object.entries(sample as Record<string, unknown>).map(([k, v]) => ({
+            key: k,
+            value: String(v ?? ''),
+            kind: 'text' as const,
+            enabled: true
+          }))
+        }
+      } else if (mpContent) {
+        bodyKind = 'multipart'
+        const sample = sampleFromSchema(mpContent.schema, spec, schemas)
+        const props = (mpContent.schema?.properties || {}) as Record<
+          string,
+          Record<string, unknown>
+        >
+        if (sample && typeof sample === 'object' && !Array.isArray(sample)) {
+          formFields = Object.entries(sample as Record<string, unknown>).map(([k, v]) => {
+            const isBin = props[k]?.format === 'binary'
+            return {
+              key: k,
+              value: isBin ? './file.bin' : String(v ?? ''),
+              kind: (isBin ? 'file' : 'text') as 'text' | 'file',
+              enabled: true
+            }
+          })
+        }
       } else {
-        // Swagger 2.0 body parameter fallback
         const swBodyParam = params.find((p) => p.in === 'body' && p.schema)
         if (swBodyParam?.schema) {
           headers.push({ key: 'Content-Type', value: 'application/json', enabled: true })
@@ -502,7 +779,8 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
       }
 
       const auth = inferOpenApiAuth(op.security, spec.security, securitySchemes)
-      const firstTag = Array.isArray(op.tags) && typeof op.tags[0] === 'string' ? op.tags[0].trim() : ''
+      const firstTag =
+        Array.isArray(op.tags) && typeof op.tags[0] === 'string' ? op.tags[0].trim() : ''
       const rawSummary =
         (typeof op.summary === 'string' && op.summary.trim()) ||
         (typeof op.operationId === 'string' && op.operationId.trim()) ||
@@ -517,7 +795,8 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
         url: `{{baseUrl}}${urlPath}`,
         headers,
         body,
-        bodyKind: 'raw',
+        bodyKind,
+        ...(formFields ? { formFields } : {}),
         auth,
         expects: [],
         captures: [],
@@ -541,7 +820,6 @@ export function importAnyToHttpText(
     const doc: HttpDocument = { preamble: [], variables: [], requests: [req] }
     return { httpText: serializeHttpDocument(doc), count: 1 }
   }
-  const doc =
-    kind === 'postman' ? importPostmanCollection(input) : importOpenApiSpec(input)
+  const doc = kind === 'postman' ? importPostmanCollection(input) : importOpenApiSpec(input)
   return { httpText: serializeHttpDocument(doc), count: doc.requests.length }
 }

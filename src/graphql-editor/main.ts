@@ -23,6 +23,8 @@ import { type GraphqlDocument, startGraphqlEditorSession } from './sync'
 
 mountStudioStyles('GraphQL Studio — API Studio')
 
+const SCALAR_TYPES = new Set(['String', 'Int', 'Float', 'Boolean', 'ID'])
+
 let gqlDoc: GraphqlDocument = {
   endpoint: 'http://localhost:4000/graphql',
   headers: [],
@@ -39,6 +41,8 @@ let goldens: GoldenSnapshot[] = []
 let diffCompareId = ''
 let schema: GraphqlSchemaSummary | null = null
 let introspecting = false
+let introspectAbort: AbortController | null = null
+let introspectGen = 0
 let sending = false
 let activeAbort: AbortController | null = null
 let lastEntry: HistoryEntry | null = null
@@ -46,9 +50,13 @@ let lastResponse: HttpResponseRecord | null = null
 let isReadOnly = false
 let session: Awaited<ReturnType<typeof startGraphqlEditorSession>> | null = null
 
+let envSelEl: HTMLSelectElement | null = null
+let introBtnEl: HTMLButtonElement | null = null
+let runBtnEl: HTMLButtonElement | null = null
+
 const main = document.createElement('div')
 main.className = 'ed-main'
-main.style.cssText = 'block-size:100%;inline-size:100%;container:ed-root / inline-size;'
+main.style.cssText = 'block-size:100%;inline-size:100%;'
 document.body.append(main)
 
 const topBar = document.createElement('header')
@@ -64,10 +72,22 @@ const rightPane = document.createElement('section')
 rightPane.className = 'ed-pane'
 split.append(leftPane, rightPane)
 
-function commit(next: GraphqlDocument, recordUndo = true): void {
+function isTextInputFocused(): boolean {
+  const el = document.activeElement
+  if (!el) return false
+  if (el.tagName === 'TEXTAREA') return true
+  if (el.tagName === 'INPUT') {
+    const t = (el as HTMLInputElement).type.toLowerCase()
+    return !['checkbox', 'radio', 'button', 'submit', 'reset'].includes(t)
+  }
+  return false
+}
+
+function commit(next: GraphqlDocument, recordUndo = true, coalesceMs = 0): void {
+  if (isReadOnly) return
   gqlDoc = next
-  if (recordUndo) undoStack.push(next)
-  if (!isReadOnly && session) session.change(next)
+  if (recordUndo) undoStack.push(next, coalesceMs ? { coalesceMs } : undefined)
+  if (session) session.change(next)
 }
 
 function headersMap(): Record<string, string> {
@@ -78,26 +98,90 @@ function headersMap(): Record<string, string> {
   return out
 }
 
+function extractOperationName(query: string): string {
+  const m = query.match(/\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)/)
+  return m ? m[1] : 'anonymous'
+}
+
+function buildSelectionSet(returnType: string): string {
+  const baseName = returnType.replace(/[[\]!]/g, '').trim()
+  if (!baseName || SCALAR_TYPES.has(baseName)) return ''
+  const typeDef = schema?.types.find((t) => t.name === baseName)
+  if (typeDef?.kind === 'ENUM' || typeDef?.kind === 'SCALAR') return ''
+  if (typeDef && typeDef.fields.length > 0) {
+    const sampleFields = typeDef.fields
+      .slice(0, 5)
+      .map((f) => f.split(':')[0].trim())
+      .filter(Boolean)
+    if (sampleFields.length > 0) {
+      return ` {\n    ${sampleFields.join('\n    ')}\n  }`
+    }
+  }
+  return ' {\n    __typename\n  }'
+}
+
+function updateTopBarControls(): void {
+  if (envSelEl) {
+    const envNames = workspace?.environments.map((e) => e.name) || ['default']
+    const active = workspace?.activeEnv || 'default'
+    if (!envNames.includes(active)) envNames.unshift(active)
+    envSelEl.textContent = ''
+    for (const name of envNames) {
+      const opt = document.createElement('option')
+      opt.value = name
+      opt.textContent = `Env: ${name}`
+      opt.selected = name === active
+      envSelEl.append(opt)
+    }
+  }
+  if (introBtnEl) {
+    introBtnEl.textContent = introspecting ? 'Cancel' : 'Introspect'
+    introBtnEl.className = introspecting ? 'sm danger' : 'sm'
+    introBtnEl.disabled = !gqlDoc.endpoint.trim() && !introspecting
+  }
+  if (runBtnEl) {
+    runBtnEl.className = sending ? 'danger' : 'primary'
+    runBtnEl.textContent = sending ? 'Cancel' : 'Run'
+  }
+}
+
 async function runIntrospect(): Promise<void> {
-  if (introspecting || !gqlDoc.endpoint.trim()) return
+  if (introspecting) {
+    introspectAbort?.abort()
+    return
+  }
+  const ep = gqlDoc.endpoint.trim()
+  if (!ep) return
+  const myGen = ++introspectGen
   introspecting = true
-  renderTopBar()
+  introspectAbort = new AbortController()
+  updateTopBarControls()
   try {
-    schema = await orca.plugin.request('graphql.introspect', {
-      url: gqlDoc.endpoint,
-      headers: headersMap(),
-      envName: workspace?.activeEnv
-    })
+    const res = await orca.plugin.request(
+      'graphql.introspect',
+      {
+        url: ep,
+        headers: headersMap(),
+        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+      },
+      { signal: introspectAbort.signal }
+    )
+    if (myGen !== introspectGen) return
+    schema = res
     leftTab = 'schema'
     showToast(
       `Schema loaded: ${schema.queries.length} queries, ${schema.mutations.length} mutations, ${schema.types.length} types`
     )
   } catch (err) {
+    if (myGen !== introspectGen) return
     showToast(err instanceof Error ? err.message : 'Introspection failed')
   } finally {
-    introspecting = false
-    renderTopBar()
-    renderLeftPane()
+    if (myGen === introspectGen) {
+      introspecting = false
+      introspectAbort = null
+      updateTopBarControls()
+      renderLeftPane()
+    }
   }
 }
 
@@ -106,7 +190,10 @@ async function sendQuery(): Promise<void> {
     activeAbort?.abort()
     return
   }
-  if (!gqlDoc.endpoint.trim()) return
+  if (!gqlDoc.endpoint.trim()) {
+    showToast('Enter a GraphQL endpoint URL first.')
+    return
+  }
   let variables: unknown = undefined
   const trimmed = (gqlDoc.variables || '').trim()
   if (trimmed && trimmed !== '{}') {
@@ -120,16 +207,19 @@ async function sendQuery(): Promise<void> {
 
   sending = true
   activeAbort = new AbortController()
-  renderTopBar()
+  updateTopBarControls()
   renderRightPane()
   try {
+    const userHeaders = gqlDoc.headers.filter((h) => h.enabled && h.key.trim())
+    const hasCt = userHeaders.some((h) => h.key.trim().toLowerCase() === 'content-type')
+    const hasAccept = userHeaders.some((h) => h.key.trim().toLowerCase() === 'accept')
     const headers = [
-      { key: 'Content-Type', value: 'application/json', enabled: true },
-      { key: 'Accept', value: 'application/json', enabled: true },
-      ...gqlDoc.headers.filter((h) => h.key.toLowerCase() !== 'content-type')
+      ...(hasCt ? [] : [{ key: 'Content-Type', value: 'application/json', enabled: true }]),
+      ...(hasAccept ? [] : [{ key: 'Accept', value: 'application/json', enabled: true }]),
+      ...userHeaders
     ]
-    const opNameMatch = gqlDoc.query.match(/\b(?:query|mutation|subscription)\s+([A-Za-z_][A-Za-z0-9_]*)/)
-    const opName = opNameMatch ? `GQL ${opNameMatch[1]}` : 'GraphQL Query'
+    const opName = extractOperationName(gqlDoc.query)
+    const displayName = opName !== 'anonymous' ? `GQL ${opName}` : 'GraphQL Query'
     const payload =
       variables !== undefined ? { query: gqlDoc.query, variables } : { query: gqlDoc.query }
     const res = await orca.plugin.request(
@@ -137,7 +227,7 @@ async function sendQuery(): Promise<void> {
       {
         request: {
           id: 'graphql-doc',
-          name: opName,
+          name: displayName,
           method: 'POST',
           url: gqlDoc.endpoint,
           headers,
@@ -147,7 +237,7 @@ async function sendQuery(): Promise<void> {
           expects: [],
           comments: []
         },
-        envName: workspace?.activeEnv
+        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
       },
       { signal: activeAbort.signal }
     )
@@ -159,27 +249,31 @@ async function sendQuery(): Promise<void> {
   } finally {
     sending = false
     activeAbort = null
-    renderTopBar()
+    updateTopBarControls()
     renderRightPane()
   }
 }
 
 async function handoff(goal: AgentHandoffGoal, extraInstruction?: string): Promise<void> {
   if (!lastEntry) return
-  const res = await orca.plugin.request('agent.handoff', {
-    goal,
-    entry: lastEntry,
-    ...(extraInstruction ? { extraInstruction } : {})
-  })
-  if (res.launched) showToast(`Started ${res.agent || 'agent'} (${goal})`)
-  else {
-    await copyText(res.prompt)
-    showToast(res.error || 'Agent brief copied')
+  try {
+    const res = await orca.plugin.request('agent.handoff', {
+      goal,
+      entry: lastEntry,
+      ...(extraInstruction ? { extraInstruction } : {})
+    })
+    if (res.launched) showToast(`Started ${res.agent || 'agent'} (${goal})`)
+    else {
+      await copyText(res.prompt)
+      showToast(res.error || 'Agent brief copied')
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Agent handoff failed')
   }
 }
 
 function renderTopBar(): void {
-  topBar.innerHTML = ''
+  topBar.textContent = ''
   const row = document.createElement('div')
   row.className = 'row'
 
@@ -194,49 +288,46 @@ function renderTopBar(): void {
   epInp.value = gqlDoc.endpoint
   epInp.placeholder = 'https://api.example.com/graphql or {{GRAPHQL_URL}}'
   epInp.disabled = isReadOnly
-  epInp.addEventListener('input', () => commit({ ...gqlDoc, endpoint: epInp.value }))
+  epInp.addEventListener('input', () => {
+    commit({ ...gqlDoc, endpoint: epInp.value }, true, 450)
+    updateTopBarControls()
+  })
 
   const envSel = document.createElement('select')
   envSel.setAttribute('aria-label', 'Active environment')
-  const envNames = workspace?.environments.map((e) => e.name) || ['default']
-  if (!envNames.includes(workspace?.activeEnv || 'default')) {
-    envNames.unshift(workspace?.activeEnv || 'default')
-  }
-  for (const name of envNames) {
-    const opt = document.createElement('option')
-    opt.value = name
-    opt.textContent = `Env: ${name}`
-    opt.selected = name === (workspace?.activeEnv || 'default')
-    envSel.append(opt)
-  }
+  envSelEl = envSel
   envSel.addEventListener('change', async () => {
-    await orca.plugin.request('env.select', { name: envSel.value })
-    if (workspace) workspace = { ...workspace, activeEnv: envSel.value }
+    try {
+      await orca.plugin.request('env.select', { name: envSel.value })
+      if (workspace) workspace = { ...workspace, activeEnv: envSel.value }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to switch environment')
+    }
   })
 
   const introBtn = document.createElement('button')
   introBtn.type = 'button'
-  introBtn.className = 'sm'
-  introBtn.textContent = introspecting ? 'Loading…' : 'Introspect'
-  introBtn.disabled = introspecting
+  introBtnEl = introBtn
   introBtn.addEventListener('click', () => void runIntrospect())
 
   const runBtn = document.createElement('button')
   runBtn.type = 'button'
-  runBtn.className = sending ? 'danger' : 'primary'
-  runBtn.textContent = sending ? 'Cancel' : 'Run'
+  runBtnEl = runBtn
   runBtn.addEventListener('click', () => void sendQuery())
 
   row.append(badge, epInp, envSel, introBtn, runBtn)
   topBar.append(row)
+  updateTopBarControls()
 }
 
 function renderLeftPane(): void {
-  leftPane.innerHTML = ''
+  leftPane.textContent = ''
   const tablist = document.createElement('div')
   tablist.className = 'tablist'
   tablist.setAttribute('role', 'tablist')
   tablist.setAttribute('aria-label', 'GraphQL sections')
+  const headersTabBtnRef: { el: HTMLButtonElement | null } = { el: null }
+
   const tabs: { id: typeof leftTab; label: string }[] = [
     { id: 'query', label: 'Query & Variables' },
     { id: 'headers', label: `Headers (${gqlDoc.headers.filter((h) => h.enabled).length})` },
@@ -251,6 +342,7 @@ function renderLeftPane(): void {
     btn.setAttribute('role', 'tab')
     btn.setAttribute('aria-selected', String(t.id === leftTab))
     btn.textContent = t.label
+    if (t.id === 'headers') headersTabBtnRef.el = btn
     btn.addEventListener('click', () => {
       leftTab = t.id
       renderLeftPane()
@@ -272,7 +364,7 @@ function renderLeftPane(): void {
     qTa.style.flex = '1.5 1 auto'
     qTa.value = gqlDoc.query
     qTa.disabled = isReadOnly
-    qTa.addEventListener('input', () => commit({ ...gqlDoc, query: qTa.value }))
+    qTa.addEventListener('input', () => commit({ ...gqlDoc, query: qTa.value }, true, 450))
 
     const vHead = document.createElement('div')
     vHead.className = 'row'
@@ -286,13 +378,13 @@ function renderLeftPane(): void {
     fmtVars.textContent = 'Format'
     fmtVars.disabled = isReadOnly
     fmtVars.addEventListener('click', () => {
-      const res = tryFormatJson(gqlDoc.variables)
+      const res = tryFormatJson(vTa.value)
       if (!res.isJson) {
         showToast('Variables is not valid JSON')
         return
       }
       commit({ ...gqlDoc, variables: res.formatted })
-      renderLeftPane()
+      vTa.value = res.formatted
     })
     vHead.append(vLbl, fmtVars)
 
@@ -301,7 +393,7 @@ function renderLeftPane(): void {
     vTa.rows = 5
     vTa.value = gqlDoc.variables
     vTa.disabled = isReadOnly
-    vTa.addEventListener('input', () => commit({ ...gqlDoc, variables: vTa.value }))
+    vTa.addEventListener('input', () => commit({ ...gqlDoc, variables: vTa.value }, true, 450))
     content.append(qTa, vHead, vTa)
   } else if (leftTab === 'headers') {
     const grid = document.createElement('div')
@@ -326,16 +418,18 @@ function renderLeftPane(): void {
       del.className = 'ghost sm'
       del.textContent = '×'
       del.disabled = isReadOnly
-      const sync = () =>
-        commit({
-          ...gqlDoc,
-          headers: gqlDoc.headers.map((x, j) =>
-            j === idx ? { key: k.value, value: v.value, enabled: cb.checked } : x
-          )
-        })
-      cb.addEventListener('change', sync)
-      k.addEventListener('input', sync)
-      v.addEventListener('input', sync)
+      const sync = (coalesce = 450) => {
+        const nextHeaders = gqlDoc.headers.map((x, j) =>
+          j === idx ? { key: k.value, value: v.value, enabled: cb.checked } : x
+        )
+        commit({ ...gqlDoc, headers: nextHeaders }, true, coalesce)
+        if (headersTabBtnRef.el) {
+          headersTabBtnRef.el.textContent = `Headers (${nextHeaders.filter((x) => x.enabled).length})`
+        }
+      }
+      cb.addEventListener('change', () => sync(0))
+      k.addEventListener('input', () => sync(450))
+      v.addEventListener('input', () => sync(450))
       del.addEventListener('click', () => {
         commit({ ...gqlDoc, headers: gqlDoc.headers.filter((_, j) => j !== idx) })
         renderLeftPane()
@@ -351,7 +445,10 @@ function renderLeftPane(): void {
     add.addEventListener('click', () => {
       commit({
         ...gqlDoc,
-        headers: [...gqlDoc.headers, { key: 'Authorization', value: 'Bearer {{API_TOKEN}}', enabled: true }]
+        headers: [
+          ...gqlDoc.headers,
+          { key: 'Authorization', value: 'Bearer {{API_TOKEN}}', enabled: true }
+        ]
       })
       renderLeftPane()
     })
@@ -360,74 +457,113 @@ function renderLeftPane(): void {
     if (!schema) {
       const empty = document.createElement('div')
       empty.className = 'empty-state card'
-      empty.innerHTML =
-        '<strong>No schema loaded yet</strong><span>Click <code>Introspect</code> above to fetch Queries, Mutations, and Types from your endpoint.</span>'
+      const strong = document.createElement('strong')
+      strong.textContent = 'No schema loaded yet'
+      const span = document.createElement('span')
+      span.textContent =
+        'Click Introspect above to fetch Queries, Mutations, and Types from your endpoint.'
+      empty.append(strong, span)
       content.append(empty)
     } else {
       const filterInp = document.createElement('input')
       filterInp.type = 'search'
       filterInp.placeholder = 'Filter queries, mutations, or types…'
       filterInp.value = schemaFilter
+
+      const resultsBox = document.createElement('div')
+      resultsBox.style.cssText = 'display:flex;flex-direction:column;gap:8px;'
+
+      const renderSchemaResults = () => {
+        resultsBox.textContent = ''
+        if (!schema) return
+        const q = schemaFilter.trim().toLowerCase()
+        const addSection = (kind: 'query' | 'mutation', list: typeof schema.queries) => {
+          const filtered = list.filter((f) => !q || f.name.toLowerCase().includes(q))
+          if (filtered.length === 0) return
+          const hdr = document.createElement('strong')
+          hdr.style.fontSize = '12px'
+          hdr.textContent = `${kind === 'query' ? 'Queries' : 'Mutations'} (${filtered.length})`
+          resultsBox.append(hdr)
+          for (const f of filtered.slice(0, 40)) {
+            const btn = document.createElement('button')
+            btn.type = 'button'
+            btn.className = 'list-item sm'
+            btn.disabled = isReadOnly
+            const badge = document.createElement('span')
+            badge.className = `badge ${kind === 'query' ? 'm-GET' : 'm-POST'}`
+            badge.textContent = kind === 'query' ? 'Q' : 'M'
+            const nameSpan = document.createElement('span')
+            nameSpan.className = 'mono truncate'
+            nameSpan.style.flex = '1 1 auto'
+            const args = f.args.map((a) => `${a.name}: ${a.type}`).join(', ')
+            nameSpan.textContent = args ? `${f.name}(${args})` : f.name
+            const retSpan = document.createElement('span')
+            retSpan.className = 'mono muted'
+            retSpan.textContent = f.returnType
+            btn.append(badge, nameSpan, retSpan)
+
+            btn.addEventListener('click', () => {
+              if (isReadOnly) return
+              const opDef = f.args.length
+                ? `(${f.args.map((a) => `$${a.name}: ${a.type}`).join(', ')})`
+                : ''
+              const callArgs = f.args.length
+                ? `(${f.args.map((a) => `${a.name}: $${a.name}`).join(', ')})`
+                : ''
+              const selSet = buildSelectionSet(f.returnType)
+              commit({
+                ...gqlDoc,
+                query: `${kind} ${f.name}${opDef} {\n  ${f.name}${callArgs}${selSet}\n}`
+              })
+              leftTab = 'query'
+              renderLeftPane()
+            })
+            resultsBox.append(btn)
+          }
+        }
+        addSection('query', schema.queries)
+        addSection('mutation', schema.mutations)
+
+        const matchingTypes = schema.types.filter(
+          (t) =>
+            !q ||
+            t.name.toLowerCase().includes(q) ||
+            t.fields.some((f) => f.toLowerCase().includes(q))
+        )
+        if (matchingTypes.length > 0) {
+          const tHdr = document.createElement('strong')
+          tHdr.style.fontSize = '12px'
+          tHdr.textContent = `Types (${matchingTypes.length})`
+          resultsBox.append(tHdr)
+          for (const t of matchingTypes.slice(0, 30)) {
+            const card = document.createElement('div')
+            card.className = 'card'
+            card.style.padding = '7px 9px'
+            const title = document.createElement('div')
+            title.className = 'row'
+            const kBadge = document.createElement('span')
+            kBadge.className = 'badge m-PUT'
+            kBadge.textContent = t.kind
+            const nEl = document.createElement('strong')
+            nEl.className = 'mono'
+            nEl.textContent = t.name
+            title.append(kBadge, nEl)
+            const fields = document.createElement('div')
+            fields.className = 'mono muted'
+            fields.style.cssText = 'font-size:11px;margin-block-start:4px;'
+            fields.textContent = t.fields.join(', ')
+            card.append(title, fields)
+            resultsBox.append(card)
+          }
+        }
+      }
+
       filterInp.addEventListener('input', () => {
         schemaFilter = filterInp.value
-        renderLeftPane()
+        renderSchemaResults()
       })
-      content.append(filterInp)
-
-      const q = schemaFilter.trim().toLowerCase()
-      const addSection = (kind: 'query' | 'mutation', list: typeof schema.queries) => {
-        const filtered = list.filter((f) => !q || f.name.toLowerCase().includes(q))
-        if (filtered.length === 0) return
-        const hdr = document.createElement('strong')
-        hdr.style.fontSize = '12px'
-        hdr.textContent = `${kind === 'query' ? 'Queries' : 'Mutations'} (${filtered.length})`
-        content.append(hdr)
-        for (const f of filtered.slice(0, 40)) {
-          const btn = document.createElement('button')
-          btn.type = 'button'
-          btn.className = 'list-item sm'
-          const args = f.args.map((a) => `${a.name}: ${a.type}`).join(', ')
-          btn.innerHTML = `<span class="badge ${kind === 'query' ? 'm-GET' : 'm-POST'}">${kind === 'query' ? 'Q' : 'M'}</span><span class="mono truncate" style="flex:1 1 auto"></span><span class="mono muted">${f.returnType}</span>`
-          btn.querySelector('.truncate')!.textContent = args ? `${f.name}(${args})` : f.name
-          btn.addEventListener('click', () => {
-            const opDef = f.args.length ? `(${f.args.map((a) => `$${a.name}: ${a.type}`).join(', ')})` : ''
-            const callArgs = f.args.length ? `(${f.args.map((a) => `${a.name}: $${a.name}`).join(', ')})` : ''
-            commit({ ...gqlDoc, query: `${kind} ${f.name}${opDef} {\n  ${f.name}${callArgs}\n}` })
-            leftTab = 'query'
-            renderLeftPane()
-          })
-          content.append(btn)
-        }
-      }
-      addSection('query', schema.queries)
-      addSection('mutation', schema.mutations)
-
-      const matchingTypes = schema.types.filter(
-        (t) =>
-          !q ||
-          t.name.toLowerCase().includes(q) ||
-          t.fields.some((f) => f.toLowerCase().includes(q))
-      )
-      if (matchingTypes.length > 0) {
-        const tHdr = document.createElement('strong')
-        tHdr.style.fontSize = '12px'
-        tHdr.textContent = `Types (${matchingTypes.length})`
-        content.append(tHdr)
-        for (const t of matchingTypes.slice(0, 30)) {
-          const card = document.createElement('div')
-          card.className = 'card'
-          card.style.padding = '7px 9px'
-          const title = document.createElement('div')
-          title.className = 'row'
-          title.innerHTML = `<span class="badge m-PUT">${t.kind}</span><strong class="mono">${t.name}</strong>`
-          const fields = document.createElement('div')
-          fields.className = 'mono muted'
-          fields.style.cssText = 'font-size:11px;margin-block-start:4px;'
-          fields.textContent = t.fields.join(', ')
-          card.append(title, fields)
-          content.append(card)
-        }
-      }
+      renderSchemaResults()
+      content.append(filterInp, resultsBox)
     }
   }
 
@@ -435,7 +571,7 @@ function renderLeftPane(): void {
 }
 
 function renderRightPane(): void {
-  rightPane.innerHTML = ''
+  rightPane.textContent = ''
   if (sending) {
     const e = document.createElement('div')
     e.className = 'empty-state'
@@ -446,8 +582,12 @@ function renderRightPane(): void {
   if (!lastResponse) {
     const e = document.createElement('div')
     e.className = 'empty-state'
-    e.innerHTML =
-      '<strong>GraphQL Studio Ready</strong><span>Press <kbd>Run</kbd> or <kbd>Ctrl/Cmd + Enter</kbd> to execute, or <kbd>Introspect</kbd> to explore Queries, Mutations &amp; Types.</span>'
+    const strong = document.createElement('strong')
+    strong.textContent = 'GraphQL Studio Ready'
+    const span = document.createElement('span')
+    span.textContent =
+      'Press Run or Ctrl/Cmd + Enter to execute, or Introspect to explore Queries, Mutations & Types.'
+    e.append(strong, span)
     rightPane.append(e)
     return
   }
@@ -458,7 +598,14 @@ function renderRightPane(): void {
     'padding:8px 10px;border-block-end:1px solid var(--as-border);display:flex;flex-direction:column;gap:6px;'
   const line1 = document.createElement('div')
   line1.className = 'row wrap'
-  line1.innerHTML = `<span class="badge ${statusClass(r.status)}">${r.status || 'ERR'} ${r.statusText}</span><span class="mono muted">${r.timing.totalMs} ms · ${formatBytes(r.sizeBytes)}</span>`
+  const stBadge = document.createElement('span')
+  stBadge.className = `badge ${statusClass(r.status)}`
+  stBadge.textContent = `${r.status || 'ERR'} ${r.statusText}`.trim()
+  const metaSpan = document.createElement('span')
+  metaSpan.className = 'mono muted'
+  metaSpan.textContent = `${r.timing.totalMs} ms · ${formatBytes(r.sizeBytes)}`
+  line1.append(stBadge, metaSpan)
+
   const line2 = document.createElement('div')
   line2.className = 'row wrap'
   for (const [goal, label] of [
@@ -484,7 +631,9 @@ function renderRightPane(): void {
   line2.append(copyBtn)
   head.append(line1, line2)
 
-  const key = endpointContractKey('POST', gqlDoc.endpoint)
+  const opName = extractOperationName(gqlDoc.query)
+  const targetUrlForKey = lastEntry?.resolvedUrl || gqlDoc.endpoint
+  const key = `${endpointContractKey('POST', targetUrlForKey)}#${opName}`
   const pinnedGolden = goldens.find((g) => g.key === key)
   const contractReport = pinnedGolden ? compareAgainstGolden(pinnedGolden, r) : null
 
@@ -613,19 +762,28 @@ function renderRightPane(): void {
       bodyWrap.append(sel)
       const base = others.find((o) => o.id === diffCompareId)
       if (base) {
+        // Compare redacted bodies symmetrically to avoid false secret diffs
+        const rightBody = lastEntry ? lastEntry.response.body : r.body
         const lines = diffLines(
           tryFormatJson(base.response.body).formatted,
-          tryFormatJson(r.body).formatted
+          tryFormatJson(rightBody).formatted
         )
         const box = document.createElement('div')
         box.className = 'diff-box'
         for (const l of lines.slice(0, 600)) {
           const row = document.createElement('div')
           row.className = `diff-line diff-${l.type}`
-          row.innerHTML = `<span class="ln">${l.leftLine ?? ''}</span><span class="ln">${l.rightLine ?? ''}</span><span>${l.type === 'add' ? '+' : l.type === 'remove' ? '-' : ' '}</span>`
+          const ln1 = document.createElement('span')
+          ln1.className = 'ln'
+          ln1.textContent = l.leftLine ? String(l.leftLine) : ''
+          const ln2 = document.createElement('span')
+          ln2.className = 'ln'
+          ln2.textContent = l.rightLine ? String(l.rightLine) : ''
+          const sign = document.createElement('span')
+          sign.textContent = l.type === 'add' ? '+' : l.type === 'remove' ? '-' : ' '
           const code = document.createElement('span')
           code.textContent = l.text
-          row.append(code)
+          row.append(ln1, ln2, sign, code)
           box.append(row)
         }
         bodyWrap.append(box)
@@ -638,31 +796,51 @@ function renderRightPane(): void {
     pinBtn.style.alignSelf = 'flex-start'
     pinBtn.textContent = pinnedGolden ? 'Update Golden Snapshot' : 'Pin Golden Snapshot'
     pinBtn.addEventListener('click', async () => {
-      const res = await orca.plugin.request('golden.save', {
-        snapshot: {
-          key,
-          name: 'GraphQL Endpoint',
-          method: 'POST',
-          url: gqlDoc.endpoint,
-          status: r.status,
-          body: r.body,
-          savedAt: Date.now()
-        }
-      })
-      goldens = res.snapshots
-      renderRightPane()
+      try {
+        const res = await orca.plugin.request('golden.save', {
+          snapshot: {
+            key,
+            name: `GraphQL ${opName}`,
+            method: 'POST',
+            url: targetUrlForKey,
+            status: r.status,
+            body: r.body,
+            savedAt: Date.now()
+          }
+        })
+        goldens = res.snapshots
+        renderRightPane()
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to save golden snapshot')
+      }
     })
     bodyWrap.append(pinBtn)
     if (contractReport) {
       const sum = document.createElement('div')
       sum.className = 'card row wrap'
-      sum.innerHTML = `<span class="badge ${contractReport.breakingCount > 0 ? 'st-5xx' : 'st-2xx'}">${contractReport.breakingCount > 0 ? `${contractReport.breakingCount} BREAKING` : 'COMPATIBLE'}</span><span class="badge st-3xx">${contractReport.nonBreakingCount} non-breaking</span>`
+      const b1 = document.createElement('span')
+      b1.className = `badge ${contractReport.breakingCount > 0 ? 'st-5xx' : 'st-2xx'}`
+      b1.textContent =
+        contractReport.breakingCount > 0 ? `${contractReport.breakingCount} BREAKING` : 'COMPATIBLE'
+      const b2 = document.createElement('span')
+      b2.className = 'badge st-3xx'
+      b2.textContent = `${contractReport.nonBreakingCount} non-breaking`
+      sum.append(b1, b2)
       bodyWrap.append(sum)
       for (const c of contractReport.changes) {
         const row = document.createElement('div')
         row.className = 'card row wrap'
-        row.innerHTML = `<span class="badge ${c.severity === 'breaking' ? 'st-5xx' : 'st-3xx'}">${c.kind}</span><code class="mono" style="flex:1 1 auto"></code><span class="mono muted">${c.expected} -> ${c.actual}</span>`
-        row.querySelector('code')!.textContent = c.path
+        const kb = document.createElement('span')
+        kb.className = `badge ${c.severity === 'breaking' ? 'st-5xx' : 'st-3xx'}`
+        kb.textContent = c.kind
+        const code = document.createElement('code')
+        code.className = 'mono'
+        code.style.flex = '1 1 auto'
+        code.textContent = c.path
+        const diffSpan = document.createElement('span')
+        diffSpan.className = 'mono muted'
+        diffSpan.textContent = `${c.expected} -> ${c.actual}`
+        row.append(kb, code, diffSpan)
         bodyWrap.append(row)
       }
     }
@@ -676,9 +854,7 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault()
     void sendQuery()
   } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
-    if (document.activeElement?.tagName === 'TEXTAREA' || document.activeElement?.tagName === 'INPUT') {
-      return
-    }
+    if (isReadOnly || isTextInputFocused()) return
     const prev = undoStack.undo()
     if (prev) {
       e.preventDefault()
@@ -690,9 +866,7 @@ window.addEventListener('keydown', (e) => {
     (e.ctrlKey || e.metaKey) &&
     ((e.shiftKey && e.key.toLowerCase() === 'z') || e.key.toLowerCase() === 'y')
   ) {
-    if (document.activeElement?.tagName === 'TEXTAREA' || document.activeElement?.tagName === 'INPUT') {
-      return
-    }
+    if (isReadOnly || isTextInputFocused()) return
     const next = undoStack.redo()
     if (next) {
       e.preventDefault()
@@ -713,30 +887,42 @@ async function boot(): Promise<void> {
     undoStack.reset(next)
     renderTopBar()
     renderLeftPane()
+    renderRightPane()
   })
-  try {
-    const [snap, hist, gList] = await Promise.all([
-      orca.plugin.request('workspace.snapshot', {}),
-      orca.plugin.request('history.list', { limit: 30 }),
-      orca.plugin.request('golden.list', undefined)
-    ])
-    workspace = snap
-    history = hist.entries
-    goldens = gList.snapshots
-    const match = history.find((h) => h.method === 'POST' && h.url === gqlDoc.endpoint)
-    if (match) {
-      lastEntry = match
-      lastResponse = match.response
-    }
-  } catch {
-    // ignore
-  }
-  orca.plugin.on('workspace.updated', (snap) => {
-    workspace = snap
-    renderTopBar()
-  })
+
+  // Render document immediately so frame is never blank while worker RPCs settle
   renderTopBar()
   renderLeftPane()
+  renderRightPane()
+
+  orca.plugin.on('workspace.updated', (snap) => {
+    workspace = snap
+    updateTopBarControls()
+  })
+  orca.plugin.on('history.updated', ({ latest }) => {
+    history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 50)
+  })
+  orca.plugin.on('history.cleared', () => {
+    history = []
+  })
+
+  const [snapRes, histRes, goldRes] = await Promise.allSettled([
+    orca.plugin.request('workspace.snapshot', {}),
+    orca.plugin.request('history.list', { limit: 30 }),
+    orca.plugin.request('golden.list', undefined)
+  ])
+  if (snapRes.status === 'fulfilled') workspace = snapRes.value
+  if (histRes.status === 'fulfilled') history = histRes.value.entries
+  if (goldRes.status === 'fulfilled') goldens = goldRes.value.snapshots
+
+  const match = history.find(
+    (h) => h.method === 'POST' && (h.url === gqlDoc.endpoint || h.resolvedUrl === gqlDoc.endpoint)
+  )
+  if (match && !lastResponse) {
+    lastEntry = match
+    lastResponse = match.response
+  }
+  updateTopBarControls()
   renderRightPane()
 }
 

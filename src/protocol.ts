@@ -1,5 +1,6 @@
 import type {
   AgentHandoffGoal,
+  AuthConfig,
   BenchmarkResult,
   CookieEntry,
   DiscoveredRoute,
@@ -29,14 +30,14 @@ declare module 'orca' {
       output: { opened: boolean }
     }
     'workspace.createHttpFile': {
-      input: { fileName: string; content: string; open?: boolean }
+      input: { fileName: string; content: string; open?: boolean; overwrite?: boolean }
       output: { relativePath: string; opened: boolean }
     }
     'routes.scan': {
       output: { routes: DiscoveredRoute[] }
     }
     'routes.exportHttp': {
-      input: { routes: DiscoveredRoute[]; baseUrl?: string; fileName?: string }
+      input: { routes: DiscoveredRoute[]; baseUrl?: string; fileName?: string; overwrite?: boolean }
       output: { relativePath: string; opened: boolean; count: number }
     }
     'env.select': {
@@ -184,6 +185,7 @@ declare module 'orca' {
       input: {
         url: string
         headers?: Record<string, string>
+        auth?: AuthConfig
         envName?: string
         fileVariables?: Record<string, string>
       }
@@ -194,6 +196,7 @@ declare module 'orca' {
   interface PluginPanelEvents {
     'workspace.updated': WorkspaceSnapshot
     'history.updated': { latest: HistoryEntry; total: number }
+    'history.cleared': { ok: true }
     'cookies.updated': { cookies: CookieEntry[] }
     'stream.status': StreamStatus
     'stream.message': StreamMessage

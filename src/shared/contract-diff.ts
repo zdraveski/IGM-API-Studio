@@ -5,20 +5,42 @@ type SchemaNode =
   | { kind: 'array'; item: SchemaNode | null }
   | { kind: 'object'; fields: Record<string, SchemaNode> }
 
+function mergeObjectNodes(a: SchemaNode, b: SchemaNode): SchemaNode {
+  if (a.kind === 'primitive' && a.type === 'null') return b
+  if (b.kind === 'primitive' && b.type === 'null') return a
+  if (a.kind === 'object' && b.kind === 'object') {
+    const merged: Record<string, SchemaNode> = Object.create(null)
+    for (const [k, v] of Object.entries(a.fields)) merged[k] = v
+    for (const [k, v] of Object.entries(b.fields)) {
+      merged[k] = Object.prototype.hasOwnProperty.call(merged, k)
+        ? mergeObjectNodes(merged[k], v)
+        : v
+    }
+    return { kind: 'object', fields: merged }
+  }
+  return a
+}
+
 function inferSchema(value: unknown, depth = 0): SchemaNode {
-  if (depth > 8 || value === null || value === undefined) {
+  if (depth > 16 || value === null || value === undefined) {
     return { kind: 'primitive', type: 'null' }
   }
   if (typeof value === 'string') return { kind: 'primitive', type: 'string' }
   if (typeof value === 'number') return { kind: 'primitive', type: 'number' }
   if (typeof value === 'boolean') return { kind: 'primitive', type: 'boolean' }
   if (Array.isArray(value)) {
+    const sampleCount = Math.min(value.length, 20)
+    let mergedItem: SchemaNode | null = null
+    for (let i = 0; i < sampleCount; i++) {
+      const node = inferSchema(value[i], depth + 1)
+      mergedItem = mergedItem ? mergeObjectNodes(mergedItem, node) : node
+    }
     return {
       kind: 'array',
-      item: value.length > 0 ? inferSchema(value[0], depth + 1) : null
+      item: mergedItem
     }
   }
-  const fields: Record<string, SchemaNode> = {}
+  const fields: Record<string, SchemaNode> = Object.create(null)
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     fields[k] = inferSchema(v, depth + 1)
   }
@@ -72,7 +94,7 @@ function compareNodes(
   if (base.kind === 'object' && cur.kind === 'object') {
     for (const [k, bChild] of Object.entries(base.fields)) {
       const nextPath = `${path}.${k}`
-      if (!(k in cur.fields)) {
+      if (!Object.prototype.hasOwnProperty.call(cur.fields, k)) {
         changes.push({
           severity: 'breaking',
           path: nextPath,
@@ -85,7 +107,7 @@ function compareNodes(
       }
     }
     for (const [k, cChild] of Object.entries(cur.fields)) {
-      if (!(k in base.fields)) {
+      if (!Object.prototype.hasOwnProperty.call(base.fields, k)) {
         changes.push({
           severity: 'non-breaking',
           path: `${path}.${k}`,
@@ -141,6 +163,14 @@ export function compareAgainstGolden(
       expected: 'json',
       actual: 'non-json'
     })
+  } else if (!baseParsed && curParsed) {
+    changes.push({
+      severity: 'breaking',
+      path: '$',
+      kind: 'type-changed',
+      expected: 'non-json',
+      actual: 'json'
+    })
   }
 
   const breakingCount = changes.filter((c) => c.severity === 'breaking').length
@@ -154,6 +184,6 @@ export function compareAgainstGolden(
 }
 
 export function endpointContractKey(method: string, url: string): string {
-  const cleanUrl = url.trim().split('?')[0].replace(/\/+$/, '')
+  const cleanUrl = url.trim().split(/[?#]/)[0].replace(/\/+$/, '')
   return `${method.toUpperCase()} ${cleanUrl}`
 }

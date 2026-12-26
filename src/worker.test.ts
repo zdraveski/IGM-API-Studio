@@ -2,6 +2,7 @@ import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import * as zlib from 'node:zlib'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { generateCodeSnippet } from './shared/codegen'
 import { compareAgainstGolden, endpointContractKey } from './shared/contract-diff'
@@ -17,12 +18,15 @@ import {
   importOpenApiSpec,
   importPostmanCollection
 } from './shared/importers'
-import { buildAgentBrief, redactHeaders, redactUrl } from './shared/redaction'
+import { buildAgentBrief, redactBody, redactHeaders, redactHistoryEntry, redactUrl } from './shared/redaction'
 import { parseSimpleYaml } from './shared/yaml-parser'
 import * as workerModule from './worker'
 import { CookieJar } from './worker/cookie-jar'
+import { loadWorkspaceEnvironments, parseDotEnv, safeWriteWorkspaceFile } from './worker/env-loader'
 import { executeHttpRequest } from './worker/http-runner'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
+import { StreamManager } from './worker/stream-manager'
+import { WebhookCatcherServer } from './worker/webhook-server'
 
 test('parses and round-trips multi-request .http files with @vars, auth, and @expect rules', () => {
   const src = `
@@ -925,4 +929,613 @@ test('resiliently handles malformed .http text and malformed YAML without unhand
     threwFriendly = err instanceof Error && err.message.includes('OpenAPI')
   }
   assert.equal(threwFriendly, true)
+})
+
+
+test('blocks cross-origin redirect credential/cookie leaks, strips 302 POST->GET body headers, and detects redirect loops', async () => {
+  let receivedAtB: Record<string, string | string[] | undefined> = {}
+  const serverB = http.createServer((req, res) => {
+    receivedAtB = { ...req.headers }
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ at: 'B', method: req.method }))
+  })
+  await new Promise<void>((r) => serverB.listen(0, '127.0.0.1', r))
+  const portB = (serverB.address() as { port: number }).port
+
+  const serverA = http.createServer((req, res) => {
+    if (req.url === '/xorigin') {
+      res.writeHead(302, {
+        Location: `http://localhost:${portB}/dest`,
+        'Set-Cookie': 'originA=1; Path=/'
+      })
+      res.end()
+      return
+    }
+    if (req.url === '/post-redir') {
+      res.writeHead(302, { Location: '/final-get' })
+      res.end()
+      return
+    }
+    if (req.url === '/final-get') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          method: req.method,
+          hasCL: Boolean(req.headers['content-length']),
+          hasCT: Boolean(req.headers['content-type'])
+        })
+      )
+      return
+    }
+    if (req.url === '/loop') {
+      res.writeHead(302, { Location: '/loop' })
+      res.end()
+      return
+    }
+    res.writeHead(200)
+    res.end('ok')
+  })
+  await new Promise<void>((r) => serverA.listen(0, '127.0.0.1', r))
+  const portA = (serverA.address() as { port: number }).port
+
+  try {
+    const jar = new CookieJar()
+    const xRes = await executeHttpRequest(
+      {
+        id: 'xo-1',
+        name: 'Cross Origin',
+        method: 'GET',
+        url: `http://127.0.0.1:${portA}/xorigin`,
+        headers: [
+          { key: 'Proxy-Authorization', value: 'Basic c2Vj', enabled: true },
+          { key: 'Cookie', value: 'manual=secret', enabled: true }
+        ],
+        body: '',
+        auth: { type: 'bearer', token: 'SUPER_SECRET' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: {},
+        timeoutMs: 3000,
+        followRedirects: true,
+        allowInsecureLocalhost: true,
+        getCookieHeader: (u) => jar.getCookieHeader(u),
+        storeSetCookies: (u, s) => jar.storeFromSetCookie(u, s)
+      }
+    )
+    assert.equal(xRes.response.status, 200)
+    assert.equal(receivedAtB['authorization'], undefined)
+    assert.equal(receivedAtB['proxy-authorization'], undefined)
+    assert.equal(receivedAtB['cookie'], undefined)
+
+    const postRedir = await executeHttpRequest(
+      {
+        id: 'pr-1',
+        name: 'POST 302',
+        method: 'POST',
+        url: `http://127.0.0.1:${portA}/post-redir`,
+        headers: [
+          { key: 'Content-Type', value: 'application/json', enabled: true },
+          { key: 'Content-Length', value: '15', enabled: true }
+        ],
+        body: '{"hello":"302"}',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(postRedir.response.status, 200)
+    assert.deepEqual(JSON.parse(postRedir.response.body), {
+      method: 'GET',
+      hasCL: false,
+      hasCT: false
+    })
+
+    const loopRes = await executeHttpRequest(
+      {
+        id: 'lp-1',
+        name: 'Loop',
+        method: 'GET',
+        url: `http://127.0.0.1:${portA}/loop`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(loopRes.response.ok, false)
+    assert.ok((loopRes.response.error || '').includes('Redirect loop'))
+  } finally {
+    await new Promise<void>((r) => serverA.close(() => r()))
+    await new Promise<void>((r) => serverB.close(() => r()))
+  }
+})
+
+test('blocks multipart path traversal, sibling-prefix http.sendFromFile escape, and silent file overwrites', async () => {
+  const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-sec-'))
+  const wsDir = path.join(baseTmp, 'app')
+  const siblingDir = path.join(baseTmp, 'app-evil')
+  fs.mkdirSync(wsDir, { recursive: true })
+  fs.mkdirSync(siblingDir, { recursive: true })
+  fs.writeFileSync(path.join(siblingDir, 'secret.txt'), 'TOP_SECRET_FILE')
+  fs.writeFileSync(path.join(siblingDir, 'pwn.http'), 'GET http://127.0.0.1:1/pwn\n')
+
+  try {
+    // 1. Multipart upload rejects both ../ traversal and absolute paths
+    const relRes = await executeHttpRequest(
+      {
+        id: 'mp-rel',
+        name: 'Traversal',
+        method: 'POST',
+        url: 'http://127.0.0.1:1/upload',
+        headers: [],
+        body: '',
+        bodyKind: 'multipart',
+        formFields: [{ key: 'f', value: '../app-evil/secret.txt', kind: 'file', enabled: true }],
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: {},
+        timeoutMs: 2000,
+        followRedirects: true,
+        allowInsecureLocalhost: true,
+        workspaceRoot: wsDir
+      }
+    )
+    assert.ok((relRes.response.error || '').includes('inside the active workspace'))
+
+    const absRes = await executeHttpRequest(
+      {
+        id: 'mp-abs',
+        name: 'Abs',
+        method: 'POST',
+        url: 'http://127.0.0.1:1/upload',
+        headers: [],
+        body: '',
+        bodyKind: 'multipart',
+        formFields: [
+          { key: 'f', value: path.join(siblingDir, 'secret.txt'), kind: 'file', enabled: true }
+        ],
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: {},
+        timeoutMs: 2000,
+        followRedirects: true,
+        allowInsecureLocalhost: true,
+        workspaceRoot: wsDir
+      }
+    )
+    assert.ok((absRes.response.error || '').includes('relative to the active workspace'))
+
+    // 2. safeWriteWorkspaceFile auto-deduplicates when overwrite=false
+    const f1 = safeWriteWorkspaceFile(wsDir, 'api-requests.http', '# one', false)
+    const f2 = safeWriteWorkspaceFile(wsDir, 'api-requests.http', '# two', false)
+    assert.equal(f1, 'api-requests.http')
+    assert.equal(f2, 'api-requests-2.http')
+    assert.equal(fs.readFileSync(path.join(wsDir, f1), 'utf8'), '# one')
+
+    // 3. http.sendFromFile rejects sibling prefix ../app-evil/pwn.http
+    const host = mockHost({
+      results: {
+        'workspace.readContext': { workspaceId: 'ws-sec', branch: 'main', displayName: 'app', terminals: [] },
+        'workspace.list': {
+          workspaces: [
+            { id: 'ws-sec', kind: 'folder', name: 'app', path: wsDir, branch: 'main', hostId: 'local' }
+          ],
+          truncated: false
+        },
+        'secrets.protection': { status: 'os-keyring' },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      let errMsg = ''
+      try {
+        await worker.request('http.sendFromFile', {
+          relativePath: '../app-evil/pwn.http',
+          requestIndex: 0
+        })
+      } catch (err) {
+        errMsg = err instanceof Error ? err.message : JSON.stringify(err)
+      }
+      assert.ok(errMsg.includes('outside workspace'), `Unexpected error: ${errMsg}`)
+    } finally {
+      await worker.deactivate()
+    }
+  } finally {
+    fs.rmSync(baseTmp, { recursive: true, force: true })
+  }
+})
+
+test('CookieJar enforces RFC 6265 domain/host-only/path isolation and blocks TLD supercookies', () => {
+  const jar = new CookieJar()
+  // Reject cross-domain injection & TLD supercookie
+  jar.storeFromSetCookie('https://evil.test/login', [
+    'sid=pwn; Domain=bank.com; Path=/',
+    'tld=bad; Domain=com; Path=/'
+  ])
+  assert.equal(jar.getCookieHeader('https://bank.com/'), null)
+  assert.equal(jar.getCookieHeader('https://anything.com/'), null)
+
+  // Host-only cookie must not leak to subdomain
+  jar.storeFromSetCookie('https://example.com/api/login', [
+    'hostOnly=secret',
+    'scoped=ok; Path=/api'
+  ])
+  assert.equal(jar.getCookieHeader('https://sub.example.com/api'), null)
+  // Default path /api matches /api, while /api must NOT match /apiv2
+  assert.ok((jar.getCookieHeader('https://example.com/api') || '').includes('hostOnly=secret'))
+  assert.equal(jar.getCookieHeader('https://example.com/apiv2'), null)
+})
+
+test('WebhookCatcherServer survives malformed %ZZ URI, clamps bad status, deduplicates concurrent start(), and clears timers', async () => {
+  const wh = new WebhookCatcherServer(
+    () => undefined,
+    () => undefined
+  )
+  wh.setMockRoutes([
+    {
+      id: 'm1',
+      enabled: true,
+      method: 'GET',
+      pathPattern: '/api/users/:id',
+      status: 200,
+      delayMs: 0,
+      contentType: 'application/json',
+      body: '{"id":"{{params.id}}"}'
+    }
+  ])
+  const [s1, s2] = await Promise.all([
+    wh.start({ port: 0, replyStatus: 9999 }),
+    wh.start({ port: 0 })
+  ])
+  assert.equal(s1.port, s2.port)
+  assert.equal(s1.replyStatus, 599)
+
+  try {
+    const r1 = await fetch(`${s1.url}/api/users/%ZZ`)
+    assert.equal(r1.status, 200)
+    assert.deepEqual(await r1.json(), { id: '%ZZ' })
+
+    const r2 = await fetch(`${s1.url}/fallback`)
+    assert.equal(r2.status, 599)
+  } finally {
+    await wh.stop()
+  }
+})
+
+test('caps gzip decompression bombs, decodes gzipped PNGs, and cleans up SSE TCP RST connections', async () => {
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64'
+  )
+  const gzBomb = zlib.gzipSync(Buffer.alloc(3 * 1024 * 1024, 0x41))
+  const gzPng = zlib.gzipSync(pngBytes)
+
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/bomb') {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'gzip' })
+      res.end(gzBomb)
+      return
+    }
+    if (req.url === '/gz-png') {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Encoding': 'gzip' })
+      res.end(gzPng)
+      return
+    }
+    if (req.url === '/sse-rst') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.write('data: hello\n\n')
+      setTimeout(() => req.socket.destroy(), 30)
+      return
+    }
+    res.end('ok')
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  try {
+    const bombRes = await executeHttpRequest(
+      {
+        id: 'b1',
+        name: 'Bomb',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/bomb`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(bombRes.response.bodyTruncated, true)
+    assert.ok(bombRes.response.body.length <= 512 * 1024)
+
+    const pngRes = await executeHttpRequest(
+      {
+        id: 'p1',
+        name: 'Gz PNG',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/gz-png`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(pngRes.response.isBinary, true)
+    assert.equal(pngRes.response.bodyBase64, pngBytes.toString('base64'))
+
+    // SSE TCP reset must close & remove connection cleanly (no zombie leak)
+    const states: string[] = []
+    const sm = new StreamManager(
+      (st) => states.push(st.state),
+      () => undefined
+    )
+    sm.connect({ kind: 'sse', url: `http://127.0.0.1:${port}/sse-rst` })
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(sm.list().length, 0)
+    assert.ok(states.includes('closed') || states.includes('error'))
+    sm.closeAll()
+  } finally {
+    srv.closeAllConnections?.()
+    await new Promise<void>((r) => srv.close(() => r()))
+  }
+})
+
+test('serializes concurrent history writes, hardens JSONPath/Benchmark/Null RPCs, and formats localhost AggregateError', async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, count: 10, url: req.url }))
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-conc', branch: 'main', displayName: 'conc', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true, maxHistory: 50 }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 6 concurrent http.send calls must persist all 6 entries without race loss
+    await Promise.all(
+      Array.from({ length: 6 }, (_, i) =>
+        worker.request('http.send', {
+          request: {
+            id: `race-${i}`,
+            name: `Race #${i}`,
+            method: 'GET',
+            url: `http://127.0.0.1:${port}/r/${i}`,
+            headers: [],
+            body: '',
+            auth: { type: 'none' },
+            expects: [
+              { raw: 'json $.constructor exists', kind: 'json', target: '$.constructor', operator: 'exists', expected: '' },
+              { raw: 'json $.count <= 10', kind: 'json', target: '$.count', operator: '<=', expected: '10' }
+            ],
+            comments: []
+          }
+        })
+      )
+    )
+    const hist = await worker.request('history.list', { limit: 20 })
+    assert.equal(hist.entries.length, 6)
+    // Prototype key $.constructor must NOT pass and actual must be defined string
+    assert.equal(hist.entries[0].response.assertions[0].passed, false)
+    assert.equal(hist.entries[0].response.assertions[0].actual, '(missing)')
+    assert.equal(hist.entries[0].response.assertions[1].passed, true)
+
+    // Benchmark with NaN must return valid finite JSON
+    const bRes = await worker.request('http.benchmark', {
+      request: {
+        id: 'b-nan',
+        name: 'NaN',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/r/nan`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      count: Number.NaN,
+      concurrency: Number.NaN
+    })
+    assert.equal(bRes.totalRequests, 1)
+    assert.equal(bRes.concurrency, 1)
+
+    // localhost AggregateError formatting on closed ephemeral port
+    const tmp = http.createServer()
+    await new Promise<void>((r) => tmp.listen(0, '127.0.0.1', r))
+    const closedPort = (tmp.address() as { port: number }).port
+    await new Promise<void>((r) => tmp.close(() => r()))
+    const localFail = await executeHttpRequest(
+      {
+        id: 'loc-err',
+        name: 'Localhost Dead',
+        method: 'GET',
+        url: `http://localhost:${closedPort}/nope`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 2000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.ok((localFail.response.error || '').length > 0)
+    assert.ok((localFail.response.errorHint || '').includes('Connection refused'))
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((r) => srv.close(() => r()))
+  }
+})
+
+test('hardens redaction, YAML |- / BOM, OpenAPI 3.1, cURL -F, Python/Form codegen, .env/$shared, contract prototype keys, and Go route scanner', () => {
+  // 1. Redaction: camelCase tokens, form secrets, passwordless URL token, capturedVars
+  const bodyRed = redactBody('{"accessToken":"SEC1","nested":{"refreshToken":"SEC2"}}')
+  assert.ok(!bodyRed.includes('SEC1') && !bodyRed.includes('SEC2'))
+  const formRed = redactBody('user=a&password=PASS1&client_secret=SEC3')
+  assert.ok(!formRed.includes('PASS1') && !formRed.includes('SEC3'))
+  const urlRed = redactUrl('https://sk_live_SECRET:@api.stripe.com/v1?client_secret=CS1#frag')
+  assert.ok(!urlRed.includes('sk_live_SECRET') && !urlRed.includes('CS1') && urlRed.includes('#frag'))
+  const histRed = redactHistoryEntry({
+    id: 'h1',
+    name: 'Login',
+    method: 'POST',
+    url: 'https://alice:PASS@{{host}}/login',
+    resolvedUrl: 'https://alice:PASS@api.test/login',
+    requestHeaders: { 'X-Stripe-Signature': 'sig123' },
+    requestBody: 'password=PW',
+    envName: 'prod',
+    response: {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      url: 'https://api.test/login',
+      method: 'POST',
+      headers: {},
+      body: '{}',
+      bodyTruncated: false,
+      contentType: 'application/json',
+      sizeBytes: 2,
+      timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 0, downloadMs: 0, totalMs: 1 },
+      redirects: [{ status: 302, from: 'https://a.test/?access_token=TOK', to: 'https://b.test/' }],
+      assertions: [{ rule: 'x', passed: true, actual: 'Bearer MY_JWT_TOK' }],
+      capturedVars: { authToken: 'CAPTURED_SEC', userId: '42' },
+      timestamp: 1
+    }
+  })
+  assert.ok(!histRed.url.includes('PASS'))
+  assert.equal(histRed.requestHeaders['X-Stripe-Signature'], '[REDACTED]')
+  assert.equal(histRed.response.capturedVars?.authToken, '[REDACTED]')
+  assert.equal(histRed.response.capturedVars?.userId, '42')
+  assert.ok(!histRed.response.redirects[0].from.includes('TOK'))
+  assert.ok(!histRed.response.assertions[0].actual.includes('MY_JWT_TOK'))
+
+  // 2. YAML |- chomped block scalar + BOM + OpenAPI 3.1 nullable type array
+  const oa31Yaml = `\uFEFFopenapi: 3.1.0\ninfo:\n  title: Notes\n  description: |-\n    # Heading kept\n    Line two\nservers:\n  - url: https://notes.test\npaths:\n  /notes:\n    post:\n      requestBody:\n        content:\n          application/json:\n            schema:\n              type: object\n              properties:\n                title:\n                  type: ["string", "null"]\n`
+  const oaDoc = importOpenApiSpec(oa31Yaml)
+  assert.equal(oaDoc.requests.length, 1)
+  assert.equal(JSON.parse(oaDoc.requests[0].body).title, 'string')
+
+  // 3. cURL -F multipart + proxy skip + Python codegen string safety + Form codegen
+  const curlMp = importCurl(`curl -x http://proxy.local:8080 -F 'file=@./a.png' -F 'title=hi' https://real.test/up`)
+  assert.equal(curlMp.url, 'https://real.test/up')
+  assert.equal(curlMp.method, 'POST')
+  assert.equal(curlMp.bodyKind, 'multipart')
+  assert.equal(curlMp.formFields?.length, 2)
+
+  const pyCode = generateCodeSnippet('python', {
+    id: 'py1',
+    name: 'Py',
+    method: 'POST',
+    url: 'https://api.test/x',
+    headers: [],
+    body: '{"msg":"true and false and null","ok":true}',
+    bodyKind: 'raw',
+    auth: { type: 'none' },
+    expects: [],
+    comments: []
+  })
+  assert.ok(pyCode.includes('"true and false and null"'))
+  assert.ok(pyCode.includes('"ok": True'))
+
+  const fetchForm = generateCodeSnippet('fetch', {
+    id: 'fm1',
+    name: 'Form',
+    method: 'POST',
+    url: 'https://api.test/form',
+    headers: [],
+    body: '',
+    bodyKind: 'form',
+    formFields: [{ key: 'a', value: '1', kind: 'text', enabled: true }],
+    auth: { type: 'none' },
+    expects: [],
+    comments: []
+  })
+  assert.ok(fetchForm.includes('new URLSearchParams()'))
+
+  // 4. .env quoted inline comment & http-client.env.json $shared inheritance
+  const parsedEnv = parseDotEnv(`export API_KEY="abc123" # prod\nPLAIN=hello\t# note\n`)
+  assert.equal(parsedEnv.API_KEY, 'abc123')
+  assert.equal(parsedEnv.PLAIN, 'hello')
+
+  const envTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-env-'))
+  try {
+    fs.writeFileSync(
+      path.join(envTmp, 'http-client.env.json'),
+      JSON.stringify({ $shared: { sharedKey: 'YES' }, dev: { baseUrl: 'http://dev.local' } })
+    )
+    const profiles = loadWorkspaceEnvironments(envTmp)
+    assert.ok(!profiles.some((p) => p.name === '$shared'))
+    const dev = profiles.find((p) => p.name === 'dev')!
+    assert.equal(dev.variables.sharedKey, 'YES')
+  } finally {
+    fs.rmSync(envTmp, { recursive: true, force: true })
+  }
+
+  // 5. Contract diff prototype keys (constructor/toString) & non-JSON -> JSON
+  const cRep = compareAgainstGolden(
+    {
+      key: 'GET https://a.test/x',
+      name: 'x',
+      method: 'GET',
+      url: 'https://a.test/x',
+      status: 200,
+      body: JSON.stringify({ constructor: 'foo', id: 1 }),
+      savedAt: 1
+    },
+    {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      url: 'https://a.test/x',
+      method: 'GET',
+      headers: {},
+      body: JSON.stringify({ id: 1 }),
+      bodyTruncated: false,
+      contentType: 'application/json',
+      sizeBytes: 8,
+      timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 0, downloadMs: 0, totalMs: 1 },
+      redirects: [],
+      assertions: [],
+      timestamp: 2
+    }
+  )
+  assert.equal(cRep.changes[0].kind, 'removed')
+  assert.equal(cRep.changes[0].path, '$.constructor')
+
+  // 6. Go route scanner ignores req.Header.Get("Authorization")
+  const scanTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-go-'))
+  try {
+    fs.writeFileSync(
+      path.join(scanTmp, 'main.go'),
+      `auth := req.Header.Get("Authorization")\nr.GET("/real/path", h)\n`
+    )
+    const routes = scanWorkspaceRoutes(scanTmp)
+    assert.equal(routes.length, 1)
+    assert.equal(routes[0].path, '/real/path')
+  } finally {
+    fs.rmSync(scanTmp, { recursive: true, force: true })
+  }
 })

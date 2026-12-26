@@ -1,5 +1,11 @@
 import { assert, mockEditorHost, test } from 'orca/testing'
-import { createUndoHistory, parseHttpDocument } from '../shared/http-parser'
+import {
+  createUndoHistory,
+  mergeHttpDocuments,
+  parseExpectRule,
+  parseHttpDocument,
+  serializeHttpDocument
+} from '../shared/http-parser'
 import { startHttpEditorSession } from './sync'
 
 test('decodes .http document, edits request, and flushes valid .http text', async () => {
@@ -141,4 +147,95 @@ test('createUndoHistory tracks undo/redo, truncates branch after undo, and enfor
   assert.deepEqual(hist.undo(), { step: 12 })
   assert.deepEqual(hist.undo(), { step: 11 })
   assert.equal(hist.undo(), null)
+})
+
+
+test('round-trips Unicode Basic auth, API key header/query (#fragment + {{VAR}}), <=/>= expects, HTML multipart text, and BOM', () => {
+  const leRule = parseExpectRule('json $.count <= 10')
+  const geRule = parseExpectRule('json $.count >= 5')
+  assert.equal(leRule.operator, '<=')
+  assert.equal(leRule.expected, '10')
+  assert.equal(geRule.operator, '>=')
+  assert.equal(geRule.expected, '5')
+
+  const doc = parseHttpDocument(
+    '\uFEFF@baseUrl = http://localhost:3000\n\n### Search REST\n// header comment\nPOST {{baseUrl}}/search#top\nContent-Type: application/json\n\n{"query":"laptop"}\n'
+  )
+  assert.equal(doc.variables.length, 1)
+  assert.equal(doc.requests.length, 1)
+  assert.equal(doc.requests[0].bodyKind, 'raw') // NOT misclassified as GraphQL
+
+  // Add Unicode Basic auth + API key query auth + HTML text in multipart
+  doc.requests.push({
+    id: 'unicode-basic',
+    name: 'Unicode Basic',
+    method: 'GET',
+    url: '{{baseUrl}}/me',
+    headers: [],
+    body: '',
+    bodyKind: 'raw',
+    auth: { type: 'basic', username: 'ädmin', password: 'pässwörd€🚀' },
+    expects: [],
+    captures: [],
+    comments: []
+  })
+  doc.requests.push({
+    id: 'apikey-query',
+    name: 'API Key Query',
+    method: 'POST',
+    url: '{{baseUrl}}/upload#sec',
+    headers: [],
+    body: '',
+    bodyKind: 'multipart',
+    formFields: [
+      { key: 'bio', value: '<p>Hello World</p>', kind: 'text', enabled: true },
+      { key: 'doc', value: './file.txt', kind: 'file', enabled: true }
+    ],
+    auth: { type: 'apikey', in: 'query', key: 'api_key', value: '{{API_KEY}}' },
+    expects: [],
+    captures: [],
+    comments: []
+  })
+
+  const serialized = serializeHttpDocument(doc)
+  assert.ok(serialized.includes('?api_key={{API_KEY}}#sec'))
+  const reparsed = parseHttpDocument(serialized)
+  assert.equal(reparsed.requests.length, 3)
+  assert.deepEqual(reparsed.requests[1].auth, {
+    type: 'basic',
+    username: 'ädmin',
+    password: 'pässwörd€🚀'
+  })
+  assert.deepEqual(reparsed.requests[2].auth, {
+    type: 'apikey',
+    in: 'query',
+    key: 'api_key',
+    value: '{{API_KEY}}'
+  })
+  assert.equal(reparsed.requests[2].url, '{{baseUrl}}/upload#sec')
+  assert.equal(reparsed.requests[2].formFields?.[0].kind, 'text')
+  assert.equal(reparsed.requests[2].formFields?.[0].value, '<p>Hello World</p>')
+  assert.equal(reparsed.requests[2].formFields?.[1].kind, 'file')
+})
+
+test('3-way mergeHttpDocuments avoids duplicates on top-insert, respects external deletes, and merges distinct fields', () => {
+  const base = parseHttpDocument(
+    `### One\nGET http://localhost/one\n\n### Two\nGET http://localhost/two\n`
+  )
+  // Outside inserts a request at top AND deletes Two
+  const outside = parseHttpDocument(
+    `### Zero\nGET http://localhost/zero\n\n### One\nGET http://localhost/one\nX-Outside: 1\n`
+  )
+  // Local modifies body of One
+  const mine = structuredClone(base)
+  mine.requests[0].body = '{"local":true}'
+
+  const merged = mergeHttpDocuments(base, outside, mine)
+  assert.equal(merged.requests.length, 2)
+  assert.deepEqual(
+    merged.requests.map((r) => r.name),
+    ['Zero', 'One']
+  )
+  assert.equal(merged.requests[1].body, '{"local":true}')
+  assert.ok(merged.requests[1].headers.some((h) => h.key === 'X-Outside'))
 })

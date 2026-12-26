@@ -3,7 +3,11 @@ import * as http from 'node:http'
 import * as https from 'node:https'
 import * as path from 'node:path'
 import * as zlib from 'node:zlib'
-import { buildEffectiveHeaders, resolveTemplate } from '../shared/http-parser'
+import {
+  appendQueryParamSafe,
+  buildEffectiveHeaders,
+  resolveTemplate
+} from '../shared/http-parser'
 import type {
   AssertionResult,
   BenchmarkResult,
@@ -22,13 +26,32 @@ export interface ExecuteOptions {
   allowInsecureLocalhost: boolean
   workspaceRoot?: string | null
   cookieHeader?: string | null
+  getCookieHeader?: (url: string) => string | null
+  storeSetCookies?: (url: string, setCookies: string[]) => void
   signal?: AbortSignal
 }
 
 const MAX_BODY_CAPTURE_BYTES = 512 * 1024
+const MAX_RAW_DRAIN_BYTES = 4 * 1024 * 1024
 const MAX_BINARY_PREVIEW_BYTES = 256 * 1024
 const MAX_REDIRECTS = 10
 const MAX_UPLOAD_FILE_BYTES = 16 * 1024 * 1024
+
+export function formatNetError(err: unknown): string {
+  if (typeof AggregateError !== 'undefined' && err instanceof AggregateError) {
+    const first = err.errors.find((e) => e instanceof Error && e.message)
+    if (first instanceof Error) return first.message
+    const code = (err as NodeJS.ErrnoException).code
+    if (code) return `Network error (${code})`
+  }
+  if (err instanceof Error) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (err.message) return err.message
+    if (code) return `Network error (${code})`
+    return err.name || 'Network error'
+  }
+  return String(err)
+}
 
 function isBinaryContentType(contentType: string): boolean {
   const ct = contentType.toLowerCase().split(';')[0].trim()
@@ -61,7 +84,12 @@ export function diagnoseNetworkError(message: string, targetUrl: string): string
   if (m.includes('enotfound') || m.includes('getaddrinfo')) {
     return 'DNS lookup failed. Check the hostname spelling or switch your active Environment ({{baseUrl}}).'
   }
-  if (m.includes('cert') || m.includes('self signed') || m.includes('unable to verify') || m.includes('tls')) {
+  if (
+    m.includes('cert') ||
+    m.includes('self signed') ||
+    m.includes('unable to verify') ||
+    m.includes('tls')
+  ) {
     return 'TLS certificate verification failed. For local HTTPS, enable "Allow self-signed HTTPS on localhost" in API Studio Settings.'
   }
   if (m.includes('timed out') || m.includes('etimedout')) {
@@ -70,10 +98,13 @@ export function diagnoseNetworkError(message: string, targetUrl: string): string
   if (m.includes('cancelled') || m.includes('abort')) {
     return 'Request was cancelled.'
   }
+  if (m.includes('redirect')) {
+    return 'Check the server redirect rules or disable "Follow HTTP redirects" in API Studio Settings.'
+  }
   return 'Verify the URL scheme (http/https), network connectivity, and server logs.'
 }
 
-function isLocalHostname(hostname: string): boolean {
+export function isLocalHostname(hostname: string): boolean {
   const h = hostname.toLowerCase()
   return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]'
 }
@@ -82,16 +113,12 @@ function roundMs(n: number): number {
   return Math.max(0, Math.round(n * 10) / 10)
 }
 
-function decodeBody(buf: Buffer, encoding: string | undefined): string {
+function createDecompressor(encoding: string | undefined): zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null {
   const enc = (encoding || '').toLowerCase().trim()
-  try {
-    if (enc === 'gzip') return zlib.gunzipSync(buf).toString('utf8')
-    if (enc === 'deflate') return zlib.inflateSync(buf).toString('utf8')
-    if (enc === 'br') return zlib.brotliDecompressSync(buf).toString('utf8')
-  } catch {
-    // Fall back to raw UTF-8
-  }
-  return buf.toString('utf8')
+  if (enc === 'gzip' || enc === 'x-gzip') return zlib.createGunzip()
+  if (enc === 'deflate') return zlib.createInflate()
+  if (enc === 'br') return zlib.createBrotliDecompress()
+  return null
 }
 
 function guessMime(fileName: string): string {
@@ -114,6 +141,33 @@ function guessMime(fileName: string): string {
   return map[ext] || 'application/octet-stream'
 }
 
+function resolveSafeUploadPath(cleanPath: string, workspaceRoot?: string | null): string {
+  if (!workspaceRoot) {
+    throw new Error('File uploads require an active local workspace.')
+  }
+  const realRoot = fs.realpathSync(workspaceRoot)
+  if (path.isAbsolute(cleanPath)) {
+    throw new Error('Upload file path must be relative to the active workspace.')
+  }
+  const candidate = path.resolve(realRoot, cleanPath)
+  if (!fs.existsSync(candidate)) {
+    throw new Error(`Upload file not found: ${cleanPath}`)
+  }
+  const realTarget = fs.realpathSync(candidate)
+  const rel = path.relative(realRoot, realTarget)
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('Upload file path must stay inside the active workspace.')
+  }
+  const stat = fs.statSync(realTarget)
+  if (!stat.isFile()) {
+    throw new Error(`Upload target must be a regular file: ${cleanPath}`)
+  }
+  if (stat.size > MAX_UPLOAD_FILE_BYTES) {
+    throw new Error(`Upload file exceeds 16 MB limit: ${path.basename(realTarget)}`)
+  }
+  return realTarget
+}
+
 function buildMultipartBody(
   fields: FormFieldRow[],
   variables: Record<string, string>,
@@ -125,24 +179,14 @@ function buildMultipartBody(
 
   for (const field of fields) {
     if (!field.enabled || !field.key.trim()) continue
-    const fieldName = field.key.trim().replace(/"/g, '')
+    const fieldName = resolveTemplate(field.key.trim(), variables).replace(/["\r\n]/g, '')
     const resolvedVal = resolveTemplate(field.value, variables)
 
     if (field.kind === 'file') {
       const cleanPath = resolvedVal.replace(/^@/, '').trim()
-      const filePath =
-        path.isAbsolute(cleanPath) || !workspaceRoot
-          ? cleanPath
-          : path.resolve(workspaceRoot, cleanPath)
-      if (!fs.existsSync(filePath)) {
-        throw new Error(`Upload file not found: ${filePath}`)
-      }
-      const stat = fs.statSync(filePath)
-      if (stat.size > MAX_UPLOAD_FILE_BYTES) {
-        throw new Error(`Upload file exceeds 16 MB limit: ${path.basename(filePath)}`)
-      }
+      const filePath = resolveSafeUploadPath(cleanPath, workspaceRoot)
       const fileData = fs.readFileSync(filePath)
-      const fileName = path.basename(filePath).replace(/"/g, '')
+      const fileName = path.basename(filePath).replace(/["\r\n]/g, '')
       const mime = guessMime(fileName)
       parts.push(
         Buffer.from(
@@ -152,7 +196,7 @@ function buildMultipartBody(
         fileData,
         Buffer.from('\r\n', 'utf8')
       )
-      summaryLines.push(`${fieldName}=@${fileName} (${stat.size} bytes)`)
+      summaryLines.push(`${fieldName}=@${fileName} (${fileData.byteLength} bytes)`)
     } else {
       parts.push(
         Buffer.from(
@@ -189,7 +233,7 @@ function resolveJsonPath(obj: unknown, pathExpr: string): { found: boolean; valu
       if (!Array.isArray(cur) || seg >= cur.length) return { found: false, value: undefined }
       cur = cur[seg]
     } else {
-      if (typeof cur !== 'object' || !(seg in (cur as Record<string, unknown>))) {
+      if (typeof cur !== 'object' || !Object.prototype.hasOwnProperty.call(cur, seg)) {
         return { found: false, value: undefined }
       }
       cur = (cur as Record<string, unknown>)[seg]
@@ -206,6 +250,12 @@ function compareNumber(actual: number, op: string, expected: number): boolean {
   if (op === '>') return actual > expected
   if (op === '>=') return actual >= expected
   return actual === expected
+}
+
+function safeActualString(value: unknown): string {
+  if (typeof value === 'string') return value
+  const s = JSON.stringify(value)
+  return s === undefined ? String(value) : s
 }
 
 export function evaluateAssertions(
@@ -233,7 +283,7 @@ export function evaluateAssertions(
       const op = rule.operator || '=='
       return {
         rule: rule.raw,
-        passed: compareNumber(response.status, op, exp),
+        passed: Number.isFinite(exp) && compareNumber(response.status, op, exp),
         actual: String(response.status)
       }
     }
@@ -242,15 +292,13 @@ export function evaluateAssertions(
       const op = rule.operator || '<'
       return {
         rule: rule.raw,
-        passed: compareNumber(response.timing.totalMs, op, exp),
+        passed: Number.isFinite(exp) && compareNumber(response.timing.totalMs, op, exp),
         actual: `${response.timing.totalMs}ms`
       }
     }
     if (rule.kind === 'header') {
       const key = (rule.target || '').toLowerCase()
-      const foundEntry = Object.entries(response.headers).find(
-        ([k]) => k.toLowerCase() === key
-      )
+      const foundEntry = Object.entries(response.headers).find(([k]) => k.toLowerCase() === key)
       const val = foundEntry ? foundEntry[1] : undefined
       const op = rule.operator || 'contains'
       let passed = false
@@ -273,15 +321,17 @@ export function evaluateAssertions(
         return {
           rule: rule.raw,
           passed: found && value !== undefined,
-          actual: found ? JSON.stringify(value) : '(missing)'
+          actual: found ? safeActualString(value) : '(missing)'
         }
       }
       if (!found) return { rule: rule.raw, passed: false, actual: '(missing)' }
-      const actualStr = typeof value === 'string' ? value : JSON.stringify(value)
+      const actualStr = safeActualString(value)
       let passed = false
+      const hasNumericExpected =
+        rule.expected.trim() !== '' && Number.isFinite(Number(rule.expected))
       if (op === 'contains') {
         passed = actualStr.toLowerCase().includes(rule.expected.toLowerCase())
-      } else if (typeof value === 'number' && !Number.isNaN(Number(rule.expected))) {
+      } else if (typeof value === 'number' && hasNumericExpected) {
         passed = compareNumber(value, op, Number(rule.expected))
       } else if (op === '==') {
         passed = actualStr === rule.expected
@@ -315,11 +365,26 @@ async function performSingleRequest(params: {
   sizeBytes: number
   timing: TimingBreakdown
 }> {
+  if (params.signal?.aborted) {
+    throw new Error('Request cancelled')
+  }
+
   const parsedUrl = new URL(params.url)
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`Unsupported URL protocol: ${parsedUrl.protocol}`)
+  }
   const isHttps = parsedUrl.protocol === 'https:'
   const transport = isHttps ? https : http
 
   return await new Promise((resolve, reject) => {
+    let settled = false
+    const done = (err: unknown, val?: Awaited<ReturnType<typeof performSingleRequest>>) => {
+      if (settled) return
+      settled = true
+      if (err) reject(err)
+      else resolve(val!)
+    }
+
     const t0 = performance.now()
     let tLookup = t0
     let tConnect = t0
@@ -351,55 +416,43 @@ async function performSingleRequest(params: {
 
     const req = transport.request(parsedUrl, reqOptions, (res) => {
       tFirstByte = performance.now()
-      const chunks: Buffer[] = []
+      const headers: Record<string, string> = {}
+      const rawSetCookies: string[] = []
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (v === undefined) continue
+        if (k.toLowerCase() === 'set-cookie') {
+          if (Array.isArray(v)) rawSetCookies.push(...v)
+          else rawSetCookies.push(v)
+        }
+        headers[k] = Array.isArray(v) ? v.join(', ') : v
+      }
+
+      const rawEncoding = res.headers['content-encoding']
+      const encStr = Array.isArray(rawEncoding) ? rawEncoding[0] : rawEncoding
+      const ctHeader = headers['content-type'] || ''
+      const binary = isBinaryContentType(ctHeader)
+
+      const decodedChunks: Buffer[] = []
+      const rawFallbackChunks: Buffer[] = []
       let capturedBytes = 0
-      let totalBytes = 0
+      let rawBytes = 0
+      let decodedTotalBytes = 0
       let truncated = false
+      let stoppedEarly = false
 
-      res.on('data', (chunk: Buffer) => {
-        totalBytes += chunk.byteLength
-        if (capturedBytes < MAX_BODY_CAPTURE_BYTES) {
-          const remaining = MAX_BODY_CAPTURE_BYTES - capturedBytes
-          if (chunk.byteLength <= remaining) {
-            chunks.push(chunk)
-            capturedBytes += chunk.byteLength
-          } else {
-            chunks.push(chunk.subarray(0, remaining))
-            capturedBytes += remaining
-            truncated = true
-          }
-        } else {
-          truncated = true
-        }
-      })
-
-      res.on('end', () => {
+      const finish = (useRawFallback = false) => {
         const tEnd = performance.now()
-        const combined = Buffer.concat(chunks)
-        const headers: Record<string, string> = {}
-        const rawSetCookies: string[] = []
-        for (const [k, v] of Object.entries(res.headers)) {
-          if (v === undefined) continue
-          if (k.toLowerCase() === 'set-cookie') {
-            if (Array.isArray(v)) rawSetCookies.push(...v)
-            else rawSetCookies.push(v)
-          }
-          headers[k] = Array.isArray(v) ? v.join(', ') : v
-        }
-        const encoding = res.headers['content-encoding']
-        const ctHeader = headers['content-type'] || ''
-        const binary = isBinaryContentType(ctHeader)
+        const combined = Buffer.concat(useRawFallback ? rawFallbackChunks : decodedChunks)
+        const reportedBytes = useRawFallback ? rawBytes : Math.max(rawBytes, decodedTotalBytes)
         let body = ''
         let bodyBase64: string | undefined
         if (binary) {
-          body = `[Binary ${ctHeader || 'application/octet-stream'} — ${totalBytes} bytes]`
+          body = `[Binary ${ctHeader || 'application/octet-stream'} — ${reportedBytes} bytes]`
           if (combined.byteLength <= MAX_BINARY_PREVIEW_BYTES && !truncated) {
             bodyBase64 = combined.toString('base64')
           }
         } else {
-          body = truncated
-            ? combined.toString('utf8')
-            : decodeBody(combined, Array.isArray(encoding) ? encoding[0] : encoding)
+          body = combined.toString('utf8')
         }
 
         const dnsMs = roundMs(tLookup - t0)
@@ -410,7 +463,7 @@ async function performSingleRequest(params: {
         const downloadMs = roundMs(Math.max(0, tEnd - tFirstByte))
         const totalMs = roundMs(tEnd - t0)
 
-        resolve({
+        done(null, {
           status: res.statusCode ?? 0,
           statusText: res.statusMessage ?? '',
           headers,
@@ -419,45 +472,153 @@ async function performSingleRequest(params: {
           bodyTruncated: truncated,
           isBinary: binary,
           ...(bodyBase64 ? { bodyBase64 } : {}),
-          sizeBytes: totalBytes,
+          sizeBytes: reportedBytes,
           timing: { dnsMs, tcpMs, tlsMs, ttfbMs, downloadMs, totalMs }
         })
-      })
+      }
 
-      res.on('error', (err) => reject(err))
+      const decomp = createDecompressor(encStr)
+
+      if (decomp) {
+        let decompFailed = false
+        const pushDecoded = (chunk: Buffer) => {
+          decodedTotalBytes += chunk.byteLength
+          if (capturedBytes < MAX_BODY_CAPTURE_BYTES) {
+            const rem = MAX_BODY_CAPTURE_BYTES - capturedBytes
+            if (chunk.byteLength <= rem) {
+              decodedChunks.push(chunk)
+              capturedBytes += chunk.byteLength
+            } else {
+              decodedChunks.push(chunk.subarray(0, rem))
+              capturedBytes += rem
+              truncated = true
+            }
+          } else {
+            truncated = true
+          }
+          // Stop gzip bomb / infinite compressed stream safely once cap reached
+          if (decodedTotalBytes > MAX_BODY_CAPTURE_BYTES * 2 && !stoppedEarly) {
+            stoppedEarly = true
+            truncated = true
+            res.unpipe(decomp)
+            decomp.destroy()
+            res.destroy()
+            finish(false)
+          }
+        }
+
+        decomp.on('data', pushDecoded)
+        decomp.on('end', () => {
+          if (!decompFailed && !stoppedEarly) finish(false)
+        })
+        decomp.on('error', () => {
+          if (stoppedEarly) return
+          decompFailed = true
+          // Wait for res to finish if still open, or finish immediately with raw bytes
+          if (res.readableEnded || res.destroyed) finish(true)
+        })
+
+        res.on('data', (chunk: Buffer) => {
+          rawBytes += chunk.byteLength
+          if (rawFallbackChunks.reduce((s, c) => s + c.byteLength, 0) < MAX_BODY_CAPTURE_BYTES) {
+            rawFallbackChunks.push(chunk)
+          }
+          if (rawBytes > MAX_RAW_DRAIN_BYTES && !stoppedEarly) {
+            stoppedEarly = true
+            truncated = true
+            res.destroy()
+            decomp.destroy()
+            finish(decompFailed)
+            return
+          }
+          if (!decompFailed && !stoppedEarly) {
+            decomp.write(chunk)
+          }
+        })
+        res.on('end', () => {
+          if (stoppedEarly) return
+          if (decompFailed) finish(true)
+          else decomp.end()
+        })
+        res.on('error', (err) => {
+          if (!stoppedEarly) done(err)
+        })
+      } else {
+        res.on('data', (chunk: Buffer) => {
+          rawBytes += chunk.byteLength
+          decodedTotalBytes = rawBytes
+          if (capturedBytes < MAX_BODY_CAPTURE_BYTES) {
+            const remaining = MAX_BODY_CAPTURE_BYTES - capturedBytes
+            if (chunk.byteLength <= remaining) {
+              decodedChunks.push(chunk)
+              capturedBytes += chunk.byteLength
+            } else {
+              decodedChunks.push(chunk.subarray(0, remaining))
+              capturedBytes += remaining
+              truncated = true
+            }
+          } else {
+            truncated = true
+          }
+          if (rawBytes > MAX_RAW_DRAIN_BYTES && !stoppedEarly) {
+            stoppedEarly = true
+            truncated = true
+            res.destroy()
+            finish(false)
+          }
+        })
+        res.on('end', () => {
+          if (!stoppedEarly) finish(false)
+        })
+        res.on('error', (err) => {
+          if (!stoppedEarly) done(err)
+        })
+      }
     })
 
+    // Prevent EventEmitter listener leak on reused keep-alive sockets
     req.on('socket', (socket) => {
-      socket.on('lookup', () => {
+      if (!socket.connecting) return
+      const onLookup = () => {
         tLookup = performance.now()
-      })
-      socket.on('connect', () => {
+      }
+      const onConnect = () => {
         tConnect = performance.now()
         if (!isHttps) tTls = tConnect
-      })
-      socket.on('secureConnect', () => {
+      }
+      const onSecure = () => {
         tTls = performance.now()
+      }
+      socket.once('lookup', onLookup)
+      socket.once('connect', onConnect)
+      socket.once('secureConnect', onSecure)
+      req.once('close', () => {
+        socket.off('lookup', onLookup)
+        socket.off('connect', onConnect)
+        socket.off('secureConnect', onSecure)
       })
     })
 
     req.on('timeout', () => {
       req.destroy(new Error(`Request timed out after ${params.timeoutMs}ms`))
     })
-    req.on('error', (err) => reject(err))
+    req.on('error', (err) => done(err))
 
     const onAbort = () => req.destroy(new Error('Request cancelled'))
     if (params.signal) {
-      if (params.signal.aborted) {
-        onAbort()
-        return
-      }
       params.signal.addEventListener('abort', onAbort, { once: true })
-      req.on('close', () => params.signal?.removeEventListener('abort', onAbort))
+      req.once('close', () => params.signal?.removeEventListener('abort', onAbort))
     }
 
     if (bodyBuf) req.write(bodyBuf)
     req.end()
   })
+}
+
+function deleteHeaderCaseInsensitive(headers: Record<string, string>, nameLower: string): void {
+  for (const k of Object.keys(headers)) {
+    if (k.toLowerCase() === nameLower) delete headers[k]
+  }
 }
 
 export async function executeHttpRequest(
@@ -474,26 +635,32 @@ export async function executeHttpRequest(
   if (!/^https?:\/\//i.test(resolvedUrl)) {
     resolvedUrl = `http://${resolvedUrl}`
   }
-  if (
-    request.auth.type === 'apikey' &&
-    request.auth.in === 'query' &&
-    request.auth.key.trim()
-  ) {
-    const sep = resolvedUrl.includes('?') ? '&' : '?'
-    const key = encodeURIComponent(request.auth.key.trim())
-    const val = encodeURIComponent(resolveTemplate(request.auth.value, options.variables))
-    if (!resolvedUrl.includes(`${request.auth.key.trim()}=`)) {
-      resolvedUrl = `${resolvedUrl}${sep}${key}=${val}`
-    }
+  const auth = request.auth || { type: 'none' }
+  if (auth.type === 'apikey' && auth.in === 'query' && auth.key.trim()) {
+    resolvedUrl = appendQueryParamSafe(
+      resolvedUrl,
+      auth.key.trim(),
+      resolveTemplate(auth.value, options.variables)
+    )
   }
 
-  const resolvedHeaders = buildEffectiveHeaders(request, options.variables)
-  if (
-    options.cookieHeader &&
-    !Object.keys(resolvedHeaders).some((k) => k.toLowerCase() === 'cookie')
-  ) {
-    resolvedHeaders['Cookie'] = options.cookieHeader
+  const initialHeaders = buildEffectiveHeaders(request, options.variables)
+  const userProvidedCookie = Object.keys(initialHeaders).some(
+    (k) => k.toLowerCase() === 'cookie'
+  )
+  const initialCookie =
+    !userProvidedCookie
+      ? options.getCookieHeader
+        ? options.getCookieHeader(resolvedUrl)
+        : options.cookieHeader || null
+      : null
+  if (initialCookie) {
+    initialHeaders['Cookie'] = initialCookie
   }
+
+  // Keep snapshot of first hop headers for history
+  const resolvedHeaders: Record<string, string> = { ...initialHeaders }
+  const hopHeaders: Record<string, string> = { ...initialHeaders }
 
   let resolvedBody = ''
   let bodyBuffer: Buffer | null = null
@@ -503,44 +670,69 @@ export async function executeHttpRequest(
   let currentUrl = resolvedUrl
   let currentMethod = request.method
 
+  // Overall deadline across all redirect hops
+  const deadlineAc = new AbortController()
+  let timedOutOverall = false
+  const deadlineTimer = setTimeout(() => {
+    timedOutOverall = true
+    deadlineAc.abort()
+  }, Math.max(100, options.timeoutMs))
+  const onExternalAbort = () => deadlineAc.abort()
+  if (options.signal) {
+    if (options.signal.aborted) deadlineAc.abort()
+    else options.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
+
   try {
-    if (request.bodyKind === 'multipart' && request.formFields && request.formFields.length > 0) {
-      const mp = buildMultipartBody(request.formFields, options.variables, options.workspaceRoot)
+    if (request.bodyKind === 'multipart') {
+      const fields = request.formFields || []
+      const mp = buildMultipartBody(fields, options.variables, options.workspaceRoot)
       bodyBuffer = mp.buffer
       resolvedBody = mp.summary
-      // Replace any user Content-Type so boundary matches exact multipart buffer
-      for (const k of Object.keys(resolvedHeaders)) {
-        if (k.toLowerCase() === 'content-type') delete resolvedHeaders[k]
-      }
+      deleteHeaderCaseInsensitive(hopHeaders, 'content-type')
+      deleteHeaderCaseInsensitive(resolvedHeaders, 'content-type')
+      hopHeaders['Content-Type'] = mp.contentType
       resolvedHeaders['Content-Type'] = mp.contentType
-    } else if (request.bodyKind === 'form' && request.formFields && request.formFields.length > 0) {
-      resolvedBody = request.formFields
+    } else if (request.bodyKind === 'form') {
+      const fields = request.formFields || []
+      resolvedBody = fields
         .filter((f) => f.enabled && f.key.trim())
         .map(
           (f) =>
-            `${encodeURIComponent(f.key.trim())}=${encodeURIComponent(resolveTemplate(f.value, options.variables))}`
+            `${encodeURIComponent(resolveTemplate(f.key.trim(), options.variables))}=${encodeURIComponent(resolveTemplate(f.value, options.variables))}`
         )
         .join('&')
       bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null
-      if (!Object.keys(resolvedHeaders).some((k) => k.toLowerCase() === 'content-type')) {
-        resolvedHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
-      }
+      deleteHeaderCaseInsensitive(hopHeaders, 'content-type')
+      deleteHeaderCaseInsensitive(resolvedHeaders, 'content-type')
+      hopHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
+      resolvedHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
     } else {
       resolvedBody = resolveTemplate(request.body || '', options.variables)
       bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null
     }
 
     let currentBuf = bodyBuffer
+    const visited = new Set<string>([`${currentMethod} ${currentUrl}`])
+
     let lastResult = await performSingleRequest({
       url: currentUrl,
       method: currentMethod,
-      headers: resolvedHeaders,
+      headers: hopHeaders,
       bodyBuffer: currentBuf,
       timeoutMs: options.timeoutMs,
       allowInsecureLocalhost: options.allowInsecureLocalhost,
-      signal: options.signal
+      signal: deadlineAc.signal
     })
-    allSetCookies.push(...lastResult.setCookies)
+    if (lastResult.setCookies.length > 0) {
+      allSetCookies.push(...lastResult.setCookies)
+      options.storeSetCookies?.(currentUrl, lastResult.setCookies)
+    }
+
+    const apiKeyHeaderLower =
+      auth.type === 'apikey' && auth.in === 'header' && auth.key.trim()
+        ? auth.key.trim().toLowerCase()
+        : null
 
     while (
       options.followRedirects &&
@@ -548,26 +740,75 @@ export async function executeHttpRequest(
       [301, 302, 303, 307, 308].includes(lastResult.status) &&
       lastResult.headers['location']
     ) {
-      const nextUrl = new URL(lastResult.headers['location'], currentUrl).toString()
+      const prevParsed = new URL(currentUrl)
+      const nextParsed = new URL(lastResult.headers['location'], currentUrl)
+      if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+        throw new Error(`Blocked redirect to unsupported protocol: ${nextParsed.protocol}`)
+      }
+      const nextUrl = nextParsed.toString()
       redirects.push({ status: lastResult.status, from: currentUrl, to: nextUrl })
+
+      const isCrossOrigin = nextParsed.origin !== prevParsed.origin
+      if (isCrossOrigin) {
+        deleteHeaderCaseInsensitive(hopHeaders, 'authorization')
+        deleteHeaderCaseInsensitive(hopHeaders, 'proxy-authorization')
+        deleteHeaderCaseInsensitive(hopHeaders, 'cookie')
+        deleteHeaderCaseInsensitive(hopHeaders, 'host')
+        if (apiKeyHeaderLower) deleteHeaderCaseInsensitive(hopHeaders, apiKeyHeaderLower)
+      }
+
       if (
-        lastResult.status === 303 ||
+        (lastResult.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD') ||
         ((lastResult.status === 301 || lastResult.status === 302) && currentMethod === 'POST')
       ) {
         currentMethod = 'GET'
         currentBuf = null
+        deleteHeaderCaseInsensitive(hopHeaders, 'content-length')
+        deleteHeaderCaseInsensitive(hopHeaders, 'content-type')
+        deleteHeaderCaseInsensitive(hopHeaders, 'content-encoding')
+        deleteHeaderCaseInsensitive(hopHeaders, 'content-language')
+        deleteHeaderCaseInsensitive(hopHeaders, 'transfer-encoding')
       }
+
+      // Recompute cookies for redirect hop from cookie jar (respecting manual same-origin Cookie)
+      if (options.getCookieHeader) {
+        if (isCrossOrigin || !userProvidedCookie) {
+          deleteHeaderCaseInsensitive(hopHeaders, 'cookie')
+          const hopCookie = options.getCookieHeader(nextUrl)
+          if (hopCookie) hopHeaders['Cookie'] = hopCookie
+        }
+      }
+
+      const visitKey = `${currentMethod} ${nextUrl}`
+      if (visited.has(visitKey)) {
+        throw new Error(`Redirect loop detected at ${nextUrl}`)
+      }
+      visited.add(visitKey)
       currentUrl = nextUrl
+
+      const remainingMs = Math.max(100, options.timeoutMs - (Date.now() - startedAt))
       lastResult = await performSingleRequest({
         url: currentUrl,
         method: currentMethod,
-        headers: resolvedHeaders,
+        headers: hopHeaders,
         bodyBuffer: currentBuf,
-        timeoutMs: options.timeoutMs,
+        timeoutMs: remainingMs,
         allowInsecureLocalhost: options.allowInsecureLocalhost,
-        signal: options.signal
+        signal: deadlineAc.signal
       })
-      allSetCookies.push(...lastResult.setCookies)
+      if (lastResult.setCookies.length > 0) {
+        allSetCookies.push(...lastResult.setCookies)
+        options.storeSetCookies?.(currentUrl, lastResult.setCookies)
+      }
+    }
+
+    if (
+      options.followRedirects &&
+      redirects.length >= MAX_REDIRECTS &&
+      [301, 302, 303, 307, 308].includes(lastResult.status) &&
+      lastResult.headers['location']
+    ) {
+      throw new Error(`Exceeded maximum redirects (${MAX_REDIRECTS})`)
     }
 
     const baseResponse: Omit<HttpResponseRecord, 'assertions'> = {
@@ -596,8 +837,7 @@ export async function executeHttpRequest(
         for (const cap of request.captures) {
           const { found, value } = resolveJsonPath(parsedBody, cap.jsonPath)
           if (found && value !== undefined && value !== null) {
-            capturedVars[cap.varName] =
-              typeof value === 'string' ? value : JSON.stringify(value)
+            capturedVars[cap.varName] = safeActualString(value)
           }
         }
       } catch {
@@ -618,7 +858,11 @@ export async function executeHttpRequest(
       response
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
+    const rawMsg = formatNetError(err)
+    const msg =
+      timedOutOverall && !options.signal?.aborted
+        ? `Request timed out after ${options.timeoutMs}ms`
+        : rawMsg
     const response: HttpResponseRecord = {
       ok: false,
       status: 0,
@@ -655,6 +899,9 @@ export async function executeHttpRequest(
       setCookies: allSetCookies,
       response
     }
+  } finally {
+    clearTimeout(deadlineTimer)
+    options.signal?.removeEventListener('abort', onExternalAbort)
   }
 }
 
@@ -670,8 +917,10 @@ export async function runHttpBenchmark(
   totalRequests: number,
   concurrency: number
 ): Promise<BenchmarkResult> {
-  const count = Math.min(100, Math.max(1, Math.round(totalRequests)))
-  const workers = Math.min(10, Math.max(1, Math.min(count, Math.round(concurrency))))
+  const safeCount = Number.isFinite(Number(totalRequests)) ? Math.round(Number(totalRequests)) : 1
+  const safeConc = Number.isFinite(Number(concurrency)) ? Math.round(Number(concurrency)) : 1
+  const count = Math.min(100, Math.max(1, safeCount))
+  const workers = Math.min(10, Math.max(1, Math.min(count, safeConc)))
   const latencies: number[] = []
   const statusCounts: Record<string, number> = {}
   let okCount = 0

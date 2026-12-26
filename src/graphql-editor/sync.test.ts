@@ -1,5 +1,9 @@
 import { assert, mockEditorHost, test } from 'orca/testing'
-import { parseGraphqlDocument, startGraphqlEditorSession } from './sync'
+import {
+  parseGraphqlDocument,
+  serializeGraphqlDocument,
+  startGraphqlEditorSession
+} from './sync'
 
 test('decodes .graphql directives and merges external agent query changes cleanly', async () => {
   const initial = `# @endpoint http://localhost:4000/graphql\n# @header Authorization: Bearer {{TOKEN}}\n\nquery Viewer {\n  viewer { id }\n}\n`
@@ -52,4 +56,20 @@ test('persists # @variables directive and 3-way merges local variable edits with
 
   session.dispose()
   host.dispose()
+})
+
+
+test('parses directives after leading comments and preserves disabled headers losslessly', () => {
+  const src = `# Leading file description\n# @endpoint https://api.example.com/graphql\n# @header Authorization: Bearer {{TOKEN}}\n# @header-disabled X-Debug: 1\n\nquery Ping {\n  __typename\n}\n`
+  const doc = parseGraphqlDocument(src)
+  assert.equal(doc.endpoint, 'https://api.example.com/graphql')
+  assert.equal(doc.headers.length, 2)
+  assert.equal(doc.headers[0].enabled, true)
+  assert.equal(doc.headers[1].key, 'X-Debug')
+  assert.equal(doc.headers[1].enabled, false)
+  assert.ok(doc.query.includes('# Leading file description'))
+
+  const serialized = serializeGraphqlDocument({ ...doc, variables: ' { } ' })
+  assert.ok(serialized.includes('# @header-disabled X-Debug: 1'))
+  assert.ok(!serialized.includes('# @variables'))
 })

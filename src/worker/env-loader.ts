@@ -23,28 +23,76 @@ const IGNORED_DIRS = new Set([
   'coverage'
 ])
 
+function isInsideRoot(realRoot: string, realTarget: string): boolean {
+  const rel = path.relative(realRoot, realTarget)
+  if (!rel) return true
+  return !rel.startsWith('..') && !path.isAbsolute(rel)
+}
+
+function unescapeDoubleQuoted(val: string): string {
+  return val
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+}
+
 export function parseDotEnv(content: string): Record<string, string> {
   const vars: Record<string, string> = {}
-  const lines = content.replace(/\r\n/g, '\n').split('\n')
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim()
+  const lines = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')
+
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trim()
     if (!trimmed || trimmed.startsWith('#')) continue
-    const line = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed
+    const line = /^export[\t ]+/.test(trimmed) ? trimmed.replace(/^export[\t ]+/, '').trim() : trimmed
     const eq = line.indexOf('=')
     if (eq <= 0) continue
     const key = line.slice(0, eq).trim()
     if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(key)) continue
-    let val = line.slice(eq + 1).trim()
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
-      val = val.slice(1, -1)
+    let rawVal = line.slice(eq + 1).trimStart()
+
+    if (rawVal.startsWith('"') || rawVal.startsWith("'")) {
+      const q = rawVal[0]
+      let acc = ''
+      let closed = false
+      let cursor = 1
+
+      while (true) {
+        let escaped = false
+        for (let j = cursor; j < rawVal.length; j++) {
+          const ch = rawVal[j]
+          if (escaped) {
+            acc += '\\' + ch
+            escaped = false
+            continue
+          }
+          if (ch === '\\' && q === '"') {
+            escaped = true
+            continue
+          }
+          if (ch === q) {
+            closed = true
+            break
+          }
+          acc += ch
+        }
+        if (closed || i + 1 >= lines.length) break
+        acc += '\n'
+        i++
+        rawVal = lines[i]
+        cursor = 0
+      }
+
+      vars[key] = q === '"' ? unescapeDoubleQuoted(acc) : acc
     } else {
-      const commentIdx = val.indexOf(' #')
-      if (commentIdx >= 0) val = val.slice(0, commentIdx).trim()
+      const commentMatch = rawVal.match(/[\t ]+#/)
+      const val = (commentMatch && commentMatch.index !== undefined
+        ? rawVal.slice(0, commentMatch.index)
+        : rawVal
+      ).trim()
+      vars[key] = val
     }
-    vars[key] = val
   }
   return vars
 }
@@ -53,31 +101,39 @@ export function loadWorkspaceEnvironments(rootPath: string | null): EnvironmentP
   const profiles: EnvironmentProfile[] = []
   if (!rootPath || !fs.existsSync(rootPath)) return profiles
 
-  // 1. Standard .env files (.env merged with .env.local -> "default", plus .env.<env>)
-  const baseEnv: Record<string, string> = {}
-  const readEnv = (file: string): Record<string, string> | null => {
-    const full = path.join(rootPath, file)
+  let realRoot: string
+  try {
+    realRoot = fs.realpathSync(rootPath)
+  } catch {
+    return profiles
+  }
+
+  const readSafeText = (file: string): string | null => {
+    const full = path.join(realRoot, file)
     if (!fs.existsSync(full)) return null
     try {
-      const stat = fs.statSync(full)
+      const realFull = fs.realpathSync(full)
+      if (!isInsideRoot(realRoot, realFull)) return null
+      const stat = fs.statSync(realFull)
       if (!stat.isFile() || stat.size > 512 * 1024) return null
-      return parseDotEnv(fs.readFileSync(full, 'utf8'))
+      return fs.readFileSync(realFull, 'utf8')
     } catch {
       return null
     }
   }
 
-  const dotEnv = readEnv('.env')
-  const dotEnvLocal = readEnv('.env.local')
-  if (dotEnv) Object.assign(baseEnv, dotEnv)
-  if (dotEnvLocal) Object.assign(baseEnv, dotEnvLocal)
+  // 1. Standard .env files (.env merged with .env.local -> "default (.env)", plus .env.<stage>)
+  const baseEnv: Record<string, string> = {}
+  const dotEnv = readSafeText('.env')
+  const dotEnvLocal = readSafeText('.env.local')
+  if (dotEnv) Object.assign(baseEnv, parseDotEnv(dotEnv))
+  if (dotEnvLocal) Object.assign(baseEnv, parseDotEnv(dotEnvLocal))
   if (Object.keys(baseEnv).length > 0) {
     profiles.push({ name: 'default (.env)', source: 'dotenv', variables: baseEnv })
   }
 
-  // Named .env.<stage> files
   try {
-    for (const entry of fs.readdirSync(rootPath)) {
+    for (const entry of fs.readdirSync(realRoot)) {
       if (
         entry.startsWith('.env.') &&
         entry !== '.env.local' &&
@@ -85,8 +141,10 @@ export function loadWorkspaceEnvironments(rootPath: string | null): EnvironmentP
         entry !== '.env.sample' &&
         entry !== '.env.template'
       ) {
-        const parsed = readEnv(entry)
-        if (parsed && Object.keys(parsed).length > 0) {
+        const text = readSafeText(entry)
+        if (!text) continue
+        const parsed = parseDotEnv(text)
+        if (Object.keys(parsed).length > 0) {
           const suffix = entry.slice(5)
           profiles.push({
             name: suffix,
@@ -100,41 +158,53 @@ export function loadWorkspaceEnvironments(rootPath: string | null): EnvironmentP
     // Ignore unreadable workspace root
   }
 
-  // 2. http-client.env.json & http-client.private.env.json (JetBrains / REST Client standard)
-  const mergeHttpClientJson = (fileName: string, target: Map<string, Record<string, string>>) => {
-    const full = path.join(rootPath, fileName)
-    if (!fs.existsSync(full)) return
+  // 2. http-client.env.json & http-client.private.env.json (supports $shared inheritance)
+  const sharedVars: Record<string, string> = {}
+  const clientEnvs = new Map<string, Record<string, string>>()
+
+  const mergeHttpClientJson = (fileName: string) => {
+    const text = readSafeText(fileName)
+    if (!text) return
     try {
-      const raw = JSON.parse(fs.readFileSync(full, 'utf8')) as Record<string, unknown>
+      const raw = JSON.parse(text) as Record<string, unknown>
+      const sharedObj = raw['$shared']
+      if (sharedObj && typeof sharedObj === 'object' && !Array.isArray(sharedObj)) {
+        for (const [k, v] of Object.entries(sharedObj as Record<string, unknown>)) {
+          if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+            sharedVars[k] = String(v)
+          }
+        }
+      }
       for (const [envName, val] of Object.entries(raw)) {
+        if (envName === '$shared' || envName === '$schema') continue
         if (!val || typeof val !== 'object' || Array.isArray(val)) continue
-        const existing = target.get(envName) || { ...baseEnv }
+        const existing = clientEnvs.get(envName) || {}
         for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
           if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
             existing[k] = String(v)
           }
         }
-        target.set(envName, existing)
+        clientEnvs.set(envName, existing)
       }
     } catch {
       // Ignore malformed JSON
     }
   }
 
-  const clientEnvs = new Map<string, Record<string, string>>()
-  mergeHttpClientJson('http-client.env.json', clientEnvs)
-  mergeHttpClientJson('http-client.private.env.json', clientEnvs)
+  mergeHttpClientJson('http-client.env.json')
+  mergeHttpClientJson('http-client.private.env.json')
 
   for (const [envName, vars] of clientEnvs.entries()) {
+    const mergedVars = { ...baseEnv, ...sharedVars, ...vars }
     const idx = profiles.findIndex((p) => p.name === envName)
     if (idx >= 0) {
       profiles[idx] = {
         name: envName,
         source: 'http-client',
-        variables: { ...profiles[idx].variables, ...vars }
+        variables: { ...profiles[idx].variables, ...sharedVars, ...vars }
       }
     } else {
-      profiles.push({ name: envName, source: 'http-client', variables: vars })
+      profiles.push({ name: envName, source: 'http-client', variables: mergedVars })
     }
   }
 
@@ -194,25 +264,60 @@ export function scanWorkspaceHttpFiles(
   return results
 }
 
+function findExistingAncestorRealpath(targetPath: string): string {
+  let cur = targetPath
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+  return fs.realpathSync(cur)
+}
+
 export function safeWriteWorkspaceFile(
   rootPath: string,
   fileName: string,
-  content: string
+  content: string,
+  overwrite = false
 ): string {
   const cleanName = fileName
     .replace(/\\/g, '/')
     .replace(/^\/+/, '')
     .trim()
+  const lower = cleanName.toLowerCase()
   const finalName =
-    cleanName.endsWith('.http') || cleanName.endsWith('.rest')
+    lower.endsWith('.http') || lower.endsWith('.rest')
       ? cleanName
       : `${cleanName || 'requests'}.http`
-  const resolvedRoot = path.resolve(rootPath)
-  const target = path.resolve(resolvedRoot, finalName)
-  if (!target.startsWith(resolvedRoot + path.sep) && target !== resolvedRoot) {
+
+  const realRoot = fs.realpathSync(rootPath)
+  let target = path.resolve(realRoot, finalName)
+  if (!isInsideRoot(realRoot, target) || target === realRoot) {
     throw new Error('File path must stay inside the active workspace.')
   }
+
+  // Verify existing ancestor symlink does not escape workspace root
+  const realAncestor = findExistingAncestorRealpath(target)
+  if (!isInsideRoot(realRoot, realAncestor)) {
+    throw new Error('File path must stay inside the active workspace.')
+  }
+
+  if (!overwrite && fs.existsSync(target)) {
+    const ext = path.extname(target)
+    const base = target.slice(0, target.length - ext.length)
+    let suffix = 2
+    while (fs.existsSync(`${base}-${suffix}${ext}`) && suffix < 500) {
+      suffix += 1
+    }
+    target = `${base}-${suffix}${ext}`
+  }
+
   fs.mkdirSync(path.dirname(target), { recursive: true })
+  // Re-verify target parent realpath after mkdir
+  const realDir = fs.realpathSync(path.dirname(target))
+  if (!isInsideRoot(realRoot, realDir)) {
+    throw new Error('File path must stay inside the active workspace.')
+  }
   fs.writeFileSync(target, content, 'utf8')
-  return path.relative(resolvedRoot, target).replace(/\\/g, '/')
+  return path.relative(realRoot, target).replace(/\\/g, '/')
 }

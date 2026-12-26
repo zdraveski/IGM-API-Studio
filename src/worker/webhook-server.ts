@@ -1,8 +1,28 @@
 import * as http from 'node:http'
 import type { MockRouteRule, WebhookHit, WebhookServerStatus } from '../shared/types'
 
-const MAX_HITS = 100
+const MAX_HITS = 50
 const MAX_BODY_BYTES = 256 * 1024
+const MAX_HIT_STORED_BODY = 16 * 1024
+
+function sanitizeStatus(status: unknown, fallback = 200): number {
+  const n = Number(status)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(599, Math.max(100, Math.round(n)))
+}
+
+function sanitizeHeaderValue(val: unknown, fallback = 'application/json'): string {
+  const s = typeof val === 'string' ? val.replace(/[\r\n]+/g, '').trim() : ''
+  return s || fallback
+}
+
+function safeDecodeSegment(seg: string): string {
+  try {
+    return decodeURIComponent(seg)
+  } catch {
+    return seg
+  }
+}
 
 function matchMockRoute(
   rule: MockRouteRule,
@@ -13,10 +33,13 @@ function matchMockRoute(
   if (rule.method !== 'ANY' && rule.method.toUpperCase() !== method.toUpperCase()) {
     return null
   }
-  const pat = rule.pathPattern.trim() || '/'
-  if (pat === '*' || pat === '/*') return {}
+  const rawPat = (rule.pathPattern || '/').trim() || '/'
+  if (rawPat === '*' || rawPat === '/*') return {}
+  const pat = rawPat.startsWith('/') ? rawPat : `/${rawPat}`
   if (pat.endsWith('/*')) {
-    const prefix = pat.slice(0, -1)
+    const base = pat.slice(0, -2) || '/'
+    if (pathname === base) return { '*': '' }
+    const prefix = base === '/' ? '/' : `${base}/`
     return pathname.startsWith(prefix) ? { '*': pathname.slice(prefix.length) } : null
   }
   const patSegs = pat.replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
@@ -28,7 +51,7 @@ function matchMockRoute(
     const ps = patSegs[i]
     const actual = pathSegs[i]
     if (ps.startsWith(':')) {
-      params[ps.slice(1)] = decodeURIComponent(actual)
+      params[ps.slice(1)] = safeDecodeSegment(actual)
     } else if (ps !== '*' && ps !== actual) {
       return null
     }
@@ -50,6 +73,8 @@ function interpolateMockBody(
 
 export class WebhookCatcherServer {
   private server: http.Server | null = null
+  private startPromise: Promise<WebhookServerStatus> | null = null
+  private pendingTimers = new Set<ReturnType<typeof setTimeout>>()
   private port: number | null = null
   private replyStatus = 200
   private replyContentType = 'application/json'
@@ -69,6 +94,15 @@ export class WebhookCatcherServer {
   }
 
   getStatus(): WebhookServerStatus {
+    // Keep serialized status payload well below Orca's 256 KiB panel.post limit
+    let budget = 140 * 1024
+    const boundedHits: WebhookHit[] = []
+    for (const h of this.hits) {
+      const approx = h.body.length + 512
+      if (budget - approx < 0 && boundedHits.length > 0) break
+      budget -= approx
+      boundedHits.push(h)
+    }
     return {
       running: this.server !== null && this.port !== null,
       port: this.port,
@@ -77,30 +111,40 @@ export class WebhookCatcherServer {
       replyContentType: this.replyContentType,
       replyBody: this.replyBody,
       mockRoutes: this.mockRoutes,
-      hits: this.hits
+      hits: boundedHits
     }
   }
 
   setMockRoutes(routes: MockRouteRule[]): WebhookServerStatus {
-    this.mockRoutes = routes.map((r) => ({
-      id: r.id || `mock-${Date.now().toString(36)}`,
-      enabled: Boolean(r.enabled),
-      method: r.method || 'ANY',
-      pathPattern: r.pathPattern.trim() || '/',
-      status: Math.min(599, Math.max(100, Math.round(r.status) || 200)),
-      delayMs: Math.min(10000, Math.max(0, Math.round(r.delayMs) || 0)),
-      contentType: r.contentType.trim() || 'application/json',
-      body: r.body ?? ''
-    }))
+    const safeList = Array.isArray(routes) ? routes : []
+    this.mockRoutes = safeList
+      .filter((r): r is MockRouteRule => Boolean(r && typeof r === 'object'))
+      .map((r) => ({
+        id: (typeof r.id === 'string' && r.id) || `mock-${Date.now().toString(36)}`,
+        enabled: Boolean(r.enabled),
+        method: r.method || 'ANY',
+        pathPattern: (typeof r.pathPattern === 'string' ? r.pathPattern.trim() : '') || '/',
+        status: sanitizeStatus(r.status, 200),
+        delayMs: Math.min(
+          10000,
+          Math.max(0, Number.isFinite(Number(r.delayMs)) ? Math.round(Number(r.delayMs)) : 0)
+        ),
+        contentType: sanitizeHeaderValue(r.contentType, 'application/json'),
+        body: typeof r.body === 'string' ? r.body : ''
+      }))
     const status = this.getStatus()
     this.onStatus(status)
     return status
   }
 
-  updateReply(replyStatus: number, replyContentType: string, replyBody: string): WebhookServerStatus {
-    this.replyStatus = Math.min(599, Math.max(100, Math.round(replyStatus) || 200))
-    this.replyContentType = replyContentType.trim() || 'application/json'
-    this.replyBody = replyBody
+  updateReply(
+    replyStatus: number,
+    replyContentType: string,
+    replyBody: string
+  ): WebhookServerStatus {
+    this.replyStatus = sanitizeStatus(replyStatus, 200)
+    this.replyContentType = sanitizeHeaderValue(replyContentType, 'application/json')
+    this.replyBody = typeof replyBody === 'string' ? replyBody : ''
     const status = this.getStatus()
     this.onStatus(status)
     return status
@@ -119,106 +163,184 @@ export class WebhookCatcherServer {
     replyContentType?: string
     replyBody?: string
   }): Promise<WebhookServerStatus> {
-    if (options?.replyStatus !== undefined) this.replyStatus = options.replyStatus
-    if (options?.replyContentType !== undefined) this.replyContentType = options.replyContentType
-    if (options?.replyBody !== undefined) this.replyBody = options.replyBody
-
-    if (this.server) {
-      return this.getStatus()
+    const desiredPort = options?.port ?? 0
+    if (!Number.isInteger(desiredPort) || desiredPort < 0 || desiredPort > 65535) {
+      throw new Error(`Invalid port: ${desiredPort} (expected integer 0..65535).`)
     }
 
-    const desiredPort = options?.port ?? 0
-    const server = http.createServer((req, res) => {
-      const chunks: Buffer[] = []
-      let bytes = 0
-      req.on('data', (chunk: Buffer) => {
-        if (bytes < MAX_BODY_BYTES) {
-          const take = chunk.subarray(0, MAX_BODY_BYTES - bytes)
-          chunks.push(take)
-          bytes += take.byteLength
-        }
-      })
-      req.on('end', () => {
-        const rawUrl = req.url || '/'
-        const parsed = new URL(rawUrl, `http://127.0.0.1:${this.port || 80}`)
-        const method = (req.method || 'GET').toUpperCase()
-        const query: Record<string, string> = {}
-        parsed.searchParams.forEach((v, k) => {
-          query[k] = v
+    if (options?.replyStatus !== undefined) {
+      this.replyStatus = sanitizeStatus(options.replyStatus, 200)
+    }
+    if (options?.replyContentType !== undefined) {
+      this.replyContentType = sanitizeHeaderValue(options.replyContentType, 'application/json')
+    }
+    if (options?.replyBody !== undefined) {
+      this.replyBody = typeof options.replyBody === 'string' ? options.replyBody : ''
+    }
+
+    if (this.server) return this.getStatus()
+    if (this.startPromise) return await this.startPromise
+
+    this.startPromise = (async () => {
+      const server = http.createServer((req, res) => {
+        req.on('error', () => {
+          // ignore client reset
         })
-        const headers: Record<string, string> = {}
-        for (const [k, v] of Object.entries(req.headers)) {
-          if (v === undefined) continue
-          headers[k] = Array.isArray(v) ? v.join(', ') : v
-        }
+        res.on('error', () => {
+          // ignore write error on aborted socket
+        })
 
-        // Check multi-route mock rules first
-        let statusToSend = this.replyStatus
-        let ctToSend = this.replyContentType
-        let bodyToSend = this.replyBody
-        let delayMs = 0
-
-        for (const rule of this.mockRoutes) {
-          const params = matchMockRoute(rule, method, parsed.pathname)
-          if (params !== null) {
-            statusToSend = rule.status
-            ctToSend = rule.contentType
-            bodyToSend = interpolateMockBody(rule.body, params, query)
-            delayMs = rule.delayMs
-            break
+        const chunks: Buffer[] = []
+        let bytes = 0
+        req.on('data', (chunk: Buffer) => {
+          if (bytes < MAX_BODY_BYTES) {
+            const take = chunk.subarray(0, MAX_BODY_BYTES - bytes)
+            chunks.push(take)
+            bytes += take.byteLength
           }
-        }
+        })
+        req.on('end', () => {
+          try {
+            const rawUrl = req.url || '/'
+            let parsed: URL
+            try {
+              parsed = new URL(rawUrl, `http://127.0.0.1:${this.port || 80}`)
+            } catch {
+              if (!res.writableEnded && !res.destroyed) {
+                res.statusCode = 400
+                res.setHeader('Content-Type', 'application/json')
+                res.end(JSON.stringify({ error: 'Malformed request URL' }))
+              }
+              return
+            }
 
-        const hit: WebhookHit = {
-          id: `wh-${Date.now().toString(36)}-${++this.seq}`,
-          timestamp: Date.now(),
-          method,
-          path: parsed.pathname,
-          query,
-          headers,
-          body: Buffer.concat(chunks).toString('utf8'),
-          remoteAddress: req.socket.remoteAddress || '127.0.0.1',
-          responseStatus: statusToSend
-        }
+            const method = (req.method || 'GET').toUpperCase()
+            const query: Record<string, string> = {}
+            parsed.searchParams.forEach((v, k) => {
+              query[k] = v
+            })
+            const headers: Record<string, string> = {}
+            for (const [k, v] of Object.entries(req.headers)) {
+              if (v === undefined) continue
+              headers[k] = Array.isArray(v) ? v.join(', ') : v
+            }
 
-        this.hits = [hit, ...this.hits].slice(0, MAX_HITS)
-        this.onHit(hit)
+            let statusToSend = this.replyStatus
+            let ctToSend = this.replyContentType
+            let bodyToSend = this.replyBody
+            let delayMs = 0
 
-        const finish = () => {
-          if (res.writableEnded) return
-          res.statusCode = statusToSend
-          res.setHeader('Content-Type', ctToSend)
-          res.setHeader('Access-Control-Allow-Origin', '*')
-          res.setHeader('Access-Control-Allow-Headers', '*')
-          res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
-          res.end(bodyToSend)
-        }
+            for (const rule of this.mockRoutes) {
+              const params = matchMockRoute(rule, method, parsed.pathname)
+              if (params !== null) {
+                statusToSend = rule.status
+                ctToSend = rule.contentType
+                bodyToSend = interpolateMockBody(rule.body, params, query)
+                delayMs = rule.delayMs
+                break
+              }
+            }
 
-        if (delayMs > 0) {
-          setTimeout(finish, delayMs)
-        } else {
-          finish()
-        }
+            const fullBody = Buffer.concat(chunks).toString('utf8')
+            const storedBody =
+              fullBody.length > MAX_HIT_STORED_BODY
+                ? `${fullBody.slice(0, MAX_HIT_STORED_BODY)}\n... [truncated ${fullBody.length - MAX_HIT_STORED_BODY} chars]`
+                : fullBody
+
+            const hit: WebhookHit = {
+              id: `wh-${Date.now().toString(36)}-${++this.seq}`,
+              timestamp: Date.now(),
+              method,
+              path: parsed.pathname,
+              query,
+              headers,
+              body: storedBody,
+              remoteAddress: req.socket.remoteAddress || '127.0.0.1',
+              responseStatus: statusToSend
+            }
+
+            this.hits = [hit, ...this.hits].slice(0, MAX_HITS)
+            this.onHit(hit)
+
+            const finish = () => {
+              if (res.writableEnded || res.destroyed) return
+              try {
+                res.statusCode = sanitizeStatus(statusToSend, 200)
+                res.setHeader('Content-Type', sanitizeHeaderValue(ctToSend, 'application/json'))
+                res.setHeader('Access-Control-Allow-Origin', '*')
+                res.setHeader('Access-Control-Allow-Headers', '*')
+                res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS')
+                res.end(bodyToSend)
+              } catch {
+                // socket may have closed concurrently
+              }
+            }
+
+            if (delayMs > 0) {
+              const timer = setTimeout(() => {
+                this.pendingTimers.delete(timer)
+                finish()
+              }, delayMs)
+              this.pendingTimers.add(timer)
+              res.once('close', () => {
+                clearTimeout(timer)
+                this.pendingTimers.delete(timer)
+              })
+            } else {
+              finish()
+            }
+          } catch (err) {
+            if (!res.writableEnded && !res.destroyed) {
+              res.statusCode = 500
+              res.setHeader('Content-Type', 'application/json')
+              res.end(
+                JSON.stringify({
+                  error: err instanceof Error ? err.message : 'Mock server internal error'
+                })
+              )
+            }
+          }
+        })
       })
-    })
 
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(desiredPort, '127.0.0.1', () => {
-        server.removeListener('error', reject)
-        resolve()
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(desiredPort, '127.0.0.1', () => {
+          server.removeListener('error', reject)
+          server.on('error', () => {
+            // Keep server resilient to late socket errors
+          })
+          resolve()
+        })
       })
-    })
 
-    const addr = server.address()
-    this.server = server
-    this.port = typeof addr === 'object' && addr ? addr.port : desiredPort
-    const status = this.getStatus()
-    this.onStatus(status)
-    return status
+      const addr = server.address()
+      this.server = server
+      this.port = typeof addr === 'object' && addr ? addr.port : desiredPort
+      const status = this.getStatus()
+      this.onStatus(status)
+      return status
+    })()
+
+    try {
+      return await this.startPromise
+    } finally {
+      this.startPromise = null
+    }
   }
 
   async stop(): Promise<WebhookServerStatus> {
+    for (const t of this.pendingTimers) clearTimeout(t)
+    this.pendingTimers.clear()
+
+    if (this.startPromise) {
+      try {
+        await this.startPromise
+      } catch {
+        // ignore failed start
+      }
+    }
+
     if (!this.server) return this.getStatus()
     const srv = this.server
     this.server = null
