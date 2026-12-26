@@ -1,0 +1,197 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "api-studio",
+  "name": "API Studio",
+  "version": "0.1.0",
+  "description": "Visual .http/.rest custom editor and sidebar API client for Orca: REST & GraphQL schema introspection, collection runner with # @set chaining, timing waterfall & response diff, worktree .env & encrypted secrets, WebSocket/SSE streams, local webhook catcher, cURL/Postman/OpenAPI import, and one-click Agent handoff.",
+  "icon": "images/icon.png",
+  "author": {
+    "name": "zdraveski"
+  },
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "customEditors": [
+      {
+        "id": "http-editor",
+        "title": "API Studio",
+        "extensions": [
+          ".http",
+          ".rest"
+        ],
+        "entry": "src/editor/main.ts",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "new-http",
+        "title": "HTTP Request (.http)",
+        "extension": ".http",
+        "template": "templates/starter.http"
+      }
+    ],
+    "panels": [
+      {
+        "id": "studio",
+        "title": "API Studio",
+        "icon": {
+          "path": "M4 7h10M11 4l3 3-3 3M20 17H10M13 14l-3 3 3 3M4 17h2M18 7h2",
+          "viewBox": "0 0 24 24",
+          "mode": "stroke"
+        },
+        "entry": "src/panel/main.ts",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "commands": [
+      {
+        "id": "api-studio.openPanel",
+        "title": "API Studio: Toggle Sidebar",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "api-studio.refreshWorkspace",
+        "title": "API Studio: Refresh Workspace Files & Environments"
+      },
+      {
+        "id": "api-studio.toggleWebhook",
+        "title": "API Studio: Start or Stop Local Webhook Catcher"
+      },
+      {
+        "id": "api-studio.clearHistory",
+        "title": "API Studio: Clear Request History"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "api-studio.toggleWebhook",
+        "key": "Mod+Shift+W",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "env-status",
+        "text": "API: default",
+        "icon": "globe",
+        "tone": "neutral",
+        "tooltip": "API Studio active environment & webhook server",
+        "command": "api-studio.openPanel"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "defaultTimeoutMs",
+        "title": "Request timeout (ms)",
+        "description": "Default timeout in milliseconds for HTTP requests.",
+        "type": "integer",
+        "default": 30000,
+        "minimum": 1000,
+        "maximum": 120000
+      },
+      {
+        "key": "followRedirects",
+        "title": "Follow HTTP redirects",
+        "description": "Automatically follow 3xx redirects (up to 10 hops) and record the redirect chain.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "allowInsecureLocalhost",
+        "title": "Allow self-signed HTTPS on localhost",
+        "description": "Ignore TLS certificate errors only when targeting localhost, 127.0.0.1, or ::1.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "defaultAgent",
+        "title": "Default coding agent for handoff",
+        "description": "Agent started when you click Debug with Agent, Generate Types, or Write Tests.",
+        "type": "string",
+        "default": "claude",
+        "enum": [
+          "claude",
+          "codex",
+          "gemini",
+          "antigravity",
+          "opencode"
+        ],
+        "enumLabels": [
+          "Claude Code",
+          "Codex",
+          "Gemini CLI",
+          "Antigravity",
+          "OpenCode"
+        ]
+      },
+      {
+        "key": "maxHistory",
+        "title": "Max history entries",
+        "description": "Number of recent requests kept in plugin storage for replay and diffing.",
+        "type": "integer",
+        "default": 50,
+        "minimum": 10,
+        "maximum": 200
+      },
+      {
+        "key": "webhookPort",
+        "title": "Preferred webhook catcher port",
+        "description": "Localhost port for the built-in webhook catcher (0 picks an available port automatically).",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 65535
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ],
+  "cover": {
+    "path": "images/cover.png",
+    "alt": "API Studio for Orca showing the visual .http custom editor with live variable resolution beside the API Studio sidebar panel"
+  },
+  "screenshots": [
+    {
+      "path": "images/screenshot-dark.png",
+      "alt": "API Studio visual .http editor with request rail, Run All, cURL import, and Headers tab next to the workspace sidebar panel",
+      "caption": "Visual .http custom editor and worktree-aware sidebar panel",
+      "theme": "dark"
+    }
+  ]
+}

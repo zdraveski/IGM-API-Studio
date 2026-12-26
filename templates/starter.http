@@ -1,0 +1,21 @@
+# API Studio — Quick Start
+# Variables from your active worktree's .env and http-client.env.json work automatically via {{VAR}}.
+
+@baseUrl = http://localhost:3000
+
+### Health check
+# @expect status 200
+GET {{baseUrl}}/health
+Accept: application/json
+
+### Create item
+# @expect status 201
+# @expect json $.ok == true
+POST {{baseUrl}}/api/items
+Content-Type: application/json
+Authorization: Bearer {{API_TOKEN}}
+
+{
+  "name": "Example item",
+  "createdAt": "{{$isoTimestamp}}"
+}
