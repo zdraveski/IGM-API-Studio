@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "api-studio",
   "name": "API Studio",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Full API Studio for Orca: visual .http/.rest & .graphql editors, repo route auto-scanner + OpenAPI YAML/JSON Try-It, GraphQL schema introspection, form/multipart uploads & cookie jar, multi-route local mock & webhook server, 6-lang codegen, p95 load benchmark, golden contract diff, WebSocket/SSE, and 1-click Agent handoff.",
   "icon": "images/icon.png",
   "author": {

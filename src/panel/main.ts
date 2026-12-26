@@ -32,6 +32,13 @@ let activeTab: PanelTab = 'files'
 let workspace: WorkspaceSnapshot | null = null
 let discoveredRoutes: DiscoveredRoute[] = []
 let scanningRoutes = false
+let quickMethod: HttpMethod = 'GET'
+let quickUrl = 'http://localhost:3000/health'
+let quickSending = false
+let quickAbort: AbortController | null = null
+let replayTargetUrl = 'http://localhost:3000'
+let customEnvName = ''
+let customEnvText = 'baseUrl=http://localhost:3000\nAPI_VERSION=v1'
 let cookies: CookieEntry[] = []
 let history: HistoryEntry[] = []
 let selectedHistoryId = ''
@@ -176,12 +183,12 @@ function renderTabs(): void {
   const tabs: { id: PanelTab; label: string }[] = [
     { id: 'files', label: `Files (${workspace?.files.length ?? 0})` },
     { id: 'history', label: `History (${history.length})` },
-    { id: 'streams', label: 'WS / SSE' },
+    { id: 'streams', label: 'WS/SSE' },
     {
       id: 'webhooks',
       label: `Mock${webhookStatus.hits.length ? ` (${webhookStatus.hits.length})` : ''}`
     },
-    { id: 'import', label: 'Import & Env' }
+    { id: 'import', label: 'Env/Import' }
   ]
   for (const t of tabs) {
     const btn = document.createElement('button')
@@ -199,7 +206,102 @@ function renderTabs(): void {
 }
 enableTablistKeyboard(tabBar)
 
+async function runQuickRequest(method: HttpMethod, url: string, name?: string, body = ''): Promise<void> {
+  if (quickSending) {
+    quickAbort?.abort()
+    return
+  }
+  if (!url.trim()) {
+    showToast('Enter a URL first.')
+    return
+  }
+  quickMethod = method
+  quickUrl = url
+  quickSending = true
+  quickAbort = new AbortController()
+  renderBody()
+  try {
+    const res = await orca.plugin.request(
+      'http.send',
+      {
+        request: {
+          id: `quick-${Date.now().toString(36)}`,
+          name: name || `${method} ${url.replace(/^https?:\/\/[^/]+/i, '').slice(0, 36) || '/'}`,
+          method,
+          url: url.trim(),
+          headers: [
+            { key: 'Accept', value: 'application/json', enabled: true },
+            ...(body.trim() ? [{ key: 'Content-Type', value: 'application/json', enabled: true }] : [])
+          ],
+          body,
+          bodyKind: 'raw',
+          auth: { type: 'none' },
+          expects: [],
+          comments: []
+        },
+        envName: workspace?.activeEnv
+      },
+      { signal: quickAbort.signal }
+    )
+    selectedHistoryId = res.entry.id
+    await refreshHistory()
+    activeTab = 'history'
+    renderTabs()
+    renderBody()
+    showToast(`${res.response.status || 'ERR'} · ${res.response.timing.totalMs}ms`)
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Request cancelled or failed')
+  } finally {
+    quickSending = false
+    quickAbort = null
+    renderBody()
+  }
+}
+
 function renderFilesTab(): void {
+  // Quick Ad-Hoc Scratchpad Request Bar (zero-friction testing without creating a file)
+  const quickCard = document.createElement('div')
+  quickCard.className = 'card'
+  quickCard.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
+  const qRow = document.createElement('div')
+  qRow.className = 'row'
+  const qMeth = document.createElement('select')
+  qMeth.setAttribute('aria-label', 'Quick request method')
+  qMeth.className = 'mono'
+  for (const m of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as HttpMethod[]) {
+    const o = document.createElement('option')
+    o.value = m
+    o.textContent = m
+    o.selected = m === quickMethod
+    qMeth.append(o)
+  }
+  qMeth.addEventListener('change', () => {
+    quickMethod = qMeth.value as HttpMethod
+  })
+  const qUrl = document.createElement('input')
+  qUrl.type = 'text'
+  qUrl.className = 'mono'
+  qUrl.style.flex = '1 1 auto'
+  qUrl.value = quickUrl
+  qUrl.placeholder = 'Quick request URL or {{baseUrl}}/health'
+  qUrl.addEventListener('input', () => {
+    quickUrl = qUrl.value
+  })
+  qUrl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      void runQuickRequest(quickMethod, quickUrl)
+    }
+  })
+  const qSend = document.createElement('button')
+  qSend.type = 'button'
+  qSend.className = quickSending ? 'sm danger' : 'sm primary'
+  qSend.textContent = quickSending ? 'Cancel' : 'Send'
+  qSend.addEventListener('click', () => void runQuickRequest(quickMethod, quickUrl))
+  qRow.append(qMeth, qUrl, qSend)
+  quickCard.append(qRow)
+  body.append(quickCard)
+
   const actions = document.createElement('div')
   actions.className = 'row'
   const newBtn = document.createElement('button')
@@ -295,6 +397,15 @@ function renderFilesTab(): void {
       rRow.className = 'row'
       rRow.innerHTML = `<span class="badge m-${rt.method}">${rt.method}</span><span class="mono truncate" style="flex:1 1 auto"></span><span class="badge m-HEAD">${rt.framework}</span>`
       rRow.querySelector('.truncate')!.textContent = rt.path
+      const tryBtn = document.createElement('button')
+      tryBtn.type = 'button'
+      tryBtn.className = 'sm ghost'
+      tryBtn.textContent = 'Try'
+      tryBtn.title = `Run ${rt.method} {{baseUrl}}${rt.path}`
+      tryBtn.addEventListener('click', () =>
+        void runQuickRequest(rt.method, `{{baseUrl}}${rt.path}`, rt.name, rt.sampleBody || '')
+      )
+      rRow.append(tryBtn)
       rList.append(rRow)
     }
     rCard.append(rList)
@@ -418,9 +529,14 @@ function renderHistoryTab(): void {
   const list = document.createElement('div')
   list.style.cssText = 'display:flex;flex-direction:column;gap:3px;max-block-size:200px;overflow:auto;'
   for (const h of history) {
+    const rowWrap = document.createElement('div')
+    rowWrap.className = 'row'
+    rowWrap.style.gap = '3px'
+
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = `list-item${h.id === selectedHistoryId ? ' active' : ''}`
+    btn.style.flex = '1 1 auto'
     const m = document.createElement('span')
     m.className = `badge m-${h.method}`
     m.textContent = h.method
@@ -440,7 +556,22 @@ function renderHistoryTab(): void {
       selectedHistoryId = h.id
       renderBody()
     })
-    list.append(btn)
+
+    const delBtn = document.createElement('button')
+    delBtn.type = 'button'
+    delBtn.className = 'ghost sm'
+    delBtn.textContent = '×'
+    delBtn.title = 'Delete entry'
+    delBtn.addEventListener('click', async () => {
+      await orca.plugin.request('history.delete', { id: h.id })
+      history = history.filter((x) => x.id !== h.id)
+      if (selectedHistoryId === h.id) selectedHistoryId = history[0]?.id || ''
+      renderTabs()
+      renderBody()
+    })
+
+    rowWrap.append(btn, delBtn)
+    list.append(rowWrap)
   }
   body.append(list)
 
@@ -454,10 +585,31 @@ function renderHistoryTab(): void {
   const dHead = document.createElement('div')
   dHead.className = 'row wrap'
   dHead.innerHTML = `<span class="badge m-${cur.method}">${cur.method}</span><span class="badge ${statusClass(cur.response.status)}">${cur.response.status} ${cur.response.statusText}</span><span class="mono muted">${cur.response.timing.totalMs}ms · ${formatBytes(cur.response.sizeBytes)} · ${formatTimeAgo(cur.response.timestamp)}</span>`
+  const replayBtn = document.createElement('button')
+  replayBtn.type = 'button'
+  replayBtn.className = 'sm primary'
+  replayBtn.textContent = 'Replay'
+  replayBtn.addEventListener('click', () =>
+    void runQuickRequest(
+      cur.method as HttpMethod,
+      cur.url,
+      cur.name,
+      cur.requestBody || ''
+    )
+  )
+  dHead.append(replayBtn)
+
   const urlEl = document.createElement('div')
   urlEl.className = 'mono muted truncate'
   urlEl.title = cur.resolvedUrl
   urlEl.textContent = cur.resolvedUrl
+
+  if (cur.response.error) {
+    const errDiv = document.createElement('div')
+    errDiv.style.cssText = 'color:var(--as-err);font-size:12px;'
+    errDiv.textContent = `${cur.response.error}${cur.response.errorHint ? ` — ${cur.response.errorHint}` : ''}`
+    detail.append(errDiv)
+  }
 
   const agentBar = document.createElement('div')
   agentBar.className = 'row wrap'
@@ -992,7 +1144,35 @@ function renderWebhooksTab(): void {
     bodyPre.style.maxBlockSize = '180px'
     renderHighlightedJson(bodyPre, tryFormatJson(cur.body).formatted)
 
-    card.append(hTitle, hdrPre, bodyPre)
+    // Replay captured webhook payload against local app URL
+    const repRow = document.createElement('div')
+    repRow.className = 'row'
+    const repUrl = document.createElement('input')
+    repUrl.type = 'text'
+    repUrl.className = 'mono'
+    repUrl.style.flex = '1 1 auto'
+    repUrl.value = `${replayTargetUrl.replace(/\/$/, '')}${cur.path}`
+    repUrl.placeholder = 'http://localhost:3000/webhooks'
+    const repBtn = document.createElement('button')
+    repBtn.type = 'button'
+    repBtn.className = 'sm primary'
+    repBtn.textContent = 'Replay Hit'
+    repBtn.addEventListener('click', () => {
+      try {
+        replayTargetUrl = new URL(repUrl.value).origin
+      } catch {
+        // keep default
+      }
+      void runQuickRequest(
+        cur.method as HttpMethod,
+        repUrl.value,
+        `Replay ${cur.method} ${cur.path}`,
+        cur.body
+      )
+    })
+    repRow.append(repUrl, repBtn)
+
+    card.append(hTitle, hdrPre, bodyPre, repRow)
     body.append(card)
   }
 }
@@ -1194,6 +1374,92 @@ function renderImportAndEnvTab(): void {
     envCard.append(hint)
   }
   body.append(envCard)
+
+  // 3b. Custom Environments Editor (env.saveCustom / env.deleteCustom)
+  const ceCard = document.createElement('div')
+  ceCard.className = 'card'
+  ceCard.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
+  const ceTitle = document.createElement('strong')
+  ceTitle.textContent = 'Custom Environments (staging, prod, etc.)'
+  ceCard.append(ceTitle)
+
+  const customProfiles = (workspace?.environments || []).filter((e) => e.source === 'custom')
+  for (const prof of customProfiles) {
+    const r = document.createElement('div')
+    r.className = 'row'
+    const lbl = document.createElement('span')
+    lbl.className = 'mono truncate'
+    lbl.style.flex = '1 1 auto'
+    lbl.textContent = `${prof.name} (${Object.keys(prof.variables).length} vars)`
+    const loadBtn = document.createElement('button')
+    loadBtn.type = 'button'
+    loadBtn.className = 'sm ghost'
+    loadBtn.textContent = 'Edit'
+    loadBtn.addEventListener('click', () => {
+      customEnvName = prof.name
+      customEnvText = Object.entries(prof.variables)
+        .map(([k, v]) => `${k}=${v}`)
+        .join('\n')
+      renderBody()
+    })
+    const delBtn = document.createElement('button')
+    delBtn.type = 'button'
+    delBtn.className = 'sm danger'
+    delBtn.textContent = 'Delete'
+    delBtn.addEventListener('click', async () => {
+      await orca.plugin.request('env.deleteCustom', { name: prof.name })
+      await refreshWorkspace(true)
+      showToast(`Deleted environment ${prof.name}`)
+    })
+    r.append(lbl, loadBtn, delBtn)
+    ceCard.append(r)
+  }
+
+  const ceNameInp = document.createElement('input')
+  ceNameInp.type = 'text'
+  ceNameInp.className = 'mono'
+  ceNameInp.value = customEnvName
+  ceNameInp.placeholder = 'Environment name (e.g. staging)'
+  ceNameInp.addEventListener('input', () => {
+    customEnvName = ceNameInp.value
+  })
+
+  const ceTa = document.createElement('textarea')
+  ceTa.className = 'code'
+  ceTa.rows = 3
+  ceTa.value = customEnvText
+  ceTa.placeholder = 'baseUrl=https://staging.example.com\nAPI_VERSION=v2'
+  ceTa.addEventListener('input', () => {
+    customEnvText = ceTa.value
+  })
+
+  const ceSave = document.createElement('button')
+  ceSave.type = 'button'
+  ceSave.className = 'sm primary'
+  ceSave.style.alignSelf = 'flex-start'
+  ceSave.textContent = 'Save Custom Environment'
+  ceSave.addEventListener('click', async () => {
+    const name = customEnvName.trim()
+    if (!name) {
+      showToast('Enter an environment name first.')
+      return
+    }
+    const vars: Record<string, string> = {}
+    for (const line of customEnvText.split('\n')) {
+      const eq = line.indexOf('=')
+      if (eq > 0) {
+        const k = line.slice(0, eq).trim()
+        if (k && !k.startsWith('#')) vars[k] = line.slice(eq + 1).trim()
+      }
+    }
+    await orca.plugin.request('env.saveCustom', { name, variables: vars })
+    await orca.plugin.request('env.select', { name })
+    await refreshWorkspace(true)
+    showToast(`Saved & selected environment "${name}"`)
+  })
+
+  ceCard.append(ceNameInp, ceTa, ceSave)
+  body.append(ceCard)
 
   // 4. Automatic Domain Cookie Jar Manager
   const cCard = document.createElement('div')

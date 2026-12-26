@@ -26,8 +26,52 @@ export interface ExecuteOptions {
 }
 
 const MAX_BODY_CAPTURE_BYTES = 512 * 1024
+const MAX_BINARY_PREVIEW_BYTES = 256 * 1024
 const MAX_REDIRECTS = 10
 const MAX_UPLOAD_FILE_BYTES = 16 * 1024 * 1024
+
+function isBinaryContentType(contentType: string): boolean {
+  const ct = contentType.toLowerCase().split(';')[0].trim()
+  if (!ct) return false
+  if (ct === 'image/svg+xml') return false
+  return (
+    ct.startsWith('image/') ||
+    ct.startsWith('audio/') ||
+    ct.startsWith('video/') ||
+    ct.startsWith('font/') ||
+    ct === 'application/pdf' ||
+    ct === 'application/zip' ||
+    ct === 'application/gzip' ||
+    ct === 'application/octet-stream' ||
+    ct === 'application/wasm'
+  )
+}
+
+export function diagnoseNetworkError(message: string, targetUrl: string): string {
+  const m = message.toLowerCase()
+  if (m.includes('econnrefused')) {
+    let host = targetUrl
+    try {
+      host = new URL(targetUrl).host
+    } catch {
+      // keep raw
+    }
+    return `Connection refused at ${host}. Is your local dev server running, or start API Studio's Mock Server on that port?`
+  }
+  if (m.includes('enotfound') || m.includes('getaddrinfo')) {
+    return 'DNS lookup failed. Check the hostname spelling or switch your active Environment ({{baseUrl}}).'
+  }
+  if (m.includes('cert') || m.includes('self signed') || m.includes('unable to verify') || m.includes('tls')) {
+    return 'TLS certificate verification failed. For local HTTPS, enable "Allow self-signed HTTPS on localhost" in API Studio Settings.'
+  }
+  if (m.includes('timed out') || m.includes('etimedout')) {
+    return 'Request timed out. Increase "Request timeout (ms)" in API Studio Settings or verify the server handler responds.'
+  }
+  if (m.includes('cancelled') || m.includes('abort')) {
+    return 'Request was cancelled.'
+  }
+  return 'Verify the URL scheme (http/https), network connectivity, and server logs.'
+}
 
 function isLocalHostname(hostname: string): boolean {
   const h = hostname.toLowerCase()
@@ -266,6 +310,8 @@ async function performSingleRequest(params: {
   setCookies: string[]
   body: string
   bodyTruncated: boolean
+  isBinary: boolean
+  bodyBase64?: string
   sizeBytes: number
   timing: TimingBreakdown
 }> {
@@ -282,7 +328,7 @@ async function performSingleRequest(params: {
 
     const reqHeaders: Record<string, string> = {
       'Accept-Encoding': 'gzip, deflate, br',
-      'User-Agent': 'Orca-API-Studio/0.2.0',
+      'User-Agent': 'Orca-API-Studio/1.0.0',
       ...params.headers
     }
 
@@ -341,9 +387,20 @@ async function performSingleRequest(params: {
           headers[k] = Array.isArray(v) ? v.join(', ') : v
         }
         const encoding = res.headers['content-encoding']
-        const body = truncated
-          ? combined.toString('utf8')
-          : decodeBody(combined, Array.isArray(encoding) ? encoding[0] : encoding)
+        const ctHeader = headers['content-type'] || ''
+        const binary = isBinaryContentType(ctHeader)
+        let body = ''
+        let bodyBase64: string | undefined
+        if (binary) {
+          body = `[Binary ${ctHeader || 'application/octet-stream'} — ${totalBytes} bytes]`
+          if (combined.byteLength <= MAX_BINARY_PREVIEW_BYTES && !truncated) {
+            bodyBase64 = combined.toString('base64')
+          }
+        } else {
+          body = truncated
+            ? combined.toString('utf8')
+            : decodeBody(combined, Array.isArray(encoding) ? encoding[0] : encoding)
+        }
 
         const dnsMs = roundMs(tLookup - t0)
         const tcpMs = roundMs(tConnect - tLookup)
@@ -360,6 +417,8 @@ async function performSingleRequest(params: {
           setCookies: rawSetCookies,
           body,
           bodyTruncated: truncated,
+          isBinary: binary,
+          ...(bodyBase64 ? { bodyBase64 } : {}),
           sizeBytes: totalBytes,
           timing: { dnsMs, tcpMs, tlsMs, ttfbMs, downloadMs, totalMs }
         })
@@ -520,6 +579,8 @@ export async function executeHttpRequest(
       headers: lastResult.headers,
       body: lastResult.body,
       bodyTruncated: lastResult.bodyTruncated,
+      ...(lastResult.isBinary ? { isBinary: true } : {}),
+      ...(lastResult.bodyBase64 ? { bodyBase64: lastResult.bodyBase64 } : {}),
       contentType: lastResult.headers['content-type'] || '',
       sizeBytes: lastResult.sizeBytes,
       timing: lastResult.timing,
@@ -584,6 +645,7 @@ export async function executeHttpRequest(
         actual: msg
       })),
       error: msg,
+      errorHint: diagnoseNetworkError(msg, currentUrl),
       timestamp: startedAt
     }
     return {

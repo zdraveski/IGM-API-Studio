@@ -6,10 +6,10 @@ import {
   buildEffectiveHeaders,
   buildUrlWithParams,
   createEmptyRequest,
+  createUndoHistory,
   parseExpectRule,
   parseQueryParams,
-  resolveTemplate,
-  toCurlCommand
+  resolveTemplate
 } from '../shared/http-parser'
 import { importCurl } from '../shared/importers'
 import { enableTablistKeyboard, renderHighlightedJson } from '../shared/json-highlight'
@@ -45,25 +45,26 @@ type ReqTab = 'params' | 'headers' | 'auth' | 'body' | 'tests'
 type ResTab = 'body' | 'headers' | 'timing' | 'tests' | 'diff' | 'contract' | 'benchmark'
 
 let httpDoc: HttpDocument = { preamble: [], variables: [], requests: [createEmptyRequest(1)] }
+let undoStack = createUndoHistory(httpDoc)
 let selectedReqIdx = 0
 let reqTab: ReqTab = 'headers'
 let resTab: ResTab = 'body'
-let bodyMode: BodyKind = 'raw'
 let prettyJson = true
 let responseSearch = ''
 let sending = false
 let runningAll = false
 let benchmarking = false
+let activeSendAbort: AbortController | null = null
+let activeBenchAbort: AbortController | null = null
 let benchCount = 20
 let benchConcurrency = 4
-let lastBenchmark: BenchmarkResult | null = null
+let benchmarkByReqId = new Map<string, BenchmarkResult>()
+let responseByReqId = new Map<string, { entry: HistoryEntry; response: HttpResponseRecord }>()
 let goldens: GoldenSnapshot[] = []
 let codegenLang: CodegenTarget = 'fetch'
 let showVars = false
 let workspace: WorkspaceSnapshot | null = null
 let history: HistoryEntry[] = []
-let lastEntry: HistoryEntry | null = null
-let lastResponse: HttpResponseRecord | null = null
 let runResults = new Map<string, { status: number; totalMs: number; ok: boolean }>()
 let chainedVars: Record<string, string> = {}
 let gqlSchema: GraphqlSchemaSummary | null = null
@@ -168,11 +169,16 @@ function activeRequest(): HttpRequestBlock {
   return httpDoc.requests[selectedReqIdx]
 }
 
-function commitDoc(next: HttpDocument): void {
+function commitDoc(next: HttpDocument, recordUndo = true): void {
   httpDoc = next
+  if (recordUndo) undoStack.push(next)
   if (!isReadOnly && session) {
     session.change(next)
   }
+}
+
+function activeRun(): { entry: HistoryEntry; response: HttpResponseRecord } | null {
+  return responseByReqId.get(activeRequest().id) || null
 }
 
 function updateActiveRequest(mutator: (req: HttpRequestBlock) => HttpRequestBlock, rerenderAll = false): void {
@@ -222,14 +228,17 @@ function serializeGraphqlBody(query: string, variablesText: string): string {
   return JSON.stringify(variables !== undefined ? { query, variables } : { query }, null, 2)
 }
 
-async function runSingleRequest(req: HttpRequestBlock): Promise<void> {
-  const res = await orca.plugin.request('http.send', {
-    request: req,
-    fileVariables: fileVarsMap(),
-    envName: workspace?.activeEnv
-  })
-  lastEntry = res.entry
-  lastResponse = res.response
+async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Promise<void> {
+  const res = await orca.plugin.request(
+    'http.send',
+    {
+      request: req,
+      fileVariables: fileVarsMap(),
+      envName: workspace?.activeEnv
+    },
+    signal ? { signal } : undefined
+  )
+  responseByReqId.set(req.id, { entry: res.entry, response: res.response })
   const assertionsOk = res.response.assertions.every((a) => a.passed)
   runResults.set(req.id, {
     status: res.response.status,
@@ -246,28 +255,35 @@ async function runSingleRequest(req: HttpRequestBlock): Promise<void> {
 }
 
 async function sendCurrentRequest(): Promise<void> {
-  if (sending || runningAll) return
+  if (sending) {
+    activeSendAbort?.abort()
+    return
+  }
+  if (runningAll) return
   const req = activeRequest()
   if (!req.url.trim()) {
     showToast('Enter a URL first.')
     return
   }
   sending = true
+  activeSendAbort = new AbortController()
   renderTopBar()
   renderResponsePane()
   try {
-    await runSingleRequest(req)
-    if (lastResponse?.assertions.some((a) => !a.passed)) {
+    await runSingleRequest(req, activeSendAbort.signal)
+    const cur = responseByReqId.get(req.id)
+    if (cur?.response.assertions.some((a) => !a.passed)) {
       resTab = 'tests'
     }
-    if (lastResponse?.capturedVars) {
-      const keys = Object.keys(lastResponse.capturedVars)
+    if (cur?.response.capturedVars) {
+      const keys = Object.keys(cur.response.capturedVars)
       showToast(`Captured ${keys.map((k) => `{{${k}}}`).join(', ')}`)
     }
   } catch (err) {
-    showToast(err instanceof Error ? err.message : 'Request failed')
+    showToast(err instanceof Error ? err.message : 'Request cancelled or failed')
   } finally {
     sending = false
+    activeSendAbort = null
     renderRail()
     renderTopBar()
     renderResponsePane()
@@ -275,30 +291,39 @@ async function sendCurrentRequest(): Promise<void> {
 }
 
 async function runAllRequests(): Promise<void> {
-  if (sending || runningAll || httpDoc.requests.length === 0) return
+  if (runningAll) {
+    activeSendAbort?.abort()
+    return
+  }
+  if (sending || httpDoc.requests.length === 0) return
   runningAll = true
+  activeSendAbort = new AbortController()
   chainedVars = {}
   runResults.clear()
   renderRail()
   let passed = 0
+  let ran = 0
   try {
     for (let i = 0; i < httpDoc.requests.length; i++) {
+      if (activeSendAbort.signal.aborted) break
       selectedReqIdx = i
       const req = httpDoc.requests[i]
       if (!req.url.trim()) continue
       renderRail()
       renderTopBar()
-      await runSingleRequest(req)
+      await runSingleRequest(req, activeSendAbort.signal)
+      ran += 1
       const outcome = runResults.get(req.id)
       if (outcome?.ok) passed += 1
       renderRail()
       renderResponsePane()
     }
-    showToast(`Ran ${httpDoc.requests.length} requests: ${passed}/${httpDoc.requests.length} passed`)
+    showToast(`Ran ${ran} requests: ${passed}/${ran} passed`)
   } catch (err) {
-    showToast(err instanceof Error ? err.message : 'Collection run failed')
+    showToast(err instanceof Error ? err.message : 'Collection run stopped')
   } finally {
     runningAll = false
+    activeSendAbort = null
     renderRail()
     renderTopBar()
     renderResponsePane()
@@ -306,14 +331,15 @@ async function runAllRequests(): Promise<void> {
 }
 
 async function handoffToAgent(goal: AgentHandoffGoal, extraInstruction?: string): Promise<void> {
-  if (!lastEntry) {
+  const cur = activeRun()
+  if (!cur) {
     showToast('Run the request first.')
     return
   }
   try {
     const res = await orca.plugin.request('agent.handoff', {
       goal,
-      entry: lastEntry,
+      entry: cur.entry,
       ...(extraInstruction ? { extraInstruction } : {})
     })
     if (res.launched) {
@@ -360,11 +386,11 @@ function renderRail(): void {
   headActions.className = 'row'
   const runAllBtn = document.createElement('button')
   runAllBtn.type = 'button'
-  runAllBtn.className = 'sm'
+  runAllBtn.className = runningAll ? 'sm danger' : 'sm'
   runAllBtn.style.flex = '1 1 0'
-  runAllBtn.textContent = runningAll ? 'Running…' : 'Run All'
+  runAllBtn.textContent = runningAll ? 'Stop Run' : 'Run All'
   runAllBtn.title = 'Run all requests in order (supports # @set variable chaining)'
-  runAllBtn.disabled = sending || runningAll || httpDoc.requests.length === 0
+  runAllBtn.disabled = sending || httpDoc.requests.length === 0
   runAllBtn.addEventListener('click', () => void runAllRequests())
 
   const curlBtn = document.createElement('button')
@@ -571,7 +597,35 @@ function renderTopBar(): void {
     render()
   })
 
-  row1.append(nameInput, envSel, copyCurlBtn, dupBtn, delBtn)
+  const undoBtn = document.createElement('button')
+  undoBtn.type = 'button'
+  undoBtn.className = 'sm ghost'
+  undoBtn.textContent = '↶'
+  undoBtn.title = 'Undo (Ctrl/Cmd + Z)'
+  undoBtn.disabled = isReadOnly || !undoStack.canUndo()
+  undoBtn.addEventListener('click', () => {
+    const prev = undoStack.undo()
+    if (prev) {
+      commitDoc(prev, false)
+      render()
+    }
+  })
+
+  const redoBtn = document.createElement('button')
+  redoBtn.type = 'button'
+  redoBtn.className = 'sm ghost'
+  redoBtn.textContent = '↷'
+  redoBtn.title = 'Redo (Ctrl/Cmd + Shift + Z)'
+  redoBtn.disabled = isReadOnly || !undoStack.canRedo()
+  redoBtn.addEventListener('click', () => {
+    const next = undoStack.redo()
+    if (next) {
+      commitDoc(next, false)
+      render()
+    }
+  })
+
+  row1.append(nameInput, envSel, undoBtn, redoBtn, copyCurlBtn, dupBtn, delBtn)
 
   // Row 2: Method + URL + Send button
   const row2 = document.createElement('div')
@@ -614,10 +668,10 @@ function renderTopBar(): void {
 
   const sendBtn = document.createElement('button')
   sendBtn.type = 'button'
-  sendBtn.className = 'primary'
-  sendBtn.textContent = sending ? 'Sending…' : 'Send'
-  sendBtn.title = 'Run request (Ctrl/Cmd + Enter)'
-  sendBtn.disabled = sending
+  sendBtn.className = sending ? 'danger' : 'primary'
+  sendBtn.textContent = sending ? 'Cancel' : 'Send'
+  sendBtn.title = sending ? 'Cancel in-flight request' : 'Run request (Ctrl/Cmd + Enter)'
+  sendBtn.disabled = runningAll
   sendBtn.addEventListener('click', () => void sendCurrentRequest())
 
   row2.append(methodSel, urlInput, sendBtn)
@@ -646,7 +700,10 @@ function renderRequestPane(): void {
     { id: 'headers', label: `Headers (${req.headers.filter((h) => h.enabled).length})` },
     { id: 'auth', label: `Auth${req.auth.type !== 'none' ? ` · ${req.auth.type}` : ''}` },
     { id: 'body', label: `Body${req.body.trim() ? ' •' : ''}` },
-    { id: 'tests', label: `Tests (${req.expects.length})` }
+    {
+      id: 'tests',
+      label: `Tests (${req.expects.length + (req.captures?.length || 0)})`
+    }
   ]
 
   const tablist = document.createElement('div')
@@ -931,7 +988,7 @@ function renderRequestPane(): void {
       'Tip: Store real tokens as {{SECRET_KEY}} in API Studio sidebar -> Env & Secrets. Authorization and API keys are automatically redacted from History and Agent handoffs.'
     content.append(hint)
   } else if (reqTab === 'body') {
-    const activeKind: BodyKind = req.bodyKind || bodyMode
+    const activeKind: BodyKind = req.bodyKind || 'raw'
     const tools = document.createElement('div')
     tools.className = 'row wrap'
 
@@ -946,7 +1003,6 @@ function renderRequestPane(): void {
       mBtn.className = `sm${activeKind === mode ? ' primary' : ''}`
       mBtn.textContent = label
       mBtn.addEventListener('click', () => {
-        bodyMode = mode
         updateActiveRequest((r) => ({
           ...r,
           bodyKind: mode,
@@ -1253,6 +1309,108 @@ function renderRequestPane(): void {
       presets.append(b)
     }
     content.append(presets)
+
+    // Variable Captures (# @set varName = $.path) for chaining requests!
+    const capTitle = document.createElement('strong')
+    capTitle.style.cssText = 'font-size:12px;margin-block-start:10px;'
+    capTitle.textContent = `Variable Captures (# @set — piped to next requests)`
+    content.append(capTitle)
+
+    const captures = req.captures || []
+    captures.forEach((cap, idx) => {
+      const r = document.createElement('div')
+      r.className = 'row'
+      const vInp = document.createElement('input')
+      vInp.type = 'text'
+      vInp.className = 'mono'
+      vInp.style.flex = '1 1 0'
+      vInp.value = cap.varName
+      vInp.placeholder = 'authToken'
+      vInp.disabled = isReadOnly
+      const pInp = document.createElement('input')
+      pInp.type = 'text'
+      pInp.className = 'mono'
+      pInp.style.flex = '1.4 1 0'
+      pInp.value = cap.jsonPath
+      pInp.placeholder = '$.access_token'
+      pInp.disabled = isReadOnly
+      const del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'ghost sm'
+      del.textContent = '×'
+      del.disabled = isReadOnly
+      const syncCap = () =>
+        updateActiveRequest((item) => ({
+          ...item,
+          captures: (item.captures || []).map((c, j) =>
+            j === idx
+              ? {
+                  raw: `${vInp.value.trim()} = ${pInp.value.trim()}`,
+                  varName: vInp.value.trim(),
+                  jsonPath: pInp.value.trim()
+                }
+              : c
+          )
+        }))
+      vInp.addEventListener('input', syncCap)
+      pInp.addEventListener('input', syncCap)
+      del.addEventListener('click', () => {
+        updateActiveRequest((item) => ({
+          ...item,
+          captures: (item.captures || []).filter((_, j) => j !== idx)
+        }))
+        renderRequestPane()
+      })
+      r.append(vInp, pInp, del)
+      content.append(r)
+    })
+
+    const addCap = document.createElement('button')
+    addCap.type = 'button'
+    addCap.className = 'sm'
+    addCap.style.alignSelf = 'flex-start'
+    addCap.textContent = '+ Add # @set Capture'
+    addCap.disabled = isReadOnly
+    addCap.addEventListener('click', () => {
+      updateActiveRequest((item) => ({
+        ...item,
+        captures: [
+          ...(item.captures || []),
+          { raw: 'token = $.token', varName: 'token', jsonPath: '$.token' }
+        ]
+      }))
+      renderRequestPane()
+    })
+    content.append(addCap)
+
+    const liveEntries = Object.entries(chainedVars)
+    if (liveEntries.length > 0) {
+      const liveCard = document.createElement('div')
+      liveCard.className = 'card'
+      liveCard.style.cssText = 'display:flex;flex-direction:column;gap:5px;'
+      const lHead = document.createElement('div')
+      lHead.className = 'row'
+      const lTitle = document.createElement('strong')
+      lTitle.style.cssText = 'font-size:11.5px;flex:1 1 auto;'
+      lTitle.textContent = `Captured Runtime Vars (${liveEntries.length})`
+      const clrVars = document.createElement('button')
+      clrVars.type = 'button'
+      clrVars.className = 'sm ghost'
+      clrVars.textContent = 'Clear'
+      clrVars.addEventListener('click', () => {
+        chainedVars = {}
+        renderRequestPane()
+      })
+      lHead.append(lTitle, clrVars)
+      const pre = document.createElement('pre')
+      pre.className = 'code-view'
+      pre.style.maxBlockSize = '90px'
+      pre.textContent = liveEntries
+        .map(([k, v]) => `{{${k}}} = ${/(token|secret|key|pass)/i.test(k) ? '••••••••' : v}`)
+        .join('\n')
+      liveCard.append(lHead, pre)
+      content.append(liveCard)
+    }
   }
 
   reqPane.append(content)
@@ -1264,12 +1422,13 @@ function renderResponsePane(): void {
   if (sending) {
     const empty = document.createElement('div')
     empty.className = 'empty-state'
-    empty.textContent = 'Sending HTTP request…'
+    empty.textContent = 'Sending HTTP request… (click Cancel to abort)'
     resPane.append(empty)
     return
   }
 
-  if (!lastResponse) {
+  const curRun = activeRun()
+  if (!curRun) {
     const empty = document.createElement('div')
     empty.className = 'empty-state'
     empty.innerHTML = `
@@ -1281,7 +1440,8 @@ function renderResponsePane(): void {
     return
   }
 
-  const r = lastResponse
+  const lastEntry = curRun.entry
+  const r = curRun.response
 
   // Status + Timing + Agent Handoff header
   const metaBar = document.createElement('div')
@@ -1393,75 +1553,121 @@ function renderResponsePane(): void {
     const errBox = document.createElement('div')
     errBox.className = 'card'
     errBox.style.borderColor = 'var(--as-err)'
-    errBox.textContent = `Request error: ${r.error}`
+    const errMsg = document.createElement('div')
+    errMsg.style.fontWeight = '600'
+    errMsg.textContent = `Request error: ${r.error}`
+    errBox.append(errMsg)
+    if (r.errorHint) {
+      const hint = document.createElement('div')
+      hint.className = 'muted'
+      hint.style.marginBlockStart = '4px'
+      hint.textContent = r.errorHint
+      errBox.append(hint)
+    }
     content.append(errBox)
   }
 
   if (resTab === 'body') {
-    const tools = document.createElement('div')
-    tools.className = 'row'
-    const togglePretty = document.createElement('button')
-    togglePretty.type = 'button'
-    togglePretty.className = 'sm'
-    togglePretty.textContent = prettyJson ? 'Pretty' : 'Raw'
-    togglePretty.addEventListener('click', () => {
-      prettyJson = !prettyJson
-      renderResponsePane()
-    })
-    const copyBtn = document.createElement('button')
-    copyBtn.type = 'button'
-    copyBtn.className = 'sm ghost'
-    copyBtn.textContent = 'Copy'
-    copyBtn.addEventListener('click', async () => {
-      await copyText(r.body)
-      showToast('Response body copied')
-    })
-    const saveBtn = document.createElement('button')
-    saveBtn.type = 'button'
-    saveBtn.className = 'sm ghost'
-    saveBtn.textContent = 'Save…'
-    saveBtn.addEventListener('click', async () => {
-      if (!orca.files?.saveAs) {
-        showToast('Save dialog is available in Orca desktop.')
-        return
+    if (r.isBinary) {
+      const binCard = document.createElement('div')
+      binCard.className = 'card'
+      binCard.style.cssText = 'display:flex;flex-direction:column;gap:8px;align-items:flex-start;'
+      const bMeta = document.createElement('div')
+      bMeta.className = 'row wrap'
+      bMeta.innerHTML = `<span class="badge m-PUT">BINARY</span><strong class="mono">${r.contentType || 'application/octet-stream'}</strong><span class="mono muted">${formatBytes(r.sizeBytes)}</span>`
+      binCard.append(bMeta)
+      if (r.bodyBase64 && r.contentType.toLowerCase().startsWith('image/')) {
+        const img = document.createElement('img')
+        img.alt = 'Response image preview'
+        img.src = `data:${r.contentType.split(';')[0]};base64,${r.bodyBase64}`
+        img.style.cssText =
+          'max-inline-size:100%;max-block-size:360px;border-radius:var(--as-radius);border:1px solid var(--as-border);display:block;'
+        binCard.append(img)
       }
-      const isJson = r.contentType.includes('json')
-      await orca.files.saveAs({
-        suggestedName: isJson ? 'response.json' : 'response.txt',
-        mimeType: isJson ? 'application/json' : 'text/plain',
-        data: prettyJson ? tryFormatJson(r.body).formatted : r.body
+      if (r.bodyBase64 && orca.files?.saveAs) {
+        const dlBtn = document.createElement('button')
+        dlBtn.type = 'button'
+        dlBtn.className = 'sm primary'
+        dlBtn.textContent = 'Save Binary File…'
+        dlBtn.addEventListener('click', async () => {
+          const raw = atob(r.bodyBase64!)
+          const arr = new Uint8Array(raw.length)
+          for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i)
+          await orca.files!.saveAs({
+            suggestedName: 'response.bin',
+            mimeType: r.contentType || 'application/octet-stream',
+            data: arr
+          })
+        })
+        binCard.append(dlBtn)
+      }
+      content.append(binCard)
+    } else {
+      const tools = document.createElement('div')
+      tools.className = 'row'
+      const togglePretty = document.createElement('button')
+      togglePretty.type = 'button'
+      togglePretty.className = 'sm'
+      togglePretty.textContent = prettyJson ? 'Pretty' : 'Raw'
+      togglePretty.addEventListener('click', () => {
+        prettyJson = !prettyJson
+        renderResponsePane()
       })
-    })
-    const searchInp = document.createElement('input')
-    searchInp.type = 'search'
-    searchInp.placeholder = 'Filter response lines…'
-    searchInp.value = responseSearch
-    searchInp.style.cssText = 'flex:1 1 120px;padding:3px 7px;font-size:12px;'
-    searchInp.addEventListener('input', () => {
-      responseSearch = searchInp.value
-      renderBodyPre()
-    })
-    tools.append(togglePretty, copyBtn, saveBtn, searchInp)
-    content.append(tools)
+      const copyBtn = document.createElement('button')
+      copyBtn.type = 'button'
+      copyBtn.className = 'sm ghost'
+      copyBtn.textContent = 'Copy'
+      copyBtn.addEventListener('click', async () => {
+        await copyText(r.body)
+        showToast('Response body copied')
+      })
+      const saveBtn = document.createElement('button')
+      saveBtn.type = 'button'
+      saveBtn.className = 'sm ghost'
+      saveBtn.textContent = 'Save…'
+      saveBtn.addEventListener('click', async () => {
+        if (!orca.files?.saveAs) {
+          showToast('Save dialog is available in Orca desktop.')
+          return
+        }
+        const isJson = r.contentType.includes('json')
+        await orca.files.saveAs({
+          suggestedName: isJson ? 'response.json' : 'response.txt',
+          mimeType: isJson ? 'application/json' : 'text/plain',
+          data: prettyJson ? tryFormatJson(r.body).formatted : r.body
+        })
+      })
+      const searchInp = document.createElement('input')
+      searchInp.type = 'search'
+      searchInp.placeholder = 'Filter response lines…'
+      searchInp.value = responseSearch
+      searchInp.style.cssText = 'flex:1 1 120px;padding:3px 7px;font-size:12px;'
+      searchInp.addEventListener('input', () => {
+        responseSearch = searchInp.value
+        renderBodyPre()
+      })
+      tools.append(togglePretty, copyBtn, saveBtn, searchInp)
+      content.append(tools)
 
-    const pre = document.createElement('pre')
-    pre.className = 'code-view'
-    pre.style.flex = '1 1 auto'
-    const fullText = prettyJson ? tryFormatJson(r.body).formatted : r.body
-    const renderBodyPre = () => {
-      const q = responseSearch.trim().toLowerCase()
-      if (!q) {
-        renderHighlightedJson(pre, fullText)
-        return
+      const pre = document.createElement('pre')
+      pre.className = 'code-view'
+      pre.style.flex = '1 1 auto'
+      const fullText = prettyJson ? tryFormatJson(r.body).formatted : r.body
+      const renderBodyPre = () => {
+        const q = responseSearch.trim().toLowerCase()
+        if (!q) {
+          renderHighlightedJson(pre, fullText)
+          return
+        }
+        const matching = fullText
+          .split('\n')
+          .filter((line) => line.toLowerCase().includes(q))
+          .join('\n')
+        pre.textContent = matching || `(no lines matching "${responseSearch}")`
       }
-      const matching = fullText
-        .split('\n')
-        .filter((line) => line.toLowerCase().includes(q))
-        .join('\n')
-      pre.textContent = matching || `(no lines matching "${responseSearch}")`
+      renderBodyPre()
+      content.append(pre)
     }
-    renderBodyPre()
-    content.append(pre)
   } else if (resTab === 'headers') {
     if (r.redirects.length > 0) {
       const redBox = document.createElement('div')
@@ -1486,11 +1692,11 @@ function renderResponsePane(): void {
     wf.className = 'waterfall card'
     const total = Math.max(1, r.timing.totalMs)
     const phases: [string, number, string][] = [
-      ['DNS', r.timing.dnsMs, '#38bdf8'],
-      ['TCP', r.timing.tcpMs, '#818cf8'],
-      ['TLS', r.timing.tlsMs, '#c084fc'],
-      ['TTFB', r.timing.ttfbMs, '#34d399'],
-      ['Download', r.timing.downloadMs, '#fbbf24']
+      ['DNS', r.timing.dnsMs, 'var(--as-info)'],
+      ['TCP', r.timing.tcpMs, 'var(--as-primary)'],
+      ['TLS', r.timing.tlsMs, 'var(--as-violet)'],
+      ['TTFB', r.timing.ttfbMs, 'var(--as-ok)'],
+      ['Download', r.timing.downloadMs, 'var(--as-warn)']
     ]
     let offset = 0
     for (const [label, ms, color] of phases) {
@@ -1701,30 +1907,42 @@ function renderResponsePane(): void {
 
     const runBench = document.createElement('button')
     runBench.type = 'button'
-    runBench.className = 'sm primary'
-    runBench.textContent = benchmarking ? 'Running…' : 'Run Benchmark'
-    runBench.disabled = benchmarking
+    runBench.className = benchmarking ? 'sm danger' : 'sm primary'
+    runBench.textContent = benchmarking ? 'Cancel' : 'Run Benchmark'
     runBench.addEventListener('click', async () => {
+      if (benchmarking) {
+        activeBenchAbort?.abort()
+        return
+      }
       benchmarking = true
+      activeBenchAbort = new AbortController()
       renderResponsePane()
       try {
-        lastBenchmark = await orca.plugin.request('http.benchmark', {
-          request: activeRequest(),
-          fileVariables: fileVarsMap(),
-          envName: workspace?.activeEnv,
-          count: benchCount,
-          concurrency: benchConcurrency
-        })
+        const reqNow = activeRequest()
+        const bRes = await orca.plugin.request(
+          'http.benchmark',
+          {
+            request: reqNow,
+            fileVariables: fileVarsMap(),
+            envName: workspace?.activeEnv,
+            count: benchCount,
+            concurrency: benchConcurrency
+          },
+          { signal: activeBenchAbort.signal }
+        )
+        benchmarkByReqId.set(reqNow.id, bRes)
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Benchmark failed')
+        showToast(err instanceof Error ? err.message : 'Benchmark cancelled or failed')
       } finally {
         benchmarking = false
+        activeBenchAbort = null
         renderResponsePane()
       }
     })
     ctrl.append(cLbl, cInp, wLbl, wInp, runBench)
     content.append(ctrl)
 
+    const lastBenchmark = benchmarkByReqId.get(activeRequest().id)
     if (lastBenchmark) {
       const b = lastBenchmark
       const grid = document.createElement('div')
@@ -1790,24 +2008,43 @@ curlDialog.addEventListener('close', () => {
   }
 })
 
-// Keyboard shortcut: Ctrl/Cmd + Enter sends active request
+// Keyboard shortcuts: Ctrl/Cmd + Enter sends, Ctrl/Cmd + Z undo, Ctrl/Cmd + Shift + Z redo
 window.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     e.preventDefault()
     void sendCurrentRequest()
+  } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'z') {
+    const tag = document.activeElement?.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return
+    const prev = undoStack.undo()
+    if (prev) {
+      e.preventDefault()
+      commitDoc(prev, false)
+      render()
+    }
+  } else if (
+    (e.ctrlKey || e.metaKey) &&
+    ((e.shiftKey && e.key.toLowerCase() === 'z') || e.key.toLowerCase() === 'y')
+  ) {
+    const tag = document.activeElement?.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return
+    const next = undoStack.redo()
+    if (next) {
+      e.preventDefault()
+      commitDoc(next, false)
+      render()
+    }
   }
 })
 
 function restoreMatchingResponse(): void {
   const req = activeRequest()
+  if (responseByReqId.has(req.id)) return
   const match = history.find(
-    (h) =>
-      h.method === req.method &&
-      (h.url === req.url || h.name === req.name)
+    (h) => h.method === req.method && (h.url === req.url || h.name === req.name)
   )
   if (match) {
-    lastEntry = match
-    lastResponse = match.response
+    responseByReqId.set(req.id, { entry: match, response: match.response })
   }
 }
 
@@ -1818,8 +2055,10 @@ async function boot(): Promise<void> {
   if (httpDoc.requests.length === 0) {
     httpDoc = { ...httpDoc, requests: [createEmptyRequest(1)] }
   }
+  undoStack.reset(httpDoc)
   session.onReplace((next) => {
     httpDoc = next
+    undoStack.reset(next)
     render()
   })
 

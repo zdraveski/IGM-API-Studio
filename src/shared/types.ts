@@ -107,6 +107,8 @@ export interface HttpResponseRecord {
   headers: Record<string, string>
   body: string
   bodyTruncated: boolean
+  isBinary?: boolean
+  bodyBase64?: string
   contentType: string
   sizeBytes: number
   timing: TimingBreakdown
@@ -114,6 +116,7 @@ export interface HttpResponseRecord {
   assertions: AssertionResult[]
   capturedVars?: Record<string, string>
   error?: string
+  errorHint?: string
   timestamp: number
 }
 

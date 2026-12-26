@@ -288,15 +288,50 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
   return { preamble: [title], variables, requests }
 }
 
+function resolvePointer(root: Record<string, unknown>, ref: string): unknown {
+  if (!ref.startsWith('#/')) return undefined
+  const parts = ref
+    .slice(2)
+    .split('/')
+    .map((p) => p.replace(/~1/g, '/').replace(/~0/g, '~'))
+  let cur: unknown = root
+  for (const seg of parts) {
+    if (!cur || typeof cur !== 'object') return undefined
+    cur = (cur as Record<string, unknown>)[seg]
+  }
+  return cur
+}
+
 function sampleFromSchema(
   schema: Record<string, unknown> | undefined,
+  rootSpec: Record<string, unknown>,
   schemas: Record<string, Record<string, unknown>>,
   depth = 0
 ): unknown {
-  if (!schema || depth > 4) return {}
+  if (!schema || depth > 5) return {}
   if (typeof schema.$ref === 'string') {
+    const resolved = resolvePointer(rootSpec, schema.$ref)
+    if (resolved && typeof resolved === 'object') {
+      return sampleFromSchema(resolved as Record<string, unknown>, rootSpec, schemas, depth + 1)
+    }
     const refName = schema.$ref.split('/').pop() || ''
-    return sampleFromSchema(schemas[refName], schemas, depth + 1)
+    return sampleFromSchema(schemas[refName], rootSpec, schemas, depth + 1)
+  }
+  if (Array.isArray(schema.allOf)) {
+    const merged: Record<string, unknown> = {}
+    for (const sub of schema.allOf) {
+      const part = sampleFromSchema(sub as Record<string, unknown>, rootSpec, schemas, depth + 1)
+      if (part && typeof part === 'object' && !Array.isArray(part)) {
+        Object.assign(merged, part)
+      }
+    }
+    return merged
+  }
+  if (Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
+    return sampleFromSchema(schema.oneOf[0] as Record<string, unknown>, rootSpec, schemas, depth + 1)
+  }
+  if (Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+    return sampleFromSchema(schema.anyOf[0] as Record<string, unknown>, rootSpec, schemas, depth + 1)
   }
   if (schema.example !== undefined) return schema.example
   if (Array.isArray(schema.enum) && schema.enum.length > 0) return schema.enum[0]
@@ -309,17 +344,53 @@ function sampleFromSchema(
   if (schema.type === 'integer' || schema.type === 'number') return 0
   if (schema.type === 'boolean') return true
   if (schema.type === 'array') {
-    return [sampleFromSchema(schema.items as Record<string, unknown>, schemas, depth + 1)]
+    return [sampleFromSchema(schema.items as Record<string, unknown>, rootSpec, schemas, depth + 1)]
   }
   const props = schema.properties as Record<string, Record<string, unknown>> | undefined
   if (props && typeof props === 'object') {
     const obj: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(props)) {
-      obj[k] = sampleFromSchema(v, schemas, depth + 1)
+      obj[k] = sampleFromSchema(v, rootSpec, schemas, depth + 1)
     }
     return obj
   }
   return {}
+}
+
+function inferOpenApiAuth(
+  opSecurity: unknown,
+  rootSecurity: unknown,
+  schemes: Record<string, Record<string, unknown>>
+): AuthConfig {
+  const secList = Array.isArray(opSecurity)
+    ? opSecurity
+    : Array.isArray(rootSecurity)
+      ? rootSecurity
+      : []
+  for (const item of secList) {
+    if (!item || typeof item !== 'object') continue
+    for (const schemeName of Object.keys(item as Record<string, unknown>)) {
+      const def = schemes[schemeName]
+      if (!def || typeof def !== 'object') continue
+      const type = String(def.type || '').toLowerCase()
+      const scheme = String(def.scheme || '').toLowerCase()
+      if (type === 'http' && scheme === 'bearer') {
+        return { type: 'bearer', token: '{{API_TOKEN}}' }
+      }
+      if (type === 'http' && scheme === 'basic') {
+        return { type: 'basic', username: '{{API_USER}}', password: '{{API_PASSWORD}}' }
+      }
+      if (type === 'apikey') {
+        const keyName = typeof def.name === 'string' && def.name ? def.name : 'X-API-Key'
+        const loc = def.in === 'query' ? 'query' : 'header'
+        return { type: 'apikey', key: keyName, value: '{{API_KEY}}', in: loc }
+      }
+      if (type === 'oauth2') {
+        return { type: 'bearer', token: '{{OAUTH_TOKEN}}' }
+      }
+    }
+  }
+  return { type: 'none' }
 }
 
 export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
@@ -354,23 +425,42 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
 
   const components = (spec.components || {}) as {
     schemas?: Record<string, Record<string, unknown>>
+    securitySchemes?: Record<string, Record<string, unknown>>
   }
   const definitions = (spec.definitions || {}) as Record<string, Record<string, unknown>>
   const schemas = components.schemas || definitions
+  const securitySchemes =
+    components.securitySchemes ||
+    ((spec.securityDefinitions as Record<string, Record<string, unknown>>) || {})
 
   const variables: KeyValueRow[] = [{ key: 'baseUrl', value: baseUrl, enabled: true }]
   const requests: HttpRequestBlock[] = []
   let idx = 0
 
+  type OaParam = { $ref?: string; name?: string; in?: string; example?: unknown; schema?: Record<string, unknown> }
+  const resolveParams = (rawList: unknown): OaParam[] => {
+    if (!Array.isArray(rawList)) return []
+    return rawList
+      .map((item) => {
+        if (!item || typeof item !== 'object') return null
+        const p = item as OaParam
+        if (typeof p.$ref === 'string') {
+          const r = resolvePointer(spec, p.$ref)
+          return r && typeof r === 'object' ? (r as OaParam) : null
+        }
+        return p
+      })
+      .filter((x): x is OaParam => x !== null)
+  }
+
   for (const [routePath, pathItem] of Object.entries(paths)) {
     if (!pathItem || typeof pathItem !== 'object') continue
+    const pathParams = resolveParams((pathItem as Record<string, unknown>).parameters)
     for (const [mKey, opRaw] of Object.entries(pathItem)) {
       const mUpper = mKey.toUpperCase() as HttpMethod
       if (!VALID_METHODS.has(mUpper) || !opRaw || typeof opRaw !== 'object') continue
       const op = opRaw as Record<string, unknown>
-      const params = Array.isArray(op.parameters)
-        ? (op.parameters as { name?: string; in?: string; example?: unknown }[])
-        : []
+      const params = [...pathParams, ...resolveParams(op.parameters)]
 
       let urlPath = routePath.replace(/\{([^}]+)\}/g, '{{$1}}')
       const queryPairs = params
@@ -388,25 +478,38 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
       }
 
       let body = ''
-      const reqBody = op.requestBody as
-        | { content?: Record<string, { schema?: Record<string, unknown>; example?: unknown }> }
+      let reqBody = op.requestBody as
+        | { $ref?: string; content?: Record<string, { schema?: Record<string, unknown>; example?: unknown }> }
         | undefined
+      if (reqBody && typeof reqBody.$ref === 'string') {
+        reqBody = resolvePointer(spec, reqBody.$ref) as typeof reqBody
+      }
       const jsonContent = reqBody?.content?.['application/json']
       if (jsonContent) {
         headers.push({ key: 'Content-Type', value: 'application/json', enabled: true })
         const sample =
           jsonContent.example !== undefined
             ? jsonContent.example
-            : sampleFromSchema(jsonContent.schema, schemas)
+            : sampleFromSchema(jsonContent.schema, spec, schemas)
         body = JSON.stringify(sample, null, 2)
+      } else {
+        // Swagger 2.0 body parameter fallback
+        const swBodyParam = params.find((p) => p.in === 'body' && p.schema)
+        if (swBodyParam?.schema) {
+          headers.push({ key: 'Content-Type', value: 'application/json', enabled: true })
+          body = JSON.stringify(sampleFromSchema(swBodyParam.schema, spec, schemas), null, 2)
+        }
       }
 
-      idx += 1
-      const summary =
+      const auth = inferOpenApiAuth(op.security, spec.security, securitySchemes)
+      const firstTag = Array.isArray(op.tags) && typeof op.tags[0] === 'string' ? op.tags[0].trim() : ''
+      const rawSummary =
         (typeof op.summary === 'string' && op.summary.trim()) ||
         (typeof op.operationId === 'string' && op.operationId.trim()) ||
         `${mUpper} ${routePath}`
+      const summary = firstTag ? `${firstTag} / ${rawSummary}` : rawSummary
 
+      idx += 1
       requests.push({
         id: `oa-${idx}`,
         name: summary,
@@ -414,8 +517,10 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
         url: `{{baseUrl}}${urlPath}`,
         headers,
         body,
-        auth: { type: 'none' },
+        bodyKind: 'raw',
+        auth,
         expects: [],
+        captures: [],
         comments: []
       })
     }

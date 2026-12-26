@@ -20,6 +20,8 @@ import {
 import { buildAgentBrief, redactHeaders, redactUrl } from './shared/redaction'
 import { parseSimpleYaml } from './shared/yaml-parser'
 import * as workerModule from './worker'
+import { CookieJar } from './worker/cookie-jar'
+import { executeHttpRequest } from './worker/http-runner'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 
 test('parses and round-trips multi-request .http files with @vars, auth, and @expect rules', () => {
@@ -570,4 +572,357 @@ test('worker supports Cookie Jar, multipart upload, multi-route mock server, and
     await new Promise<void>((r) => testServer.close(() => r()))
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+test('resolves OpenAPI 3.0 $ref, allOf, oneOf, path-level params, securitySchemes, tags, and Swagger 2.0 body', () => {
+  const oa3 = importOpenApiSpec(
+    JSON.stringify({
+      openapi: '3.0.3',
+      info: { title: 'Shop', version: '3.0' },
+      servers: [{ url: 'https://shop.test/api' }],
+      security: [{ bearerAuth: [] }],
+      components: {
+        securitySchemes: {
+          bearerAuth: { type: 'http', scheme: 'bearer' },
+          apiKeyAuth: { type: 'apiKey', name: 'X-Shop-Key', in: 'header' }
+        },
+        parameters: {
+          TenantHeader: { name: 'X-Tenant', in: 'header', example: 'acme' }
+        },
+        requestBodies: {
+          CreateOrderBody: {
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/OrderInput' }
+              }
+            }
+          }
+        },
+        schemas: {
+          BaseMeta: { type: 'object', properties: { requestId: { type: 'string', format: 'uuid' } } },
+          OrderFields: {
+            type: 'object',
+            properties: {
+              sku: { type: 'string', example: 'PRO-1' },
+              choice: { oneOf: [{ type: 'integer', example: 7 }, { type: 'string' }] }
+            }
+          },
+          OrderInput: {
+            allOf: [
+              { $ref: '#/components/schemas/BaseMeta' },
+              { $ref: '#/components/schemas/OrderFields' }
+            ]
+          }
+        }
+      },
+      paths: {
+        '/orders/{id}': {
+          parameters: [{ $ref: '#/components/parameters/TenantHeader' }],
+          post: {
+            tags: ['Orders'],
+            summary: 'Place Order',
+            requestBody: { $ref: '#/components/requestBodies/CreateOrderBody' }
+          },
+          get: {
+            tags: ['Orders'],
+            summary: 'Read Order',
+            security: [{ apiKeyAuth: [] }]
+          }
+        }
+      }
+    })
+  )
+
+  assert.equal(oa3.requests.length, 2)
+  const postReq = oa3.requests.find((r) => r.method === 'POST')!
+  assert.equal(postReq.name, 'Orders / Place Order')
+  assert.equal(postReq.auth.type, 'bearer')
+  assert.ok(postReq.headers.some((h) => h.key === 'X-Tenant' && h.value === 'acme'))
+  const parsedBody = JSON.parse(postReq.body)
+  assert.equal(parsedBody.requestId, '{{$guid}}')
+  assert.equal(parsedBody.sku, 'PRO-1')
+  assert.equal(parsedBody.choice, 7)
+
+  const getReq = oa3.requests.find((r) => r.method === 'GET')!
+  assert.equal(getReq.auth.type, 'apikey')
+  if (getReq.auth.type === 'apikey') assert.equal(getReq.auth.key, 'X-Shop-Key')
+
+  // Swagger 2.0 body parameter + definitions $ref
+  const sw2 = importOpenApiSpec(
+    JSON.stringify({
+      swagger: '2.0',
+      info: { title: 'Legacy', version: '1.0' },
+      host: 'legacy.test',
+      basePath: '/v1',
+      schemes: ['https'],
+      definitions: {
+        Note: { type: 'object', properties: { title: { type: 'string', example: 'hi' } } }
+      },
+      paths: {
+        '/notes': {
+          post: {
+            summary: 'Add Note',
+            parameters: [{ name: 'body', in: 'body', schema: { $ref: '#/definitions/Note' } }]
+          }
+        }
+      }
+    })
+  )
+  assert.equal(sw2.requests.length, 1)
+  assert.equal(JSON.parse(sw2.requests[0].body).title, 'hi')
+})
+
+test('handles binary image preview (stripped in history storage) and >512 KiB response truncation', async () => {
+  // 1x1 transparent PNG
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64'
+  )
+  const bigBody = 'A'.repeat(600 * 1024)
+
+  const binServer = http.createServer((req, res) => {
+    if (req.url === '/pixel.png') {
+      res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': String(pngBytes.byteLength) })
+      res.end(pngBytes)
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/plain' })
+    res.end(bigBody)
+  })
+  await new Promise<void>((r) => binServer.listen(0, '127.0.0.1', r))
+  const port = (binServer.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-bin', branch: 'main', displayName: 'bin', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 10000, followRedirects: true, allowInsecureLocalhost: true, maxHistory: 20 }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    const imgRes = await worker.request('http.send', {
+      request: {
+        id: 'img-1',
+        name: 'Get Pixel',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/pixel.png`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(imgRes.response.isBinary, true)
+    assert.equal(imgRes.response.bodyBase64, pngBytes.toString('base64'))
+    // History entry returned & stored must NOT persist heavy base64 blobs
+    assert.equal(imgRes.entry.response.bodyBase64, undefined)
+    const hist = await worker.request('history.list', { limit: 10 })
+    assert.equal(hist.entries[0].response.bodyBase64, undefined)
+
+    const bigRes = await worker.request('http.send', {
+      request: {
+        id: 'big-1',
+        name: 'Huge Payload',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/huge`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(bigRes.response.bodyTruncated, true)
+    assert.equal(bigRes.response.sizeBytes, 600 * 1024)
+    assert.ok(bigRes.response.body.length <= 512 * 1024)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((r) => binServer.close(() => r()))
+  }
+})
+
+test('produces actionable ECONNREFUSED hints and aborts slow requests promptly via AbortSignal', async () => {
+  // Reserve an unused ephemeral port then immediately close it so ECONNREFUSED is guaranteed
+  const tmpSrv = http.createServer()
+  await new Promise<void>((r) => tmpSrv.listen(0, '127.0.0.1', r))
+  const closedPort = (tmpSrv.address() as { port: number }).port
+  await new Promise<void>((r) => tmpSrv.close(() => r()))
+
+  const refused = await executeHttpRequest(
+    {
+      id: 'refused-1',
+      name: 'Closed Port',
+      method: 'GET',
+      url: `http://127.0.0.1:${closedPort}/dead`,
+      headers: [],
+      body: '',
+      auth: { type: 'none' },
+      expects: [],
+      comments: []
+    },
+    { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+  )
+  assert.equal(refused.response.status, 0)
+  assert.ok((refused.response.errorHint || '').includes('Connection refused'))
+
+  // Slow hanging server cancelled mid-flight by AbortController
+  const slowTimers: ReturnType<typeof setTimeout>[] = []
+  const slowServer = http.createServer((_req, res) => {
+    const t = setTimeout(() => {
+      res.writeHead(200)
+      res.end('too late')
+    }, 5000)
+    slowTimers.push(t)
+  })
+  await new Promise<void>((r) => slowServer.listen(0, '127.0.0.1', r))
+  const slowPort = (slowServer.address() as { port: number }).port
+
+  try {
+    const ac = new AbortController()
+    const t0 = Date.now()
+    setTimeout(() => ac.abort(), 60)
+    const cancelled = await executeHttpRequest(
+      {
+        id: 'cancel-1',
+        name: 'Slow',
+        method: 'GET',
+        url: `http://127.0.0.1:${slowPort}/hang`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: {},
+        timeoutMs: 5000,
+        followRedirects: true,
+        allowInsecureLocalhost: true,
+        signal: ac.signal
+      }
+    )
+    const elapsed = Date.now() - t0
+    assert.equal(cancelled.response.status, 0)
+    assert.equal(cancelled.response.error, 'Request cancelled')
+    assert.equal(cancelled.response.errorHint, 'Request was cancelled.')
+    assert.ok(elapsed < 1000, `Expected fast abort (<1000ms), got ${elapsed}ms`)
+  } finally {
+    for (const t of slowTimers) clearTimeout(t)
+    slowServer.closeAllConnections?.()
+    await new Promise<void>((r) => slowServer.close(() => r()))
+  }
+})
+
+test('CookieJar prunes Max-Age=0 cookies and never sends Secure cookies over plain HTTP', () => {
+  const jar = new CookieJar()
+  jar.storeFromSetCookie('https://api.example.com/auth', [
+    'session=abc123; Path=/; Secure; HttpOnly',
+    'theme=dark; Path=/'
+  ])
+  // Over plain http://, Secure cookie must be withheld while non-Secure is sent
+  assert.equal(jar.getCookieHeader('http://api.example.com/v1'), 'theme=dark')
+  // Over https://, both cookies match
+  const httpsHdr = jar.getCookieHeader('https://api.example.com/v1') || ''
+  assert.ok(httpsHdr.includes('session=abc123'))
+  assert.ok(httpsHdr.includes('theme=dark'))
+
+  // Max-Age=0 deletes cookie immediately
+  jar.storeFromSetCookie('https://api.example.com/logout', ['session=; Path=/; Max-Age=0'])
+  assert.equal(jar.getCookieHeader('https://api.example.com/v1'), 'theme=dark')
+  assert.equal(jar.list().length, 1)
+})
+
+test('supports Custom Environment CRUD and per-item history.delete', async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ url: req.url, envHeader: req.headers['x-stage'] || '' }))
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-env', branch: 'main', displayName: 'env', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true, maxHistory: 20 }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await worker.request('env.saveCustom', {
+      name: 'qa-staging',
+      variables: { baseUrl: `http://127.0.0.1:${port}`, STAGE: 'qa' }
+    })
+    const sel = await worker.request('env.select', { name: 'qa-staging' })
+    assert.equal(sel.activeEnv, 'qa-staging')
+
+    const r1 = await worker.request('http.send', {
+      request: {
+        id: 'e1',
+        name: 'Env Check 1',
+        method: 'GET',
+        url: '{{baseUrl}}/one',
+        headers: [{ key: 'X-Stage', value: '{{STAGE}}', enabled: true }],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.deepEqual(JSON.parse(r1.response.body), { url: '/one', envHeader: 'qa' })
+
+    const r2 = await worker.request('http.send', {
+      request: {
+        id: 'e2',
+        name: 'Env Check 2',
+        method: 'GET',
+        url: '{{baseUrl}}/two',
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+
+    // Delete only first history entry
+    await worker.request('history.delete', { id: r1.entry.id })
+    const histAfter = await worker.request('history.list', { limit: 10 })
+    assert.equal(histAfter.entries.length, 1)
+    assert.equal(histAfter.entries[0].id, r2.entry.id)
+
+    await worker.request('env.deleteCustom', { name: 'qa-staging' })
+    const snap = await worker.request('workspace.snapshot', { refresh: true })
+    assert.ok(!snap.environments.some((e) => e.name === 'qa-staging'))
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((r) => srv.close(() => r()))
+  }
+})
+
+test('resiliently handles malformed .http text and malformed YAML without unhandled crashes', () => {
+  const weirdHttp = parseHttpDocument(`###\n\n### Broken\nNOT_A_METHOD\n: missing header name\n\n{{unclosed`)
+  assert.ok(Array.isArray(weirdHttp.requests))
+
+  const emptyDoc = parseHttpDocument('')
+  assert.equal(emptyDoc.requests.length, 0)
+
+  const weirdYaml = parseSimpleYaml(':::broken\n\t- [unclosed\n  key: "unterminated')
+  assert.ok(weirdYaml !== undefined)
+
+  let threwFriendly = false
+  try {
+    importOpenApiSpec('not valid openapi at all')
+  } catch (err) {
+    threwFriendly = err instanceof Error && err.message.includes('OpenAPI')
+  }
+  assert.equal(threwFriendly, true)
 })

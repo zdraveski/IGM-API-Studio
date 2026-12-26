@@ -90,6 +90,7 @@ export function redactBody(body: string, maxChars = 6000): string {
 }
 
 export function redactHistoryEntry(entry: HistoryEntry): HistoryEntry {
+  const { bodyBase64: _stripBin, ...restResp } = entry.response
   return {
     ...entry,
     url: redactUrl(entry.url),
@@ -97,7 +98,7 @@ export function redactHistoryEntry(entry: HistoryEntry): HistoryEntry {
     requestHeaders: redactHeaders(entry.requestHeaders),
     requestBody: redactBody(entry.requestBody, 16000),
     response: {
-      ...entry.response,
+      ...restResp,
       url: redactUrl(entry.response.url),
       headers: redactHeaders(entry.response.headers),
       body: redactBody(entry.response.body, 32000)

@@ -3,16 +3,19 @@ import type { KeyValueRow } from '../shared/types'
 export interface GraphqlDocument {
   endpoint: string
   headers: KeyValueRow[]
+  variables: string
   query: string
 }
 
 const ENDPOINT_RE = /^#\s*@endpoint\s+(.+)$/i
 const HEADER_DIRECTIVE_RE = /^#\s*@header\s+([^:]+):\s*(.*)$/i
+const VARS_DIRECTIVE_RE = /^#\s*@variables\s+(.+)$/i
 
 export function parseGraphqlDocument(text: string): GraphqlDocument {
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   let endpoint = 'http://localhost:4000/graphql'
   const headers: KeyValueRow[] = []
+  let variables = '{}'
   const queryLines: string[] = []
   let inHeaderMeta = true
 
@@ -28,6 +31,16 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
         headers.push({ key: hdr[1].trim(), value: hdr[2].trim(), enabled: true })
         continue
       }
+      const vMatch = line.trim().match(VARS_DIRECTIVE_RE)
+      if (vMatch) {
+        const rawVars = vMatch[1].trim()
+        try {
+          variables = JSON.stringify(JSON.parse(rawVars), null, 2)
+        } catch {
+          variables = rawVars
+        }
+        continue
+      }
       if (line.trim() === '' && queryLines.length === 0) {
         continue
       }
@@ -39,6 +52,7 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
   return {
     endpoint,
     headers,
+    variables,
     query: queryLines.join('\n').trimEnd()
   }
 }
@@ -51,6 +65,14 @@ export function serializeGraphqlDocument(doc: GraphqlDocument): string {
   for (const h of doc.headers) {
     if (h.enabled && h.key.trim()) {
       out.push(`# @header ${h.key.trim()}: ${h.value}`)
+    }
+  }
+  const trimmedVars = (doc.variables || '').trim()
+  if (trimmedVars && trimmedVars !== '{}') {
+    try {
+      out.push(`# @variables ${JSON.stringify(JSON.parse(trimmedVars))}`)
+    } catch {
+      out.push(`# @variables ${trimmedVars.replace(/\r?\n/g, ' ')}`)
     }
   }
   if (out.length > 0) out.push('')
@@ -74,6 +96,7 @@ export function mergeGraphqlDocuments(
       JSON.stringify(mine.headers) !== JSON.stringify(base.headers)
         ? mine.headers
         : outside.headers,
+    variables: mine.variables !== base.variables ? mine.variables : outside.variables,
     query: mine.query !== base.query ? mine.query : outside.query
   }
 }

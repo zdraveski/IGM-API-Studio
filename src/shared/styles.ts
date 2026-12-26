@@ -12,22 +12,22 @@ export function mountStudioStyles(title: string): void {
   style.textContent = `
 :root {
   color-scheme: light dark;
-  --as-bg: var(--orca-background, #111214);
-  --as-fg: var(--orca-foreground, #e5e7eb);
-  --as-card: var(--orca-card, #181a1f);
-  --as-muted: var(--orca-muted, #22252c);
-  --as-muted-fg: var(--orca-muted-foreground, #9ca3af);
-  --as-border: var(--orca-border, #2c303a);
-  --as-input: var(--orca-input, #323744);
-  --as-primary: var(--orca-primary, #3b82f6);
+  --as-bg: var(--orca-background, light-dark(#ffffff, #111214));
+  --as-fg: var(--orca-foreground, light-dark(#111827, #e5e7eb));
+  --as-card: var(--orca-card, light-dark(#f8fafc, #181a1f));
+  --as-muted: var(--orca-muted, light-dark(#f1f5f9, #22252c));
+  --as-muted-fg: var(--orca-muted-foreground, light-dark(#475569, #9ca3af));
+  --as-border: var(--orca-border, light-dark(#cbd5e1, #2c303a));
+  --as-input: var(--orca-input, light-dark(#cbd5e1, #323744));
+  --as-primary: var(--orca-primary, light-dark(#2563eb, #3b82f6));
   --as-primary-fg: var(--orca-primary-foreground, #ffffff);
-  --as-secondary: var(--orca-secondary, #272b34);
-  --as-secondary-fg: var(--orca-secondary-foreground, #e5e7eb);
-  --as-accent: var(--orca-accent, #262c38);
-  --as-accent-fg: var(--orca-accent-foreground, #f3f4f6);
-  --as-danger: var(--orca-destructive, #ef4444);
+  --as-secondary: var(--orca-secondary, light-dark(#f1f5f9, #272b34));
+  --as-secondary-fg: var(--orca-secondary-foreground, light-dark(#0f172a, #e5e7eb));
+  --as-accent: var(--orca-accent, light-dark(#e2e8f0, #262c38));
+  --as-accent-fg: var(--orca-accent-foreground, light-dark(#0f172a, #f3f4f6));
+  --as-danger: var(--orca-destructive, light-dark(#dc2626, #ef4444));
   --as-danger-fg: var(--orca-destructive-foreground, #ffffff);
-  --as-ring: var(--orca-ring, #60a5fa);
+  --as-ring: var(--orca-ring, light-dark(#2563eb, #60a5fa));
   --as-radius: var(--orca-radius, 6px);
   --as-sans: var(--orca-font-sans, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
   --as-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
@@ -59,6 +59,10 @@ html, body {
   color: var(--as-fg);
   font: 13px/1.45 var(--as-sans);
   -webkit-font-smoothing: antialiased;
+}
+
+body {
+  container: ed-root / inline-size;
 }
 
 button, input, select, textarea {
@@ -454,7 +458,6 @@ dialog::backdrop {
   grid-template-columns: 248px minmax(0, 1fr);
   block-size: 100%;
   inline-size: 100%;
-  container: ed-root / inline-size;
 }
 
 .ed-rail {
@@ -498,7 +501,7 @@ dialog::backdrop {
   .ed-rail {
     border-inline-end: 0;
     border-block-end: 1px solid var(--as-border);
-    max-block-size: 150px;
+    max-block-size: 175px;
   }
   .ed-split {
     grid-template-columns: 1fr;
@@ -507,6 +510,17 @@ dialog::backdrop {
   .ed-pane:first-child {
     border-inline-end: 0;
     border-block-end: 1px solid var(--as-border);
+  }
+}
+
+@container ed-root (inline-size < 360px) {
+  .pn-shell .tablist {
+    padding-inline: 4px;
+    gap: 0;
+  }
+  .pn-shell .tablist [role="tab"] {
+    padding: 7px 5px;
+    font-size: 11px;
   }
 }
 
