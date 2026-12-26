@@ -304,9 +304,20 @@ export class WebhookCatcherServer {
       })
 
       await new Promise<void>((resolve, reject) => {
-        server.once('error', reject)
+        const onStartErr = (err: NodeJS.ErrnoException) => {
+          if (err?.code === 'EADDRINUSE') {
+            reject(
+              new Error(
+                `Port ${desiredPort} is already in use. Stop the process using it or set "Preferred webhook catcher port" to 0 in API Studio Settings.`
+              )
+            )
+            return
+          }
+          reject(err)
+        }
+        server.once('error', onStartErr)
         server.listen(desiredPort, '127.0.0.1', () => {
-          server.removeListener('error', reject)
+          server.removeListener('error', onStartErr)
           server.on('error', () => {
             // Keep server resilient to late socket errors
           })

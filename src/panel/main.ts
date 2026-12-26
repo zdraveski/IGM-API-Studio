@@ -1,14 +1,18 @@
 import '../protocol'
-import { diffLines, tryFormatJson } from '../shared/diff'
+import { tryFormatJson } from '../shared/diff'
+import { createIcon } from '../shared/icons'
 import { importAnyToHttpText } from '../shared/importers'
-import { enableTablistKeyboard, renderHighlightedJson } from '../shared/json-highlight'
+import {
+  enableTablistKeyboard,
+  renderHighlightedJson,
+  syncTablistRoving
+} from '../shared/json-highlight'
 import {
   copyText,
   formatBytes,
   formatTimeAgo,
   mountStudioStyles,
-  showToast,
-  statusClass
+  showToast
 } from '../shared/styles'
 import type {
   AgentHandoffGoal,
@@ -23,6 +27,23 @@ import type {
   WebhookServerStatus,
   WorkspaceSnapshot
 } from '../shared/types'
+import {
+  confirmActionDialog,
+  createCheckboxHitbox,
+  createIconButton,
+  createPopupMenu,
+  debounce,
+  formatStatusBadge,
+  humanizeAgent,
+  humanizeGoal,
+  nextUid,
+  openAgentHandoffDialog,
+  plural,
+  renderBootErrorCard,
+  renderDiffView,
+  renderTruncationNotice,
+  truncateCodePoints
+} from '../shared/ui-components'
 
 mountStudioStyles('API Studio')
 
@@ -30,12 +51,15 @@ type PanelTab = 'files' | 'history' | 'streams' | 'webhooks' | 'import'
 
 let activeTab: PanelTab = 'files'
 let workspace: WorkspaceSnapshot | null = null
+let refreshingWorkspace = false
 let discoveredRoutes: DiscoveredRoute[] = []
 let scanningRoutes = false
 let quickMethod: HttpMethod = 'GET'
 let quickUrl = 'http://localhost:3000/health'
 let quickSending = false
 let quickAbort: AbortController | null = null
+let lastQuickResult: HistoryEntry | null = null
+const lastFileResultByPath = new Map<string, HistoryEntry>()
 let replayTargetUrl = 'http://localhost:3000'
 let customEnvName = ''
 let customEnvText = 'baseUrl=http://localhost:3000\nAPI_VERSION=v1'
@@ -56,6 +80,7 @@ let streamHeadersRaw = ''
 let streamConnections: StreamStatus[] = []
 let activeStreamId = ''
 let streamMessages: StreamMessage[] = []
+let streamNewestFirst = true
 let streamDraft = '{"type":"ping"}'
 let webhookStatus: WebhookServerStatus = {
   running: false,
@@ -73,6 +98,7 @@ let importInput = ''
 let importFileName = 'requests/imported.http'
 let importPreview = ''
 const runningFileKeys = new Set<string>()
+const openEnvSections = new Set<string>(['import', 'secrets', 'active-env'])
 
 let streamLogBoxEl: HTMLDivElement | null = null
 let streamStatusLabelEl: HTMLSpanElement | null = null
@@ -98,22 +124,51 @@ document.body.append(shell)
 
 const head = document.createElement('header')
 head.className = 'pn-head'
+
 const tabBar = document.createElement('div')
 tabBar.className = 'tablist'
 tabBar.setAttribute('role', 'tablist')
 tabBar.setAttribute('aria-label', 'API Studio sections')
-const body = document.createElement('main')
-body.className = 'pn-body scroll'
-body.setAttribute('role', 'tabpanel')
-shell.append(head, tabBar, body)
 
-async function refreshWorkspace(force = false): Promise<void> {
+const mainEl = document.createElement('main')
+mainEl.className = 'pn-body scroll'
+mainEl.setAttribute('aria-label', 'API Studio panel content')
+
+const body = document.createElement('div')
+body.id = 'pn-tabpanel'
+body.className = 'pn-tabpanel'
+body.setAttribute('role', 'tabpanel')
+body.setAttribute('aria-labelledby', 'pn-tab-files')
+mainEl.append(body)
+
+shell.append(head, tabBar, mainEl)
+
+function splitPathParts(relPath: string): { dir: string; base: string } {
+  const norm = relPath.replace(/\\/g, '/')
+  const idx = norm.lastIndexOf('/')
+  if (idx < 0) return { dir: '', base: norm }
+  return { dir: norm.slice(0, idx + 1), base: norm.slice(idx + 1) }
+}
+
+async function refreshWorkspace(force = false, showFeedback = false): Promise<void> {
+  if (refreshingWorkspace) return
+  refreshingWorkspace = true
+  renderHeader()
   try {
     workspace = await orca.plugin.request('workspace.snapshot', { refresh: force })
-    renderHeader()
-    if (activeTab === 'files' || activeTab === 'import') renderBody()
+    if (showFeedback) {
+      showToast(
+        `Refreshed: ${plural(workspace.files.length, '.http file')}, env ${workspace.activeEnv}`,
+        'ok'
+      )
+    }
   } catch (err) {
-    showToast(err instanceof Error ? err.message : 'Failed to load workspace')
+    showToast(err instanceof Error ? err.message : 'Failed to load workspace', 'err')
+  } finally {
+    refreshingWorkspace = false
+    renderHeader()
+    renderTabs()
+    if (activeTab === 'files' || activeTab === 'import') renderBody()
   }
 }
 
@@ -122,42 +177,118 @@ async function refreshHistory(): Promise<void> {
     const res = await orca.plugin.request('history.list', { limit: 50 })
     history = res.entries
     if (!selectedHistoryId && history[0]) selectedHistoryId = history[0].id
+    renderTabs()
     if (activeTab === 'history') renderBody()
   } catch {
     // ignore
   }
 }
 
-async function handoff(goal: AgentHandoffGoal, entry: HistoryEntry): Promise<void> {
+async function launchAgentDirect(goal: AgentHandoffGoal, entry: HistoryEntry): Promise<void> {
   try {
     const res = await orca.plugin.request('agent.handoff', { goal, entry })
     if (res.launched) {
-      showToast(`Started ${res.agent || 'agent'} (${goal})`)
+      showToast(
+        `Started ${humanizeAgent(res.agent)} (${humanizeGoal(goal)}) with secrets redacted.`,
+        'ok'
+      )
     } else {
       await copyText(res.prompt)
-      showToast(res.error || 'Agent brief copied (secrets redacted)')
+      showToast(res.error || 'Redacted Agent brief copied', 'warn')
     }
   } catch (err) {
-    showToast(err instanceof Error ? err.message : 'Agent handoff failed')
+    showToast(err instanceof Error ? err.message : 'Agent handoff failed', 'err')
   }
 }
 
+function stageAgentHandoff(goal: AgentHandoffGoal, entry: HistoryEntry): void {
+  void openAgentHandoffDialog({
+    initialGoal: goal,
+    entry,
+    buildBrief: async (g) => {
+      const { prompt } = await orca.plugin.request('agent.buildBrief', { goal: g, entry })
+      return prompt
+    },
+    launchAgent: async (g) => {
+      await launchAgentDirect(g, entry)
+    }
+  })
+}
+
+function renderInlineResultStrip(entry: HistoryEntry, onDismiss: () => void): HTMLDivElement {
+  const strip = document.createElement('div')
+  strip.className = 'inline-result'
+  strip.setAttribute('aria-live', 'polite')
+
+  const top = document.createElement('div')
+  top.className = 'row wrap'
+  const stInfo = formatStatusBadge(entry.response)
+  const stB = document.createElement('span')
+  stB.className = `badge ${stInfo.className}`
+  stB.textContent = stInfo.label
+
+  const meta = document.createElement('span')
+  meta.className = 'mono muted grow'
+  meta.textContent = `${entry.response.timing.totalMs} ms · ${formatBytes(entry.response.sizeBytes)}`
+
+  const viewBtn = document.createElement('button')
+  viewBtn.type = 'button'
+  viewBtn.className = 'sm ghost'
+  viewBtn.textContent = 'View in History'
+  viewBtn.addEventListener('click', () => {
+    selectedHistoryId = entry.id
+    activeTab = 'history'
+    renderTabs()
+    renderBody()
+  })
+
+  const closeBtn = createIconButton({
+    icon: 'close',
+    label: 'Dismiss inline response',
+    onClick: onDismiss
+  })
+  top.append(stB, meta, viewBtn, closeBtn)
+  strip.append(top)
+
+  if (entry.response.error) {
+    const errEl = document.createElement('div')
+    errEl.className = 'field-error'
+    errEl.textContent = entry.response.errorHint || entry.response.error
+    strip.append(errEl)
+  } else if (entry.response.body) {
+    const pre = document.createElement('pre')
+    pre.className = 'code-view'
+    pre.style.maxBlockSize = '110px'
+    const formatted = tryFormatJson(entry.response.body).formatted
+    const snippet = formatted.length > 600 ? `${formatted.slice(0, 600)}\n…` : formatted
+    renderHighlightedJson(pre, snippet)
+    strip.append(pre)
+  }
+
+  return strip
+}
+
 function renderHeader(): void {
-  head.innerHTML = ''
+  head.textContent = ''
   const top = document.createElement('div')
   top.className = 'row'
-  const wsTitle = document.createElement('strong')
-  wsTitle.className = 'truncate'
+  const wsTitle = document.createElement('h1')
+  wsTitle.className = 'truncate grow'
+  wsTitle.style.cssText = 'margin:0;font-size:0.84rem;font-weight:600;'
   wsTitle.textContent = workspace
     ? `${workspace.workspaceName}${workspace.branch ? ` (${workspace.branch})` : ''}`
     : 'API Studio'
-  wsTitle.style.flex = '1 1 auto'
 
   const refBtn = document.createElement('button')
   refBtn.type = 'button'
   refBtn.className = 'sm ghost'
-  refBtn.textContent = 'Refresh'
-  refBtn.addEventListener('click', () => void refreshWorkspace(true))
+  refBtn.disabled = refreshingWorkspace
+  refBtn.setAttribute('aria-label', 'Refresh workspace files and environments')
+  refBtn.append(createIcon(refreshingWorkspace ? 'spinner' : 'refresh', 13))
+  const refTxt = document.createElement('span')
+  refTxt.textContent = refreshingWorkspace ? 'Refreshing…' : 'Refresh'
+  refBtn.append(refTxt)
+  refBtn.addEventListener('click', () => void refreshWorkspace(true, true))
 
   top.append(wsTitle, refBtn)
 
@@ -165,7 +296,7 @@ function renderHeader(): void {
   envRow.className = 'row'
   const envSel = document.createElement('select')
   envSel.setAttribute('aria-label', 'Active environment')
-  envSel.style.flex = '1 1 auto'
+  envSel.className = 'grow'
   const envs = workspace?.environments || []
   const names = envs.map((e) => e.name)
   if (!names.includes(workspace?.activeEnv || 'default')) {
@@ -184,31 +315,31 @@ function renderHeader(): void {
     try {
       await orca.plugin.request('env.select', { name: envSel.value })
       await refreshWorkspace(true)
-      showToast(`Active env: ${envSel.value}`)
+      showToast(`Switched environment to ${envSel.value}`, 'ok')
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to select environment')
+      showToast(err instanceof Error ? err.message : 'Failed to select environment', 'err')
     }
   })
 
-  const whBadge = document.createElement('button')
-  whBadge.type = 'button'
-  whBadge.className = `sm${webhookStatus.running ? ' primary' : ''}`
-  whBadge.textContent = webhookStatus.running ? `Hook :${webhookStatus.port}` : 'Hook Off'
-  whBadge.title = webhookStatus.running
-    ? `Webhook catcher running at ${webhookStatus.url}`
-    : 'Open Webhooks tab'
-  whBadge.addEventListener('click', () => {
+  const mockPill = document.createElement('button')
+  mockPill.type = 'button'
+  mockPill.className = `pill-status${webhookStatus.running ? ' ok' : ''}`
+  mockPill.textContent = webhookStatus.running ? `Mock :${webhookStatus.port}` : 'Mock Off'
+  mockPill.title = webhookStatus.running
+    ? `Mock & Webhook Server running at ${webhookStatus.url}`
+    : 'Open Mock & Webhook tab'
+  mockPill.addEventListener('click', () => {
     activeTab = 'webhooks'
     renderTabs()
     renderBody()
   })
 
-  envRow.append(envSel, whBadge)
+  envRow.append(envSel, mockPill)
   head.append(top, envRow)
 }
 
 function renderTabs(): void {
-  tabBar.innerHTML = ''
+  tabBar.textContent = ''
   const tabs: { id: PanelTab; label: string }[] = [
     { id: 'files', label: `Files (${workspace?.files.length ?? 0})` },
     { id: 'history', label: `History (${history.length})` },
@@ -222,6 +353,7 @@ function renderTabs(): void {
   for (const t of tabs) {
     const btn = document.createElement('button')
     btn.type = 'button'
+    btn.id = `pn-tab-${t.id}`
     btn.setAttribute('role', 'tab')
     btn.setAttribute('aria-selected', String(t.id === activeTab))
     btn.textContent = t.label
@@ -232,6 +364,8 @@ function renderTabs(): void {
     })
     tabBar.append(btn)
   }
+  syncTablistRoving(tabBar)
+  body.setAttribute('aria-labelledby', `pn-tab-${activeTab}`)
 }
 enableTablistKeyboard(tabBar)
 
@@ -245,6 +379,7 @@ async function runQuickRequest(
     envName?: string
     fileVariables?: Record<string, string>
     fromScratchpad?: boolean
+    switchToHistory?: boolean
   }
 ): Promise<void> {
   if (quickSending) {
@@ -252,10 +387,11 @@ async function runQuickRequest(
     if (opts?.fromScratchpad) return
   }
   if (!url.trim()) {
-    showToast('Enter a URL first.')
+    showToast('Enter a URL first.', 'warn')
+    quickUrlInputEl?.focus()
     return
   }
-  const body = opts?.body || ''
+  const bodyStr = opts?.body || ''
   quickSending = true
   quickAbort = new AbortController()
   const myAbort = quickAbort
@@ -272,7 +408,7 @@ async function runQuickRequest(
       hdrRows.push({ key: k.trim(), value: v, enabled: true })
     }
     if (!hasAccept) hdrRows.push({ key: 'Accept', value: 'application/json', enabled: true })
-    if (!hasCt && body.trim()) {
+    if (!hasCt && bodyStr.trim()) {
       hdrRows.push({ key: 'Content-Type', value: 'application/json', enabled: true })
     }
 
@@ -288,7 +424,7 @@ async function runQuickRequest(
           method,
           url: url.trim(),
           headers: hdrRows,
-          body,
+          body: bodyStr,
           bodyKind: 'raw',
           auth: { type: 'none' },
           expects: [],
@@ -300,12 +436,19 @@ async function runQuickRequest(
       { signal: myAbort.signal }
     )
     selectedHistoryId = res.entry.id
+    lastQuickResult = res.entry
     await refreshHistory()
-    activeTab = 'history'
-    renderTabs()
-    showToast(`${res.response.status || 'ERR'} · ${res.response.timing.totalMs}ms`)
+    if (opts?.switchToHistory) {
+      activeTab = 'history'
+      renderTabs()
+    }
+    const stInfo = formatStatusBadge(res.response)
+    showToast(
+      `${stInfo.label} · ${res.response.timing.totalMs} ms`,
+      res.response.ok ? 'ok' : 'err'
+    )
   } catch (err) {
-    showToast(err instanceof Error ? err.message : 'Request cancelled or failed')
+    showToast(err instanceof Error ? err.message : 'Request cancelled or failed', 'err')
   } finally {
     if (quickAbort === myAbort) {
       quickSending = false
@@ -330,15 +473,16 @@ function resolveDefaultBaseUrl(): string {
 }
 
 function renderFilesTab(): void {
-  // Quick Ad-Hoc Scratchpad Request Bar (zero-friction testing without creating a file)
+  // Quick Request Scratchpad (wraps cleanly at <340px + inline result strip)
   const quickCard = document.createElement('div')
-  quickCard.className = 'card'
-  quickCard.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
+  quickCard.className = 'card stack-sm'
+
   const qRow = document.createElement('div')
-  qRow.className = 'row'
+  qRow.className = 'row wrap'
+
   const qMeth = document.createElement('select')
   qMeth.setAttribute('aria-label', 'Quick request method')
-  qMeth.className = 'mono'
+  qMeth.className = `method-sel m-${quickMethod}`
   for (const m of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as HttpMethod[]) {
     const o = document.createElement('option')
     o.value = m
@@ -348,13 +492,16 @@ function renderFilesTab(): void {
   }
   qMeth.addEventListener('change', () => {
     quickMethod = qMeth.value as HttpMethod
+    qMeth.className = `method-sel m-${quickMethod}`
   })
+
   const qUrl = document.createElement('input')
   qUrl.type = 'text'
   qUrl.className = 'mono'
-  qUrl.style.flex = '1 1 auto'
+  qUrl.style.flex = '1 1 150px'
   qUrl.value = quickUrl
-  qUrl.placeholder = 'Quick request URL or {{baseUrl}}/health'
+  qUrl.placeholder = 'https://… or {{baseUrl}}/health'
+  qUrl.setAttribute('aria-label', 'Quick request URL')
   quickUrlInputEl = qUrl
   qUrl.addEventListener('input', () => {
     quickUrl = qUrl.value
@@ -365,6 +512,7 @@ function renderFilesTab(): void {
       void runQuickRequest(quickMethod, quickUrl, { fromScratchpad: true })
     }
   })
+
   const qSend = document.createElement('button')
   qSend.type = 'button'
   qSend.className = quickSending ? 'sm danger' : 'sm primary'
@@ -374,15 +522,29 @@ function renderFilesTab(): void {
   )
   qRow.append(qMeth, qUrl, qSend)
   quickCard.append(qRow)
+
+  if (lastQuickResult) {
+    quickCard.append(
+      renderInlineResultStrip(lastQuickResult, () => {
+        lastQuickResult = null
+        renderBody()
+      })
+    )
+  }
   body.append(quickCard)
 
   const actions = document.createElement('div')
-  actions.className = 'row'
+  actions.className = 'row wrap'
+
   const newBtn = document.createElement('button')
   newBtn.type = 'button'
-  newBtn.className = 'sm primary'
-  newBtn.textContent = '+ New .http File'
+  newBtn.className = 'sm'
+  newBtn.append(createIcon('plus', 13))
+  const newTxt = document.createElement('span')
+  newTxt.textContent = 'New .http File'
+  newBtn.append(newTxt)
   newBtn.addEventListener('click', async () => {
+    newBtn.disabled = true
     try {
       const starter = `# API Studio\n@baseUrl = http://localhost:3000\n\n### Health Check\n# @expect status 200\nGET {{baseUrl}}/health\nAccept: application/json\n`
       const res = await orca.plugin.request('workspace.createHttpFile', {
@@ -391,17 +553,26 @@ function renderFilesTab(): void {
         open: true,
         overwrite: false
       })
-      showToast(`Created ${res.relativePath}`)
+      showToast(`Created ${res.relativePath}`, 'ok')
       await refreshWorkspace(true)
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not create file')
+      showToast(err instanceof Error ? err.message : 'Could not create file', 'err')
+    } finally {
+      newBtn.disabled = false
     }
   })
 
   const scanBtn = document.createElement('button')
   scanBtn.type = 'button'
   scanBtn.className = 'sm'
-  scanBtn.textContent = scanningRoutes ? 'Scanning…' : 'Scan Repo Routes'
+  if (scanningRoutes) {
+    scanBtn.append(createIcon('spinner', 13))
+    const st = document.createElement('span')
+    st.textContent = 'Scanning…'
+    scanBtn.append(st)
+  } else {
+    scanBtn.textContent = 'Scan Repo Routes'
+  }
   scanBtn.title = 'Auto-discover Next.js, Express, FastAPI, Go, ASP.NET, and OpenAPI routes'
   scanBtn.disabled = scanningRoutes
   scanBtn.addEventListener('click', async () => {
@@ -412,71 +583,65 @@ function renderFilesTab(): void {
       discoveredRoutes = res.routes
       showToast(
         discoveredRoutes.length
-          ? `Discovered ${discoveredRoutes.length} endpoints`
-          : 'No framework routes or OpenAPI specs found in workspace'
+          ? `Discovered ${plural(discoveredRoutes.length, 'endpoint')}`
+          : 'No framework routes or OpenAPI specs found in workspace',
+        discoveredRoutes.length ? 'ok' : 'info'
       )
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Route scan failed')
+      showToast(err instanceof Error ? err.message : 'Route scan failed', 'err')
     } finally {
       scanningRoutes = false
       renderBody()
     }
   })
 
-  const importShortcut = document.createElement('button')
-  importShortcut.type = 'button'
-  importShortcut.className = 'sm ghost'
-  importShortcut.textContent = 'Import'
-  importShortcut.addEventListener('click', () => {
-    activeTab = 'import'
-    renderTabs()
-    renderBody()
-  })
-
-  actions.className = 'row wrap'
-  actions.append(newBtn, scanBtn, importShortcut)
+  actions.append(newBtn, scanBtn)
   body.append(actions)
 
   if (discoveredRoutes.length > 0) {
     const rCard = document.createElement('div')
-    rCard.className = 'card'
-    rCard.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
+    rCard.className = 'card stack-sm'
     const rHead = document.createElement('div')
     rHead.className = 'row'
-    const rTitle = document.createElement('strong')
-    rTitle.style.flex = '1 1 auto'
+    const rTitle = document.createElement('h2')
+    rTitle.className = 'grow'
+    rTitle.style.cssText = 'margin:0;font-size:0.78rem;font-weight:600;'
     rTitle.textContent = `Discovered Routes (${discoveredRoutes.length})`
     const expBtn = document.createElement('button')
     expBtn.type = 'button'
-    expBtn.className = 'sm primary'
+    expBtn.className = 'sm'
     expBtn.textContent = 'Export .http'
     expBtn.addEventListener('click', async () => {
+      expBtn.disabled = true
       try {
         const res = await orca.plugin.request('routes.exportHttp', {
           routes: discoveredRoutes,
           fileName: 'workspace-routes.http',
           overwrite: false
         })
-        showToast(`Exported ${res.count} routes to ${res.relativePath}`)
+        showToast(`Exported ${plural(res.count, 'route')} to ${res.relativePath}`, 'ok')
         await refreshWorkspace(true)
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Export failed')
+        showToast(err instanceof Error ? err.message : 'Export failed', 'err')
+      } finally {
+        expBtn.disabled = false
       }
     })
     rHead.append(rTitle, expBtn)
     rCard.append(rHead)
 
     const rList = document.createElement('div')
-    rList.style.cssText = 'display:flex;flex-direction:column;gap:4px;max-block-size:170px;overflow:auto;'
+    rList.className = 'stack-sm'
+    rList.style.cssText = 'max-block-size:170px;overflow:auto;'
     for (const rt of discoveredRoutes.slice(0, 40)) {
       const rRow = document.createElement('div')
       rRow.className = 'row'
       const mBadge = document.createElement('span')
-      mBadge.className = `badge m-${rt.method}`
+      mBadge.className = `badge m-fixed m-${rt.method}`
       mBadge.textContent = rt.method
       const pathSpan = document.createElement('span')
-      pathSpan.className = 'mono truncate'
-      pathSpan.style.flex = '1 1 auto'
+      pathSpan.className = 'mono truncate grow'
+      pathSpan.title = rt.path
       pathSpan.textContent = rt.path
       const fwBadge = document.createElement('span')
       fwBadge.className = 'badge m-HEAD'
@@ -485,7 +650,7 @@ function renderFilesTab(): void {
       tryBtn.type = 'button'
       tryBtn.className = 'sm ghost'
       tryBtn.textContent = 'Try'
-      tryBtn.title = `Try ${rt.method} ${rt.path}`
+      tryBtn.setAttribute('aria-label', `Try ${rt.method} ${rt.path}`)
       tryBtn.addEventListener('click', () => {
         const baseUrl = resolveDefaultBaseUrl()
         if (rt.path.includes('{{')) {
@@ -493,7 +658,7 @@ function renderFilesTab(): void {
           quickUrl = `${baseUrl}${rt.path}`
           renderBody()
           quickUrlInputEl?.focus()
-          showToast('Replace {{param}} placeholders and press Send')
+          showToast('Replace {{param}} placeholders and press Send', 'info')
           return
         }
         void runQuickRequest(rt.method, `{{baseUrl}}${rt.path}`, {
@@ -506,6 +671,9 @@ function renderFilesTab(): void {
       rList.append(rRow)
     }
     rCard.append(rList)
+    if (discoveredRoutes.length > 40) {
+      rCard.append(renderTruncationNotice(40, discoveredRoutes.length, 'routes'))
+    }
     body.append(rCard)
   }
 
@@ -513,41 +681,60 @@ function renderFilesTab(): void {
   if (files.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'empty-state card'
-    empty.innerHTML = `
-      <strong>No .http or .rest files in this workspace</strong>
-      <span>Click <b>+ New .http File</b> or import a cURL / Postman / OpenAPI spec to get started.</span>
-    `
+    const strong = document.createElement('strong')
+    strong.textContent = 'No .http or .rest files in this workspace'
+    const span = document.createElement('span')
+    span.textContent =
+      'Click New .http File above, or open the Env/Import tab to convert cURL, Postman, or OpenAPI specs.'
+    empty.append(strong, span)
     body.append(empty)
     return
   }
 
   for (const file of files) {
     const card = document.createElement('div')
-    card.className = 'card'
-    card.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
+    card.className = 'card stack-sm'
 
     const fHead = document.createElement('div')
     fHead.className = 'row'
-    const fName = document.createElement('strong')
-    fName.className = 'truncate mono'
-    fName.style.flex = '1 1 auto'
-    fName.title = file.relativePath
-    fName.textContent = file.relativePath
+    const parts = splitPathParts(file.relativePath)
+    const fTitleWrap = document.createElement('div')
+    fTitleWrap.className = 'grow'
+    fTitleWrap.style.minInlineSize = '0'
+    fTitleWrap.title = file.relativePath
+
+    const fBase = document.createElement('strong')
+    fBase.className = 'mono truncate'
+    fBase.style.display = 'block'
+    fBase.textContent = parts.base
+    fTitleWrap.append(fBase)
+    if (parts.dir) {
+      const fDir = document.createElement('span')
+      fDir.className = 'mono muted truncate'
+      fDir.style.cssText = 'display:block;font-size:0.7rem;'
+      fDir.textContent = parts.dir
+      fTitleWrap.append(fDir)
+    }
+
     const openBtn = document.createElement('button')
     openBtn.type = 'button'
     openBtn.className = 'sm'
     openBtn.textContent = 'Open'
+    openBtn.setAttribute('aria-label', `Open ${parts.base}`)
     openBtn.addEventListener('click', async () => {
+      openBtn.disabled = true
       try {
         const res = await orca.plugin.request('workspace.openFile', {
           relativePath: file.relativePath
         })
-        if (!res.opened) showToast('Could not open file in editor.')
+        if (!res.opened) showToast('Could not open file in editor.', 'warn')
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Could not open file')
+        showToast(err instanceof Error ? err.message : 'Could not open file', 'err')
+      } finally {
+        openBtn.disabled = false
       }
     })
-    fHead.append(fName, openBtn)
+    fHead.append(fTitleWrap, openBtn)
     card.append(fHead)
 
     file.requests.forEach((req, idx) => {
@@ -555,20 +742,24 @@ function renderFilesTab(): void {
       const row = document.createElement('div')
       row.className = 'row'
       const badge = document.createElement('span')
-      badge.className = `badge m-${req.method}`
+      badge.className = `badge m-fixed m-${req.method}`
       badge.textContent = req.method
       const title = document.createElement('span')
-      title.className = 'truncate'
-      title.style.flex = '1 1 auto'
+      title.className = 'truncate grow'
       title.title = req.url
       title.textContent = req.name
       const isBusy = runningFileKeys.has(key)
-      const runBtn = document.createElement('button')
-      runBtn.type = 'button'
-      runBtn.className = 'sm ghost'
-      runBtn.textContent = isBusy ? '…' : 'Run'
-      runBtn.disabled = isBusy
-      runBtn.addEventListener('click', async () => {
+      const sendBtn = document.createElement('button')
+      sendBtn.type = 'button'
+      sendBtn.className = 'sm ghost'
+      sendBtn.setAttribute('aria-label', `Send ${req.name}`)
+      sendBtn.disabled = isBusy
+      if (isBusy) {
+        sendBtn.append(createIcon('spinner', 13))
+      } else {
+        sendBtn.textContent = 'Send'
+      }
+      sendBtn.addEventListener('click', async () => {
         runningFileKeys.add(key)
         renderBody()
         try {
@@ -578,20 +769,33 @@ function renderFilesTab(): void {
             ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
           })
           selectedHistoryId = res.entry.id
+          lastFileResultByPath.set(file.relativePath, res.entry)
           await refreshHistory()
-          activeTab = 'history'
-          renderTabs()
-          showToast(`${res.response.status || 'ERR'} · ${res.response.timing.totalMs}ms`)
+          const stInfo = formatStatusBadge(res.response)
+          showToast(
+            `${stInfo.label} · ${res.response.timing.totalMs} ms`,
+            res.response.ok ? 'ok' : 'err'
+          )
         } catch (err) {
-          showToast(err instanceof Error ? err.message : 'Run failed')
+          showToast(err instanceof Error ? err.message : 'Request failed', 'err')
         } finally {
           runningFileKeys.delete(key)
           renderBody()
         }
       })
-      row.append(badge, title, runBtn)
+      row.append(badge, title, sendBtn)
       card.append(row)
     })
+
+    const inlineFileRes = lastFileResultByPath.get(file.relativePath)
+    if (inlineFileRes) {
+      card.append(
+        renderInlineResultStrip(inlineFileRes, () => {
+          lastFileResultByPath.delete(file.relativePath)
+          renderBody()
+        })
+      )
+    }
 
     body.append(card)
   }
@@ -601,15 +805,22 @@ function renderHistoryTab(): void {
   const bar = document.createElement('div')
   bar.className = 'row'
   const count = document.createElement('span')
-  count.className = 'muted'
-  count.style.flex = '1 1 auto'
-  count.textContent = `${history.length} saved runs (secrets redacted)`
+  count.className = 'muted grow'
+  count.textContent = `${plural(history.length, 'saved run')} (secrets redacted)`
   const clr = document.createElement('button')
   clr.type = 'button'
   clr.className = 'sm danger'
   clr.textContent = 'Clear'
   clr.disabled = history.length === 0
   clr.addEventListener('click', async () => {
+    const ok = await confirmActionDialog({
+      title: `Clear all ${plural(history.length, 'history entry', 'history entries')}?`,
+      message: 'This permanently removes your saved request history in this workspace.',
+      confirmLabel: 'Clear History',
+      danger: true
+    })
+    if (!ok) return
+    clr.disabled = true
     try {
       await orca.plugin.request('history.clear', undefined)
       history = []
@@ -617,8 +828,10 @@ function renderHistoryTab(): void {
       diffRightId = ''
       renderTabs()
       renderBody()
+      showToast('Request history cleared', 'info')
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to clear history')
+      showToast(err instanceof Error ? err.message : 'Failed to clear history', 'err')
+      clr.disabled = false
     }
   })
   bar.append(count, clr)
@@ -627,7 +840,7 @@ function renderHistoryTab(): void {
   if (history.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'empty-state card'
-    empty.textContent = 'No requests recorded yet. Run any request from a .http file.'
+    empty.textContent = 'No requests recorded yet. Send any request from a .http file or Quick Request.'
     body.append(empty)
     return
   }
@@ -636,30 +849,36 @@ function renderHistoryTab(): void {
   if (cur && selectedHistoryId !== cur.id) selectedHistoryId = cur.id
 
   const list = document.createElement('div')
-  list.style.cssText = 'display:flex;flex-direction:column;gap:3px;max-block-size:200px;overflow:auto;'
+  list.className = 'stack-sm'
+  list.style.cssText = 'max-block-size:210px;overflow:auto;'
   for (const h of history) {
     const rowWrap = document.createElement('div')
     rowWrap.className = 'row'
-    rowWrap.style.gap = '3px'
 
+    const isSelected = h.id === cur?.id
     const btn = document.createElement('button')
     btn.type = 'button'
-    btn.className = `list-item${h.id === cur?.id ? ' active' : ''}`
-    btn.style.flex = '1 1 auto'
+    btn.className = `list-item grow${isSelected ? ' active' : ''}`
+    if (isSelected) btn.setAttribute('aria-current', 'true')
+
     const m = document.createElement('span')
-    m.className = `badge m-${h.method}`
+    m.className = `badge m-fixed m-${h.method}`
     m.textContent = h.method
+
+    const stInfo = formatStatusBadge(h.response)
     const st = document.createElement('span')
-    st.className = `badge ${statusClass(h.response.status)}`
-    st.textContent = String(h.response.status || 'ERR')
+    st.className = `badge ${stInfo.className}`
+    st.textContent = h.response.status ? String(h.response.status) : stInfo.label === 'Cancelled' ? 'CXL' : 'ERR'
+
     const nm = document.createElement('span')
-    nm.className = 'truncate'
-    nm.style.flex = '1 1 auto'
+    nm.className = 'truncate grow'
     nm.textContent = h.name
+
     const tm = document.createElement('span')
     tm.className = 'mono muted'
-    tm.style.fontSize = '11px'
-    tm.textContent = `${h.response.timing.totalMs}ms`
+    tm.style.fontSize = '0.72rem'
+    tm.textContent = `${h.response.timing.totalMs} ms`
+
     btn.append(m, st, nm, tm)
     btn.addEventListener('click', () => {
       selectedHistoryId = h.id
@@ -667,21 +886,22 @@ function renderHistoryTab(): void {
       renderBody()
     })
 
-    const delBtn = document.createElement('button')
-    delBtn.type = 'button'
-    delBtn.className = 'ghost sm'
-    delBtn.textContent = '×'
-    delBtn.title = 'Delete entry'
-    delBtn.addEventListener('click', async () => {
-      try {
-        await orca.plugin.request('history.delete', { id: h.id })
-        history = history.filter((x) => x.id !== h.id)
-        if (selectedHistoryId === h.id) selectedHistoryId = history[0]?.id || ''
-        if (diffRightId === h.id) diffRightId = ''
-        renderTabs()
-        renderBody()
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to delete entry')
+    const delBtn = createIconButton({
+      icon: 'close',
+      label: `Delete history entry ${h.method} ${h.name}`,
+      onClick: async () => {
+        delBtn.disabled = true
+        try {
+          await orca.plugin.request('history.delete', { id: h.id })
+          history = history.filter((x) => x.id !== h.id)
+          if (selectedHistoryId === h.id) selectedHistoryId = history[0]?.id || ''
+          if (diffRightId === h.id) diffRightId = ''
+          renderTabs()
+          renderBody()
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'Failed to delete entry', 'err')
+          delBtn.disabled = false
+        }
       }
     })
 
@@ -693,26 +913,30 @@ function renderHistoryTab(): void {
   if (!cur) return
 
   const detail = document.createElement('div')
-  detail.className = 'card'
-  detail.style.cssText = 'display:flex;flex-direction:column;gap:8px;'
+  detail.className = 'card stack'
 
   const dHead = document.createElement('div')
   dHead.className = 'row wrap'
   const dmBadge = document.createElement('span')
   dmBadge.className = `badge m-${cur.method}`
   dmBadge.textContent = cur.method
+
+  const dsInfo = formatStatusBadge(cur.response)
   const dsBadge = document.createElement('span')
-  dsBadge.className = `badge ${statusClass(cur.response.status)}`
-  dsBadge.textContent = `${cur.response.status} ${cur.response.statusText}`.trim()
+  dsBadge.className = `badge ${dsInfo.className}`
+  dsBadge.textContent = dsInfo.label
+
   const dMeta = document.createElement('span')
   dMeta.className = 'mono muted'
-  dMeta.textContent = `${cur.response.timing.totalMs}ms · ${formatBytes(cur.response.sizeBytes)} · ${formatTimeAgo(cur.response.timestamp)}`
+  dMeta.textContent = `${cur.response.timing.totalMs} ms · ${formatBytes(cur.response.sizeBytes)} · ${formatTimeAgo(cur.response.timestamp)}`
+
   const replayBtn = document.createElement('button')
   replayBtn.type = 'button'
   replayBtn.className = 'sm primary'
   replayBtn.textContent = 'Replay'
   replayBtn.addEventListener('click', async () => {
     if (cur.sourceFile !== undefined && cur.requestIndex !== undefined) {
+      replayBtn.disabled = true
       try {
         const res = await orca.plugin.request('http.sendFromFile', {
           relativePath: cur.sourceFile,
@@ -723,13 +947,16 @@ function renderHistoryTab(): void {
         await refreshHistory()
         renderTabs()
         renderBody()
-        showToast(`${res.response.status || 'ERR'} · ${res.response.timing.totalMs}ms`)
-        return
+        const info = formatStatusBadge(res.response)
+        showToast(`${info.label} · ${res.response.timing.totalMs} ms`, res.response.ok ? 'ok' : 'err')
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Replay failed')
-        return
+        showToast(err instanceof Error ? err.message : 'Replay failed', 'err')
+      } finally {
+        replayBtn.disabled = false
       }
+      return
     }
+
     const targetUrl = cur.resolvedUrl || cur.url
     const hasRedacted =
       targetUrl.includes('[REDACTED]') ||
@@ -737,11 +964,17 @@ function renderHistoryTab(): void {
       Object.values(cur.requestHeaders || {}).some((v) => v.includes('[REDACTED]'))
     const isTruncated = /\.\.\.\s*\[truncated \d+ chars\]$/.test(cur.requestBody || '')
     if (isTruncated) {
-      showToast('Original body was truncated in history; re-run from the .http editor instead.')
+      showToast('Original body was truncated in history; re-run from the .http editor instead.', 'warn')
       return
     }
     if (hasRedacted) {
-      showToast('Note: secrets were redacted in history; sending without redacted auth headers.')
+      const ok = await confirmActionDialog({
+        title: 'Replay without redacted secrets?',
+        message:
+          'Sensitive headers or fields were redacted when this run was saved. Replaying from History will omit those redacted values. Re-run from the .http file if authentication is required.',
+        confirmLabel: 'Replay Anyway'
+      })
+      if (!ok) return
     }
     const safeHeaders: Record<string, string> = {}
     for (const [k, v] of Object.entries(cur.requestHeaders || {})) {
@@ -751,7 +984,8 @@ function renderHistoryTab(): void {
       name: cur.name,
       body: cur.requestBody || '',
       headers: safeHeaders,
-      envName: cur.envName
+      envName: cur.envName,
+      switchToHistory: true
     })
   })
   dHead.append(dmBadge, dsBadge, dMeta, replayBtn)
@@ -763,32 +997,59 @@ function renderHistoryTab(): void {
 
   const errDiv = cur.response.error ? document.createElement('div') : null
   if (errDiv && cur.response.error) {
-    errDiv.style.cssText = 'color:var(--as-err);font-size:12px;'
+    errDiv.className = 'field-error'
+    errDiv.setAttribute('role', 'alert')
     errDiv.textContent = `${cur.response.error}${cur.response.errorHint ? ` — ${cur.response.errorHint}` : ''}`
   }
 
-  const agentBar = document.createElement('div')
-  agentBar.className = 'row wrap'
-  for (const [goal, label] of [
-    ['debug', 'Debug with Agent'],
-    ['types', 'Gen TS + Zod'],
-    ['tests', 'Write Tests']
-  ] as [AgentHandoffGoal, string][]) {
-    const b = document.createElement('button')
-    b.type = 'button'
-    b.className = 'sm'
-    b.textContent = label
-    b.addEventListener('click', () => void handoff(goal, cur))
-    agentBar.append(b)
-  }
+  const isErr = cur.response.status === 0 || cur.response.status >= 400
+  const agentRow = document.createElement('div')
+  agentRow.className = 'row wrap'
+  const agentMenu = createPopupMenu({
+    triggerIcon: 'sparkle',
+    triggerLabel: isErr ? 'Debug with Agent' : 'Agent',
+    triggerTrailingIcon: 'chevronDown',
+    triggerAriaLabel: 'Coding agent handoff actions',
+    triggerClass: 'sm',
+    items: [
+      {
+        label: 'Debug with Agent',
+        icon: 'sparkle',
+        onSelect: () => stageAgentHandoff('debug', cur)
+      },
+      {
+        label: 'Generate Types',
+        onSelect: () => stageAgentHandoff('types', cur)
+      },
+      {
+        label: 'Write Tests',
+        onSelect: () => stageAgentHandoff('tests', cur)
+      },
+      { kind: 'separator' },
+      {
+        label: 'Copy Redacted Brief',
+        icon: 'shieldCheck',
+        onSelect: async () => {
+          try {
+            const { prompt } = await orca.plugin.request('agent.buildBrief', {
+              goal: isErr ? 'debug' : 'explain',
+              entry: cur
+            })
+            await copyText(prompt)
+            showToast('Secret-redacted Agent brief copied', 'ok')
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Failed to build brief', 'err')
+          }
+        }
+      }
+    ]
+  })
+  agentRow.append(agentMenu.wrap)
 
-  // Optional diff picker
   const others = history.filter((x) => x.id !== cur.id)
-  const diffRow = document.createElement('div')
-  diffRow.className = 'row'
   const diffSel = document.createElement('select')
   diffSel.setAttribute('aria-label', 'Diff response against another run')
-  diffSel.style.flex = '1 1 auto'
+  diffSel.className = 'grow'
   const noneOpt = document.createElement('option')
   noneOpt.value = ''
   noneOpt.textContent = 'View response body (or pick run to diff)…'
@@ -796,7 +1057,7 @@ function renderHistoryTab(): void {
   for (const o of others) {
     const opt = document.createElement('option')
     opt.value = o.id
-    opt.textContent = `Diff vs ${o.method} ${o.name} (${o.response.status}) · ${formatTimeAgo(o.response.timestamp)}`
+    opt.textContent = `Diff vs ${o.method} ${o.name} (${o.response.status || 'ERR'}) · ${formatTimeAgo(o.response.timestamp)}`
     opt.selected = o.id === diffRightId
     diffSel.append(opt)
   }
@@ -804,31 +1065,22 @@ function renderHistoryTab(): void {
     diffRightId = diffSel.value
     renderBody()
   })
-  diffRow.append(diffSel)
+  agentRow.append(diffSel)
 
   detail.append(dHead, urlEl)
   if (errDiv) detail.append(errDiv)
-  detail.append(agentBar, diffRow)
+  detail.append(agentRow)
 
   const cmp = diffRightId ? others.find((x) => x.id === diffRightId) : null
   if (cmp) {
-    const lines = diffLines(
-      tryFormatJson(cmp.response.body).formatted,
-      tryFormatJson(cur.response.body).formatted
+    detail.append(
+      renderDiffView({
+        leftBody: cmp.response.body,
+        rightBody: cur.response.body,
+        maxLines: 500,
+        maxBlockSize: '280px'
+      })
     )
-    const box = document.createElement('div')
-    box.className = 'diff-box'
-    box.style.maxBlockSize = '280px'
-    for (const l of lines.slice(0, 500)) {
-      const r = document.createElement('div')
-      r.className = `diff-line diff-${l.type}`
-      r.innerHTML = `<span class="ln">${l.leftLine ?? ''}</span><span class="ln">${l.rightLine ?? ''}</span><span>${l.type === 'add' ? '+' : l.type === 'remove' ? '-' : ' '}</span>`
-      const txt = document.createElement('span')
-      txt.textContent = l.text
-      r.append(txt)
-      box.append(r)
-    }
-    detail.append(box)
   } else {
     const pre = document.createElement('pre')
     pre.className = 'code-view'
@@ -855,7 +1107,7 @@ function buildStreamMessageNode(m: StreamMessage): HTMLDivElement {
       : m.direction.toUpperCase()
   const t = document.createElement('span')
   t.className = 'mono muted'
-  t.style.fontSize = '11px'
+  t.style.fontSize = '0.72rem'
   t.textContent = new Date(m.timestamp).toLocaleTimeString()
   meta.append(dir, t)
   const data = document.createElement('pre')
@@ -869,8 +1121,7 @@ function buildStreamMessageNode(m: StreamMessage): HTMLDivElement {
 function getActiveStreamConn(): StreamStatus | undefined {
   return streamConnections.find(
     (c) =>
-      c.connectionId === activeStreamId &&
-      (c.state === 'connecting' || c.state === 'open')
+      c.connectionId === activeStreamId && (c.state === 'connecting' || c.state === 'open')
   )
 }
 
@@ -879,22 +1130,21 @@ function updateStreamStatusText(): void {
   const activeConn = getActiveStreamConn()
   const latest = streamConnections.find((c) => c.connectionId === activeStreamId)
   if (activeConn) {
-    streamStatusLabelEl.textContent = `${activeConn.kind.toUpperCase()} ${activeConn.state} · ${streamMessages.length} frames`
+    streamStatusLabelEl.textContent = `${activeConn.kind.toUpperCase()} ${activeConn.state} · ${plural(streamMessages.length, 'frame')}`
   } else if (latest?.state === 'error' && latest.error) {
     streamStatusLabelEl.textContent = `${latest.kind.toUpperCase()} error: ${latest.error}`
   } else {
-    streamStatusLabelEl.textContent = `Idle · ${streamMessages.length} frames`
+    streamStatusLabelEl.textContent = `Idle · ${plural(streamMessages.length, 'frame')}`
   }
 }
 
 function renderStreamsTab(): void {
   const activeConn = getActiveStreamConn()
   const form = document.createElement('div')
-  form.className = 'card'
-  form.style.cssText = 'display:flex;flex-direction:column;gap:8px;'
+  form.className = 'card stack'
 
   const row1 = document.createElement('div')
-  row1.className = 'row'
+  row1.className = 'row wrap'
   const kindSel = document.createElement('select')
   kindSel.setAttribute('aria-label', 'Stream protocol')
   kindSel.disabled = Boolean(activeConn)
@@ -921,35 +1171,29 @@ function renderStreamsTab(): void {
   const urlInp = document.createElement('input')
   urlInp.type = 'text'
   urlInp.className = 'mono'
-  urlInp.style.flex = '1 1 auto'
+  urlInp.style.flex = '1 1 150px'
   urlInp.value = streamUrl
   urlInp.placeholder = streamKind === 'ws' ? 'ws://localhost:3000/ws' : 'http://localhost:3000/events'
+  urlInp.setAttribute('aria-label', 'Stream endpoint URL')
   urlInp.addEventListener('input', () => {
     streamUrl = urlInp.value
   })
 
-  const connBtn = document.createElement('button')
-  connBtn.type = 'button'
-  connBtn.className = activeConn ? 'danger' : 'primary'
-  connBtn.textContent = activeConn ? 'Disconnect' : 'Connect'
-  connBtn.addEventListener('click', async () => {
-    if (activeConn) {
-      try {
-        await orca.plugin.request('stream.disconnect', { connectionId: activeConn.connectionId })
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Disconnect failed')
-      }
-      return
-    }
-    const headers: Record<string, string> = {}
-    for (const line of streamHeadersRaw.split('\n')) {
-      const sep = line.indexOf(':')
-      if (sep > 0) {
-        const k = line.slice(0, sep).trim()
-        if (k) headers[k] = line.slice(sep + 1).trim()
-      }
-    }
+  const triggerConnect = async () => {
+    connBtn.disabled = true
     try {
+      if (activeConn) {
+        await orca.plugin.request('stream.disconnect', { connectionId: activeConn.connectionId })
+        return
+      }
+      const headers: Record<string, string> = {}
+      for (const line of streamHeadersRaw.split('\n')) {
+        const sep = line.indexOf(':')
+        if (sep > 0) {
+          const k = line.slice(0, sep).trim()
+          if (k) headers[k] = line.slice(sep + 1).trim()
+        }
+      }
       const status = await orca.plugin.request('stream.connect', {
         kind: streamKind,
         url: streamUrl,
@@ -963,9 +1207,23 @@ function renderStreamsTab(): void {
       ]
       renderBody()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Connection failed')
+      showToast(err instanceof Error ? err.message : 'Connection failed', 'err')
+      connBtn.disabled = false
+    }
+  }
+
+  urlInp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !activeConn) {
+      e.preventDefault()
+      void triggerConnect()
     }
   })
+
+  const connBtn = document.createElement('button')
+  connBtn.type = 'button'
+  connBtn.className = activeConn ? 'sm danger' : 'sm primary'
+  connBtn.textContent = activeConn ? 'Disconnect' : 'Connect'
+  connBtn.addEventListener('click', () => void triggerConnect())
 
   row1.append(kindSel, urlInp, connBtn)
   form.append(row1)
@@ -973,6 +1231,7 @@ function renderStreamsTab(): void {
   const hdrTa = document.createElement('textarea')
   hdrTa.className = 'code'
   hdrTa.rows = 2
+  hdrTa.setAttribute('aria-label', 'Optional stream headers')
   hdrTa.placeholder = 'Optional headers (one per line), e.g. Authorization: Bearer {{API_TOKEN}}'
   hdrTa.value = streamHeadersRaw
   hdrTa.addEventListener('input', () => {
@@ -982,68 +1241,104 @@ function renderStreamsTab(): void {
 
   if (activeConn && activeConn.kind === 'ws' && activeConn.state === 'open') {
     const sendRow = document.createElement('div')
-    sendRow.className = 'row'
+    sendRow.className = 'row wrap'
     const draftInp = document.createElement('input')
     draftInp.type = 'text'
     draftInp.className = 'mono'
-    draftInp.style.flex = '1 1 auto'
+    draftInp.style.flex = '1 1 150px'
     draftInp.value = streamDraft
     draftInp.placeholder = 'Message to send…'
+    draftInp.setAttribute('aria-label', 'WebSocket message payload')
     draftInp.addEventListener('input', () => {
       streamDraft = draftInp.value
     })
-    const sendBtn = document.createElement('button')
-    sendBtn.type = 'button'
-    sendBtn.className = 'sm primary'
-    sendBtn.textContent = 'Send Frame'
-    sendBtn.addEventListener('click', async () => {
+    const doSendFrame = async () => {
+      sendBtn.disabled = true
       try {
         await orca.plugin.request('stream.send', {
           connectionId: activeConn.connectionId,
           data: streamDraft
         })
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Send failed')
+        showToast(err instanceof Error ? err.message : 'Send failed', 'err')
+      } finally {
+        sendBtn.disabled = false
+      }
+    }
+    draftInp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        void doSendFrame()
       }
     })
+    const sendBtn = document.createElement('button')
+    sendBtn.type = 'button'
+    sendBtn.className = 'sm primary'
+    sendBtn.textContent = 'Send Frame'
+    sendBtn.addEventListener('click', () => void doSendFrame())
     sendRow.append(draftInp, sendBtn)
     form.append(sendRow)
   }
 
   body.append(form)
 
-  // Live frames log (updated incrementally so typing in draftInp never loses focus)
   const logHead = document.createElement('div')
-  logHead.className = 'row'
+  logHead.className = 'row wrap'
   const statusLabel = document.createElement('span')
-  statusLabel.className = 'muted'
-  statusLabel.style.flex = '1 1 auto'
+  statusLabel.className = 'muted grow'
+  statusLabel.setAttribute('aria-live', 'polite')
   streamStatusLabelEl = statusLabel
   updateStreamStatusText()
+
+  const orderBtn = document.createElement('button')
+  orderBtn.type = 'button'
+  orderBtn.className = 'sm ghost'
+  orderBtn.textContent = streamNewestFirst ? 'Newest first' : 'Oldest first'
+  orderBtn.title = 'Toggle message sort order'
+  orderBtn.addEventListener('click', () => {
+    streamNewestFirst = !streamNewestFirst
+    renderBody()
+  })
 
   const clearBtn = document.createElement('button')
   clearBtn.type = 'button'
   clearBtn.className = 'sm ghost'
   clearBtn.textContent = 'Clear'
+  clearBtn.disabled = streamMessages.length === 0
   clearBtn.addEventListener('click', () => {
     streamMessages = []
     renderBody()
   })
-  logHead.append(statusLabel, clearBtn)
+  logHead.append(statusLabel, orderBtn, clearBtn)
   body.append(logHead)
 
   const logBox = document.createElement('div')
-  logBox.className = 'card scroll'
-  logBox.style.cssText = 'flex:1 1 auto;display:flex;flex-direction:column;gap:6px;min-block-size:180px;'
+  logBox.className = 'card scroll stack-sm'
+  logBox.style.cssText = 'flex:1 1 auto;min-block-size:180px;'
   streamLogBoxEl = logBox
   if (streamMessages.length === 0) {
     const e = document.createElement('div')
     e.className = 'empty-state'
-    e.textContent = 'Connect to a WebSocket or SSE endpoint to stream live messages here.'
+    if (activeConn?.state === 'connecting') {
+      e.append(createIcon('spinner', 16))
+      const t = document.createElement('span')
+      t.textContent = `Connecting to ${activeConn.url}…`
+      e.append(t)
+    } else if (activeConn?.state === 'open') {
+      e.textContent = `Connected (${activeConn.kind.toUpperCase()}) — waiting for live messages…`
+    } else {
+      e.textContent = 'Connect to a WebSocket or SSE endpoint to stream live messages here.'
+    }
     logBox.append(e)
   } else {
-    for (const m of streamMessages.slice(0, 150)) {
+    const ordered = streamNewestFirst
+      ? streamMessages.slice(0, 150)
+      : [...streamMessages.slice(0, 150)].reverse()
+    for (const m of ordered) {
       logBox.append(buildStreamMessageNode(m))
+    }
+    if (streamMessages.length > 150) {
+      logBox.append(renderTruncationNotice(150, streamMessages.length, 'messages'))
     }
   }
   body.append(logBox)
@@ -1051,16 +1346,16 @@ function renderStreamsTab(): void {
 
 function renderWebhooksTab(): void {
   const ctrl = document.createElement('div')
-  ctrl.className = 'card'
-  ctrl.style.cssText = 'display:flex;flex-direction:column;gap:8px;'
+  ctrl.className = 'card stack'
 
   const top = document.createElement('div')
   top.className = 'row wrap'
   const toggle = document.createElement('button')
   toggle.type = 'button'
-  toggle.className = webhookStatus.running ? 'danger' : 'primary'
-  toggle.textContent = webhookStatus.running ? 'Stop Catcher' : 'Start Local Webhook Catcher'
+  toggle.className = webhookStatus.running ? 'sm danger' : 'sm primary'
+  toggle.textContent = webhookStatus.running ? 'Stop Mock Server' : 'Start Mock Server'
   toggle.addEventListener('click', async () => {
+    toggle.disabled = true
     try {
       webhookStatus = webhookStatus.running
         ? await orca.plugin.request('webhook.stop', undefined)
@@ -1068,9 +1363,14 @@ function renderWebhooksTab(): void {
       renderHeader()
       renderTabs()
       renderBody()
-      if (webhookStatus.url) showToast(`Listening on ${webhookStatus.url}`)
+      if (webhookStatus.url) {
+        showToast(`Mock & Webhook Server listening on ${webhookStatus.url}`, 'ok')
+      } else {
+        showToast('Mock & Webhook Server stopped', 'info')
+      }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Webhook server error')
+      showToast(err instanceof Error ? err.message : 'Mock server error', 'err')
+      toggle.disabled = false
     }
   })
 
@@ -1078,9 +1378,10 @@ function renderWebhooksTab(): void {
 
   if (webhookStatus.running && webhookStatus.url) {
     const urlBadge = document.createElement('code')
-    urlBadge.className = 'mono'
+    urlBadge.className = 'mono truncate grow'
+    urlBadge.title = webhookStatus.url
     urlBadge.style.cssText =
-      'padding:4px 7px;background:var(--as-bg);border:1px solid var(--as-border);border-radius:var(--as-radius);flex:1 1 auto;'
+      'padding:4px 7px;background:var(--as-surface-inset);border:1px solid var(--as-border);border-radius:var(--as-radius);'
     urlBadge.textContent = webhookStatus.url
     const copyBtn = document.createElement('button')
     copyBtn.type = 'button'
@@ -1088,12 +1389,12 @@ function renderWebhooksTab(): void {
     copyBtn.textContent = 'Copy URL'
     copyBtn.addEventListener('click', async () => {
       await copyText(webhookStatus.url!)
-      showToast('Webhook URL copied')
+      showToast('Mock Server URL copied', 'ok')
     })
     top.append(urlBadge, copyBtn)
   }
 
-  // Mock Reply Config (backed by module drafts so incoming hits never wipe unsaved edits)
+  // Default Reply Config with persistent accessible labels & numeric bounds
   if (!replyDraftDirty) {
     replyStatusDraft = String(webhookStatus.replyStatus)
     replyCtDraft = webhookStatus.replyContentType
@@ -1103,32 +1404,67 @@ function renderWebhooksTab(): void {
   const sum = document.createElement('summary')
   sum.className = 'muted'
   sum.style.cursor = 'pointer'
-  sum.textContent = `Custom Mock Reply (${webhookStatus.replyStatus} ${webhookStatus.replyContentType})`
+  sum.textContent = `Default Reply (${webhookStatus.replyStatus} ${webhookStatus.replyContentType})`
   replyDetails.append(sum)
 
   const replyForm = document.createElement('div')
-  replyForm.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-block-start:6px;'
+  replyForm.className = 'stack-sm'
+  replyForm.style.marginBlockStart = '6px'
+
   const rRow = document.createElement('div')
-  rRow.className = 'row'
+  rRow.className = 'row wrap'
+
+  const stId = nextUid('def-reply-status')
+  const stGrp = document.createElement('div')
+  stGrp.className = 'field-group'
+  stGrp.style.inlineSize = '5.5rem'
+  const stLbl = document.createElement('label')
+  stLbl.htmlFor = stId
+  stLbl.className = 'field-label'
+  stLbl.textContent = 'Status'
   const stInp = document.createElement('input')
+  stInp.id = stId
   stInp.type = 'number'
+  stInp.min = '100'
+  stInp.max = '599'
+  stInp.step = '1'
+  stInp.inputMode = 'numeric'
   stInp.value = replyStatusDraft
-  stInp.style.inlineSize = '80px'
   stInp.addEventListener('input', () => {
     replyStatusDraft = stInp.value
     replyDraftDirty = true
   })
+  stGrp.append(stLbl, stInp)
+
+  const ctId = nextUid('def-reply-ct')
+  const ctGrp = document.createElement('div')
+  ctGrp.className = 'field-group grow'
+  ctGrp.style.flex = '1 1 130px'
+  const ctLbl = document.createElement('label')
+  ctLbl.htmlFor = ctId
+  ctLbl.className = 'field-label'
+  ctLbl.textContent = 'Content-Type'
   const ctInp = document.createElement('input')
+  ctInp.id = ctId
   ctInp.type = 'text'
   ctInp.value = replyCtDraft
-  ctInp.style.flex = '1 1 auto'
+  ctInp.placeholder = 'application/json'
   ctInp.addEventListener('input', () => {
     replyCtDraft = ctInp.value
     replyDraftDirty = true
   })
-  rRow.append(stInp, ctInp)
+  ctGrp.append(ctLbl, ctInp)
+  rRow.append(stGrp, ctGrp)
 
+  const bId = nextUid('def-reply-body')
+  const bGrp = document.createElement('div')
+  bGrp.className = 'field-group'
+  const bLbl = document.createElement('label')
+  bLbl.htmlFor = bId
+  bLbl.className = 'field-label'
+  bLbl.textContent = 'Default Reply Body'
   const bodyInp = document.createElement('textarea')
+  bodyInp.id = bId
   bodyInp.className = 'code'
   bodyInp.rows = 3
   bodyInp.value = replyBodyDraft
@@ -1136,13 +1472,15 @@ function renderWebhooksTab(): void {
     replyBodyDraft = bodyInp.value
     replyDraftDirty = true
   })
+  bGrp.append(bLbl, bodyInp)
 
   const saveReply = document.createElement('button')
   saveReply.type = 'button'
   saveReply.className = 'sm'
   saveReply.style.alignSelf = 'flex-start'
-  saveReply.textContent = 'Update Mock Reply'
+  saveReply.textContent = 'Save Default Reply'
   saveReply.addEventListener('click', async () => {
+    saveReply.disabled = true
     try {
       ignoreNextWebhookStatusRender = true
       webhookStatus = await orca.plugin.request('webhook.updateReply', {
@@ -1151,33 +1489,39 @@ function renderWebhooksTab(): void {
         replyBody: bodyInp.value
       })
       replyDraftDirty = false
-      sum.textContent = `Custom Mock Reply (${webhookStatus.replyStatus} ${webhookStatus.replyContentType})`
-      showToast('Updated mock reply')
+      sum.textContent = `Default Reply (${webhookStatus.replyStatus} ${webhookStatus.replyContentType})`
+      showToast('Saved Default Reply', 'ok')
     } catch (err) {
       ignoreNextWebhookStatusRender = false
-      showToast(err instanceof Error ? err.message : 'Failed to update reply')
+      showToast(err instanceof Error ? err.message : 'Failed to update reply', 'err')
+    } finally {
+      saveReply.disabled = false
     }
   })
-  replyForm.append(rRow, bodyInp, saveReply)
+  replyForm.append(rRow, bGrp, saveReply)
   replyDetails.append(replyForm)
 
   ctrl.append(top, replyDetails)
   body.append(ctrl)
 
-  // Multi-Route Local Mock API Rules Card
+  // Multi-Route Local Mock API Rules (2-row layout + divider separators — zero nested cards & zero 300px overflow!)
   const mockCard = document.createElement('div')
-  mockCard.className = 'card'
-  mockCard.style.cssText = 'display:flex;flex-direction:column;gap:8px;'
+  mockCard.className = 'card stack'
   const mHead = document.createElement('div')
   mHead.className = 'row'
-  const mTitle = document.createElement('strong')
-  mTitle.style.flex = '1 1 auto'
+  const mTitle = document.createElement('h2')
+  mTitle.className = 'grow'
+  mTitle.style.cssText = 'margin:0;font-size:0.78rem;font-weight:600;'
   mTitle.textContent = `Mock Routes (${webhookStatus.mockRoutes.length})`
   const addMockBtn = document.createElement('button')
   addMockBtn.type = 'button'
   addMockBtn.className = 'sm'
-  addMockBtn.textContent = '+ Add Route'
+  addMockBtn.append(createIcon('plus', 12))
+  const addMTxt = document.createElement('span')
+  addMTxt.textContent = 'Add Route'
+  addMockBtn.append(addMTxt)
   addMockBtn.addEventListener('click', async () => {
+    addMockBtn.disabled = true
     try {
       const newRule: MockRouteRule = {
         id: `mock-${Date.now().toString(36)}`,
@@ -1195,7 +1539,8 @@ function renderWebhooksTab(): void {
       renderHeader()
       renderBody()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to add route')
+      showToast(err instanceof Error ? err.message : 'Failed to add route', 'err')
+      addMockBtn.disabled = false
     }
   })
   mHead.append(mTitle, addMockBtn)
@@ -1205,19 +1550,24 @@ function renderWebhooksTab(): void {
     const mHint = document.createElement('span')
     mHint.className = 'muted'
     mHint.textContent =
-      'Add custom routes (e.g. GET /api/users/:id -> 200 with {{params.id}} & optional latency ms) to mock backend APIs locally.'
+      'Add custom routes (e.g. GET /api/users/:id → 200 with {{params.id}} & optional latency ms) to mock backend APIs locally.'
     mockCard.append(mHint)
   } else {
     webhookStatus.mockRoutes.forEach((rule, idx) => {
-      const box = document.createElement('div')
-      box.style.cssText =
-        'border:1px solid var(--as-border);border-radius:var(--as-radius);padding:6px;display:flex;flex-direction:column;gap:5px;'
+      const item = document.createElement('div')
+      item.className = idx > 0 ? 'stack-sm card-divider' : 'stack-sm'
+
+      // Row 1: Checkbox + Method + Path + Delete
       const r1 = document.createElement('div')
       r1.className = 'row'
       const cb = document.createElement('input')
       cb.type = 'checkbox'
       cb.checked = rule.enabled
+      const cbWrap = createCheckboxHitbox(cb, `Enable mock route ${rule.pathPattern || idx + 1}`)
+
       const mSel = document.createElement('select')
+      mSel.setAttribute('aria-label', `Mock route ${idx + 1} HTTP method`)
+      mSel.className = 'mono'
       for (const m of ['ANY', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as ('ANY' | HttpMethod)[]) {
         const o = document.createElement('option')
         o.value = m
@@ -1225,40 +1575,95 @@ function renderWebhooksTab(): void {
         o.selected = m === rule.method
         mSel.append(o)
       }
+
       const pInp = document.createElement('input')
       pInp.type = 'text'
-      pInp.className = 'mono'
-      pInp.style.flex = '1 1 auto'
+      pInp.className = 'mono grow'
       pInp.value = rule.pathPattern
       pInp.placeholder = '/api/users/:id'
+      pInp.setAttribute('aria-label', `Mock route ${idx + 1} path pattern`)
+
+      const del = createIconButton({
+        icon: 'close',
+        label: `Remove mock route ${rule.method} ${rule.pathPattern}`,
+        onClick: async () => {
+          del.disabled = true
+          await saveRoutes(
+            webhookStatus.mockRoutes.filter((_, j) => j !== idx),
+            false
+          )
+          renderBody()
+        }
+      })
+      r1.append(cbWrap, mSel, pInp, del)
+
+      // Row 2: Visible Status + Delay ms + Saved indicator
+      const r2 = document.createElement('div')
+      r2.className = 'row wrap'
+
+      const rStId = nextUid('mr-st')
+      const rStGrp = document.createElement('div')
+      rStGrp.className = 'row'
+      const rStLbl = document.createElement('label')
+      rStLbl.htmlFor = rStId
+      rStLbl.className = 'muted'
+      rStLbl.style.fontSize = '0.72rem'
+      rStLbl.textContent = 'Status'
       const stInpRule = document.createElement('input')
+      stInpRule.id = rStId
       stInpRule.type = 'number'
-      stInpRule.style.inlineSize = '60px'
+      stInpRule.min = '100'
+      stInpRule.max = '599'
+      stInpRule.step = '1'
+      stInpRule.inputMode = 'numeric'
+      stInpRule.style.inlineSize = '4.5rem'
       stInpRule.value = String(rule.status)
-      stInpRule.title = 'HTTP status'
+      rStGrp.append(rStLbl, stInpRule)
+
+      const rDlId = nextUid('mr-dl')
+      const rDlGrp = document.createElement('div')
+      rDlGrp.className = 'row'
+      const rDlLbl = document.createElement('label')
+      rDlLbl.htmlFor = rDlId
+      rDlLbl.className = 'muted'
+      rDlLbl.style.fontSize = '0.72rem'
+      rDlLbl.textContent = 'Delay (ms)'
       const dlInp = document.createElement('input')
+      dlInp.id = rDlId
       dlInp.type = 'number'
-      dlInp.style.inlineSize = '62px'
+      dlInp.min = '0'
+      dlInp.max = '10000'
+      dlInp.step = '50'
+      dlInp.inputMode = 'numeric'
+      dlInp.style.inlineSize = '4.75rem'
       dlInp.value = String(rule.delayMs)
-      dlInp.title = 'Simulated delay (ms)'
-      const del = document.createElement('button')
-      del.type = 'button'
-      del.className = 'ghost sm'
-      del.textContent = '×'
+      rDlGrp.append(rDlLbl, dlInp)
+
+      const savedBadge = document.createElement('span')
+      savedBadge.className = 'muted'
+      savedBadge.style.cssText = 'font-size:0.7rem;margin-inline-start:auto;'
+      r2.append(rStGrp, rDlGrp, savedBadge)
 
       const bTa = document.createElement('textarea')
       bTa.className = 'code'
       bTa.rows = 2
       bTa.value = rule.body
+      bTa.setAttribute('aria-label', `Mock route ${rule.pathPattern || idx + 1} response body`)
 
       const saveRoutes = async (nextRoutes: MockRouteRule[], keepFocus = true) => {
         try {
           if (keepFocus) ignoreNextWebhookStatusRender = true
           webhookStatus = await orca.plugin.request('mock.setRoutes', { routes: nextRoutes })
           renderHeader()
+          if (keepFocus) {
+            savedBadge.textContent = 'Saved'
+            window.setTimeout(() => {
+              if (savedBadge.isConnected) savedBadge.textContent = ''
+            }, 1600)
+          }
         } catch (err) {
           ignoreNextWebhookStatusRender = false
-          showToast(err instanceof Error ? err.message : 'Failed to save mock route')
+          showToast(err instanceof Error ? err.message : 'Failed to save mock route', 'err')
         }
       }
       const updateRule = () => {
@@ -1270,36 +1675,29 @@ function renderWebhooksTab(): void {
                 method: mSel.value as 'ANY' | HttpMethod,
                 pathPattern: pInp.value,
                 status: Number(stInpRule.value) || 200,
-                delayMs: Number(dlInp.value) || 0,
+                delayMs: Math.max(0, Number(dlInp.value) || 0),
                 body: bTa.value
               }
             : x
         )
         void saveRoutes(next, true)
       }
+      const debouncedUpdate = debounce(updateRule, 450)
       cb.addEventListener('change', updateRule)
       mSel.addEventListener('change', updateRule)
-      pInp.addEventListener('change', updateRule)
-      stInpRule.addEventListener('change', updateRule)
-      dlInp.addEventListener('change', updateRule)
-      bTa.addEventListener('change', updateRule)
-      del.addEventListener('click', async () => {
-        await saveRoutes(
-          webhookStatus.mockRoutes.filter((_, j) => j !== idx),
-          false
-        )
-        renderBody()
-      })
-      r1.append(cb, mSel, pInp, stInpRule, dlInp, del)
-      box.append(r1, bTa)
-      mockCard.append(box)
+      pInp.addEventListener('input', debouncedUpdate)
+      stInpRule.addEventListener('input', debouncedUpdate)
+      dlInp.addEventListener('input', debouncedUpdate)
+      bTa.addEventListener('input', debouncedUpdate)
+
+      item.append(r1, r2, bTa)
+      mockCard.append(item)
     })
   }
   body.append(mockCard)
 
-  // Dedicated Hits sub-container so incoming hits update live without tearing down config forms above
   const hitsSection = document.createElement('div')
-  hitsSection.style.cssText = 'display:flex;flex-direction:column;gap:8px;'
+  hitsSection.className = 'stack'
   webhookHitsContainerEl = hitsSection
   renderWebhookHitsSection()
   body.append(hitsSection)
@@ -1313,15 +1711,15 @@ function renderWebhookHitsSection(): void {
   const hitsBar = document.createElement('div')
   hitsBar.className = 'row'
   const hitsLbl = document.createElement('span')
-  hitsLbl.className = 'muted'
-  hitsLbl.style.flex = '1 1 auto'
-  hitsLbl.textContent = `Captured webhooks (${webhookStatus.hits.length})`
+  hitsLbl.className = 'muted grow'
+  hitsLbl.textContent = `Webhook Hits (${webhookStatus.hits.length})`
   const clrBtn = document.createElement('button')
   clrBtn.type = 'button'
   clrBtn.className = 'sm ghost'
   clrBtn.textContent = 'Clear'
   clrBtn.disabled = webhookStatus.hits.length === 0
   clrBtn.addEventListener('click', async () => {
+    clrBtn.disabled = true
     try {
       ignoreNextWebhookStatusRender = true
       webhookStatus = await orca.plugin.request('webhook.clearHits', undefined)
@@ -1330,7 +1728,8 @@ function renderWebhookHitsSection(): void {
       renderWebhookHitsSection()
     } catch (err) {
       ignoreNextWebhookStatusRender = false
-      showToast(err instanceof Error ? err.message : 'Failed to clear hits')
+      showToast(err instanceof Error ? err.message : 'Failed to clear hits', 'err')
+      clrBtn.disabled = false
     }
   })
   hitsBar.append(hitsLbl, clrBtn)
@@ -1341,7 +1740,7 @@ function renderWebhookHitsSection(): void {
     empty.className = 'empty-state card'
     empty.textContent = webhookStatus.running
       ? `Send any HTTP request to ${webhookStatus.url}/your-path to inspect it live.`
-      : 'Start the local 127.0.0.1 webhook catcher to inspect Stripe, GitHub, or local callback payloads.'
+      : 'Start the Mock & Webhook Server to capture Stripe, GitHub, or local callback payloads on 127.0.0.1.'
     container.append(empty)
     return
   }
@@ -1351,21 +1750,23 @@ function renderWebhookHitsSection(): void {
   if (cur && selectedWebhookId !== cur.id) selectedWebhookId = cur.id
 
   const list = document.createElement('div')
-  list.style.cssText = 'display:flex;flex-direction:column;gap:3px;max-block-size:160px;overflow:auto;'
+  list.className = 'stack-sm'
+  list.style.cssText = 'max-block-size:160px;overflow:auto;'
   for (const hit of webhookStatus.hits) {
+    const isSelected = hit.id === cur?.id
     const btn = document.createElement('button')
     btn.type = 'button'
-    btn.className = `list-item${hit.id === cur?.id ? ' active' : ''}`
+    btn.className = `list-item${isSelected ? ' active' : ''}`
+    if (isSelected) btn.setAttribute('aria-current', 'true')
     const mBadge = document.createElement('span')
-    mBadge.className = `badge m-${hit.method}`
+    mBadge.className = `badge m-fixed m-${hit.method}`
     mBadge.textContent = hit.method
     const pSpan = document.createElement('span')
-    pSpan.className = 'mono truncate'
-    pSpan.style.flex = '1 1 auto'
+    pSpan.className = 'mono truncate grow'
     pSpan.textContent = hit.path
     const tSpan = document.createElement('span')
     tSpan.className = 'mono muted'
-    tSpan.style.fontSize = '11px'
+    tSpan.style.fontSize = '0.72rem'
     tSpan.textContent = new Date(hit.timestamp).toLocaleTimeString()
     btn.append(mBadge, pSpan, tSpan)
     btn.addEventListener('click', () => {
@@ -1378,16 +1779,14 @@ function renderWebhookHitsSection(): void {
 
   if (cur) {
     const card = document.createElement('div')
-    card.className = 'card'
-    card.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
+    card.className = 'card stack-sm'
     const hTitle = document.createElement('div')
     hTitle.className = 'row'
     const hmBadge = document.createElement('span')
     hmBadge.className = `badge m-${cur.method}`
     hmBadge.textContent = cur.method
     const hPath = document.createElement('strong')
-    hPath.className = 'mono truncate'
-    hPath.style.flex = '1 1 auto'
+    hPath.className = 'mono truncate grow'
     hPath.textContent = cur.path
     const copyHit = document.createElement('button')
     copyHit.type = 'button'
@@ -1395,7 +1794,7 @@ function renderWebhookHitsSection(): void {
     copyHit.textContent = 'Copy Body'
     copyHit.addEventListener('click', async () => {
       await copyText(cur.body)
-      showToast('Webhook payload copied')
+      showToast('Webhook payload copied', 'ok')
     })
     hTitle.append(hmBadge, hPath, copyHit)
 
@@ -1411,20 +1810,20 @@ function renderWebhookHitsSection(): void {
     bodyPre.style.maxBlockSize = '180px'
     renderHighlightedJson(bodyPre, tryFormatJson(cur.body).formatted)
 
-    // Replay captured webhook payload preserving query string & safe non-hop-by-hop headers
     const qsEntries = Object.entries(cur.query || {})
     const qsStr =
       qsEntries.length > 0
         ? `?${qsEntries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&')}`
         : ''
     const repRow = document.createElement('div')
-    repRow.className = 'row'
+    repRow.className = 'row wrap'
     const repUrl = document.createElement('input')
     repUrl.type = 'text'
     repUrl.className = 'mono'
-    repUrl.style.flex = '1 1 auto'
+    repUrl.style.flex = '1 1 150px'
     repUrl.value = `${replayTargetUrl.replace(/\/$/, '')}${cur.path}${qsStr}`
     repUrl.placeholder = 'http://localhost:3000/webhooks'
+    repUrl.setAttribute('aria-label', 'Replay webhook target URL')
     const repBtn = document.createElement('button')
     repBtn.type = 'button'
     repBtn.className = 'sm primary'
@@ -1438,7 +1837,8 @@ function renderWebhookHitsSection(): void {
       void runQuickRequest(cur.method as HttpMethod, repUrl.value, {
         name: `Replay ${cur.method} ${cur.path}`,
         body: cur.body,
-        headers: cur.headers
+        headers: cur.headers,
+        switchToHistory: true
       })
     })
     repRow.append(repUrl, repBtn)
@@ -1448,19 +1848,54 @@ function renderWebhookHitsSection(): void {
   }
 }
 
-function renderImportAndEnvTab(): void {
-  // 1. Importer Card
-  const imp = document.createElement('div')
-  imp.className = 'card'
-  imp.style.cssText = 'display:flex;flex-direction:column;gap:8px;'
+function createDisclosureCard(
+  key: string,
+  title: string,
+  badgeText?: string
+): { details: HTMLDetailsElement; content: HTMLDivElement } {
+  const details = document.createElement('details')
+  details.className = 'section-disclosure'
+  details.open = openEnvSections.has(key)
 
+  const summary = document.createElement('summary')
+  const chev = createIcon(details.open ? 'chevronDown' : 'chevronRight', 13)
+  const titleSpan = document.createElement('span')
+  titleSpan.className = 'grow'
+  titleSpan.textContent = title
+  summary.append(chev, titleSpan)
+  if (badgeText) {
+    const b = document.createElement('span')
+    b.className = 'badge m-HEAD'
+    b.textContent = badgeText
+    summary.append(b)
+  }
+
+  details.addEventListener('toggle', () => {
+    if (details.open) openEnvSections.add(key)
+    else openEnvSections.delete(key)
+    const nextIcon = createIcon(details.open ? 'chevronDown' : 'chevronRight', 13)
+    summary.replaceChild(nextIcon, summary.firstElementChild!)
+  })
+
+  const content = document.createElement('div')
+  content.className = 'section-body'
+  details.append(summary, content)
+  return { details, content }
+}
+
+function renderImportAndEnvTab(): void {
+  // 1. Importer Section
+  const impSec = createDisclosureCard('import', 'Import → .http')
   const impHead = document.createElement('div')
-  impHead.className = 'row'
-  const title = document.createElement('strong')
-  title.textContent = 'Import -> .http'
-  title.style.flex = '1 1 auto'
+  impHead.className = 'row wrap'
+  const fmtLbl = document.createElement('label')
+  const fmtId = nextUid('imp-fmt')
+  fmtLbl.htmlFor = fmtId
+  fmtLbl.className = 'field-label grow'
+  fmtLbl.style.margin = '0'
+  fmtLbl.textContent = 'Source format'
   const sel = document.createElement('select')
-  sel.setAttribute('aria-label', 'Import format')
+  sel.id = fmtId
   for (const [val, txt] of [
     ['curl', 'cURL command'],
     ['postman', 'Postman v2.1 JSON'],
@@ -1476,12 +1911,13 @@ function renderImportAndEnvTab(): void {
     importKind = sel.value as typeof importKind
     renderBody()
   })
-  impHead.append(title, sel)
+  impHead.append(fmtLbl, sel)
 
   const ta = document.createElement('textarea')
   ta.className = 'code'
-  ta.rows = 5
+  ta.rows = 4
   ta.value = importInput
+  ta.setAttribute('aria-label', 'Source specification or cURL command')
   ta.placeholder =
     importKind === 'curl'
       ? "Paste curl -X POST https://api.example.com/v1/items -H 'Content-Type: application/json' -d '{\"a\":1}'"
@@ -1493,13 +1929,14 @@ function renderImportAndEnvTab(): void {
   })
 
   const fileRow = document.createElement('div')
-  fileRow.className = 'row'
+  fileRow.className = 'row wrap'
   const fnInp = document.createElement('input')
   fnInp.type = 'text'
   fnInp.className = 'mono'
-  fnInp.style.flex = '1 1 auto'
+  fnInp.style.flex = '1 1 130px'
   fnInp.value = importFileName
   fnInp.placeholder = 'requests/imported.http'
+  fnInp.setAttribute('aria-label', 'Output .http file path')
   fnInp.addEventListener('input', () => {
     importFileName = fnInp.value
   })
@@ -1512,10 +1949,10 @@ function renderImportAndEnvTab(): void {
     try {
       const res = importAnyToHttpText(importKind, importInput)
       importPreview = res.httpText
-      showToast(`Converted ${res.count} request(s)`)
+      showToast(`Converted ${plural(res.count, 'request')}`, 'ok')
       renderBody()
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Import failed')
+      showToast(err instanceof Error ? err.message : 'Import failed', 'err')
     }
   })
 
@@ -1524,6 +1961,7 @@ function renderImportAndEnvTab(): void {
   saveBtn.className = 'sm primary'
   saveBtn.textContent = 'Save & Open'
   saveBtn.addEventListener('click', async () => {
+    saveBtn.disabled = true
     try {
       const res = importAnyToHttpText(importKind, importInput)
       importPreview = res.httpText
@@ -1533,116 +1971,140 @@ function renderImportAndEnvTab(): void {
         open: true,
         overwrite: false
       })
-      showToast(`Saved ${res.count} request(s) to ${created.relativePath}`)
+      showToast(`Saved ${plural(res.count, 'request')} to ${created.relativePath}`, 'ok')
       await refreshWorkspace(true)
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Save failed')
+      showToast(err instanceof Error ? err.message : 'Save failed', 'err')
+    } finally {
+      saveBtn.disabled = false
     }
   })
 
   fileRow.append(fnInp, convertBtn, saveBtn)
-  imp.append(impHead, ta, fileRow)
+  impSec.content.append(impHead, ta, fileRow)
 
   if (importPreview) {
     const pre = document.createElement('pre')
     pre.className = 'code-view'
     pre.style.maxBlockSize = '150px'
     pre.textContent = importPreview
-    imp.append(pre)
+    impSec.content.append(pre)
   }
-  body.append(imp)
+  body.append(impSec.details)
 
-  // 2. Encrypted Secrets Card (secrets:own)
-  const sec = document.createElement('div')
-  sec.className = 'card'
-  sec.style.cssText = 'display:flex;flex-direction:column;gap:8px;'
-  const secTitle = document.createElement('strong')
-  secTitle.textContent = 'Encrypted Secrets (use as {{KEY}})'
-  sec.append(secTitle)
+  // 2. Encrypted Secrets Section
+  const secretKeys = workspace?.secretKeys || []
+  const secCard = createDisclosureCard(
+    'secrets',
+    'Encrypted Secrets',
+    String(secretKeys.length)
+  )
 
   const secRow = document.createElement('div')
-  secRow.className = 'row'
+  secRow.className = 'row wrap'
   const skInp = document.createElement('input')
   skInp.type = 'text'
   skInp.className = 'mono'
-  skInp.style.flex = '1 1 0'
+  skInp.style.flex = '1 1 100px'
   skInp.placeholder = 'API_TOKEN'
+  skInp.setAttribute('aria-label', 'Secret variable name')
   skInp.value = secretKeyDraft
   skInp.addEventListener('input', () => {
     secretKeyDraft = skInp.value
   })
+
   const svInp = document.createElement('input')
   svInp.type = 'password'
   svInp.className = 'mono'
-  svInp.style.flex = '1.3 1 0'
+  svInp.style.flex = '1.3 1 110px'
   svInp.placeholder = 'Secret value'
+  svInp.setAttribute('aria-label', 'Secret value')
   svInp.value = secretValDraft
   svInp.addEventListener('input', () => {
     secretValDraft = svInp.value
   })
+
   const addSec = document.createElement('button')
   addSec.type = 'button'
-  addSec.className = 'sm primary'
-  addSec.textContent = 'Save'
+  addSec.className = 'sm'
+  addSec.textContent = 'Save Secret'
   addSec.addEventListener('click', async () => {
-    if (!skInp.value.trim()) return
+    if (!skInp.value.trim()) {
+      showToast('Enter a secret variable name first.', 'warn')
+      skInp.focus()
+      return
+    }
+    addSec.disabled = true
     try {
-      await orca.plugin.request('secret.set', { key: skInp.value.trim(), value: svInp.value })
+      const kName = skInp.value.trim()
+      await orca.plugin.request('secret.set', { key: kName, value: svInp.value })
       secretKeyDraft = ''
       secretValDraft = ''
       skInp.value = ''
       svInp.value = ''
       await refreshWorkspace(true)
-      showToast('Secret saved in encrypted store')
+      showToast(`Saved secret {{${kName}}} in encrypted store`, 'ok')
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not store secret')
+      showToast(err instanceof Error ? err.message : 'Could not store secret', 'err')
+    } finally {
+      addSec.disabled = false
     }
   })
   secRow.append(skInp, svInp, addSec)
-  sec.append(secRow)
+  secCard.content.append(secRow)
 
-  const keys = workspace?.secretKeys || []
-  if (keys.length === 0) {
+  if (secretKeys.length === 0) {
     const hint = document.createElement('span')
     hint.className = 'muted'
-    hint.textContent = 'No encrypted secrets saved yet. Values never appear in History or Agent briefs.'
-    sec.append(hint)
+    hint.textContent =
+      'Reference saved keys as {{KEY}}. Values are stored encrypted and redacted from History and Agent briefs.'
+    secCard.content.append(hint)
   } else {
-    for (const key of keys) {
+    for (const key of secretKeys) {
       const r = document.createElement('div')
       r.className = 'row'
       const k = document.createElement('code')
-      k.className = 'mono'
-      k.style.flex = '1 1 auto'
+      k.className = 'mono grow'
       k.textContent = `{{${key}}}`
       const del = document.createElement('button')
       del.type = 'button'
       del.className = 'sm danger'
       del.textContent = 'Delete'
+      del.setAttribute('aria-label', `Delete secret ${key}`)
       del.addEventListener('click', async () => {
+        const ok = await confirmActionDialog({
+          title: `Delete secret {{${key}}}?`,
+          message:
+            'Encrypted secret values cannot be recovered after deletion. Requests referencing this variable will fail until re-added.',
+          confirmLabel: 'Delete Secret',
+          danger: true
+        })
+        if (!ok) return
+        del.disabled = true
         try {
           await orca.plugin.request('secret.delete', { key })
           await refreshWorkspace(true)
+          showToast(`Deleted secret {{${key}}}`, 'info')
         } catch (err) {
-          showToast(err instanceof Error ? err.message : 'Failed to delete secret')
+          showToast(err instanceof Error ? err.message : 'Failed to delete secret', 'err')
+          del.disabled = false
         }
       })
       r.append(k, del)
-      sec.append(r)
+      secCard.content.append(r)
     }
   }
-  body.append(sec)
+  body.append(secCard.details)
 
   // 3. Active Environment Variables Preview
   const activeProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
-  const envCard = document.createElement('div')
-  envCard.className = 'card'
-  envCard.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
-  const eTitle = document.createElement('strong')
-  eTitle.textContent = `Active Environment: ${workspace?.activeEnv || 'default'}${activeProfile ? ` (${activeProfile.source})` : ''}`
-  envCard.append(eTitle)
-
-  if (activeProfile && Object.keys(activeProfile.variables).length > 0) {
+  const activeCount = activeProfile ? Object.keys(activeProfile.variables).length : 0
+  const envSec = createDisclosureCard(
+    'active-env',
+    `Active Env: ${workspace?.activeEnv || 'default'}`,
+    `${activeCount}`
+  )
+  if (activeProfile && activeCount > 0) {
     const pre = document.createElement('pre')
     pre.className = 'code-view'
     pre.style.maxBlockSize = '150px'
@@ -1652,31 +2114,30 @@ function renderImportAndEnvTab(): void {
         return `${k} = ${sensitive ? '••••••••' : v}`
       })
       .join('\n')
-    envCard.append(pre)
+    envSec.content.append(pre)
   } else {
     const hint = document.createElement('span')
     hint.className = 'muted'
-    hint.textContent = 'Reads .env, .env.local, .env.<stage>, and http-client.env.json from the active Orca worktree automatically.'
-    envCard.append(hint)
+    hint.textContent =
+      'Reads .env, .env.local, .env.<stage>, and http-client.env.json from the active Orca worktree automatically.'
+    envSec.content.append(hint)
   }
-  body.append(envCard)
+  body.append(envSec.details)
 
-  // 3b. Custom Environments Editor (reads raw customEnvs so disk .env secrets never leak into customEnvs.v1)
-  const ceCard = document.createElement('div')
-  ceCard.className = 'card'
-  ceCard.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
-  const ceTitle = document.createElement('strong')
-  ceTitle.textContent = 'Custom Environments (staging, prod, etc.)'
-  ceCard.append(ceTitle)
-
+  // 4. Custom Environments Editor
   const rawCustomEntries = Object.entries(workspace?.customEnvs || {})
+  const ceSec = createDisclosureCard(
+    'custom-envs',
+    'Custom Environments',
+    String(rawCustomEntries.length)
+  )
+
   for (const [envName, rawVars] of rawCustomEntries) {
     const r = document.createElement('div')
     r.className = 'row'
     const lbl = document.createElement('span')
-    lbl.className = 'mono truncate'
-    lbl.style.flex = '1 1 auto'
-    lbl.textContent = `${envName} (${Object.keys(rawVars).length} vars)`
+    lbl.className = 'mono truncate grow'
+    lbl.textContent = `${envName} (${plural(Object.keys(rawVars).length, 'var')})`
     const loadBtn = document.createElement('button')
     loadBtn.type = 'button'
     loadBtn.className = 'sm ghost'
@@ -1686,35 +2147,58 @@ function renderImportAndEnvTab(): void {
       customEnvText = Object.entries(rawVars)
         .map(([k, v]) => `${k}=${v}`)
         .join('\n')
+      openEnvSections.add('custom-envs')
       renderBody()
     })
     const delBtn = document.createElement('button')
     delBtn.type = 'button'
     delBtn.className = 'sm danger'
     delBtn.textContent = 'Delete'
+    delBtn.setAttribute('aria-label', `Delete custom environment ${envName}`)
     delBtn.addEventListener('click', async () => {
+      const ok = await confirmActionDialog({
+        title: `Delete environment "${envName}"?`,
+        message: `This permanently deletes custom environment "${envName}" and its ${plural(Object.keys(rawVars).length, 'variable')}.`,
+        confirmLabel: 'Delete Environment',
+        danger: true
+      })
+      if (!ok) return
+      delBtn.disabled = true
       try {
         await orca.plugin.request('env.deleteCustom', { name: envName })
         await refreshWorkspace(true)
-        showToast(`Deleted environment ${envName}`)
+        showToast(`Deleted environment "${envName}"`, 'info')
       } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to delete environment')
+        showToast(err instanceof Error ? err.message : 'Failed to delete environment', 'err')
+        delBtn.disabled = false
       }
     })
     r.append(lbl, loadBtn, delBtn)
-    ceCard.append(r)
+    ceSec.content.append(r)
   }
 
+  const ceNameId = nextUid('ce-name')
+  const ceNameLbl = document.createElement('label')
+  ceNameLbl.htmlFor = ceNameId
+  ceNameLbl.className = 'field-label'
+  ceNameLbl.textContent = 'Environment name'
   const ceNameInp = document.createElement('input')
+  ceNameInp.id = ceNameId
   ceNameInp.type = 'text'
   ceNameInp.className = 'mono'
   ceNameInp.value = customEnvName
-  ceNameInp.placeholder = 'Environment name (e.g. staging)'
+  ceNameInp.placeholder = 'staging'
   ceNameInp.addEventListener('input', () => {
     customEnvName = ceNameInp.value
   })
 
+  const ceVarsId = nextUid('ce-vars')
+  const ceVarsLbl = document.createElement('label')
+  ceVarsLbl.htmlFor = ceVarsId
+  ceVarsLbl.className = 'field-label'
+  ceVarsLbl.textContent = 'Variables (KEY=value per line)'
   const ceTa = document.createElement('textarea')
+  ceTa.id = ceVarsId
   ceTa.className = 'code'
   ceTa.rows = 3
   ceTa.value = customEnvText
@@ -1725,99 +2209,132 @@ function renderImportAndEnvTab(): void {
 
   const ceSave = document.createElement('button')
   ceSave.type = 'button'
-  ceSave.className = 'sm primary'
+  ceSave.className = 'sm'
   ceSave.style.alignSelf = 'flex-start'
   ceSave.textContent = 'Save Custom Environment'
   ceSave.addEventListener('click', async () => {
     const name = customEnvName.trim()
     if (!name) {
-      showToast('Enter an environment name first.')
+      showToast('Enter an environment name first.', 'warn')
+      ceNameInp.focus()
       return
     }
     const vars: Record<string, string> = {}
+    let ignoredLines = 0
     for (const line of customEnvText.split('\n')) {
+      const trimmed = line.trim()
+      if (!trimmed || trimmed.startsWith('#')) continue
       const eq = line.indexOf('=')
       if (eq > 0) {
         const k = line.slice(0, eq).trim()
-        if (k && !k.startsWith('#')) vars[k] = line.slice(eq + 1).trim()
+        if (k) vars[k] = line.slice(eq + 1).trim()
+        else ignoredLines += 1
+      } else {
+        ignoredLines += 1
       }
     }
+    if (workspace?.customEnvs && Object.prototype.hasOwnProperty.call(workspace.customEnvs, name)) {
+      const ok = await confirmActionDialog({
+        title: `Overwrite environment "${name}"?`,
+        message: `A custom environment named "${name}" already exists. Replace its variables with the current editor contents?`,
+        confirmLabel: 'Overwrite'
+      })
+      if (!ok) return
+    }
+    ceSave.disabled = true
     try {
       await orca.plugin.request('env.saveCustom', { name, variables: vars })
       await orca.plugin.request('env.select', { name })
       await refreshWorkspace(true)
-      showToast(`Saved & selected environment "${name}"`)
+      const extra = ignoredLines > 0 ? ` (${plural(ignoredLines, 'malformed line')} ignored)` : ''
+      showToast(`Saved & selected environment "${name}"${extra}`, ignoredLines > 0 ? 'warn' : 'ok')
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to save custom environment')
+      showToast(err instanceof Error ? err.message : 'Failed to save custom environment', 'err')
+    } finally {
+      ceSave.disabled = false
     }
   })
 
-  ceCard.append(ceNameInp, ceTa, ceSave)
-  body.append(ceCard)
+  ceSec.content.append(ceNameLbl, ceNameInp, ceVarsLbl, ceTa, ceSave)
+  body.append(ceSec.details)
 
-  // 4. Automatic Domain Cookie Jar Manager
-  const cCard = document.createElement('div')
-  cCard.className = 'card'
-  cCard.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
+  // 5. Automatic Domain Cookie Jar Manager (values masked by default for screen-share safety)
+  const ckSec = createDisclosureCard('cookies', 'Cookie Jar', String(cookies.length))
   const cHead = document.createElement('div')
   cHead.className = 'row'
-  const cTitle = document.createElement('strong')
-  cTitle.style.flex = '1 1 auto'
-  cTitle.textContent = `Cookie Jar (${cookies.length})`
+  const cDesc = document.createElement('span')
+  cDesc.className = 'muted grow'
+  cDesc.style.fontSize = '0.72rem'
+  cDesc.textContent = 'Values masked for safety.'
   const cClear = document.createElement('button')
   cClear.type = 'button'
   cClear.className = 'sm danger'
   cClear.textContent = 'Clear All'
   cClear.disabled = cookies.length === 0
   cClear.addEventListener('click', async () => {
+    const ok = await confirmActionDialog({
+      title: `Clear all ${plural(cookies.length, 'cookie')}?`,
+      message: 'This clears every stored Set-Cookie session across all domains in API Studio.',
+      confirmLabel: 'Clear All Cookies',
+      danger: true
+    })
+    if (!ok) return
+    cClear.disabled = true
     try {
       const res = await orca.plugin.request('cookies.clear', undefined)
       cookies = res.cookies
       renderBody()
+      showToast('Cookie jar cleared', 'info')
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to clear cookies')
+      showToast(err instanceof Error ? err.message : 'Failed to clear cookies', 'err')
+      cClear.disabled = false
     }
   })
-  cHead.append(cTitle, cClear)
-  cCard.append(cHead)
+  cHead.append(cDesc, cClear)
+  ckSec.content.append(cHead)
 
   if (cookies.length === 0) {
     const cHint = document.createElement('span')
     cHint.className = 'muted'
     cHint.textContent =
-      'Set-Cookie responses are automatically captured per domain and sent on follow-up requests.'
-    cCard.append(cHint)
+      'Set-Cookie responses are captured per domain and sent on matching follow-up requests.'
+    ckSec.content.append(cHint)
   } else {
     for (const c of cookies.slice(0, 40)) {
       const r = document.createElement('div')
       r.className = 'row'
       const lbl = document.createElement('code')
-      lbl.className = 'mono truncate'
-      lbl.style.flex = '1 1 auto'
-      lbl.title = `${c.domain}${c.path} — ${c.name}=${c.value}`
-      lbl.textContent = `${c.domain} · ${c.name}=${c.value.slice(0, 18)}${c.value.length > 18 ? '…' : ''}`
-      const del = document.createElement('button')
-      del.type = 'button'
-      del.className = 'ghost sm'
-      del.textContent = '×'
-      del.addEventListener('click', async () => {
-        try {
-          const res = await orca.plugin.request('cookies.delete', {
-            domain: c.domain,
-            name: c.name,
-            path: c.path
-          })
-          cookies = res.cookies
-          renderBody()
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : 'Failed to delete cookie')
+      lbl.className = 'mono truncate grow'
+      const safeName = truncateCodePoints(c.name, 24)
+      lbl.title = `${c.domain}${c.path} — ${c.name} (value hidden)`
+      lbl.textContent = `${c.domain} · ${safeName}=••••••••`
+      const del = createIconButton({
+        icon: 'close',
+        label: `Delete cookie ${c.name} for ${c.domain}`,
+        onClick: async () => {
+          del.disabled = true
+          try {
+            const res = await orca.plugin.request('cookies.delete', {
+              domain: c.domain,
+              name: c.name,
+              path: c.path
+            })
+            cookies = res.cookies
+            renderBody()
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Failed to delete cookie', 'err')
+            del.disabled = false
+          }
         }
       })
       r.append(lbl, del)
-      cCard.append(r)
+      ckSec.content.append(r)
+    }
+    if (cookies.length > 40) {
+      ckSec.content.append(renderTruncationNotice(40, cookies.length, 'cookies'))
     }
   }
-  body.append(cCard)
+  body.append(ckSec.details)
 }
 
 function renderBody(): void {
@@ -1835,123 +2352,144 @@ function renderBody(): void {
 
 function isEditingPanelInput(): boolean {
   const el = document.activeElement
-  return Boolean(
-    el && body.contains(el) && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')
-  )
+  if (!el || !body.contains(el)) return false
+  return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
 }
 
 async function boot(): Promise<void> {
-  renderHeader()
-  renderTabs()
-  renderBody()
-
-  // Attach listeners BEFORE initial fetches so no startup events are missed
-  orca.plugin.on('cookies.updated', ({ cookies: next }) => {
-    cookies = next
-    if (activeTab === 'import' && !isEditingPanelInput()) renderBody()
-  })
-
-  orca.plugin.on('workspace.updated', (snap) => {
-    workspace = snap
+  try {
     renderHeader()
     renderTabs()
-    if ((activeTab === 'files' || activeTab === 'import') && !isEditingPanelInput()) {
-      renderBody()
-    }
-  })
+    renderBody()
 
-  orca.plugin.on('history.updated', ({ latest }) => {
-    history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 200)
-    if (!selectedHistoryId) selectedHistoryId = latest.id
-    renderTabs()
-    if (activeTab === 'history') renderBody()
-  })
+    orca.plugin.on('cookies.updated', ({ cookies: next }) => {
+      cookies = next
+      if (activeTab === 'import' && !isEditingPanelInput()) renderBody()
+    })
 
-  orca.plugin.on('history.cleared', () => {
-    history = []
-    selectedHistoryId = ''
-    diffRightId = ''
-    renderTabs()
-    if (activeTab === 'history') renderBody()
-  })
-
-  orca.plugin.on('stream.status', (status) => {
-    streamConnections = [
-      status,
-      ...streamConnections.filter((c) => c.connectionId !== status.connectionId)
-    ]
-    if (status.state === 'open') activeStreamId = status.connectionId
-    if (activeTab === 'streams') renderBody()
-  })
-
-  orca.plugin.on('stream.message', (msg) => {
-    streamMessages = [msg, ...streamMessages].slice(0, 200)
-    if (activeTab === 'streams' && streamLogBoxEl) {
-      const empty = streamLogBoxEl.querySelector('.empty-state')
-      if (empty) empty.remove()
-      streamLogBoxEl.prepend(buildStreamMessageNode(msg))
-      while (streamLogBoxEl.children.length > 150) {
-        streamLogBoxEl.lastElementChild?.remove()
+    orca.plugin.on('workspace.updated', (snap) => {
+      workspace = snap
+      renderHeader()
+      renderTabs()
+      if ((activeTab === 'files' || activeTab === 'import') && !isEditingPanelInput()) {
+        renderBody()
       }
-      updateStreamStatusText()
-    }
-  })
+    })
 
-  orca.plugin.on('webhook.status', (status) => {
-    webhookStatus = status
-    if (!selectedWebhookId && webhookStatus.hits[0]) {
-      selectedWebhookId = webhookStatus.hits[0].id
-    }
-    renderHeader()
-    renderTabs()
-    if (ignoreNextWebhookStatusRender) {
-      ignoreNextWebhookStatusRender = false
+    orca.plugin.on('history.updated', ({ latest }) => {
+      history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 200)
+      if (!selectedHistoryId) selectedHistoryId = latest.id
+      renderTabs()
+      if (activeTab === 'history' && !isEditingPanelInput()) renderBody()
+    })
+
+    orca.plugin.on('history.cleared', () => {
+      history = []
+      selectedHistoryId = ''
+      diffRightId = ''
+      renderTabs()
+      if (activeTab === 'history') renderBody()
+    })
+
+    orca.plugin.on('stream.status', (status) => {
+      streamConnections = [
+        status,
+        ...streamConnections.filter((c) => c.connectionId !== status.connectionId)
+      ]
+      if (status.state === 'open') activeStreamId = status.connectionId
+      if (activeTab === 'streams' && !isEditingPanelInput()) renderBody()
+      else updateStreamStatusText()
+    })
+
+    orca.plugin.on('stream.message', (msg) => {
+      streamMessages = [msg, ...streamMessages].slice(0, 200)
+      if (activeTab === 'streams' && streamLogBoxEl) {
+        const empty = streamLogBoxEl.querySelector('.empty-state')
+        if (empty) empty.remove()
+        const node = buildStreamMessageNode(msg)
+        if (streamNewestFirst) {
+          streamLogBoxEl.prepend(node)
+          while (streamLogBoxEl.children.length > 150) {
+            streamLogBoxEl.lastElementChild?.remove()
+          }
+        } else {
+          streamLogBoxEl.append(node)
+          while (streamLogBoxEl.children.length > 150) {
+            streamLogBoxEl.firstElementChild?.remove()
+          }
+          streamLogBoxEl.scrollTop = streamLogBoxEl.scrollHeight
+        }
+        updateStreamStatusText()
+      }
+    })
+
+    orca.plugin.on('webhook.status', (status) => {
+      webhookStatus = status
+      if (!selectedWebhookId && webhookStatus.hits[0]) {
+        selectedWebhookId = webhookStatus.hits[0].id
+      }
+      renderHeader()
+      renderTabs()
+      if (ignoreNextWebhookStatusRender) {
+        ignoreNextWebhookStatusRender = false
+        if (activeTab === 'webhooks') renderWebhookHitsSection()
+        return
+      }
+      if (activeTab === 'webhooks' && !isEditingPanelInput()) renderBody()
+      else if (activeTab === 'webhooks') renderWebhookHitsSection()
+    })
+
+    orca.plugin.on('webhook.hit', (hit) => {
+      webhookStatus = {
+        ...webhookStatus,
+        hits: [hit, ...webhookStatus.hits].slice(0, 50)
+      }
+      if (!selectedWebhookId) selectedWebhookId = hit.id
+      renderHeader()
+      renderTabs()
       if (activeTab === 'webhooks') renderWebhookHitsSection()
-      return
-    }
-    if (activeTab === 'webhooks') renderBody()
-  })
+    })
 
-  orca.plugin.on('webhook.hit', (hit) => {
-    webhookStatus = {
-      ...webhookStatus,
-      hits: [hit, ...webhookStatus.hits].slice(0, 50)
+    const [snapRes, histRes, whRes, stRes, ckRes] = await Promise.allSettled([
+      orca.plugin.request('workspace.snapshot', {}),
+      orca.plugin.request('history.list', { limit: 50 }),
+      orca.plugin.request('webhook.status', undefined),
+      orca.plugin.request('stream.status', undefined),
+      orca.plugin.request('cookies.list', undefined)
+    ])
+    if (snapRes.status === 'fulfilled') workspace = snapRes.value
+    if (histRes.status === 'fulfilled') {
+      history = histRes.value.entries
+      if (!selectedHistoryId && history[0]) selectedHistoryId = history[0].id
     }
-    if (!selectedWebhookId) selectedWebhookId = hit.id
+    if (whRes.status === 'fulfilled') {
+      webhookStatus = whRes.value
+      if (!selectedWebhookId && webhookStatus.hits[0]) {
+        selectedWebhookId = webhookStatus.hits[0].id
+      }
+    }
+    if (stRes.status === 'fulfilled') {
+      streamConnections = stRes.value.connections
+      if (!activeStreamId && streamConnections[0]) {
+        activeStreamId = streamConnections[0].connectionId
+      }
+    }
+    if (ckRes.status === 'fulfilled') cookies = ckRes.value.cookies
+
+    if ([snapRes, histRes, whRes, stRes, ckRes].some((r) => r.status === 'rejected')) {
+      showToast('Some panel services failed to initialize. Click Refresh to retry.', 'warn')
+    }
+
     renderHeader()
     renderTabs()
-    if (activeTab === 'webhooks') renderWebhookHitsSection()
-  })
-
-  const [snapRes, histRes, whRes, stRes, ckRes] = await Promise.allSettled([
-    orca.plugin.request('workspace.snapshot', {}),
-    orca.plugin.request('history.list', { limit: 50 }),
-    orca.plugin.request('webhook.status', undefined),
-    orca.plugin.request('stream.status', undefined),
-    orca.plugin.request('cookies.list', undefined)
-  ])
-  if (snapRes.status === 'fulfilled') workspace = snapRes.value
-  if (histRes.status === 'fulfilled') {
-    history = histRes.value.entries
-    if (!selectedHistoryId && history[0]) selectedHistoryId = history[0].id
+    renderBody()
+  } catch (err) {
+    renderBootErrorCard(
+      body,
+      err instanceof Error ? err.message : 'Failed to initialize API Studio panel.',
+      () => void boot()
+    )
   }
-  if (whRes.status === 'fulfilled') {
-    webhookStatus = whRes.value
-    if (!selectedWebhookId && webhookStatus.hits[0]) {
-      selectedWebhookId = webhookStatus.hits[0].id
-    }
-  }
-  if (stRes.status === 'fulfilled') {
-    streamConnections = stRes.value.connections
-    if (!activeStreamId && streamConnections[0]) {
-      activeStreamId = streamConnections[0].connectionId
-    }
-  }
-  if (ckRes.status === 'fulfilled') cookies = ckRes.value.cookies
-
-  renderHeader()
-  renderTabs()
-  renderBody()
 }
 
 void boot()

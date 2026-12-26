@@ -54,17 +54,27 @@ export function renderHighlightedJson(container: HTMLElement, text: string): voi
 }
 
 /**
+ * Synchronizes roving tabindex across [role="tab"] children so only the selected tab
+ * is in the Tab order (WCAG / WAI-ARIA Tabs pattern).
+ */
+export function syncTablistRoving(tablist: HTMLElement): void {
+  const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+  if (tabs.length === 0) return
+  let hasSelected = false
+  for (const tab of tabs) {
+    const selected = tab.getAttribute('aria-selected') === 'true'
+    if (selected) hasSelected = true
+    tab.tabIndex = selected ? 0 : -1
+  }
+  if (!hasSelected) tabs[0].tabIndex = 0
+}
+
+/**
  * Adds WAI-ARIA arrow-key navigation (Left, Right, Home, End) and roving tabindex
  * to any role="tablist", preserving keyboard focus across click-triggered re-renders.
  */
 export function enableTablistKeyboard(tablist: HTMLElement): void {
-  const syncRovingTabindex = () => {
-    const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
-    for (const tab of tabs) {
-      tab.tabIndex = tab.getAttribute('aria-selected') === 'true' ? 0 : -1
-    }
-  }
-  syncRovingTabindex()
+  syncTablistRoving(tablist)
 
   tablist.addEventListener('keydown', (e) => {
     const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
@@ -84,10 +94,13 @@ export function enableTablistKeyboard(tablist: HTMLElement): void {
       const liveTablist = tablist.isConnected
         ? tablist
         : parent?.querySelector<HTMLElement>('[role="tablist"]') || null
-      const active = liveTablist?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')
-      if (active) {
-        active.tabIndex = 0
-        active.focus()
+      if (liveTablist) {
+        syncTablistRoving(liveTablist)
+        const active = liveTablist.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')
+        if (active) {
+          active.focus()
+          active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        }
       }
     }
   })

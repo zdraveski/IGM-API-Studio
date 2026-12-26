@@ -95,6 +95,12 @@ export function diagnoseNetworkError(message: string, targetUrl: string): string
   if (m.includes('timed out') || m.includes('etimedout')) {
     return 'Request timed out. Increase "Request timeout (ms)" in API Studio Settings or verify the server handler responds.'
   }
+  if (m.includes('econnreset') || m.includes('socket hang up') || m.includes('epipe')) {
+    return 'Server closed the connection unexpectedly (ECONNRESET). Check server logs for a crash, payload size limit, or TLS mismatch.'
+  }
+  if (m.includes('invalid url') || m.includes('err_invalid_url')) {
+    return 'Malformed URL. Check for unresolved {{variables}} or missing http:// / https:// prefix.'
+  }
   if (m.includes('cancelled') || m.includes('abort')) {
     return 'Request was cancelled.'
   }
@@ -863,10 +869,11 @@ export async function executeHttpRequest(
       timedOutOverall && !options.signal?.aborted
         ? `Request timed out after ${options.timeoutMs}ms`
         : rawMsg
+    const isCancelled = Boolean(options.signal?.aborted) || /cancel|abort/i.test(msg)
     const response: HttpResponseRecord = {
       ok: false,
       status: 0,
-      statusText: 'Network Error',
+      statusText: isCancelled ? 'Cancelled' : 'Network Error',
       url: currentUrl,
       method: currentMethod,
       headers: {},

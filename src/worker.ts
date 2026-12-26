@@ -1026,10 +1026,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         agent: settings.defaultAgent,
         prompt
       })
+      const agentLabels: Record<string, string> = {
+        claude: 'Claude Code',
+        codex: 'Codex',
+        gemini: 'Gemini CLI',
+        antigravity: 'Antigravity',
+        opencode: 'OpenCode'
+      }
+      const goalLabels: Record<string, string> = {
+        debug: 'Debug',
+        types: 'Generate Types',
+        tests: 'Write Tests',
+        explain: 'Explain',
+        contract: 'Fix Contract',
+        perf: 'Optimize Latency'
+      }
       try {
         await orca.host.call('notifications.show', {
-          title: 'API Studio -> Agent',
-          body: `Started ${settings.defaultAgent} (${input.goal}) for ${input.entry.method} ${input.entry.name}`
+          title: 'API Studio → Agent',
+          body: `Started ${agentLabels[settings.defaultAgent] || settings.defaultAgent} (${goalLabels[input.goal] || input.goal}) for ${input.entry.method} ${input.entry.name}`
         })
       } catch {
         // ignore notification errors
