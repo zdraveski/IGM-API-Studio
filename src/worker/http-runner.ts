@@ -1,10 +1,14 @@
+import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as https from 'node:https'
+import * as path from 'node:path'
 import * as zlib from 'node:zlib'
 import { buildEffectiveHeaders, resolveTemplate } from '../shared/http-parser'
 import type {
   AssertionResult,
+  BenchmarkResult,
   ExpectRule,
+  FormFieldRow,
   HttpRequestBlock,
   HttpResponseRecord,
   RedirectHop,
@@ -16,11 +20,14 @@ export interface ExecuteOptions {
   timeoutMs: number
   followRedirects: boolean
   allowInsecureLocalhost: boolean
+  workspaceRoot?: string | null
+  cookieHeader?: string | null
   signal?: AbortSignal
 }
 
-const MAX_BODY_CAPTURE_BYTES = 512 * 1024 // 512 KiB keeps RPC payloads well under Orca's 1 MiB cap
+const MAX_BODY_CAPTURE_BYTES = 512 * 1024
 const MAX_REDIRECTS = 10
+const MAX_UPLOAD_FILE_BYTES = 16 * 1024 * 1024
 
 function isLocalHostname(hostname: string): boolean {
   const h = hostname.toLowerCase()
@@ -38,9 +45,87 @@ function decodeBody(buf: Buffer, encoding: string | undefined): string {
     if (enc === 'deflate') return zlib.inflateSync(buf).toString('utf8')
     if (enc === 'br') return zlib.brotliDecompressSync(buf).toString('utf8')
   } catch {
-    // Fall back to raw UTF-8 if server sent invalid compression header
+    // Fall back to raw UTF-8
   }
   return buf.toString('utf8')
+}
+
+function guessMime(fileName: string): string {
+  const ext = path.extname(fileName).toLowerCase()
+  const map: Record<string, string> = {
+    '.json': 'application/json',
+    '.txt': 'text/plain',
+    '.csv': 'text/csv',
+    '.html': 'text/html',
+    '.xml': 'application/xml',
+    '.pdf': 'application/pdf',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.svg': 'image/svg+xml',
+    '.zip': 'application/zip'
+  }
+  return map[ext] || 'application/octet-stream'
+}
+
+function buildMultipartBody(
+  fields: FormFieldRow[],
+  variables: Record<string, string>,
+  workspaceRoot?: string | null
+): { buffer: Buffer; contentType: string; summary: string } {
+  const boundary = `----OrcaApiStudio${Date.now().toString(16)}${Math.random().toString(16).slice(2, 8)}`
+  const parts: Buffer[] = []
+  const summaryLines: string[] = []
+
+  for (const field of fields) {
+    if (!field.enabled || !field.key.trim()) continue
+    const fieldName = field.key.trim().replace(/"/g, '')
+    const resolvedVal = resolveTemplate(field.value, variables)
+
+    if (field.kind === 'file') {
+      const cleanPath = resolvedVal.replace(/^@/, '').trim()
+      const filePath =
+        path.isAbsolute(cleanPath) || !workspaceRoot
+          ? cleanPath
+          : path.resolve(workspaceRoot, cleanPath)
+      if (!fs.existsSync(filePath)) {
+        throw new Error(`Upload file not found: ${filePath}`)
+      }
+      const stat = fs.statSync(filePath)
+      if (stat.size > MAX_UPLOAD_FILE_BYTES) {
+        throw new Error(`Upload file exceeds 16 MB limit: ${path.basename(filePath)}`)
+      }
+      const fileData = fs.readFileSync(filePath)
+      const fileName = path.basename(filePath).replace(/"/g, '')
+      const mime = guessMime(fileName)
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${fieldName}"; filename="${fileName}"\r\nContent-Type: ${mime}\r\n\r\n`,
+          'utf8'
+        ),
+        fileData,
+        Buffer.from('\r\n', 'utf8')
+      )
+      summaryLines.push(`${fieldName}=@${fileName} (${stat.size} bytes)`)
+    } else {
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${fieldName}"\r\n\r\n${resolvedVal}\r\n`,
+          'utf8'
+        )
+      )
+      summaryLines.push(`${fieldName}=${resolvedVal}`)
+    }
+  }
+
+  parts.push(Buffer.from(`--${boundary}--\r\n`, 'utf8'))
+  return {
+    buffer: Buffer.concat(parts),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    summary: summaryLines.join('\n')
+  }
 }
 
 function resolveJsonPath(obj: unknown, pathExpr: string): { found: boolean; value: unknown } {
@@ -131,11 +216,7 @@ export function evaluateAssertions(
         else if (op === '!=') passed = val.toLowerCase() !== rule.expected.toLowerCase()
         else passed = val.toLowerCase().includes(rule.expected.toLowerCase())
       }
-      return {
-        rule: rule.raw,
-        passed,
-        actual: val ?? '(missing)'
-      }
+      return { rule: rule.raw, passed, actual: val ?? '(missing)' }
     }
     if (rule.kind === 'json') {
       const json = getJson()
@@ -151,17 +232,12 @@ export function evaluateAssertions(
           actual: found ? JSON.stringify(value) : '(missing)'
         }
       }
-      if (!found) {
-        return { rule: rule.raw, passed: false, actual: '(missing)' }
-      }
+      if (!found) return { rule: rule.raw, passed: false, actual: '(missing)' }
       const actualStr = typeof value === 'string' ? value : JSON.stringify(value)
       let passed = false
       if (op === 'contains') {
         passed = actualStr.toLowerCase().includes(rule.expected.toLowerCase())
-      } else if (
-        typeof value === 'number' &&
-        !Number.isNaN(Number(rule.expected))
-      ) {
+      } else if (typeof value === 'number' && !Number.isNaN(Number(rule.expected))) {
         passed = compareNumber(value, op, Number(rule.expected))
       } else if (op === '==') {
         passed = actualStr === rule.expected
@@ -170,13 +246,8 @@ export function evaluateAssertions(
       }
       return { rule: rule.raw, passed, actual: actualStr }
     }
-    // contains
     const passed = response.body.includes(rule.expected)
-    return {
-      rule: rule.raw,
-      passed,
-      actual: passed ? 'matched' : 'not found'
-    }
+    return { rule: rule.raw, passed, actual: passed ? 'matched' : 'not found' }
   })
 }
 
@@ -184,7 +255,7 @@ async function performSingleRequest(params: {
   url: string
   method: string
   headers: Record<string, string>
-  body: string
+  bodyBuffer: Buffer | null
   timeoutMs: number
   allowInsecureLocalhost: boolean
   signal?: AbortSignal
@@ -192,6 +263,7 @@ async function performSingleRequest(params: {
   status: number
   statusText: string
   headers: Record<string, string>
+  setCookies: string[]
   body: string
   bodyTruncated: boolean
   sizeBytes: number
@@ -210,13 +282,13 @@ async function performSingleRequest(params: {
 
     const reqHeaders: Record<string, string> = {
       'Accept-Encoding': 'gzip, deflate, br',
-      'User-Agent': 'Orca-API-Studio/0.1.0',
+      'User-Agent': 'Orca-API-Studio/0.2.0',
       ...params.headers
     }
 
     const bodyBuf =
-      params.body && !['GET', 'HEAD'].includes(params.method.toUpperCase())
-        ? Buffer.from(params.body, 'utf8')
+      params.bodyBuffer && !['GET', 'HEAD'].includes(params.method.toUpperCase())
+        ? params.bodyBuffer
         : null
     if (bodyBuf && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-length')) {
       reqHeaders['Content-Length'] = String(bodyBuf.byteLength)
@@ -259,8 +331,13 @@ async function performSingleRequest(params: {
         const tEnd = performance.now()
         const combined = Buffer.concat(chunks)
         const headers: Record<string, string> = {}
+        const rawSetCookies: string[] = []
         for (const [k, v] of Object.entries(res.headers)) {
           if (v === undefined) continue
+          if (k.toLowerCase() === 'set-cookie') {
+            if (Array.isArray(v)) rawSetCookies.push(...v)
+            else rawSetCookies.push(v)
+          }
           headers[k] = Array.isArray(v) ? v.join(', ') : v
         }
         const encoding = res.headers['content-encoding']
@@ -280,6 +357,7 @@ async function performSingleRequest(params: {
           status: res.statusCode ?? 0,
           statusText: res.statusMessage ?? '',
           headers,
+          setCookies: rawSetCookies,
           body,
           bodyTruncated: truncated,
           sizeBytes: totalBytes,
@@ -308,9 +386,7 @@ async function performSingleRequest(params: {
     })
     req.on('error', (err) => reject(err))
 
-    const onAbort = () => {
-      req.destroy(new Error('Request cancelled'))
-    }
+    const onAbort = () => req.destroy(new Error('Request cancelled'))
     if (params.signal) {
       if (params.signal.aborted) {
         onAbort()
@@ -332,6 +408,7 @@ export async function executeHttpRequest(
   resolvedUrl: string
   resolvedHeaders: Record<string, string>
   resolvedBody: string
+  setCookies: string[]
   response: HttpResponseRecord
 }> {
   let resolvedUrl = resolveTemplate(request.url.trim(), options.variables)
@@ -352,23 +429,59 @@ export async function executeHttpRequest(
   }
 
   const resolvedHeaders = buildEffectiveHeaders(request, options.variables)
-  const resolvedBody = resolveTemplate(request.body || '', options.variables)
+  if (
+    options.cookieHeader &&
+    !Object.keys(resolvedHeaders).some((k) => k.toLowerCase() === 'cookie')
+  ) {
+    resolvedHeaders['Cookie'] = options.cookieHeader
+  }
+
+  let resolvedBody = ''
+  let bodyBuffer: Buffer | null = null
+  const startedAt = Date.now()
   const redirects: RedirectHop[] = []
+  const allSetCookies: string[] = []
   let currentUrl = resolvedUrl
   let currentMethod = request.method
-  let currentBody = resolvedBody
 
-  const startedAt = Date.now()
   try {
+    if (request.bodyKind === 'multipart' && request.formFields && request.formFields.length > 0) {
+      const mp = buildMultipartBody(request.formFields, options.variables, options.workspaceRoot)
+      bodyBuffer = mp.buffer
+      resolvedBody = mp.summary
+      // Replace any user Content-Type so boundary matches exact multipart buffer
+      for (const k of Object.keys(resolvedHeaders)) {
+        if (k.toLowerCase() === 'content-type') delete resolvedHeaders[k]
+      }
+      resolvedHeaders['Content-Type'] = mp.contentType
+    } else if (request.bodyKind === 'form' && request.formFields && request.formFields.length > 0) {
+      resolvedBody = request.formFields
+        .filter((f) => f.enabled && f.key.trim())
+        .map(
+          (f) =>
+            `${encodeURIComponent(f.key.trim())}=${encodeURIComponent(resolveTemplate(f.value, options.variables))}`
+        )
+        .join('&')
+      bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null
+      if (!Object.keys(resolvedHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+        resolvedHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
+      }
+    } else {
+      resolvedBody = resolveTemplate(request.body || '', options.variables)
+      bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null
+    }
+
+    let currentBuf = bodyBuffer
     let lastResult = await performSingleRequest({
       url: currentUrl,
       method: currentMethod,
       headers: resolvedHeaders,
-      body: currentBody,
+      bodyBuffer: currentBuf,
       timeoutMs: options.timeoutMs,
       allowInsecureLocalhost: options.allowInsecureLocalhost,
       signal: options.signal
     })
+    allSetCookies.push(...lastResult.setCookies)
 
     while (
       options.followRedirects &&
@@ -378,20 +491,24 @@ export async function executeHttpRequest(
     ) {
       const nextUrl = new URL(lastResult.headers['location'], currentUrl).toString()
       redirects.push({ status: lastResult.status, from: currentUrl, to: nextUrl })
-      if (lastResult.status === 303 || ((lastResult.status === 301 || lastResult.status === 302) && currentMethod === 'POST')) {
+      if (
+        lastResult.status === 303 ||
+        ((lastResult.status === 301 || lastResult.status === 302) && currentMethod === 'POST')
+      ) {
         currentMethod = 'GET'
-        currentBody = ''
+        currentBuf = null
       }
       currentUrl = nextUrl
       lastResult = await performSingleRequest({
         url: currentUrl,
         method: currentMethod,
         headers: resolvedHeaders,
-        body: currentBody,
+        bodyBuffer: currentBuf,
         timeoutMs: options.timeoutMs,
         allowInsecureLocalhost: options.allowInsecureLocalhost,
         signal: options.signal
       })
+      allSetCookies.push(...lastResult.setCookies)
     }
 
     const baseResponse: Omit<HttpResponseRecord, 'assertions'> = {
@@ -423,9 +540,10 @@ export async function executeHttpRequest(
           }
         }
       } catch {
-        // Non-JSON response cannot satisfy JSON path captures
+        // Non-JSON response
       }
     }
+
     const response: HttpResponseRecord = {
       ...baseResponse,
       assertions,
@@ -435,6 +553,7 @@ export async function executeHttpRequest(
       resolvedUrl,
       resolvedHeaders,
       resolvedBody,
+      setCookies: allSetCookies,
       response
     }
   } catch (err) {
@@ -467,6 +586,72 @@ export async function executeHttpRequest(
       error: msg,
       timestamp: startedAt
     }
-    return { resolvedUrl, resolvedHeaders, resolvedBody, response }
+    return {
+      resolvedUrl,
+      resolvedHeaders,
+      resolvedBody,
+      setCookies: allSetCookies,
+      response
+    }
+  }
+}
+
+function percentile(sorted: number[], p: number): number {
+  if (sorted.length === 0) return 0
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+  return roundMs(sorted[idx])
+}
+
+export async function runHttpBenchmark(
+  request: HttpRequestBlock,
+  options: ExecuteOptions,
+  totalRequests: number,
+  concurrency: number
+): Promise<BenchmarkResult> {
+  const count = Math.min(100, Math.max(1, Math.round(totalRequests)))
+  const workers = Math.min(10, Math.max(1, Math.min(count, Math.round(concurrency))))
+  const latencies: number[] = []
+  const statusCounts: Record<string, number> = {}
+  let okCount = 0
+  let errorCount = 0
+  let nextIdx = 0
+  let resolvedUrl = request.url
+
+  const startedAt = performance.now()
+  const runWorker = async () => {
+    while (true) {
+      const idx = nextIdx++
+      if (idx >= count || options.signal?.aborted) break
+      const res = await executeHttpRequest(request, options)
+      resolvedUrl = res.resolvedUrl
+      latencies.push(res.response.timing.totalMs)
+      const stKey = res.response.status ? String(res.response.status) : 'ERR'
+      statusCounts[stKey] = (statusCounts[stKey] || 0) + 1
+      if (res.response.ok) okCount += 1
+      else errorCount += 1
+    }
+  }
+
+  await Promise.all(Array.from({ length: workers }, () => runWorker()))
+  const durationMs = roundMs(Math.max(1, performance.now() - startedAt))
+  latencies.sort((a, b) => a - b)
+  const sum = latencies.reduce((a, b) => a + b, 0)
+
+  return {
+    url: resolvedUrl,
+    method: request.method,
+    totalRequests: latencies.length,
+    concurrency: workers,
+    okCount,
+    errorCount,
+    durationMs,
+    rps: roundMs((latencies.length / durationMs) * 1000),
+    minMs: latencies.length ? roundMs(latencies[0]) : 0,
+    avgMs: latencies.length ? roundMs(sum / latencies.length) : 0,
+    p50Ms: percentile(latencies, 50),
+    p95Ms: percentile(latencies, 95),
+    p99Ms: percentile(latencies, 99),
+    maxMs: latencies.length ? roundMs(latencies[latencies.length - 1]) : 0,
+    statusCounts
   }
 }

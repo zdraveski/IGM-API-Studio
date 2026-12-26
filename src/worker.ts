@@ -6,17 +6,21 @@ import { parseHttpDocument, resolveTemplate } from './shared/http-parser'
 import { buildAgentBrief, redactHistoryEntry } from './shared/redaction'
 import type {
   EnvironmentProfile,
+  GoldenSnapshot,
   GraphqlFieldSummary,
   GraphqlSchemaSummary,
   HistoryEntry,
+  MockRouteRule,
   WorkspaceSnapshot
 } from './shared/types'
+import { CookieJar } from './worker/cookie-jar'
 import {
   loadWorkspaceEnvironments,
   safeWriteWorkspaceFile,
   scanWorkspaceHttpFiles
 } from './worker/env-loader'
-import { executeHttpRequest } from './worker/http-runner'
+import { executeHttpRequest, runHttpBenchmark } from './worker/http-runner'
+import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 import { StreamManager } from './worker/stream-manager'
 import { WebhookCatcherServer } from './worker/webhook-server'
 
@@ -24,6 +28,9 @@ const STORAGE_HISTORY = 'history.v1'
 const STORAGE_CUSTOM_ENVS = 'customEnvs.v1'
 const STORAGE_ACTIVE_ENV = 'activeEnv.v1'
 const STORAGE_SECRET_KEYS = 'secretKeys.v1'
+const STORAGE_COOKIES = 'cookies.v1'
+const STORAGE_MOCK_ROUTES = 'mockRoutes.v1'
+const STORAGE_GOLDENS = 'goldens.v1'
 
 let activeStreams: StreamManager | null = null
 let activeWebhook: WebhookCatcherServer | null = null
@@ -48,7 +55,9 @@ const INTROSPECTION_QUERY = `query IntrospectionQuery {
   }
 }`
 
-function formatGqlType(t: { kind?: string; name?: string | null; ofType?: unknown } | undefined): string {
+function formatGqlType(
+  t: { kind?: string; name?: string | null; ofType?: unknown } | undefined
+): string {
   if (!t) return 'Unknown'
   if (t.kind === 'NON_NULL') return `${formatGqlType(t.ofType as typeof t)}!`
   if (t.kind === 'LIST') return `[${formatGqlType(t.ofType as typeof t)}]`
@@ -57,6 +66,14 @@ function formatGqlType(t: { kind?: string; name?: string | null; ofType?: unknow
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let cachedSnapshot: WorkspaceSnapshot | null = null
+  const cookieJar = new CookieJar()
+  cookieJar.load(await orca.storage.get(STORAGE_COOKIES))
+
+  async function persistCookies(): Promise<void> {
+    const list = cookieJar.toJSON()
+    await orca.storage.set(STORAGE_COOKIES, list)
+    orca.panels.post('cookies.updated', { cookies: list })
+  }
 
   async function readSettings() {
     const raw = (await orca.settings.get()) || {}
@@ -64,7 +81,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       defaultTimeoutMs: Number(raw.defaultTimeoutMs) || 30000,
       followRedirects: raw.followRedirects !== false,
       allowInsecureLocalhost: raw.allowInsecureLocalhost !== false,
-      defaultAgent: typeof raw.defaultAgent === 'string' && raw.defaultAgent ? raw.defaultAgent : 'claude',
+      useCookieJar: raw.useCookieJar !== false,
+      defaultAgent:
+        typeof raw.defaultAgent === 'string' && raw.defaultAgent ? raw.defaultAgent : 'claude',
       maxHistory: Number(raw.maxHistory) || 50,
       webhookPort: Number(raw.webhookPort) || 0
     }
@@ -79,6 +98,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const stored = await orca.storage.get(STORAGE_CUSTOM_ENVS)
     if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
     return stored as Record<string, Record<string, string>>
+  }
+
+  async function getGoldens(): Promise<GoldenSnapshot[]> {
+    const stored = await orca.storage.get(STORAGE_GOLDENS)
+    return Array.isArray(stored) ? (stored as GoldenSnapshot[]) : []
   }
 
   async function resolveActiveWorkspace(): Promise<{
@@ -178,12 +202,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function updateStatusBar(snapshot?: WorkspaceSnapshot | null) {
     const envLabel = snapshot?.activeEnv || 'default'
     const wh = activeWebhook?.getStatus()
+    const activeMocks = wh ? wh.mockRoutes.filter((r) => r.enabled).length : 0
     const text = wh?.running
-      ? `API: ${envLabel} | Hook :${wh.port}`
+      ? `API: ${envLabel} | Mock :${wh.port}`
       : `API: ${envLabel}`
     const tone = wh?.running ? 'accent' : 'neutral'
     const tooltip = wh?.running
-      ? `API Studio — Env: ${envLabel} | Webhook catcher listening at ${wh.url} (${wh.hits.length} hits)`
+      ? `API Studio — Env: ${envLabel} | Local Mock/Webhook server at ${wh.url} (${activeMocks} routes, ${wh.hits.length} hits)`
       : `API Studio — Env: ${envLabel} (${snapshot?.files.length ?? 0} .http files)`
     try {
       await orca.host.call('statusBar.update', {
@@ -207,11 +232,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const profile = snap.environments.find((e) => e.name === targetEnv)
     const merged: Record<string, string> = {}
 
-    if (profile) {
-      Object.assign(merged, profile.variables)
-    }
+    if (profile) Object.assign(merged, profile.variables)
 
-    // Encrypted secrets override env defaults
     for (const key of snap.secretKeys) {
       try {
         const val = await orca.secrets.get(key)
@@ -221,7 +243,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    // File-level @vars override environment unless they reference {{envVar}}
     if (fileVariables) {
       for (const [k, v] of Object.entries(fileVariables)) {
         merged[k] = resolveTemplate(v, merged)
@@ -241,7 +262,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     orca.panels.post('history.updated', { latest: safeEntry, total: next.length })
   }
 
-  // Initialize stream & webhook managers
+  // Initialize stream & webhook/mock managers
   activeStreams = new StreamManager(
     (status) => orca.panels.post('stream.status', status),
     (msg) => orca.panels.post('stream.message', msg)
@@ -257,8 +278,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       void updateStatusBar(cachedSnapshot)
     }
   )
+  const storedMocks = await orca.storage.get(STORAGE_MOCK_ROUTES)
+  if (Array.isArray(storedMocks) && storedMocks.length > 0) {
+    activeWebhook.setMockRoutes(storedMocks as MockRouteRule[])
+  }
 
-  // --- Panel & Custom Editor RPC Handlers ---
+  // --- Workspace & Route Scanner RPCs ---
 
   orca.panels.handle('workspace.snapshot', async (input) => {
     if (!input?.refresh && cachedSnapshot) return cachedSnapshot
@@ -281,19 +306,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('workspace.createHttpFile', async (input) => {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    if (!snap.rootPath) {
-      throw new Error('No local workspace folder is focused.')
-    }
+    if (!snap.rootPath) throw new Error('No local workspace folder is focused.')
     const relativePath = safeWriteWorkspaceFile(snap.rootPath, input.fileName, input.content)
     const updated = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', updated)
     let opened = false
     if (input.open !== false && snap.workspaceId) {
       try {
-        await orca.host.call('editor.open', {
-          workspaceId: snap.workspaceId,
-          path: relativePath
-        })
+        await orca.host.call('editor.open', { workspaceId: snap.workspaceId, path: relativePath })
         opened = true
       } catch {
         opened = false
@@ -301,6 +321,39 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     return { relativePath, opened }
   })
+
+  orca.panels.handle('routes.scan', async () => {
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    return { routes: scanWorkspaceRoutes(snap.rootPath) }
+  })
+
+  orca.panels.handle('routes.exportHttp', async (input) => {
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    if (!snap.rootPath) throw new Error('No local workspace folder is focused.')
+    const content = discoveredRoutesToHttpText(
+      input.routes,
+      input.baseUrl || 'http://localhost:3000'
+    )
+    const relativePath = safeWriteWorkspaceFile(
+      snap.rootPath,
+      input.fileName || 'workspace-routes.http',
+      content
+    )
+    const updated = await buildWorkspaceSnapshot()
+    orca.panels.post('workspace.updated', updated)
+    let opened = false
+    if (snap.workspaceId) {
+      try {
+        await orca.host.call('editor.open', { workspaceId: snap.workspaceId, path: relativePath })
+        opened = true
+      } catch {
+        opened = false
+      }
+    }
+    return { relativePath, opened, count: input.routes.length }
+  })
+
+  // --- Environment, Secrets & Cookies RPCs ---
 
   orca.panels.handle('env.select', async (input) => {
     const name = (input?.name || 'default').trim()
@@ -355,6 +408,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ok: true, secretKeys: keys }
   })
 
+  orca.panels.handle('cookies.list', async () => ({ cookies: cookieJar.list() }))
+
+  orca.panels.handle('cookies.delete', async (input) => {
+    cookieJar.delete(input.domain, input.name, input.path || '/')
+    await persistCookies()
+    return { cookies: cookieJar.list() }
+  })
+
+  orca.panels.handle('cookies.clear', async () => {
+    cookieJar.clear()
+    await persistCookies()
+    return { cookies: [] }
+  })
+
+  // --- HTTP Execution & Benchmark RPCs ---
+
   orca.panels.handle('http.send', async (input, ctx) => {
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
@@ -362,13 +431,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       input.envName,
       input.fileVariables
     )
+    const prelimUrl = resolveTemplate(input.request.url.trim(), merged)
+    const fullPrelim = /^https?:\/\//i.test(prelimUrl) ? prelimUrl : `http://${prelimUrl}`
+    const cookieHeader = settings.useCookieJar ? cookieJar.getCookieHeader(fullPrelim) : null
+
     const exec = await executeHttpRequest(input.request, {
       variables: merged,
       timeoutMs: input.timeoutMs || settings.defaultTimeoutMs,
       followRedirects: settings.followRedirects,
       allowInsecureLocalhost: settings.allowInsecureLocalhost,
+      workspaceRoot: snap.rootPath,
+      cookieHeader,
       signal: ctx.signal
     })
+
+    if (settings.useCookieJar && exec.setCookies.length > 0) {
+      if (cookieJar.storeFromSetCookie(exec.response.url || exec.resolvedUrl, exec.setCookies)) {
+        await persistCookies()
+      }
+    }
 
     const entry: HistoryEntry = {
       id: `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -391,9 +472,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.rootPath) throw new Error('No local workspace folder is focused.')
     const full = path.resolve(snap.rootPath, input.relativePath)
-    if (!full.startsWith(path.resolve(snap.rootPath))) {
-      throw new Error('Path outside workspace.')
-    }
+    if (!full.startsWith(path.resolve(snap.rootPath))) throw new Error('Path outside workspace.')
     const text = fs.readFileSync(full, 'utf8')
     const doc = parseHttpDocument(text)
     const req = doc.requests[input.requestIndex]
@@ -405,13 +484,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const settings = await readSettings()
     const { merged, resolvedEnvName } = await resolveVariables(input.envName, fileVars)
+    const prelimUrl = resolveTemplate(req.url.trim(), merged)
+    const fullPrelim = /^https?:\/\//i.test(prelimUrl) ? prelimUrl : `http://${prelimUrl}`
+    const cookieHeader = settings.useCookieJar ? cookieJar.getCookieHeader(fullPrelim) : null
+
     const exec = await executeHttpRequest(req, {
       variables: merged,
       timeoutMs: settings.defaultTimeoutMs,
       followRedirects: settings.followRedirects,
       allowInsecureLocalhost: settings.allowInsecureLocalhost,
+      workspaceRoot: snap.rootPath,
+      cookieHeader,
       signal: ctx.signal
     })
+
+    if (settings.useCookieJar && exec.setCookies.length > 0) {
+      if (cookieJar.storeFromSetCookie(exec.response.url || exec.resolvedUrl, exec.setCookies)) {
+        await persistCookies()
+      }
+    }
 
     const entry: HistoryEntry = {
       id: `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -429,11 +520,36 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { entry: redactHistoryEntry(entry), response: exec.response }
   })
 
+  orca.panels.handle('http.benchmark', async (input, ctx) => {
+    const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const { merged } = await resolveVariables(input.envName, input.fileVariables)
+    const prelimUrl = resolveTemplate(input.request.url.trim(), merged)
+    const fullPrelim = /^https?:\/\//i.test(prelimUrl) ? prelimUrl : `http://${prelimUrl}`
+    const cookieHeader = settings.useCookieJar ? cookieJar.getCookieHeader(fullPrelim) : null
+
+    return await runHttpBenchmark(
+      input.request,
+      {
+        variables: merged,
+        timeoutMs: settings.defaultTimeoutMs,
+        followRedirects: settings.followRedirects,
+        allowInsecureLocalhost: settings.allowInsecureLocalhost,
+        workspaceRoot: snap.rootPath,
+        cookieHeader,
+        signal: ctx.signal
+      },
+      input.count,
+      input.concurrency
+    )
+  })
+
+  // --- History & Golden Contract Snapshots ---
+
   orca.panels.handle('history.list', async (input) => {
     const stored = await orca.storage.get(STORAGE_HISTORY)
     const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
-    const limit = input?.limit ?? 50
-    return { entries: list.slice(0, limit) }
+    return { entries: list.slice(0, input?.limit ?? 50) }
   })
 
   orca.panels.handle('history.clear', async () => {
@@ -444,11 +560,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('history.delete', async (input) => {
     const stored = await orca.storage.get(STORAGE_HISTORY)
     const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
-    await orca.storage.set(
-      STORAGE_HISTORY,
-      list.filter((e) => e.id !== input.id)
-    )
+    await orca.storage.set(STORAGE_HISTORY, list.filter((e) => e.id !== input.id))
     return { ok: true }
+  })
+
+  orca.panels.handle('golden.list', async () => ({ snapshots: await getGoldens() }))
+
+  orca.panels.handle('golden.save', async (input) => {
+    const existing = await getGoldens()
+    const next = [
+      input.snapshot,
+      ...existing.filter((g) => g.key !== input.snapshot.key)
+    ].slice(0, 100)
+    await orca.storage.set(STORAGE_GOLDENS, next)
+    return { snapshots: next }
+  })
+
+  orca.panels.handle('golden.delete', async (input) => {
+    const existing = await getGoldens()
+    const next = existing.filter((g) => g.key !== input.key)
+    await orca.storage.set(STORAGE_GOLDENS, next)
+    return { snapshots: next }
   })
 
   // --- WebSocket & SSE Stream Handlers ---
@@ -479,11 +611,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ok: true }
   })
 
-  orca.panels.handle('stream.status', async () => {
-    return { connections: activeStreams!.list() }
-  })
+  orca.panels.handle('stream.status', async () => ({ connections: activeStreams!.list() }))
 
-  // --- Local Webhook Catcher Handlers ---
+  // --- Local Webhook Catcher & Multi-Route Mock Server Handlers ---
 
   orca.panels.handle('webhook.status', async () => activeWebhook!.getStatus())
 
@@ -505,11 +635,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('webhook.clearHits', async () => activeWebhook!.clearHits())
 
-  // --- Orca Agent Handoff Handlers ---
-
-  orca.panels.handle('agent.buildBrief', async (input) => {
-    return { prompt: buildAgentBrief(input.goal, input.entry, input.extraInstruction) }
+  orca.panels.handle('mock.setRoutes', async (input) => {
+    const status = activeWebhook!.setMockRoutes(input.routes || [])
+    await orca.storage.set(STORAGE_MOCK_ROUTES, status.mockRoutes)
+    return status
   })
+
+  // --- GraphQL Introspection & Agent Handoff Handlers ---
 
   orca.panels.handle('graphql.introspect', async (input, ctx) => {
     const settings = await readSettings()
@@ -542,9 +674,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         signal: ctx.signal
       }
     )
-    if (exec.response.error) {
-      throw new Error(exec.response.error)
-    }
+    if (exec.response.error) throw new Error(exec.response.error)
     if (exec.response.status >= 400) {
       throw new Error(`Introspection failed: HTTP ${exec.response.status} ${exec.response.statusText}`)
     }
@@ -569,8 +699,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const schema = parsed?.data?.__schema
     if (!schema) {
-      const firstErr = parsed?.errors?.[0]?.message
-      throw new Error(firstErr || 'Endpoint did not return a GraphQL __schema payload.')
+      throw new Error(parsed?.errors?.[0]?.message || 'Endpoint did not return a GraphQL __schema payload.')
     }
     const qName = schema.queryType?.name || 'Query'
     const mName = schema.mutationType?.name || 'Mutation'
@@ -587,7 +716,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     const userTypes = allTypes
-      .filter((t) => !t.name.startsWith('__') && t.name !== qName && t.name !== mName && (t.fields?.length || 0) > 0)
+      .filter(
+        (t) =>
+          !t.name.startsWith('__') &&
+          t.name !== qName &&
+          t.name !== mName &&
+          (t.fields?.length || 0) > 0
+      )
       .slice(0, 60)
       .map((t) => ({
         name: t.name,
@@ -603,6 +738,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     return summary
   })
+
+  orca.panels.handle('agent.buildBrief', async (input) => ({
+    prompt: buildAgentBrief(input.goal, input.entry, input.extraInstruction)
+  }))
 
   orca.panels.handle('agent.handoff', async (input) => {
     const prompt = buildAgentBrief(input.goal, input.entry, input.extraInstruction)
@@ -662,19 +801,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const cur = activeWebhook!.getStatus()
     if (cur.running) {
       await activeWebhook!.stop()
-      return 'Local webhook catcher stopped.'
+      return 'Local Mock & Webhook server stopped.'
     }
     const settings = await readSettings()
     const next = await activeWebhook!.start({ port: settings.webhookPort })
     try {
       await orca.host.call('notifications.show', {
-        title: 'API Studio Webhook Catcher',
+        title: 'API Studio Mock & Webhook Server',
         body: `Listening on ${next.url}`
       })
     } catch {
       // ignore
     }
-    return `Webhook catcher listening at ${next.url}`
+    return `Mock & Webhook server listening at ${next.url}`
   })
 
   orca.commands.register('api-studio.clearHistory', async () => {
@@ -682,7 +821,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return 'API Studio history cleared.'
   })
 
-  // Warm initial status bar on startup
   await buildWorkspaceSnapshot()
 }
 

@@ -1,4 +1,5 @@
 import { createEmptyRequest, serializeHttpDocument } from './http-parser'
+import { parseSimpleYaml } from './yaml-parser'
 import type { AuthConfig, HttpDocument, HttpMethod, HttpRequestBlock, KeyValueRow } from './types'
 
 const VALID_METHODS = new Set<HttpMethod>([
@@ -321,13 +322,17 @@ function sampleFromSchema(
   return {}
 }
 
-export function importOpenApiSpec(jsonText: string): HttpDocument {
+export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
   let spec: Record<string, unknown>
   try {
-    spec = JSON.parse(jsonText) as Record<string, unknown>
+    const parsed = parseSimpleYaml(jsonOrYamlText)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Root must be an object')
+    }
+    spec = parsed as Record<string, unknown>
   } catch {
     throw new Error(
-      'OpenAPI importer expects JSON (OpenAPI 3.x or Swagger 2.0). Convert YAML to JSON first or paste JSON.'
+      'Could not parse OpenAPI / Swagger spec. Provide valid OpenAPI 3.x or Swagger 2.0 JSON or YAML.'
     )
   }
 

@@ -12,7 +12,11 @@ import {
 } from '../shared/styles'
 import type {
   AgentHandoffGoal,
+  CookieEntry,
+  DiscoveredRoute,
   HistoryEntry,
+  HttpMethod,
+  MockRouteRule,
   StreamMessage,
   StreamStatus,
   WebhookHit,
@@ -26,6 +30,9 @@ type PanelTab = 'files' | 'history' | 'streams' | 'webhooks' | 'import'
 
 let activeTab: PanelTab = 'files'
 let workspace: WorkspaceSnapshot | null = null
+let discoveredRoutes: DiscoveredRoute[] = []
+let scanningRoutes = false
+let cookies: CookieEntry[] = []
 let history: HistoryEntry[] = []
 let selectedHistoryId = ''
 let diffRightId = ''
@@ -43,6 +50,7 @@ let webhookStatus: WebhookServerStatus = {
   replyStatus: 200,
   replyContentType: 'application/json',
   replyBody: '{\n  "ok": true\n}',
+  mockRoutes: [],
   hits: []
 }
 let selectedWebhookId = ''
@@ -168,10 +176,10 @@ function renderTabs(): void {
   const tabs: { id: PanelTab; label: string }[] = [
     { id: 'files', label: `Files (${workspace?.files.length ?? 0})` },
     { id: 'history', label: `History (${history.length})` },
-    { id: 'streams', label: `WS / SSE` },
+    { id: 'streams', label: 'WS / SSE' },
     {
       id: 'webhooks',
-      label: `Hooks${webhookStatus.hits.length ? ` (${webhookStatus.hits.length})` : ''}`
+      label: `Mock${webhookStatus.hits.length ? ` (${webhookStatus.hits.length})` : ''}`
     },
     { id: 'import', label: 'Import & Env' }
   ]
@@ -213,18 +221,85 @@ function renderFilesTab(): void {
     }
   })
 
+  const scanBtn = document.createElement('button')
+  scanBtn.type = 'button'
+  scanBtn.className = 'sm'
+  scanBtn.textContent = scanningRoutes ? 'Scanning…' : 'Scan Repo Routes'
+  scanBtn.title = 'Auto-discover Next.js, Express, FastAPI, Go, ASP.NET, and OpenAPI routes'
+  scanBtn.disabled = scanningRoutes
+  scanBtn.addEventListener('click', async () => {
+    scanningRoutes = true
+    renderBody()
+    try {
+      const res = await orca.plugin.request('routes.scan', undefined)
+      discoveredRoutes = res.routes
+      showToast(
+        discoveredRoutes.length
+          ? `Discovered ${discoveredRoutes.length} endpoints`
+          : 'No framework routes or OpenAPI specs found in workspace'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Route scan failed')
+    } finally {
+      scanningRoutes = false
+      renderBody()
+    }
+  })
+
   const importShortcut = document.createElement('button')
   importShortcut.type = 'button'
-  importShortcut.className = 'sm'
-  importShortcut.textContent = 'Import cURL / OpenAPI'
+  importShortcut.className = 'sm ghost'
+  importShortcut.textContent = 'Import'
   importShortcut.addEventListener('click', () => {
     activeTab = 'import'
     renderTabs()
     renderBody()
   })
 
-  actions.append(newBtn, importShortcut)
+  actions.className = 'row wrap'
+  actions.append(newBtn, scanBtn, importShortcut)
   body.append(actions)
+
+  if (discoveredRoutes.length > 0) {
+    const rCard = document.createElement('div')
+    rCard.className = 'card'
+    rCard.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
+    const rHead = document.createElement('div')
+    rHead.className = 'row'
+    const rTitle = document.createElement('strong')
+    rTitle.style.flex = '1 1 auto'
+    rTitle.textContent = `Discovered Routes (${discoveredRoutes.length})`
+    const expBtn = document.createElement('button')
+    expBtn.type = 'button'
+    expBtn.className = 'sm primary'
+    expBtn.textContent = 'Export .http'
+    expBtn.addEventListener('click', async () => {
+      try {
+        const res = await orca.plugin.request('routes.exportHttp', {
+          routes: discoveredRoutes,
+          fileName: 'workspace-routes.http'
+        })
+        showToast(`Exported ${res.count} routes to ${res.relativePath}`)
+        await refreshWorkspace(true)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Export failed')
+      }
+    })
+    rHead.append(rTitle, expBtn)
+    rCard.append(rHead)
+
+    const rList = document.createElement('div')
+    rList.style.cssText = 'display:flex;flex-direction:column;gap:4px;max-block-size:170px;overflow:auto;'
+    for (const rt of discoveredRoutes.slice(0, 40)) {
+      const rRow = document.createElement('div')
+      rRow.className = 'row'
+      rRow.innerHTML = `<span class="badge m-${rt.method}">${rt.method}</span><span class="mono truncate" style="flex:1 1 auto"></span><span class="badge m-HEAD">${rt.framework}</span>`
+      rRow.querySelector('.truncate')!.textContent = rt.path
+      rList.append(rRow)
+    }
+    rCard.append(rList)
+    body.append(rCard)
+  }
 
   const files = workspace?.files || []
   if (files.length === 0) {
@@ -718,6 +793,126 @@ function renderWebhooksTab(): void {
   ctrl.append(top, replyDetails)
   body.append(ctrl)
 
+  // Multi-Route Local Mock API Rules Card
+  const mockCard = document.createElement('div')
+  mockCard.className = 'card'
+  mockCard.style.cssText = 'display:flex;flex-direction:column;gap:8px;'
+  const mHead = document.createElement('div')
+  mHead.className = 'row'
+  const mTitle = document.createElement('strong')
+  mTitle.style.flex = '1 1 auto'
+  mTitle.textContent = `Mock Routes (${webhookStatus.mockRoutes.length})`
+  const addMockBtn = document.createElement('button')
+  addMockBtn.type = 'button'
+  addMockBtn.className = 'sm'
+  addMockBtn.textContent = '+ Add Route'
+  addMockBtn.addEventListener('click', async () => {
+    const newRule: MockRouteRule = {
+      id: `mock-${Date.now().toString(36)}`,
+      enabled: true,
+      method: 'GET',
+      pathPattern: '/api/users/:id',
+      status: 200,
+      delayMs: 0,
+      contentType: 'application/json',
+      body: '{\n  "id": "{{params.id}}",\n  "mocked": true\n}'
+    }
+    webhookStatus = await orca.plugin.request('mock.setRoutes', {
+      routes: [...webhookStatus.mockRoutes, newRule]
+    })
+    renderHeader()
+    renderBody()
+  })
+  mHead.append(mTitle, addMockBtn)
+  mockCard.append(mHead)
+
+  if (webhookStatus.mockRoutes.length === 0) {
+    const mHint = document.createElement('span')
+    mHint.className = 'muted'
+    mHint.textContent =
+      'Add custom routes (e.g. GET /api/users/:id -> 200 with {{params.id}} & optional latency ms) to mock backend APIs locally.'
+    mockCard.append(mHint)
+  } else {
+    webhookStatus.mockRoutes.forEach((rule, idx) => {
+      const box = document.createElement('div')
+      box.style.cssText =
+        'border:1px solid var(--as-border);border-radius:var(--as-radius);padding:6px;display:flex;flex-direction:column;gap:5px;'
+      const r1 = document.createElement('div')
+      r1.className = 'row'
+      const cb = document.createElement('input')
+      cb.type = 'checkbox'
+      cb.checked = rule.enabled
+      const mSel = document.createElement('select')
+      for (const m of ['ANY', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as ('ANY' | HttpMethod)[]) {
+        const o = document.createElement('option')
+        o.value = m
+        o.textContent = m
+        o.selected = m === rule.method
+        mSel.append(o)
+      }
+      const pInp = document.createElement('input')
+      pInp.type = 'text'
+      pInp.className = 'mono'
+      pInp.style.flex = '1 1 auto'
+      pInp.value = rule.pathPattern
+      pInp.placeholder = '/api/users/:id'
+      const stInp = document.createElement('input')
+      stInp.type = 'number'
+      stInp.style.inlineSize = '60px'
+      stInp.value = String(rule.status)
+      stInp.title = 'HTTP status'
+      const dlInp = document.createElement('input')
+      dlInp.type = 'number'
+      dlInp.style.inlineSize = '62px'
+      dlInp.value = String(rule.delayMs)
+      dlInp.title = 'Simulated delay (ms)'
+      const del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'ghost sm'
+      del.textContent = '×'
+
+      const bTa = document.createElement('textarea')
+      bTa.className = 'code'
+      bTa.rows = 2
+      bTa.value = rule.body
+
+      const saveRoutes = async (nextRoutes: MockRouteRule[]) => {
+        webhookStatus = await orca.plugin.request('mock.setRoutes', { routes: nextRoutes })
+        renderHeader()
+      }
+      const updateRule = () => {
+        const next = webhookStatus.mockRoutes.map((x, j) =>
+          j === idx
+            ? {
+                ...x,
+                enabled: cb.checked,
+                method: mSel.value as 'ANY' | HttpMethod,
+                pathPattern: pInp.value,
+                status: Number(stInp.value) || 200,
+                delayMs: Number(dlInp.value) || 0,
+                body: bTa.value
+              }
+            : x
+        )
+        void saveRoutes(next)
+      }
+      cb.addEventListener('change', updateRule)
+      mSel.addEventListener('change', updateRule)
+      pInp.addEventListener('change', updateRule)
+      stInp.addEventListener('change', updateRule)
+      dlInp.addEventListener('change', updateRule)
+      bTa.addEventListener('change', updateRule)
+      del.addEventListener('click', async () => {
+        await saveRoutes(webhookStatus.mockRoutes.filter((_, j) => j !== idx))
+        renderBody()
+      })
+      r1.append(cb, mSel, pInp, stInp, dlInp, del)
+      box.append(r1, bTa)
+      mockCard.append(box)
+    })
+  }
+  body.append(mockCard)
+
   // Hits list
   const hitsBar = document.createElement('div')
   hitsBar.className = 'row'
@@ -818,7 +1013,7 @@ function renderImportAndEnvTab(): void {
   for (const [val, txt] of [
     ['curl', 'cURL command'],
     ['postman', 'Postman v2.1 JSON'],
-    ['openapi', 'OpenAPI 3 / Swagger JSON']
+    ['openapi', 'OpenAPI 3 / Swagger (YAML or JSON)']
   ]) {
     const opt = document.createElement('option')
     opt.value = val
@@ -841,7 +1036,7 @@ function renderImportAndEnvTab(): void {
       ? "Paste curl -X POST https://api.example.com/v1/items -H 'Content-Type: application/json' -d '{\"a\":1}'"
       : importKind === 'postman'
         ? 'Paste Postman Collection v2.1 JSON…'
-        : 'Paste OpenAPI 3.x or Swagger 2.0 JSON…'
+        : 'Paste OpenAPI 3.x or Swagger 2.0 YAML or JSON…'
   ta.addEventListener('input', () => {
     importInput = ta.value
   })
@@ -999,6 +1194,62 @@ function renderImportAndEnvTab(): void {
     envCard.append(hint)
   }
   body.append(envCard)
+
+  // 4. Automatic Domain Cookie Jar Manager
+  const cCard = document.createElement('div')
+  cCard.className = 'card'
+  cCard.style.cssText = 'display:flex;flex-direction:column;gap:6px;'
+  const cHead = document.createElement('div')
+  cHead.className = 'row'
+  const cTitle = document.createElement('strong')
+  cTitle.style.flex = '1 1 auto'
+  cTitle.textContent = `Cookie Jar (${cookies.length})`
+  const cClear = document.createElement('button')
+  cClear.type = 'button'
+  cClear.className = 'sm danger'
+  cClear.textContent = 'Clear All'
+  cClear.disabled = cookies.length === 0
+  cClear.addEventListener('click', async () => {
+    const res = await orca.plugin.request('cookies.clear', undefined)
+    cookies = res.cookies
+    renderBody()
+  })
+  cHead.append(cTitle, cClear)
+  cCard.append(cHead)
+
+  if (cookies.length === 0) {
+    const cHint = document.createElement('span')
+    cHint.className = 'muted'
+    cHint.textContent =
+      'Set-Cookie responses are automatically captured per domain and sent on follow-up requests.'
+    cCard.append(cHint)
+  } else {
+    for (const c of cookies.slice(0, 40)) {
+      const r = document.createElement('div')
+      r.className = 'row'
+      const lbl = document.createElement('code')
+      lbl.className = 'mono truncate'
+      lbl.style.flex = '1 1 auto'
+      lbl.title = `${c.domain}${c.path} — ${c.name}=${c.value}`
+      lbl.textContent = `${c.domain} · ${c.name}=${c.value.slice(0, 18)}${c.value.length > 18 ? '…' : ''}`
+      const del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'ghost sm'
+      del.textContent = '×'
+      del.addEventListener('click', async () => {
+        const res = await orca.plugin.request('cookies.delete', {
+          domain: c.domain,
+          name: c.name,
+          path: c.path
+        })
+        cookies = res.cookies
+        renderBody()
+      })
+      r.append(lbl, del)
+      cCard.append(r)
+    }
+  }
+  body.append(cCard)
 }
 
 function renderBody(): void {
@@ -1016,11 +1267,12 @@ async function boot(): Promise<void> {
   renderBody()
 
   try {
-    const [snap, hist, wh, st] = await Promise.all([
+    const [snap, hist, wh, st, ck] = await Promise.all([
       orca.plugin.request('workspace.snapshot', {}),
       orca.plugin.request('history.list', { limit: 50 }),
       orca.plugin.request('webhook.status', undefined),
-      orca.plugin.request('stream.status', undefined)
+      orca.plugin.request('stream.status', undefined),
+      orca.plugin.request('cookies.list', undefined)
     ])
     workspace = snap
     history = hist.entries
@@ -1028,9 +1280,15 @@ async function boot(): Promise<void> {
     webhookStatus = wh
     streamConnections = st.connections
     if (streamConnections[0]) activeStreamId = streamConnections[0].connectionId
+    cookies = ck.cookies
   } catch {
     // Worker will settle shortly
   }
+
+  orca.plugin.on('cookies.updated', ({ cookies: next }) => {
+    cookies = next
+    if (activeTab === 'import') renderBody()
+  })
 
   orca.plugin.on('workspace.updated', (snap) => {
     workspace = snap

@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "api-studio",
   "name": "API Studio",
-  "version": "0.1.0",
-  "description": "Visual .http/.rest custom editor and sidebar API client for Orca: REST & GraphQL schema introspection, collection runner with # @set chaining, timing waterfall & response diff, worktree .env & encrypted secrets, WebSocket/SSE streams, local webhook catcher, cURL/Postman/OpenAPI import, and one-click Agent handoff.",
+  "version": "0.2.0",
+  "description": "Full API Studio for Orca: visual .http/.rest & .graphql editors, repo route auto-scanner + OpenAPI YAML/JSON Try-It, GraphQL schema introspection, form/multipart uploads & cookie jar, multi-route local mock & webhook server, 6-lang codegen, p95 load benchmark, golden contract diff, WebSocket/SSE, and 1-click Agent handoff.",
   "icon": "images/icon.png",
   "author": {
     "name": "zdraveski"
@@ -29,6 +29,18 @@
         "priority": "default",
         "contentKind": "text",
         "frame": "isolated"
+      },
+      {
+        "id": "graphql-editor",
+        "title": "GraphQL Studio",
+        "extensions": [
+          ".graphql",
+          ".gql"
+        ],
+        "entry": "src/graphql-editor/main.ts",
+        "priority": "option",
+        "contentKind": "text",
+        "frame": "isolated"
       }
     ],
     "newFiles": [
@@ -37,6 +49,12 @@
         "title": "HTTP Request (.http)",
         "extension": ".http",
         "template": "templates/starter.http"
+      },
+      {
+        "id": "new-graphql",
+        "title": "GraphQL Query (.graphql)",
+        "extension": ".graphql",
+        "template": "templates/starter.graphql"
       }
     ],
     "panels": [
@@ -119,6 +137,13 @@
         "default": true
       },
       {
+        "key": "useCookieJar",
+        "title": "Automatic domain Cookie Jar",
+        "description": "Store Set-Cookie headers per domain and automatically send matching Cookie headers on follow-up requests.",
+        "type": "boolean",
+        "default": true
+      },
+      {
         "key": "defaultAgent",
         "title": "Default coding agent for handoff",
         "description": "Agent started when you click Debug with Agent, Generate Types, or Write Tests.",
@@ -184,13 +209,19 @@
   ],
   "cover": {
     "path": "images/cover.png",
-    "alt": "API Studio for Orca showing the visual .http custom editor with live variable resolution beside the API Studio sidebar panel"
+    "alt": "API Studio visual .http editor showing a live 200 OK JSON response, passing assertions, Agent handoff, and sidebar"
   },
   "screenshots": [
     {
       "path": "images/screenshot-dark.png",
-      "alt": "API Studio visual .http editor with request rail, Run All, cURL import, and Headers tab next to the workspace sidebar panel",
-      "caption": "Visual .http custom editor and worktree-aware sidebar panel",
+      "alt": "API Studio visual .http editor with live 200 OK JSON response, Tests 2/2, Contract and Benchmark tabs, and the sidebar panel",
+      "caption": "Visual .http custom editor with live JSON response, tests, contract diff, benchmark, and sidebar",
+      "theme": "dark"
+    },
+    {
+      "path": "images/screenshot-graphql-dark.png",
+      "alt": "GraphQL Studio custom editor for .graphql files with query editor, variables JSON, headers, and live schema introspection",
+      "caption": "Dedicated GraphQL Studio custom editor with live __schema introspection",
       "theme": "dark"
     }
   ]

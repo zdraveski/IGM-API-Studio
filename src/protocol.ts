@@ -1,9 +1,14 @@
 import type {
   AgentHandoffGoal,
+  BenchmarkResult,
+  CookieEntry,
+  DiscoveredRoute,
+  GoldenSnapshot,
   GraphqlSchemaSummary,
   HistoryEntry,
   HttpRequestBlock,
   HttpResponseRecord,
+  MockRouteRule,
   StreamMessage,
   StreamStatus,
   WebhookHit,
@@ -27,6 +32,13 @@ declare module 'orca' {
       input: { fileName: string; content: string; open?: boolean }
       output: { relativePath: string; opened: boolean }
     }
+    'routes.scan': {
+      output: { routes: DiscoveredRoute[] }
+    }
+    'routes.exportHttp': {
+      input: { routes: DiscoveredRoute[]; baseUrl?: string; fileName?: string }
+      output: { relativePath: string; opened: boolean; count: number }
+    }
     'env.select': {
       input: { name: string }
       output: { activeEnv: string }
@@ -47,6 +59,16 @@ declare module 'orca' {
       input: { key: string }
       output: { ok: true; secretKeys: string[] }
     }
+    'cookies.list': {
+      output: { cookies: CookieEntry[] }
+    }
+    'cookies.delete': {
+      input: { domain: string; name: string; path?: string }
+      output: { cookies: CookieEntry[] }
+    }
+    'cookies.clear': {
+      output: { cookies: CookieEntry[] }
+    }
     'http.send': {
       input: {
         request: HttpRequestBlock
@@ -60,6 +82,16 @@ declare module 'orca' {
       input: { relativePath: string; requestIndex: number; envName?: string }
       output: { entry: HistoryEntry; response: HttpResponseRecord }
     }
+    'http.benchmark': {
+      input: {
+        request: HttpRequestBlock
+        fileVariables?: Record<string, string>
+        envName?: string
+        count: number
+        concurrency: number
+      }
+      output: BenchmarkResult
+    }
     'history.list': {
       input?: { limit?: number }
       output: { entries: HistoryEntry[] }
@@ -70,6 +102,17 @@ declare module 'orca' {
     'history.delete': {
       input: { id: string }
       output: { ok: true }
+    }
+    'golden.list': {
+      output: { snapshots: GoldenSnapshot[] }
+    }
+    'golden.save': {
+      input: { snapshot: GoldenSnapshot }
+      output: { snapshots: GoldenSnapshot[] }
+    }
+    'golden.delete': {
+      input: { key: string }
+      output: { snapshots: GoldenSnapshot[] }
     }
     'stream.connect': {
       input: {
@@ -117,6 +160,10 @@ declare module 'orca' {
     'webhook.clearHits': {
       output: WebhookServerStatus
     }
+    'mock.setRoutes': {
+      input: { routes: MockRouteRule[] }
+      output: WebhookServerStatus
+    }
     'agent.handoff': {
       input: {
         goal: AgentHandoffGoal
@@ -147,6 +194,7 @@ declare module 'orca' {
   interface PluginPanelEvents {
     'workspace.updated': WorkspaceSnapshot
     'history.updated': { latest: HistoryEntry; total: number }
+    'cookies.updated': { cookies: CookieEntry[] }
     'stream.status': StreamStatus
     'stream.message': StreamMessage
     'webhook.status': WebhookServerStatus

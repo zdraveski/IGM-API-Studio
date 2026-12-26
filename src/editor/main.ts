@@ -1,4 +1,6 @@
 import '../protocol'
+import { generateCodeSnippet } from '../shared/codegen'
+import { compareAgainstGolden, endpointContractKey } from '../shared/contract-diff'
 import { diffLines, tryFormatJson } from '../shared/diff'
 import {
   buildEffectiveHeaders,
@@ -21,6 +23,10 @@ import {
 } from '../shared/styles'
 import type {
   AgentHandoffGoal,
+  BenchmarkResult,
+  BodyKind,
+  CodegenTarget,
+  GoldenSnapshot,
   GraphqlSchemaSummary,
   HistoryEntry,
   HttpDocument,
@@ -36,17 +42,23 @@ mountStudioStyles('API Studio — HTTP Editor')
 const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
 
 type ReqTab = 'params' | 'headers' | 'auth' | 'body' | 'tests'
-type ResTab = 'body' | 'headers' | 'timing' | 'tests' | 'diff'
+type ResTab = 'body' | 'headers' | 'timing' | 'tests' | 'diff' | 'contract' | 'benchmark'
 
 let httpDoc: HttpDocument = { preamble: [], variables: [], requests: [createEmptyRequest(1)] }
 let selectedReqIdx = 0
 let reqTab: ReqTab = 'headers'
 let resTab: ResTab = 'body'
-let bodyMode: 'raw' | 'graphql' = 'raw'
+let bodyMode: BodyKind = 'raw'
 let prettyJson = true
 let responseSearch = ''
 let sending = false
 let runningAll = false
+let benchmarking = false
+let benchCount = 20
+let benchConcurrency = 4
+let lastBenchmark: BenchmarkResult | null = null
+let goldens: GoldenSnapshot[] = []
+let codegenLang: CodegenTarget = 'fetch'
 let showVars = false
 let workspace: WorkspaceSnapshot | null = null
 let history: HistoryEntry[] = []
@@ -97,6 +109,51 @@ curlDialog.innerHTML = `
   </form>
 `
 document.body.append(curlDialog)
+
+// Codegen modal dialog (6 languages)
+const codeDialog = document.createElement('dialog')
+codeDialog.setAttribute('aria-labelledby', 'code-dlg-title')
+codeDialog.innerHTML = `
+  <form method="dialog" class="dialog-body">
+    <div class="row">
+      <h1 id="code-dlg-title" class="dialog-title" style="flex:1 1 auto">Generate Client Code</h1>
+      <select id="code-lang" aria-label="Target language">
+        <option value="fetch">JavaScript / TS (fetch)</option>
+        <option value="axios">Axios</option>
+        <option value="curl">cURL</option>
+        <option value="python">Python (requests)</option>
+        <option value="go">Go (net/http)</option>
+        <option value="powershell">PowerShell (Invoke-RestMethod)</option>
+      </select>
+    </div>
+    <pre id="code-out" class="code-view" style="max-block-size:320px"></pre>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" id="code-copy" class="primary">Copy Code</button>
+      <button type="submit" value="close">Close</button>
+    </div>
+  </form>
+`
+document.body.append(codeDialog)
+
+function openCodegenDialog(): void {
+  const sel = codeDialog.querySelector('#code-lang') as HTMLSelectElement
+  const out = codeDialog.querySelector('#code-out') as HTMLPreElement
+  sel.value = codegenLang
+  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const vars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
+  const update = () => {
+    codegenLang = sel.value as CodegenTarget
+    out.textContent = generateCodeSnippet(codegenLang, activeRequest(), vars)
+  }
+  sel.onchange = update
+  const copyBtn = codeDialog.querySelector('#code-copy') as HTMLButtonElement
+  copyBtn.onclick = async () => {
+    await copyText(out.textContent || '')
+    showToast(`Copied ${codegenLang} snippet`)
+  }
+  update()
+  codeDialog.showModal()
+}
 
 let session: Awaited<ReturnType<typeof startHttpEditorSession>> | null = null
 
@@ -248,13 +305,17 @@ async function runAllRequests(): Promise<void> {
   }
 }
 
-async function handoffToAgent(goal: AgentHandoffGoal): Promise<void> {
+async function handoffToAgent(goal: AgentHandoffGoal, extraInstruction?: string): Promise<void> {
   if (!lastEntry) {
     showToast('Run the request first.')
     return
   }
   try {
-    const res = await orca.plugin.request('agent.handoff', { goal, entry: lastEntry })
+    const res = await orca.plugin.request('agent.handoff', {
+      goal,
+      entry: lastEntry,
+      ...(extraInstruction ? { extraInstruction } : {})
+    })
     if (res.launched) {
       showToast(`Started ${res.agent || 'agent'} (${goal}) with secrets redacted.`)
     } else {
@@ -348,6 +409,7 @@ function renderRail(): void {
     }
     item.addEventListener('click', () => {
       selectedReqIdx = idx
+      restoreMatchingResponse()
       render()
     })
     list.append(item)
@@ -474,11 +536,9 @@ function renderTopBar(): void {
   const copyCurlBtn = document.createElement('button')
   copyCurlBtn.type = 'button'
   copyCurlBtn.className = 'sm'
-  copyCurlBtn.textContent = 'Copy cURL'
-  copyCurlBtn.addEventListener('click', async () => {
-    await copyText(toCurlCommand(req, fileVarsMap()))
-    showToast('Copied cURL command')
-  })
+  copyCurlBtn.textContent = 'Code'
+  copyCurlBtn.title = 'Generate cURL, fetch, Axios, Python, Go, or PowerShell snippet'
+  copyCurlBtn.addEventListener('click', () => openCodegenDialog())
 
   const dupBtn = document.createElement('button')
   dupBtn.type = 'button'
@@ -871,34 +931,38 @@ function renderRequestPane(): void {
       'Tip: Store real tokens as {{SECRET_KEY}} in API Studio sidebar -> Env & Secrets. Authorization and API keys are automatically redacted from History and Agent handoffs.'
     content.append(hint)
   } else if (reqTab === 'body') {
+    const activeKind: BodyKind = req.bodyKind || bodyMode
     const tools = document.createElement('div')
     tools.className = 'row wrap'
 
-    const rawModeBtn = document.createElement('button')
-    rawModeBtn.type = 'button'
-    rawModeBtn.className = `sm${bodyMode === 'raw' ? ' primary' : ''}`
-    rawModeBtn.textContent = 'Raw / JSON'
-    rawModeBtn.addEventListener('click', () => {
-      bodyMode = 'raw'
-      renderRequestPane()
-    })
-
-    const gqlModeBtn = document.createElement('button')
-    gqlModeBtn.type = 'button'
-    gqlModeBtn.className = `sm${bodyMode === 'graphql' ? ' primary' : ''}`
-    gqlModeBtn.textContent = 'GraphQL'
-    gqlModeBtn.addEventListener('click', () => {
-      bodyMode = 'graphql'
-      if (req.method === 'GET') {
-        updateActiveRequest((r) => ({ ...r, method: 'POST' }))
+    for (const [mode, label] of [
+      ['raw', 'Raw / JSON'],
+      ['form', 'Form'],
+      ['multipart', 'Multipart'],
+      ['graphql', 'GraphQL']
+    ] as [BodyKind, string][]) {
+      const mBtn = document.createElement('button')
+      mBtn.type = 'button'
+      mBtn.className = `sm${activeKind === mode ? ' primary' : ''}`
+      mBtn.textContent = label
+      mBtn.addEventListener('click', () => {
+        bodyMode = mode
+        updateActiveRequest((r) => ({
+          ...r,
+          bodyKind: mode,
+          ...(mode === 'graphql' && r.method === 'GET' ? { method: 'POST' as HttpMethod } : {}),
+          ...((mode === 'form' || mode === 'multipart') && !r.formFields
+            ? { formFields: [{ key: '', value: '', kind: 'text' as const, enabled: true }] }
+            : {})
+        }))
         renderTopBar()
         renderRail()
-      }
-      renderRequestPane()
-    })
-    tools.append(rawModeBtn, gqlModeBtn)
+        renderRequestPane()
+      })
+      tools.append(mBtn)
+    }
 
-    if (bodyMode === 'raw') {
+    if (activeKind === 'raw') {
       const fmtBtn = document.createElement('button')
       fmtBtn.type = 'button'
       fmtBtn.className = 'sm'
@@ -927,6 +991,111 @@ function renderRequestPane(): void {
         updateActiveRequest((r) => ({ ...r, body: ta.value }))
       })
       content.append(ta)
+    } else if (activeKind === 'form' || activeKind === 'multipart') {
+      content.append(tools)
+      const fields = req.formFields || [{ key: '', value: '', kind: 'text' as const, enabled: true }]
+      const note = document.createElement('p')
+      note.className = 'muted'
+      note.style.margin = '0'
+      note.textContent =
+        activeKind === 'multipart'
+          ? 'Multipart form-data: choose File and enter a workspace-relative or absolute file path (e.g. ./sample.png) to upload.'
+          : 'Encoded as application/x-www-form-urlencoded automatically.'
+      content.append(note)
+
+      fields.forEach((f, idx) => {
+        const r = document.createElement('div')
+        r.className = 'row'
+        const cb = document.createElement('input')
+        cb.type = 'checkbox'
+        cb.checked = f.enabled
+        cb.disabled = isReadOnly
+        const k = document.createElement('input')
+        k.type = 'text'
+        k.className = 'mono'
+        k.style.flex = '1 1 0'
+        k.value = f.key
+        k.placeholder = 'field'
+        k.disabled = isReadOnly
+
+        let kindSel: HTMLSelectElement | null = null
+        if (activeKind === 'multipart') {
+          kindSel = document.createElement('select')
+          kindSel.disabled = isReadOnly
+          for (const [val, txt] of [
+            ['text', 'Text'],
+            ['file', 'File']
+          ]) {
+            const opt = document.createElement('option')
+            opt.value = val
+            opt.textContent = txt
+            opt.selected = f.kind === val
+            kindSel.append(opt)
+          }
+        }
+
+        const v = document.createElement('input')
+        v.type = 'text'
+        v.className = 'mono'
+        v.style.flex = '1.4 1 0'
+        v.value = f.value
+        v.placeholder = f.kind === 'file' ? './path/to/file.png' : 'value or {{VAR}}'
+        v.disabled = isReadOnly
+
+        const del = document.createElement('button')
+        del.type = 'button'
+        del.className = 'ghost sm'
+        del.textContent = '×'
+        del.disabled = isReadOnly
+
+        const sync = () => {
+          const next = fields.map((item, j) =>
+            j === idx
+              ? {
+                  key: k.value,
+                  value: v.value,
+                  kind: (kindSel?.value === 'file' ? 'file' : 'text') as 'text' | 'file',
+                  enabled: cb.checked
+                }
+              : item
+          )
+          updateActiveRequest((reqItem) => ({ ...reqItem, formFields: next }))
+        }
+        cb.addEventListener('change', sync)
+        k.addEventListener('input', sync)
+        v.addEventListener('input', sync)
+        kindSel?.addEventListener('change', () => {
+          sync()
+          renderRequestPane()
+        })
+        del.addEventListener('click', () => {
+          updateActiveRequest((reqItem) => ({
+            ...reqItem,
+            formFields: fields.filter((_, j) => j !== idx)
+          }))
+          renderRequestPane()
+        })
+
+        r.append(cb, k)
+        if (kindSel) r.append(kindSel)
+        r.append(v, del)
+        content.append(r)
+      })
+
+      const addField = document.createElement('button')
+      addField.type = 'button'
+      addField.className = 'sm'
+      addField.style.alignSelf = 'flex-start'
+      addField.textContent = '+ Add Field'
+      addField.disabled = isReadOnly
+      addField.addEventListener('click', () => {
+        updateActiveRequest((reqItem) => ({
+          ...reqItem,
+          formFields: [...fields, { key: '', value: '', kind: 'text', enabled: true }]
+        }))
+        renderRequestPane()
+      })
+      content.append(addField)
     } else {
       const introspectBtn = document.createElement('button')
       introspectBtn.type = 'button'
@@ -1176,12 +1345,25 @@ function renderResponsePane(): void {
   resPane.append(metaBar)
 
   // Response tabs
+  const reqKey = endpointContractKey(activeRequest().method, activeRequest().url)
+  const pinnedGolden = goldens.find((g) => g.key === reqKey)
+  const contractReport = pinnedGolden ? compareAgainstGolden(pinnedGolden, r) : null
+
   const tabs: { id: ResTab; label: string }[] = [
     { id: 'body', label: 'Body' },
     { id: 'headers', label: `Headers (${Object.keys(r.headers).length})` },
     { id: 'timing', label: 'Timing' },
     { id: 'tests', label: `Tests (${r.assertions.length})` },
-    { id: 'diff', label: 'Diff' }
+    { id: 'diff', label: 'Diff' },
+    {
+      id: 'contract',
+      label: contractReport
+        ? contractReport.breakingCount > 0
+          ? `Contract (${contractReport.breakingCount}!)`
+          : 'Contract ✓'
+        : 'Contract'
+    },
+    { id: 'benchmark', label: 'Benchmark' }
   ]
   const tablist = document.createElement('div')
   tablist.className = 'tablist'
@@ -1414,6 +1596,170 @@ function renderResponsePane(): void {
         content.append(box)
       }
     }
+  } else if (resTab === 'contract') {
+    const req = activeRequest()
+    const key = endpointContractKey(req.method, req.url)
+    const bar = document.createElement('div')
+    bar.className = 'row wrap'
+    const pinBtn = document.createElement('button')
+    pinBtn.type = 'button'
+    pinBtn.className = 'sm primary'
+    pinBtn.textContent = pinnedGolden ? 'Update Golden Snapshot' : 'Pin Response as Golden Snapshot'
+    pinBtn.addEventListener('click', async () => {
+      const snap: GoldenSnapshot = {
+        key,
+        name: req.name,
+        method: req.method,
+        url: req.url,
+        status: r.status,
+        body: r.body,
+        savedAt: Date.now()
+      }
+      const res = await orca.plugin.request('golden.save', { snapshot: snap })
+      goldens = res.snapshots
+      showToast('Golden contract snapshot pinned')
+      renderResponsePane()
+    })
+    bar.append(pinBtn)
+    if (pinnedGolden) {
+      const unpinBtn = document.createElement('button')
+      unpinBtn.type = 'button'
+      unpinBtn.className = 'sm danger'
+      unpinBtn.textContent = 'Remove Golden'
+      unpinBtn.addEventListener('click', async () => {
+        const res = await orca.plugin.request('golden.delete', { key })
+        goldens = res.snapshots
+        renderResponsePane()
+      })
+      bar.append(unpinBtn)
+    }
+    content.append(bar)
+
+    if (!contractReport) {
+      const empty = document.createElement('div')
+      empty.className = 'empty-state card'
+      empty.textContent =
+        'Pin a known-good JSON response as a Golden Snapshot to automatically detect breaking field removals, type changes, or status regressions.'
+      content.append(empty)
+    } else {
+      const sum = document.createElement('div')
+      sum.className = 'card row wrap'
+      sum.innerHTML = `<span class="badge ${contractReport.breakingCount > 0 ? 'st-5xx' : 'st-2xx'}">${contractReport.breakingCount > 0 ? `${contractReport.breakingCount} BREAKING` : 'COMPATIBLE'}</span><span class="badge st-3xx">${contractReport.nonBreakingCount} non-breaking</span><span class="muted">vs golden pinned ${formatTimeAgo(pinnedGolden!.savedAt)}</span>`
+      if (contractReport.breakingCount > 0) {
+        const fixBtn = document.createElement('button')
+        fixBtn.type = 'button'
+        fixBtn.className = 'sm'
+        fixBtn.textContent = 'Fix Contract with Agent'
+        fixBtn.addEventListener('click', () => {
+          const summary = contractReport.changes
+            .map((c) => `[${c.severity}] ${c.path} (${c.kind}): expected ${c.expected}, got ${c.actual}`)
+            .join('\n')
+          void handoffToAgent('contract', `Detected contract changes:\n${summary}`)
+        })
+        sum.append(fixBtn)
+      }
+      content.append(sum)
+
+      for (const c of contractReport.changes) {
+        const row = document.createElement('div')
+        row.className = 'card row wrap'
+        row.innerHTML = `<span class="badge ${c.severity === 'breaking' ? 'st-5xx' : 'st-3xx'}">${c.kind}</span><code class="mono" style="flex:1 1 auto"></code><span class="mono muted">${c.expected} -> ${c.actual}</span>`
+        row.querySelector('code')!.textContent = c.path
+        content.append(row)
+      }
+    }
+  } else if (resTab === 'benchmark') {
+    const ctrl = document.createElement('div')
+    ctrl.className = 'card row wrap'
+    const cLbl = document.createElement('label')
+    cLbl.textContent = 'Requests:'
+    const cInp = document.createElement('select')
+    for (const n of [10, 20, 50, 100]) {
+      const o = document.createElement('option')
+      o.value = String(n)
+      o.textContent = String(n)
+      o.selected = n === benchCount
+      cInp.append(o)
+    }
+    cInp.addEventListener('change', () => {
+      benchCount = Number(cInp.value)
+    })
+
+    const wLbl = document.createElement('label')
+    wLbl.textContent = 'Concurrency:'
+    const wInp = document.createElement('select')
+    for (const n of [1, 2, 4, 8, 10]) {
+      const o = document.createElement('option')
+      o.value = String(n)
+      o.textContent = String(n)
+      o.selected = n === benchConcurrency
+      wInp.append(o)
+    }
+    wInp.addEventListener('change', () => {
+      benchConcurrency = Number(wInp.value)
+    })
+
+    const runBench = document.createElement('button')
+    runBench.type = 'button'
+    runBench.className = 'sm primary'
+    runBench.textContent = benchmarking ? 'Running…' : 'Run Benchmark'
+    runBench.disabled = benchmarking
+    runBench.addEventListener('click', async () => {
+      benchmarking = true
+      renderResponsePane()
+      try {
+        lastBenchmark = await orca.plugin.request('http.benchmark', {
+          request: activeRequest(),
+          fileVariables: fileVarsMap(),
+          envName: workspace?.activeEnv,
+          count: benchCount,
+          concurrency: benchConcurrency
+        })
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Benchmark failed')
+      } finally {
+        benchmarking = false
+        renderResponsePane()
+      }
+    })
+    ctrl.append(cLbl, cInp, wLbl, wInp, runBench)
+    content.append(ctrl)
+
+    if (lastBenchmark) {
+      const b = lastBenchmark
+      const grid = document.createElement('div')
+      grid.className = 'card'
+      grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:10px;'
+      const stats: [string, string][] = [
+        ['Throughput', `${b.rps} req/s`],
+        ['Avg', `${b.avgMs} ms`],
+        ['p50', `${b.p50Ms} ms`],
+        ['p95', `${b.p95Ms} ms`],
+        ['p99', `${b.p99Ms} ms`],
+        ['Min / Max', `${b.minMs} / ${b.maxMs} ms`],
+        ['OK / Err', `${b.okCount} / ${b.errorCount}`],
+        ['Total', `${b.durationMs} ms`]
+      ]
+      for (const [k, v] of stats) {
+        const cell = document.createElement('div')
+        cell.innerHTML = `<div class="muted" style="font-size:11px">${k}</div><div class="mono" style="font-weight:700">${v}</div>`
+        grid.append(cell)
+      }
+      content.append(grid)
+
+      const optBtn = document.createElement('button')
+      optBtn.type = 'button'
+      optBtn.className = 'sm'
+      optBtn.style.alignSelf = 'flex-start'
+      optBtn.textContent = 'Ask Agent to Optimize Latency'
+      optBtn.addEventListener('click', () =>
+        void handoffToAgent(
+          'perf',
+          `Benchmark (${b.totalRequests} reqs, c=${b.concurrency}): ${b.rps} req/s, avg=${b.avgMs}ms, p50=${b.p50Ms}ms, p95=${b.p95Ms}ms, p99=${b.p99Ms}ms, errors=${b.errorCount}.`
+        )
+      )
+      content.append(optBtn)
+    }
   }
 
   resPane.append(content)
@@ -1452,6 +1798,19 @@ window.addEventListener('keydown', (e) => {
   }
 })
 
+function restoreMatchingResponse(): void {
+  const req = activeRequest()
+  const match = history.find(
+    (h) =>
+      h.method === req.method &&
+      (h.url === req.url || h.name === req.name)
+  )
+  if (match) {
+    lastEntry = match
+    lastResponse = match.response
+  }
+}
+
 async function boot(): Promise<void> {
   session = await startHttpEditorSession()
   isReadOnly = session.readOnly
@@ -1465,12 +1824,15 @@ async function boot(): Promise<void> {
   })
 
   try {
-    const [snap, hist] = await Promise.all([
+    const [snap, hist, gList] = await Promise.all([
       orca.plugin.request('workspace.snapshot', {}),
-      orca.plugin.request('history.list', { limit: 30 })
+      orca.plugin.request('history.list', { limit: 30 }),
+      orca.plugin.request('golden.list', undefined)
     ])
     workspace = snap
     history = hist.entries
+    goldens = gList.snapshots
+    restoreMatchingResponse()
   } catch {
     // Worker may be initializing
   }

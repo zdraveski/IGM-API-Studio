@@ -33,6 +33,15 @@ export interface CaptureRule {
   jsonPath: string
 }
 
+export interface FormFieldRow {
+  key: string
+  value: string
+  kind: 'text' | 'file'
+  enabled: boolean
+}
+
+export type BodyKind = 'raw' | 'form' | 'multipart' | 'graphql'
+
 export interface HttpRequestBlock {
   id: string
   name: string
@@ -40,6 +49,8 @@ export interface HttpRequestBlock {
   url: string
   headers: KeyValueRow[]
   body: string
+  bodyKind?: BodyKind
+  formFields?: FormFieldRow[]
   auth: AuthConfig
   expects: ExpectRule[]
   captures?: CaptureRule[]
@@ -174,6 +185,17 @@ export interface WebhookHit {
   responseStatus: number
 }
 
+export interface MockRouteRule {
+  id: string
+  enabled: boolean
+  method: 'ANY' | HttpMethod
+  pathPattern: string
+  status: number
+  delayMs: number
+  contentType: string
+  body: string
+}
+
 export interface WebhookServerStatus {
   running: boolean
   port: number | null
@@ -181,10 +203,75 @@ export interface WebhookServerStatus {
   replyStatus: number
   replyContentType: string
   replyBody: string
+  mockRoutes: MockRouteRule[]
   hits: WebhookHit[]
 }
 
-export type AgentHandoffGoal = 'debug' | 'types' | 'tests' | 'explain'
+export interface CookieEntry {
+  domain: string
+  path: string
+  name: string
+  value: string
+  secure: boolean
+  httpOnly: boolean
+  expiresAt?: number
+}
+
+export interface DiscoveredRoute {
+  framework: 'OpenAPI' | 'Next.js' | 'Express/Hono' | 'FastAPI/Flask' | 'Go' | 'ASP.NET'
+  method: HttpMethod
+  path: string
+  sourceFile: string
+  name: string
+  sampleBody?: string
+}
+
+export interface BenchmarkResult {
+  url: string
+  method: string
+  totalRequests: number
+  concurrency: number
+  okCount: number
+  errorCount: number
+  durationMs: number
+  rps: number
+  minMs: number
+  avgMs: number
+  p50Ms: number
+  p95Ms: number
+  p99Ms: number
+  maxMs: number
+  statusCounts: Record<string, number>
+}
+
+export interface GoldenSnapshot {
+  key: string
+  name: string
+  method: string
+  url: string
+  status: number
+  body: string
+  savedAt: number
+}
+
+export interface ContractChange {
+  severity: 'breaking' | 'non-breaking'
+  path: string
+  kind: 'removed' | 'added' | 'type-changed' | 'status-changed'
+  expected: string
+  actual: string
+}
+
+export interface ContractReport {
+  goldenKey: string
+  breakingCount: number
+  nonBreakingCount: number
+  changes: ContractChange[]
+}
+
+export type CodegenTarget = 'curl' | 'fetch' | 'axios' | 'python' | 'go' | 'powershell'
+
+export type AgentHandoffGoal = 'debug' | 'types' | 'tests' | 'explain' | 'contract' | 'perf'
 
 export interface DiffLine {
   type: 'equal' | 'add' | 'remove'

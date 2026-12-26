@@ -1,5 +1,10 @@
+import * as fs from 'node:fs'
 import * as http from 'node:http'
+import * as os from 'node:os'
+import * as path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { generateCodeSnippet } from './shared/codegen'
+import { compareAgainstGolden, endpointContractKey } from './shared/contract-diff'
 import { diffLines } from './shared/diff'
 import {
   parseHttpDocument,
@@ -13,7 +18,9 @@ import {
   importPostmanCollection
 } from './shared/importers'
 import { buildAgentBrief, redactHeaders, redactUrl } from './shared/redaction'
+import { parseSimpleYaml } from './shared/yaml-parser'
 import * as workerModule from './worker'
+import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 
 test('parses and round-trips multi-request .http files with @vars, auth, and @expect rules', () => {
   const src = `
@@ -282,5 +289,285 @@ test('worker executes real HTTP requests, evaluates assertions, catches webhooks
   } finally {
     await worker.deactivate()
     await new Promise<void>((r) => apiServer.close(() => r()))
+  }
+})
+
+test('parses OpenAPI YAML, generates 6-language code snippets, and detects breaking contract regressions', () => {
+  const yamlSpec = `
+openapi: 3.0.3
+info:
+  title: Billing API
+  version: 2.0.0
+servers:
+  - url: https://billing.example.com/v2
+paths:
+  /invoices/{id}:
+    get:
+      summary: Fetch Invoice
+      parameters:
+        - name: expand
+          in: query
+          example: items
+`
+  const parsedYaml = parseSimpleYaml(yamlSpec) as Record<string, unknown>
+  assert.equal(parsedYaml.openapi, '3.0.3')
+  const doc = importOpenApiSpec(yamlSpec)
+  assert.equal(doc.requests.length, 1)
+  assert.equal(doc.requests[0].url, '{{baseUrl}}/invoices/{{id}}?expand=items')
+
+  const sampleReq = doc.requests[0]
+  for (const target of ['curl', 'fetch', 'axios', 'python', 'go', 'powershell'] as const) {
+    const code = generateCodeSnippet(target, sampleReq, {
+      baseUrl: 'https://billing.example.com/v2',
+      id: 'inv_1'
+    })
+    assert.ok(code.includes('https://billing.example.com/v2/invoices/inv_1'))
+  }
+
+  const key = endpointContractKey('GET', 'https://billing.example.com/v2/invoices/1?expand=items')
+  assert.equal(key, 'GET https://billing.example.com/v2/invoices/1')
+
+  const report = compareAgainstGolden(
+    {
+      key,
+      name: 'Fetch Invoice',
+      method: 'GET',
+      url: 'https://billing.example.com/v2/invoices/1',
+      status: 200,
+      body: JSON.stringify({ id: 'inv_1', amount: 1200, currency: 'USD' }),
+      savedAt: 1
+    },
+    {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      url: 'https://billing.example.com/v2/invoices/1',
+      method: 'GET',
+      headers: {},
+      body: JSON.stringify({ id: 'inv_1', amount: '1200', tax: 50 }),
+      bodyTruncated: false,
+      contentType: 'application/json',
+      sizeBytes: 42,
+      timing: { dnsMs: 0, tcpMs: 1, tlsMs: 0, ttfbMs: 2, downloadMs: 0, totalMs: 3 },
+      redirects: [],
+      assertions: [],
+      timestamp: 2
+    }
+  )
+  // currency removed (breaking) + amount number->string (breaking) + tax added (non-breaking)
+  assert.equal(report.breakingCount, 2)
+  assert.equal(report.nonBreakingCount, 1)
+})
+
+test('auto-discovers Next.js, Express, FastAPI, Go, and OpenAPI routes from a workspace', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-scan-'))
+  try {
+    fs.mkdirSync(path.join(tmpRoot, 'app', 'api', 'users', '[id]'), { recursive: true })
+    fs.writeFileSync(
+      path.join(tmpRoot, 'app', 'api', 'users', '[id]', 'route.ts'),
+      'export async function GET() {}\nexport async function DELETE() {}\n'
+    )
+    fs.writeFileSync(
+      path.join(tmpRoot, 'server.ts'),
+      `app.post('/api/login', handler)\nrouter.patch('/api/profile/:slug', handler)\n`
+    )
+    fs.writeFileSync(
+      path.join(tmpRoot, 'main.py'),
+      `@app.get("/py/health")\ndef h(): pass\n`
+    )
+    fs.writeFileSync(
+      path.join(tmpRoot, 'routes.go'),
+      `r.GET("/go/items/:id", handleItem)\n`
+    )
+
+    const routes = scanWorkspaceRoutes(tmpRoot)
+    const keys = new Set(routes.map((r) => `${r.method} ${r.path}`))
+    assert.ok(keys.has('GET /api/users/{{id}}'))
+    assert.ok(keys.has('DELETE /api/users/{{id}}'))
+    assert.ok(keys.has('POST /api/login'))
+    assert.ok(keys.has('PATCH /api/profile/{{slug}}'))
+    assert.ok(keys.has('GET /py/health'))
+    assert.ok(keys.has('GET /go/items/{{id}}'))
+
+    const httpText = discoveredRoutesToHttpText(routes)
+    assert.ok(httpText.includes('GET {{baseUrl}}/api/users/{{id}}'))
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
+})
+
+test('worker supports Cookie Jar, multipart upload, multi-route mock server, and load benchmarking', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-v2-'))
+  const uploadFile = path.join(tmpDir, 'note.txt')
+  fs.writeFileSync(uploadFile, 'hello multipart file')
+
+  const testServer = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      if (req.url === '/login') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Set-Cookie': 'sid=orca-session-42; Path=/; HttpOnly'
+        })
+        res.end(JSON.stringify({ loggedIn: true }))
+        return
+      }
+      if (req.url === '/me') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ cookieHeader: req.headers.cookie || '' }))
+        return
+      }
+      if (req.url === '/upload') {
+        const bodyStr = Buffer.concat(chunks).toString('utf8')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            contentType: req.headers['content-type'] || '',
+            hasFileContent: bodyStr.includes('hello multipart file'),
+            hasFilename: bodyStr.includes('filename="note.txt"')
+          })
+        )
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+  })
+  await new Promise<void>((r) => testServer.listen(0, '127.0.0.1', r))
+  const port = (testServer.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-2',
+        branch: 'feat/v2',
+        displayName: 'v2-repo',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: 'ws-2', kind: 'folder', name: 'v2-repo', path: tmpDir, branch: 'feat/v2', hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: {
+      defaultTimeoutMs: 10000,
+      followRedirects: true,
+      allowInsecureLocalhost: true,
+      useCookieJar: true,
+      defaultAgent: 'claude',
+      maxHistory: 50,
+      webhookPort: 0
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // 1. Automatic Cookie Jar: /login sets Set-Cookie -> /me automatically sends Cookie
+    await worker.request('http.send', {
+      request: {
+        id: 'c1',
+        name: 'Login',
+        method: 'POST',
+        url: `http://127.0.0.1:${port}/login`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    const meRes = await worker.request('http.send', {
+      request: {
+        id: 'c2',
+        name: 'Me',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/me`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.ok(meRes.response.body.includes('sid=orca-session-42'))
+    const cookieList = await worker.request('cookies.list')
+    assert.equal(cookieList.cookies.length, 1)
+
+    // 2. Multipart file upload
+    const upRes = await worker.request('http.send', {
+      request: {
+        id: 'u1',
+        name: 'Upload',
+        method: 'POST',
+        url: `http://127.0.0.1:${port}/upload`,
+        headers: [],
+        body: '',
+        bodyKind: 'multipart',
+        formFields: [
+          { key: 'title', value: 'Doc', kind: 'text', enabled: true },
+          { key: 'attachment', value: './note.txt', kind: 'file', enabled: true }
+        ],
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    const upJson = JSON.parse(upRes.response.body)
+    assert.ok(upJson.contentType.includes('multipart/form-data'))
+    assert.equal(upJson.hasFileContent, true)
+    assert.equal(upJson.hasFilename, true)
+
+    // 3. Multi-route Local Mock Server with :param interpolation
+    await worker.request('mock.setRoutes', {
+      routes: [
+        {
+          id: 'r1',
+          enabled: true,
+          method: 'GET',
+          pathPattern: '/api/users/:id',
+          status: 201,
+          delayMs: 0,
+          contentType: 'application/json',
+          body: '{"id":"{{params.id}}","mocked":true}'
+        }
+      ]
+    })
+    const mockSrv = await worker.request('webhook.start', { port: 0 })
+    const mockResp = await fetch(`${mockSrv.url}/api/users/42`)
+    assert.equal(mockResp.status, 201)
+    assert.deepEqual(await mockResp.json(), { id: '42', mocked: true })
+    await worker.request('webhook.stop')
+
+    // 4. Mini Load Benchmark
+    const bench = await worker.request('http.benchmark', {
+      request: {
+        id: 'b1',
+        name: 'Ping',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/ping`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      count: 10,
+      concurrency: 3
+    })
+    assert.equal(bench.totalRequests, 10)
+    assert.equal(bench.okCount, 10)
+    assert.ok(bench.rps > 0)
+    assert.ok(bench.p95Ms >= bench.p50Ms)
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((r) => testServer.close(() => r()))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
