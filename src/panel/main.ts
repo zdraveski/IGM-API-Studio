@@ -127,6 +127,74 @@ let webhookStatus: WebhookServerStatus = {
   mockRoutes: [],
   hits: []
 }
+
+const DEMO_MOCK_ROUTES: MockRouteRule[] = [
+  {
+    id: 'demo-health',
+    enabled: true,
+    method: 'GET',
+    pathPattern: '/health',
+    status: 200,
+    delayMs: 15,
+    contentType: 'application/json',
+    body: JSON.stringify(
+      {
+        status: 'healthy',
+        service: 'api-studio-demo',
+        version: '1.1.0',
+        checks: { database: 'ok', cache: 'ok' }
+      },
+      null,
+      2
+    )
+  },
+  {
+    id: 'demo-create-item',
+    enabled: true,
+    method: 'POST',
+    pathPattern: '/api/items',
+    status: 201,
+    delayMs: 25,
+    contentType: 'application/json',
+    body: JSON.stringify({ ok: true, id: 'itm_42', status: 'created' }, null, 2)
+  },
+  {
+    id: 'demo-get-user',
+    enabled: true,
+    method: 'GET',
+    pathPattern: '/api/users/:id',
+    status: 200,
+    delayMs: 20,
+    contentType: 'application/json',
+    body: JSON.stringify({ id: '{{params.id}}', name: 'Ada Lovelace', role: 'owner' }, null, 2)
+  }
+]
+
+async function startDemoMock(): Promise<void> {
+  try {
+    const mergedRoutes =
+      webhookStatus.mockRoutes.length > 0 ? webhookStatus.mockRoutes : DEMO_MOCK_ROUTES
+    webhookStatus = await orca.plugin.request('mock.setRoutes', { routes: mergedRoutes })
+    if (!webhookStatus.running) {
+      webhookStatus = await orca.plugin.request('webhook.start', {})
+    }
+    if (webhookStatus.url) {
+      await orca.plugin.request('env.saveCustom', {
+        name: 'demo',
+        variables: { baseUrl: webhookStatus.url }
+      })
+      await orca.plugin.request('env.select', { name: 'demo' })
+      quickUrl = `${webhookStatus.url}/health`
+      await refreshWorkspace(true)
+      showToast(`Demo Mock live at ${webhookStatus.url} — Env: demo selected`, 'ok')
+    }
+    renderHeader()
+    renderTabs()
+    renderBody()
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not start Demo Mock', 'err')
+  }
+}
 let selectedWebhookId = ''
 let importKind: 'curl' | 'postman' | 'openapi' = 'curl'
 let importInput = ''
@@ -630,7 +698,18 @@ function renderFilesTab(): void {
     }
   })
 
-  actions.append(newBtn, scanBtn)
+  const demoBtn = document.createElement('button')
+  demoBtn.type = 'button'
+  demoBtn.className = 'sm ghost'
+  demoBtn.textContent = webhookStatus.running ? 'Demo Mock On' : 'Demo Mock'
+  demoBtn.title = 'Start local mock server with 3 starter routes and select Env: demo'
+  demoBtn.disabled = webhookStatus.running && webhookStatus.mockRoutes.length > 0
+  demoBtn.addEventListener('click', () => {
+    demoBtn.disabled = true
+    void startDemoMock()
+  })
+
+  actions.append(newBtn, scanBtn, demoBtn)
   body.append(actions)
 
   if (discoveredRoutes.length > 0) {
@@ -1974,7 +2053,16 @@ function renderWebhooksTab(): void {
     mHint.className = 'muted'
     mHint.textContent =
       'Add custom routes (e.g. GET /api/users/:id → 200 with {{params.id}} & optional latency ms) to mock backend APIs locally.'
-    mockCard.append(mHint)
+    const demoBtn = document.createElement('button')
+    demoBtn.type = 'button'
+    demoBtn.className = 'sm primary'
+    demoBtn.style.alignSelf = 'flex-start'
+    demoBtn.textContent = 'Start Demo Mock (3 Starter Routes)'
+    demoBtn.addEventListener('click', () => {
+      demoBtn.disabled = true
+      void startDemoMock()
+    })
+    mockCard.append(mHint, demoBtn)
   } else {
     const visibleMockRoutes = showAllMockRoutes
       ? webhookStatus.mockRoutes

@@ -32,6 +32,7 @@ export interface ExecuteOptions {
   customCaPath?: string | null
   clientCertPath?: string | null
   clientKeyPath?: string | null
+  skipTemplate?: boolean
   cookieHeader?: string | null
   getCookieHeader?: (url: string) => string | null
   storeSetCookies?: (url: string, setCookies: string[]) => void
@@ -618,7 +619,8 @@ async function performSingleRequest(params: {
       const allowInsecure = Boolean(
         params.allowInsecureLocalhost && isLocalHostname(parsedUrl.hostname)
       )
-      const servername = net.isIP(parsedUrl.hostname) ? undefined : parsedUrl.hostname
+      const rawHost = parsedUrl.hostname.replace(/^\[|\]$/g, '')
+      const servername = net.isIP(rawHost) ? undefined : rawHost
       reqOptions = {
         host: parsedUrl.hostname,
         port: parsedUrl.port ? Number(parsedUrl.port) : 443,
@@ -877,7 +879,8 @@ export async function executeHttpRequest(
   setCookies: string[]
   response: HttpResponseRecord
 }> {
-  let resolvedUrl = resolveTemplateNode(request.url.trim(), options.variables)
+  const tpl = (s: string) => (options.skipTemplate ? s : resolveTemplateNode(s, options.variables))
+  let resolvedUrl = tpl(request.url.trim())
   if (!/^https?:\/\//i.test(resolvedUrl)) {
     resolvedUrl = `http://${resolvedUrl}`
   }
@@ -886,11 +889,19 @@ export async function executeHttpRequest(
     resolvedUrl = appendQueryParamSafe(
       resolvedUrl,
       auth.key.trim(),
-      resolveTemplateNode(auth.value, options.variables)
+      tpl(auth.value)
     )
   }
 
-  const initialHeaders = buildEffectiveHeaders(request, options.variables, { hmac: nodeHmac })
+  let initialHeaders: Record<string, string>
+  if (options.skipTemplate) {
+    initialHeaders = {}
+    for (const h of request.headers || []) {
+      if (h.enabled && h.key.trim()) initialHeaders[h.key.trim()] = h.value
+    }
+  } else {
+    initialHeaders = buildEffectiveHeaders(request, options.variables, { hmac: nodeHmac })
+  }
   const userProvidedCookie = Object.keys(initialHeaders).some(
     (k) => k.toLowerCase() === 'cookie'
   )
@@ -966,7 +977,7 @@ export async function executeHttpRequest(
       hopHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
       resolvedHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
     } else {
-      resolvedBody = resolveTemplateNode(request.body || '', options.variables)
+      resolvedBody = tpl(request.body || '')
       bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null
     }
 

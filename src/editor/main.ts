@@ -966,6 +966,7 @@ function openCollectionReportDialog(): void {
         const idx = httpDoc.requests.findIndex((r) => r.id === failed[0].id)
         if (idx >= 0) {
           selectedReqIdx = idx
+          pickedJsonLeaf = null
           render()
         }
         stageAgentHandoff(
@@ -3846,6 +3847,7 @@ window.addEventListener('keydown', (e) => {
 })
 
 function restoreMatchingResponse(): void {
+  pickedJsonLeaf = null
   const req = activeRequest()
   if (responseByReqId.has(req.id)) return
   const exact = history.find(

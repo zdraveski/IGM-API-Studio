@@ -153,6 +153,8 @@ export function generateCiTestScript(
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 
 const BASE_VARS = ${JSON.stringify(safeInitialVars, null, 2)}
 const GOLDENS = ${JSON.stringify(goldenMap, null, 2)}
@@ -361,7 +363,29 @@ test('API Studio .http suite', async (t) => {
 
       let body = undefined
       if (!['GET', 'HEAD'].includes(req.method)) {
-        if (req.bodyKind === 'form') {
+        if (req.bodyKind === 'multipart') {
+          for (const k of Object.keys(headers)) {
+            if (k.toLowerCase() === 'content-type') delete headers[k]
+          }
+          const form = new FormData()
+          const realRoot = fs.realpathSync(process.cwd())
+          for (const f of req.formFields || []) {
+            if (!f.enabled || !f.key) continue
+            const k = resolveTemplate(f.key)
+            const v = resolveTemplate(f.value)
+            if (f.kind === 'file') {
+              const relFile = v.replace(/^@/, '').trim()
+              const absFile = path.resolve(realRoot, relFile)
+              const realFile = fs.realpathSync(absFile)
+              const relCheck = path.relative(realRoot, realFile)
+              assert.ok(!relCheck.startsWith('..') && !path.isAbsolute(relCheck), \`Upload path outside cwd: \${relFile}\`)
+              form.append(k, new Blob([fs.readFileSync(realFile)]), path.basename(realFile))
+            } else {
+              form.append(k, v)
+            }
+          }
+          body = form
+        } else if (req.bodyKind === 'form') {
           headers['Content-Type'] = 'application/x-www-form-urlencoded'
           body = req.formFields
             .filter((f) => f.enabled && f.key)

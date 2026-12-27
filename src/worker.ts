@@ -272,6 +272,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       },
       {
         variables: {},
+        skipTemplate: true,
         timeoutMs: settings.defaultTimeoutMs,
         followRedirects: settings.followRedirects,
         allowInsecureLocalhost: settings.allowInsecureLocalhost,
@@ -1284,6 +1285,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       },
       {
         variables: {},
+        skipTemplate: true,
         timeoutMs: settings.defaultTimeoutMs,
         followRedirects: settings.followRedirects,
         allowInsecureLocalhost: settings.allowInsecureLocalhost,

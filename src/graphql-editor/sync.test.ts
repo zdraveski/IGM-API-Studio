@@ -176,7 +176,7 @@ test('preserves colons/spaces in Basic passwords, round-trips apikey query, and 
     value: '{{KEY}}'
   })
 
-  // 3. Canonical auth comparison: different JS property order in mine.auth must NOT clobber outside.auth
+  // 3. Canonical auth comparison: different JS property order in mine.auth + local query edit must NOT clobber outside.auth
   const base = parseGraphqlDocument(
     `# @endpoint https://gql.test/v1\n# @auth apikey header X-Key {{K1}}\n\nquery Ping { __typename }\n`
   )
@@ -185,10 +185,12 @@ test('preserves colons/spaces in Basic passwords, round-trips apikey query, and 
   )
   const mine = {
     ...base,
+    query: 'query Ping { __typename id }',
     auth: { type: 'apikey' as const, key: 'X-Key', value: '{{K1}}', in: 'header' as const }
   }
   const merged = mergeGraphqlDocuments(base, outside, mine)
   assert.deepEqual(merged.auth, { type: 'bearer', token: '{{AGENT_TOKEN}}' })
+  assert.equal(merged.query, 'query Ping { __typename id }')
 
   // 4. Conflicting auth edit: local edit wins over outside edit
   const mineChanged = {

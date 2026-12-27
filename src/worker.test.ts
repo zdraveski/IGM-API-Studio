@@ -1686,6 +1686,18 @@ test('generates runnable zero-dependency CI .mjs test suites with # @set, # @exp
         )
         return
       }
+      if (req.url === '/upload') {
+        const bodyStr = Buffer.concat(chunks).toString('utf8')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            isMultipart: String(req.headers['content-type'] || '').includes('multipart/form-data'),
+            hasText: bodyStr.includes('ci-upload-title'),
+            hasFile: bodyStr.includes('HELLO_CI_FILE')
+          })
+        )
+        return
+      }
       if (req.url?.startsWith('/profile')) {
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
@@ -1743,7 +1755,26 @@ X-First: {{firstName}}
 X-Full: {{fullName}}
 X-Prev-Status: {{prevStatus}}
 X-Sig: {{$hmac sha256 SIGN_KEY {{payload}}}}
+
+### Multipart Upload
+# @expect status 200
+# @expect json $.isMultipart == true
+# @expect json $.hasText == true
+# @expect json $.hasFile == true
+POST {{baseUrl}}/upload
+Content-Type: multipart/form-data; boundary=----ApiStudioFormBoundary
+
+------ApiStudioFormBoundary
+Content-Disposition: form-data; name="title"
+
+ci-upload-title
+------ApiStudioFormBoundary
+Content-Disposition: form-data; name="file"; filename="note.txt"
+
+< ./note.txt
+------ApiStudioFormBoundary--
 `
+    fs.writeFileSync(path.join(tmpDir, 'note.txt'), 'HELLO_CI_FILE', 'utf8')
     const doc = parseHttpDocument(httpSrc)
     const golden = {
       key: endpointContractKey('GET', '{{baseUrl}}/profile'),
@@ -2115,11 +2146,12 @@ GET http://127.0.0.1:${port}/protected
       url: `http://127.0.0.1:${port}/mcp`,
       method: 'tools/call',
       sessionId: initRes.sessionId,
-      params: { name: 'search_docs', arguments: { q: '{{TOP_SECRET}}' } }
+      params: { name: 'search_docs', arguments: { q: '{{TOP_SECRET}}', sample: '{{$timestamp}} {{$guid}}' } }
     })
     assert.equal(callRes.ok, true)
     assert.equal(lastMcpSession, 'mcp-sess-1')
     assert.ok(lastMcpBody.includes('{{TOP_SECRET}}'))
+    assert.ok(lastMcpBody.includes('{{$timestamp}} {{$guid}}'))
     assert.ok(!lastMcpBody.includes('ULTRA_PRIVATE_999'))
     assert.equal(
       (callRes.result as { content: { text: string }[] }).content[0].text,
