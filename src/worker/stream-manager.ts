@@ -1007,7 +1007,7 @@ export class StreamManager {
         })
 
         const flushOnEnd = () => {
-          if (endFlushed) return
+          if (aborted || closedEmitted || endFlushed) return
           endFlushed = true
           if (!oversizedLine && buffer.length > 0) {
             const leftover = buffer
@@ -1027,7 +1027,6 @@ export class StreamManager {
         })
 
         res.on('close', () => {
-          flushOnEnd()
           finishClosed()
         })
       })

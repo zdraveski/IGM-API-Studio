@@ -3,6 +3,7 @@ import * as path from 'node:path'
 import { serializeHttpDocument } from '../shared/http-parser'
 import { importOpenApiSpec } from '../shared/importers'
 import type { DiscoveredRoute, HttpDocument, HttpMethod, HttpRequestBlock } from '../shared/types'
+import { isInsideRoot } from './env-loader'
 
 const IGNORED_DIRS = new Set([
   'node_modules',
@@ -54,12 +55,6 @@ function normalizeNextSegments(raw: string): string {
       .replace(/\[\.\.\.([^\]]+)\]/g, '{{$1}}')
       .replace(/\[([^\]]+)\]/g, '{{$1}}')
   )
-}
-
-function isInsideRoot(realRoot: string, realTarget: string): boolean {
-  const rel = path.relative(realRoot, realTarget)
-  if (!rel) return true
-  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
 }
 
 function lstatIfExists(p: string): fs.Stats | null {

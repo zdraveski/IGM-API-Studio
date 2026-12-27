@@ -198,7 +198,7 @@ Accept: application/json
 | `Mod+F` | HTTP Editor, GraphQL Studio | Focus in-response search (`Enter` / `Shift+Enter` cycles matches) |
 | `Mod+Z` / `Mod+Shift+Z` (`Mod+Y`) | HTTP Editor, GraphQL Studio | Undo / Redo document edits (outside text inputs) |
 | `Mod+Shift+W` | Global (Orca keybinding) | Start or stop the local Webhook Catcher |
-| `Shift+Click` | Sidebar Workspace Tree | Send a `.http` request directly from the sidebar tree |
+| `Shift+Click` | WebSocket Message Presets | Send a saved WebSocket preset immediately (or click the inline Play button in the Workspace Tree to send a `.http` request) |
 | `Arrow Keys` / `Home` / `End` | Split panes, Tabs, Workspace Tree | Resize splitters, move roving tab focus, and navigate workspace trees |
 
 ---

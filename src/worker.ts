@@ -37,6 +37,7 @@ import { signJwtToken } from './worker/auth-signer'
 import { CookieJar } from './worker/cookie-jar'
 import {
   loadWorkspaceEnvironments,
+  resolveContainedWorkspaceFile,
   safeWriteWorkspaceFile,
   scanWorkspaceGraphqlFiles,
   scanWorkspaceHttpFiles,
@@ -342,50 +343,6 @@ function normalizeRequestInput(raw: unknown): HttpRequestBlock {
   }
 }
 
-function isInsideRoot(realRoot: string, realTarget: string): boolean {
-  const rel = path.relative(realRoot, realTarget)
-  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-    return false
-  }
-  return true
-}
-
-function resolveContainedLocalFile(
-  rawRel: string,
-  rootPath: string
-): { realTarget: string; normalizedRel: string } {
-  const pathErr = validateRelativeWorkspacePath(rawRel)
-  if (pathErr) {
-    throw new Error(pathErr)
-  }
-  const realRoot = fs.realpathSync(rootPath)
-  const cleanRel = rawRel.replace(/\\/g, '/').trim()
-  const candidate = path.resolve(realRoot, cleanRel)
-  if (!isInsideRoot(realRoot, candidate)) {
-    throw new Error('Path must stay inside the active workspace (outside workspace).')
-  }
-  let lst: fs.Stats
-  try {
-    lst = fs.lstatSync(candidate)
-  } catch {
-    throw new Error(`File not found: ${rawRel}`)
-  }
-  let realTarget: string
-  try {
-    realTarget = fs.realpathSync(candidate)
-  } catch {
-    if (lst.isSymbolicLink()) {
-      throw new Error('Path must stay inside the active workspace (outside workspace).')
-    }
-    throw new Error(`File not found: ${rawRel}`)
-  }
-  if (!isInsideRoot(realRoot, realTarget)) {
-    throw new Error('Path must stay inside the active workspace (outside workspace).')
-  }
-  const normalizedRel = path.relative(realRoot, realTarget).replace(/\\/g, '/')
-  return { realTarget, normalizedRel }
-}
-
 function resolveVariablesMultiPass(raw: Record<string, string>): Record<string, string> {
   const cur: Record<string, string> = {}
   for (const [k, v] of Object.entries(raw || {})) {
@@ -517,6 +474,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     accessToken: string
     tokenType: string
     expiresAt: number
+    issuedAt: number
+    issueSeq: number
     refreshToken?: string
     scope?: string
   }
@@ -531,6 +490,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const MAX_OAUTH_CACHE_ENTRIES = 100
   const oauthCache = new Map<string, CachedOAuthToken>()
   const oauthInFlight = new Map<string, Promise<OAuthExchangeResult>>()
+  let oauthIssueSeq = 0
 
   activeTransientCleanup.add(() => {
     workerShutdownAc.abort()
@@ -548,7 +508,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     const existing = oauthCache.get(cacheKey)
-    if (existing && next.expiresAt < existing.expiresAt) {
+    if (
+      existing &&
+      (next.issueSeq < existing.issueSeq ||
+        (next.issueSeq === existing.issueSeq && next.issuedAt < existing.issuedAt))
+    ) {
       if (!existing.refreshToken && next.refreshToken) {
         oauthCache.set(cacheKey, { ...existing, refreshToken: next.refreshToken })
       }
@@ -767,14 +731,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    if (!forceRefresh) {
-      const existingFlight = oauthInFlight.get(cacheKey)
-      if (existingFlight) {
-        return await raceWithAbortSignal(existingFlight, signal)
-      }
+    if (signal?.aborted) {
+      throw new Error('Request cancelled')
     }
 
-    const exchangeSignal = forceRefresh ? signal : workerShutdownAc.signal
+    const usesRefreshToken = params.grantType === 'refresh_token' || isInteractiveGrant
+    const existingFlight = oauthInFlight.get(cacheKey)
+    if (existingFlight && (!forceRefresh || usesRefreshToken)) {
+      return await raceWithAbortSignal(existingFlight, signal)
+    }
+
+    const shareFlight = !forceRefresh || usesRefreshToken
+    const exchangeSignal = shareFlight ? workerShutdownAc.signal : signal
+    const startedSeq = ++oauthIssueSeq
     const runExchange = async (): Promise<OAuthExchangeResult> => {
       const latestCached = oauthCache.get(cacheKey)
       if (isInteractiveGrant) {
@@ -798,6 +767,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           accessToken: exchanged.accessToken,
           tokenType: exchanged.tokenType,
           expiresAt: exchanged.expiresAt,
+          issuedAt: Date.now(),
+          issueSeq: startedSeq,
           refreshToken: exchanged.refreshToken || rt,
           ...(exchanged.scope ? { scope: exchanged.scope } : {})
         })
@@ -820,13 +791,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         accessToken: exchanged.accessToken,
         tokenType: exchanged.tokenType,
         expiresAt: exchanged.expiresAt,
+        issuedAt: Date.now(),
+        issueSeq: startedSeq,
         ...(preservedRefresh ? { refreshToken: preservedRefresh } : {}),
         ...(exchanged.scope ? { scope: exchanged.scope } : {})
       })
       return exchanged
     }
 
-    if (!forceRefresh) {
+    if (shareFlight) {
       const flight = runExchange().finally(() => {
         if (oauthInFlight.get(cacheKey) === flight) {
           oauthInFlight.delete(cacheKey)
@@ -1234,19 +1207,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!input || typeof input.relativePath !== 'string' || !input.relativePath.trim()) {
       return { opened: false }
     }
-    const pathErr = validateRelativeWorkspacePath(input.relativePath)
-    if (pathErr) {
-      throw new Error(pathErr)
+    const rawErr = validateRelativeWorkspacePath(input.relativePath)
+    if (rawErr) {
+      throw new Error(rawErr)
+    }
+    const trimmedRel = input.relativePath.replace(/\\/g, '/').trim()
+    const trimmedErr = validateRelativeWorkspacePath(trimmedRel)
+    if (trimmedErr) {
+      throw new Error(trimmedErr)
     }
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.workspaceId) return { opened: false }
     let targetPath: string
     if (snap.rootPath) {
-      const { normalizedRel } = resolveContainedLocalFile(input.relativePath, snap.rootPath)
+      const { normalizedRel } = resolveContainedWorkspaceFile(trimmedRel, snap.rootPath, 'File')
       targetPath = normalizedRel
     } else {
       // Remote / SSH workspace mode: validateRelativeWorkspacePath already blocked traversal/absolute/ADS/reserved names
-      targetPath = input.relativePath.replace(/\\/g, '/').trim().replace(/^\.\//, '')
+      targetPath = trimmedRel.replace(/^\.\//, '')
     }
     try {
       await orca.host.call('editor.open', {
@@ -1266,9 +1244,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.workspaceId || !snap.rootPath) return { opened: false }
 
-    const { realTarget, normalizedRel } = resolveContainedLocalFile(
+    const { realTarget, normalizedRel } = resolveContainedWorkspaceFile(
       input.relativePath,
-      snap.rootPath
+      snap.rootPath,
+      'File'
     )
     const lowerTarget = realTarget.toLowerCase()
     if (!lowerTarget.endsWith('.http') && !lowerTarget.endsWith('.rest')) {
@@ -1646,7 +1625,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.rootPath) throw new Error('No local workspace folder is focused.')
 
-    const { realTarget } = resolveContainedLocalFile(input.relativePath, snap.rootPath)
+    const { realTarget } = resolveContainedWorkspaceFile(input.relativePath, snap.rootPath, 'File')
     const lowerTarget = realTarget.toLowerCase()
     if (!lowerTarget.endsWith('.http') && !lowerTarget.endsWith('.rest')) {
       throw new Error('Only .http and .rest files can be executed.')
@@ -2660,6 +2639,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           accessToken: exchanged.accessToken,
           tokenType: exchanged.tokenType,
           expiresAt: exchanged.expiresAt,
+          issuedAt: Date.now(),
+          issueSeq: ++oauthIssueSeq,
           ...(exchanged.refreshToken ? { refreshToken: exchanged.refreshToken } : {}),
           ...(exchanged.scope ? { scope: exchanged.scope } : {})
         })
@@ -2983,6 +2964,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         accessToken,
         tokenType,
         expiresAt,
+        issuedAt: Date.now(),
+        issueSeq: ++oauthIssueSeq,
         ...(nextRefresh ? { refreshToken: nextRefresh } : {}),
         ...(nextScope ? { scope: nextScope } : {})
       })

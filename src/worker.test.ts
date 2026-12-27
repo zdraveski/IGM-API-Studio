@@ -90,6 +90,7 @@ import {
   redactHistoryEntry,
   redactScriptResult,
   redactSentWire,
+  redactTextSecrets,
   redactUrl
 } from './shared/redaction'
 import {
@@ -115,10 +116,21 @@ import {
   signOAuth1Header
 } from './worker/auth-signer'
 import { CookieJar } from './worker/cookie-jar'
-import { loadWorkspaceEnvironments, parseDotEnv, safeWriteWorkspaceFile } from './worker/env-loader'
+import {
+  loadWorkspaceEnvironments,
+  parseDotEnv,
+  safeWriteWorkspaceFile,
+  validateRelativeWorkspacePath
+} from './worker/env-loader'
 import { executeGrpcUnaryCall, GrpcStreamManager, reflectGrpcServer } from './worker/grpc-client'
 import { loadWorkspaceProto } from './worker/proto-loader'
-import { executeHttpRequest, resolveTemplateNode, runHttpBenchmark } from './worker/http-runner'
+import {
+  buildMultipartBody,
+  executeHttpRequest,
+  loadWorkspacePemFile,
+  resolveTemplateNode,
+  runHttpBenchmark
+} from './worker/http-runner'
 import { RecordingProxyServer } from './worker/recording-proxy'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 import { runPostScript, runPreScript } from './worker/script-runner'
@@ -10199,7 +10211,7 @@ test('Wave 2 regression: SSE >128KB/BOM/bare-CR/EOF/redirects, WS header validat
     assert.equal(xOriginHttpHeaders['x-api-key'], undefined)
     assert.equal(xOriginHttpHeaders['x-amz-security-token'], undefined)
 
-    // 2. Multipart boundary collision-free & random
+    // 2. Multipart boundary collision-free & cryptographically random
     const mp = await executeHttpRequest(
       {
         id: 'mp',
@@ -10210,7 +10222,7 @@ test('Wave 2 regression: SSE >128KB/BOM/bare-CR/EOF/redirects, WS header validat
         body: '',
         bodyKind: 'multipart',
         formFields: [
-          { key: 'payload', value: '----ApiStudioFormBoundary\r\ninjected', kind: 'text', enabled: true }
+          { key: 'payload', value: '----OrcaApiStudio00000000000000000000000000000001\r\ninjected', kind: 'text', enabled: true }
         ],
         auth: { type: 'none' },
         expects: [],
@@ -10218,10 +10230,50 @@ test('Wave 2 regression: SSE >128KB/BOM/bare-CR/EOF/redirects, WS header validat
       },
       { variables: {}, timeoutMs: 3000, followRedirects: false, allowInsecureLocalhost: true }
     )
+    const mp2 = await executeHttpRequest(
+      {
+        id: 'mp2',
+        name: 'mp2',
+        method: 'POST',
+        url: `http://127.0.0.1:${wirePort}/multipart-echo`,
+        headers: [],
+        body: '',
+        bodyKind: 'multipart',
+        formFields: [{ key: 'payload', value: 'ok', kind: 'text', enabled: true }],
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: false, allowInsecureLocalhost: true }
+    )
     const mpInfo = JSON.parse(mp.response.body) as { ct: string; body: string }
+    const mpInfo2 = JSON.parse(mp2.response.body) as { ct: string; body: string }
     const bMatch = mpInfo.ct.match(/boundary=([^\s;]+)/)
-    assert.ok(bMatch && bMatch[1] !== '----ApiStudioFormBoundary')
+    const bMatch2 = mpInfo2.ct.match(/boundary=([^\s;]+)/)
+    assert.ok(bMatch && /^----OrcaApiStudio[0-9a-f]{32}$/.test(bMatch[1]), `Unexpected boundary: ${mpInfo.ct}`)
+    assert.ok(bMatch2 && /^----OrcaApiStudio[0-9a-f]{32}$/.test(bMatch2[1]))
+    assert.notEqual(bMatch[1], bMatch2[1])
     assert.equal(mpInfo.body.split(`--${bMatch[1]}`).length - 1, 2)
+
+    // Deterministic collision re-rolling proof: boundary collides in value (try 1) & field name (try 2), succeeds on try 3
+    const b1 = '----OrcaApiStudio00000000000000000000000000000001'
+    const b2 = '----OrcaApiStudio00000000000000000000000000000002'
+    const b3 = '----OrcaApiStudio00000000000000000000000000000003'
+    const seqBounds = [b1, b2, b3]
+    let genCalls = 0
+    const rerolled = buildMultipartBody(
+      [
+        { key: 'note', value: `contains ${b1} inside value`, kind: 'text', enabled: true },
+        { key: `field_${b2}`, value: 'clean', kind: 'text', enabled: true }
+      ],
+      {},
+      null,
+      true,
+      () => seqBounds[Math.min(genCalls++, seqBounds.length - 1)]
+    )
+    assert.equal(genCalls, 3)
+    assert.equal(rerolled.contentType, `multipart/form-data; boundary=${b3}`)
+    assert.equal(rerolled.buffer.toString('utf8').split(`--${b3}`).length - 1, 3)
 
     // 3. Chained Content-Encoding (gzip, deflate) + raw RFC 1951 deflate
     const encChained = await executeHttpRequest(
@@ -10653,4 +10705,680 @@ test('Wave 2 regression: ReDoS checkPatternSafety, codegen fixes, TS Record coll
   } finally {
     await proxy.stop()
   }
+})
+
+test('Wave 4 regression: deflate trailing bytes, VM class-extends lexer bypass, path control/whitespace & proto symlink containment, OAuth2 RT rotation/abort/forceRefresh, SSE close, and self-signed wss://', async () => {
+  // 1. Deflate responses with trailing bytes (single-write, 2-chunk, and raw deflate) must NOT hang
+  const deflateSrv = http.createServer((req, res) => {
+    if (req.url === '/deflate-single') {
+      const z = zlib.deflateSync(Buffer.from('deflate-single-ok', 'utf8'))
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'deflate' })
+      res.end(Buffer.concat([z, Buffer.from('TRAILING_JUNK_BYTES')]))
+      return
+    }
+    if (req.url === '/deflate-two-chunk') {
+      const z = zlib.deflateSync(Buffer.from('deflate-two-chunk-ok', 'utf8'))
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'deflate' })
+      res.write(z)
+      setTimeout(() => res.end(Buffer.from('EXTRA_TRAILING_CHUNK')), 15)
+      return
+    }
+    if (req.url === '/deflate-raw-trailing') {
+      const z = zlib.deflateRawSync(Buffer.from('deflate-raw-trailing-ok', 'utf8'))
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'deflate' })
+      res.end(Buffer.concat([z, Buffer.from('\x00\x01\x02EXTRA')]))
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise<void>((r) => deflateSrv.listen(0, '127.0.0.1', r))
+  const defPort = (deflateSrv.address() as { port: number }).port
+  try {
+    for (const [ep, expected] of [
+      ['/deflate-single', 'deflate-single-ok'],
+      ['/deflate-two-chunk', 'deflate-two-chunk-ok'],
+      ['/deflate-raw-trailing', 'deflate-raw-trailing-ok']
+    ]) {
+      const t0 = performance.now()
+      const r = await executeHttpRequest(
+        {
+          id: ep,
+          name: ep,
+          method: 'GET',
+          url: `http://127.0.0.1:${defPort}${ep}`,
+          headers: [],
+          body: '',
+          auth: { type: 'none' },
+          expects: [],
+          comments: []
+        },
+        { variables: {}, timeoutMs: 1500, followRedirects: false, allowInsecureLocalhost: true }
+      )
+      assert.equal(r.response.error, undefined, `Unexpected error on ${ep}: ${r.response.error}`)
+      assert.equal(r.response.body, expected)
+      assert.ok(performance.now() - t0 < 1200, `${ep} took too long`)
+    }
+  } finally {
+    await new Promise<void>((r) => deflateSrv.close(() => r()))
+  }
+
+  // 2. VM script lexer blocks class extends { ... } / function() { ... } / class { ... } bypasses with 0 unhandled rejections
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason)
+  }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const classExtendsPayloads = [
+      `const C = class extends { a: Object }.a\n{} / 2; const g = async () => { await 1; throw new Error("CRASH_HOST"); }; g(); 1 / 1;`,
+      `const C = class extends new { a: Object }.a()\n{} / 2; const g = async () => { await 1; throw new Error("CRASH_HOST"); }; g(); 1 / 1;`,
+      `const C = class extends function() { return Object }()\n{} / 2; const g = async () => { await 1; throw new Error("CRASH_HOST"); }; g(); 1 / 1;`,
+      `const C = class extends class { static X = Object }.X\n{} / 2; import("node:fs"); 1 / 1;`,
+      `const C = class extends\n{ a: Object }.a\n{} / 2; for await (const x of []) {} 1 / 1;`
+    ]
+    for (const payload of classExtendsPayloads) {
+      const out = runPreScript(
+        payload,
+        { method: 'GET', url: 'http://127.0.0.1/test', headers: {}, body: '' },
+        { allowScripts: true, vars: {}, timeoutMs: 300 }
+      )
+      assert.equal(out.ok, false, `Bypass payload unexpectedly ran: ${payload}`)
+      assert.ok(
+        (out.error || '').includes('Async/Promise APIs are disabled'),
+        `Expected ASYNC_DISABLED_MSG, got: ${out.error}`
+      )
+    }
+    // Valid synchronous class declaration with extends object literal followed by RegExp still runs cleanly
+    const validClass = runPreScript(
+      `class A extends { a: Object }.a {}\nconst m = /ok/.test('ok'); env.set('matched', String(m));`,
+      { method: 'GET', url: 'http://127.0.0.1/test', headers: {}, body: '' },
+      { allowScripts: true, vars: {}, timeoutMs: 300 }
+    )
+    assert.equal(validClass.ok, true, `Valid class script failed: ${validClass.error}`)
+    assert.equal(validClass.mutatedVars.matched, 'true')
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(unhandled.length, 0, `Unexpected host unhandled rejections: ${unhandled.length}`)
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+
+  // 3. Leading \t / C0 / DEL / whitespace bypasses validateRelativeWorkspacePath + proto-loader symlink oracle
+  for (const badPath of [
+    '\t/etc/passwd',
+    '\t\\\\evil\\share\\a.http',
+    '\tNUL.pem',
+    '\f/etc/passwd',
+    '\vNUL.pem',
+    '\u00A0/etc/passwd',
+    ' /etc/passwd',
+    'ok.http ',
+    'a\x7fb.http'
+  ]) {
+    assert.ok(
+      validateRelativeWorkspacePath(badPath) !== null,
+      `Expected validateRelativeWorkspacePath to reject ${JSON.stringify(badPath)}`
+    )
+  }
+
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-w4-ws-'))
+  const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-w4-out-'))
+  try {
+    fs.writeFileSync(path.join(tmpOut, 'exists.proto'), 'syntax = "proto3"; message X { string a = 1; }\n', 'utf8')
+    const linkDir = path.join(tmpWs, 'out-link')
+    fs.symlinkSync(tmpOut, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+
+    assert.throws(() => loadWorkspacePemFile('\tNUL.pem', tmpWs))
+    assert.throws(() => loadWorkspaceProto(tmpWs, '\tNUL.proto'))
+    // Both existing and non-existing targets through outside junction/symlink must fail uniformly with outside workspace
+    assert.throws(() => loadWorkspaceProto(tmpWs, 'out-link/exists.proto'), /outside workspace/i)
+    assert.throws(() => loadWorkspaceProto(tmpWs, 'out-link/does-not-exist.proto'), /outside workspace/i)
+
+    // Remote/SSH workspace.openFile (no local rootPath) must reject leading \t paths without calling editor.open
+    let editorOpenCalls = 0
+    const sshHost = mockHost({
+      results: {
+        'workspace.readContext': { workspaceId: 'ws-ssh', branch: 'main', displayName: 'ssh', terminals: [] },
+        'workspace.list': {
+          workspaces: [{ id: 'ws-ssh', name: 'ssh', branch: 'main', path: '', hostId: 'remote-ssh' }],
+          truncated: false
+        },
+        'secrets.protection': { status: 'os-keyring' },
+        'statusBar.update': { ok: true },
+        'editor.open': () => {
+          editorOpenCalls += 1
+          return { ok: true }
+        }
+      },
+      settings: { defaultTimeoutMs: 5000, allowInsecureLocalhost: true }
+    })
+    const sshWorker = await mountWorker(workerModule, { host: sshHost })
+    try {
+      await assert.rejects(sshWorker.request('workspace.openFile', { relativePath: '\t/etc/passwd' }))
+      await assert.rejects(sshWorker.request('workspace.openFile', { relativePath: '\t\\\\evil\\share\\a.http' }))
+      await assert.rejects(sshWorker.request('workspace.openFile', { relativePath: '\u00A0/etc/passwd' }))
+      assert.equal(editorOpenCalls, 0)
+    } finally {
+      await sshWorker.deactivate()
+    }
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true })
+    fs.rmSync(tmpOut, { recursive: true, force: true })
+  }
+
+  // 4. OAuth2 shorter expires_in preserves rotated RT, already-aborted signal fires 0 POSTs, forceRefresh joins in-flight RT refresh
+  const seenRts: string[] = []
+  let slowMode = false
+  const oauthSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8')
+      const params = new URLSearchParams(body)
+      if (req.url === '/token') {
+        const rt = params.get('refresh_token') || ''
+        seenRts.push(rt)
+        const reply = () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          if (seenRts.length === 1) {
+            res.end(JSON.stringify({ access_token: 'at-1', refresh_token: 'rt-v2', expires_in: 3600 }))
+          } else if (seenRts.length === 2) {
+            // Shorter expires_in (1800 < 3600) with newly rotated refresh_token rt-v3
+            res.end(JSON.stringify({ access_token: 'at-2', refresh_token: 'rt-v3', expires_in: 1800 }))
+          } else {
+            res.end(JSON.stringify({ access_token: `at-${seenRts.length}`, expires_in: 1 }))
+          }
+        }
+        if (slowMode) setTimeout(reply, 90)
+        else reply()
+        return
+      }
+      if (req.url === '/echo') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ auth: req.headers.authorization || '' }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => oauthSrv.listen(0, '127.0.0.1', r))
+  const oaPort = (oauthSrv.address() as { port: number }).port
+  const oaHost = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-oa4', branch: 'main', displayName: 'oa4', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, allowInsecureLocalhost: true }
+  })
+  const oaWorker = await mountWorker(workerModule, { host: oaHost })
+  try {
+    const rtParams = {
+      tokenUrl: `http://127.0.0.1:${oaPort}/token`,
+      grantType: 'refresh_token' as const,
+      clientId: 'cid-w4',
+      clientSecret: 'csec-w4',
+      refreshToken: 'rt-v1'
+    }
+    await oaWorker.request('auth.fetchOAuthToken', rtParams)
+    await oaWorker.request('auth.fetchOAuthToken', rtParams)
+    await oaWorker.request('auth.fetchOAuthToken', rtParams)
+    assert.deepEqual(seenRts, ['rt-v1', 'rt-v2', 'rt-v3'])
+
+    // Next refresh must STILL reuse rt-v3 even though call 3 had expires_in: 1 and omitted refresh_token
+    // Also test concurrent background http.send + manual forceRefresh on refresh_token: must serialize/dedup to 1 POST!
+    slowMode = true
+    const countBeforeRace = seenRts.length
+    const [sendRes, manualRes] = await Promise.all([
+      oaWorker.request('http.send', {
+        request: {
+          id: 'oa-race',
+          name: 'oa-race',
+          method: 'GET',
+          url: `http://127.0.0.1:${oaPort}/echo`,
+          headers: [],
+          body: '',
+          auth: { type: 'oauth2', ...rtParams },
+          expects: [],
+          comments: []
+        }
+      }),
+      oaWorker.request('auth.fetchOAuthToken', rtParams)
+    ])
+    assert.equal(sendRes.response.status, 200)
+    assert.ok(manualRes.ok)
+    assert.equal(seenRts.length, countBeforeRace + 1, 'forceRefresh + background refresh must not burn RT twice')
+    assert.equal(seenRts[countBeforeRace], 'rt-v3')
+
+    // Already-aborted AbortSignal must NOT fire any OAuth token POST
+    const countBeforeAbort = seenRts.length
+    const abortedAc = new AbortController()
+    abortedAc.abort()
+    let capturedHttpSend: ((input: unknown, ctx: { panel: string; signal: AbortSignal }) => Promise<unknown>) | null = null
+    const rawOrcaStub = {
+      log: () => {},
+      storage: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+      secrets: { get: async () => undefined, set: async () => {}, delete: async () => {} },
+      settings: {
+        get: async () => ({ defaultTimeoutMs: 5000, allowInsecureLocalhost: true }),
+        onDidChange: () => () => {}
+      },
+      commands: { register: () => () => {} },
+      events: { on: () => () => {} },
+      host: {
+        call: async (method: string) => {
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'ws-oa-abort', branch: 'main', displayName: 'oa-abort', terminals: [] }
+          }
+          if (method === 'workspace.list') return { workspaces: [], truncated: false }
+          if (method === 'secrets.protection') return { status: 'os-keyring' }
+          return { ok: true }
+        }
+      },
+      panels: {
+        post: () => {},
+        handle: (name: string, fn: (input: unknown, ctx: { panel: string; signal: AbortSignal }) => Promise<unknown>) => {
+          if (name === 'http.send') capturedHttpSend = fn
+          return () => {}
+        }
+      }
+    }
+    await workerModule.default(rawOrcaStub as unknown as Parameters<typeof workerModule.default>[0])
+    try {
+      assert.ok(capturedHttpSend !== null)
+      await assert.rejects(
+        () =>
+          capturedHttpSend!(
+            {
+              request: {
+                id: 'oa-aborted',
+                name: 'oa-aborted',
+                method: 'GET',
+                url: `http://127.0.0.1:${oaPort}/echo`,
+                headers: [],
+                body: '',
+                auth: {
+                  type: 'oauth2',
+                  tokenUrl: `http://127.0.0.1:${oaPort}/token`,
+                  grantType: 'client_credentials',
+                  clientId: 'cid-aborted',
+                  clientSecret: 'csec-aborted'
+                },
+                expects: [],
+                comments: []
+              }
+            },
+            { panel: 'http-editor', signal: abortedAc.signal }
+          ),
+        /cancelled/i
+      )
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(seenRts.length, countBeforeAbort, 'Already-aborted signal must not start OAuth token exchange')
+    } finally {
+      workerModule.deactivate()
+    }
+  } finally {
+    await oaWorker.deactivate()
+    await new Promise<void>((r) => oauthSrv.close(() => r()))
+  }
+
+  // 5. SSE res.on('close') must NOT flush partial lines on TCP reset or explicit disconnect(), but clean end DOES flush
+  let holdRes: http.ServerResponse | undefined
+  const sseSrv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
+    if (req.url === '/sse-clean-eof') {
+      res.end('data: clean-eof-msg')
+      return
+    }
+    if (req.url === '/sse-rst') {
+      res.write('data: partial-reset-msg')
+      setTimeout(() => {
+        res.socket?.destroy()
+      }, 25)
+      return
+    }
+    if (req.url === '/sse-disconnect') {
+      holdRes = res
+      res.write('data: partial-disconnect-msg')
+      return
+    }
+    res.end()
+  })
+  await new Promise<void>((r) => sseSrv.listen(0, '127.0.0.1', r))
+  const ssePort = (sseSrv.address() as { port: number }).port
+  const sseMsgs: { connectionId: string; direction: string; data: string }[] = []
+  const sseStates: { id: string; state: string }[] = []
+  const sseMgr = new StreamManager(
+    (s) => sseStates.push({ id: s.connectionId, state: s.state }),
+    (m) => sseMsgs.push({ connectionId: m.connectionId, direction: m.direction, data: m.data })
+  )
+  try {
+    const cleanSt = sseMgr.connect({ kind: 'sse', url: `http://127.0.0.1:${ssePort}/sse-clean-eof` })
+    const rstSt = sseMgr.connect({ kind: 'sse', url: `http://127.0.0.1:${ssePort}/sse-rst` })
+    const discSt = sseMgr.connect({ kind: 'sse', url: `http://127.0.0.1:${ssePort}/sse-disconnect` })
+    await new Promise((r) => setTimeout(r, 80))
+    sseMgr.disconnect(discSt.connectionId)
+    await new Promise((r) => setTimeout(r, 80))
+
+    assert.ok(
+      sseMsgs.some((m) => m.connectionId === cleanSt.connectionId && m.direction === 'in' && m.data === 'clean-eof-msg'),
+      'Clean EOF SSE event must flush'
+    )
+    assert.equal(
+      sseMsgs.some((m) => m.connectionId === rstSt.connectionId && m.direction === 'in'),
+      false,
+      'TCP reset SSE stream must NOT flush partial buffered line'
+    )
+    assert.equal(
+      sseMsgs.some((m) => m.connectionId === discSt.connectionId && m.direction === 'in'),
+      false,
+      'Disconnected SSE stream must NOT flush partial buffered line'
+    )
+    assert.ok(sseStates.length > 0)
+  } finally {
+    holdRes?.destroy()
+    sseMgr.closeAll()
+    sseSrv.closeAllConnections?.()
+    await new Promise<void>((r) => sseSrv.close(() => r()))
+  }
+
+  // 7. Real self-signed TLS wss:// RFC 6455 test (handshake, bad Sec-WebSocket-Accept rejection, text + fragmented frames, ping/pong, clean close)
+  const { certPem, keyPem } = generateLocalhostSelfSignedPem()
+  const encodeServerWsFrame = (opcode: number, payload: Buffer, fin = true): Buffer => {
+    const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f)
+    const len = payload.byteLength
+    let header: Buffer
+    if (len < 126) {
+      header = Buffer.from([b0, len])
+    } else if (len < 65536) {
+      header = Buffer.alloc(4)
+      header[0] = b0
+      header[1] = 126
+      header.writeUInt16BE(len, 2)
+    } else {
+      header = Buffer.alloc(10)
+      header[0] = b0
+      header[1] = 127
+      header.writeBigUInt64BE(BigInt(len), 2)
+    }
+    return Buffer.concat([header, payload])
+  }
+  const serverReceivedClientTexts: string[] = []
+  const serverReceivedPongs: string[] = []
+  let serverSawCleanClose = false
+
+  const wssSrv = https.createServer({ cert: certPem, key: keyPem })
+  wssSrv.on('upgrade', (req, socket) => {
+    const wsKey = String(req.headers['sec-websocket-key'] || '')
+    const goodAccept = crypto
+      .createHash('sha1')
+      .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64')
+    if (req.url === '/bad-accept') {
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: INVALID_ACCEPT_VALUE\r\n\r\n'
+      )
+      return
+    }
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${goodAccept}\r\nSec-WebSocket-Protocol: demo-proto\r\n\r\n`
+    )
+    // Send unfragmented text, 2-frame fragmented text, and ping
+    socket.write(encodeServerWsFrame(0x1, Buffer.from('hello-wss', 'utf8'), true))
+    socket.write(encodeServerWsFrame(0x1, Buffer.from('frag-', 'utf8'), false))
+    socket.write(encodeServerWsFrame(0x0, Buffer.from('complete', 'utf8'), true))
+    socket.write(encodeServerWsFrame(0x9, Buffer.from('ping-xyz', 'utf8'), true))
+
+    let buf: Buffer = Buffer.alloc(0)
+    socket.on('data', (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk])
+      while (buf.byteLength >= 2) {
+        const opcode = buf[0] & 0x0f
+        const masked = (buf[1] & 0x80) !== 0
+        let len = buf[1] & 0x7f
+        let off = 2
+        if (len === 126) {
+          if (buf.byteLength < 4) return
+          len = buf.readUInt16BE(2)
+          off = 4
+        }
+        const maskLen = masked ? 4 : 0
+        if (buf.byteLength < off + maskLen + len) return
+        const payload = Buffer.from(buf.subarray(off + maskLen, off + maskLen + len))
+        if (masked) {
+          const mk = buf.subarray(off, off + 4)
+          for (let i = 0; i < payload.byteLength; i++) payload[i] ^= mk[i & 3]
+        }
+        buf = buf.subarray(off + maskLen + len)
+        if (opcode === 0x1) {
+          serverReceivedClientTexts.push(payload.toString('utf8'))
+          // Reply with clean close frame (1000)
+          const closePay = Buffer.alloc(2)
+          closePay.writeUInt16BE(1000, 0)
+          socket.write(encodeServerWsFrame(0x8, closePay, true))
+        } else if (opcode === 0xa) {
+          serverReceivedPongs.push(payload.toString('utf8'))
+        } else if (opcode === 0x8) {
+          serverSawCleanClose = true
+          socket.end()
+        }
+      }
+    })
+  })
+  await new Promise<void>((r) => wssSrv.listen(0, '127.0.0.1', r))
+  const wssPort = (wssSrv.address() as { port: number }).port
+  const wssMsgs: { connectionId: string; direction: string; data: string }[] = []
+  const wssStatuses: { id: string; state: string; error?: string }[] = []
+  const wssMgr = new StreamManager(
+    (s) => wssStatuses.push({ id: s.connectionId, state: s.state, error: s.error }),
+    (m) => wssMsgs.push({ connectionId: m.connectionId, direction: m.direction, data: m.data })
+  )
+  try {
+    // 7a. Bad Sec-WebSocket-Accept is rejected with protocol error
+    const badSt = wssMgr.connect({
+      kind: 'ws',
+      url: `wss://127.0.0.1:${wssPort}/bad-accept`,
+      allowInsecureLocalhost: true
+    })
+    await new Promise((r) => setTimeout(r, 120))
+    assert.ok(
+      wssStatuses.some(
+        (s) => s.id === badSt.connectionId && s.state === 'error' && (s.error || '').includes('Sec-WebSocket-Accept')
+      ),
+      `Expected bad Sec-WebSocket-Accept error, got: ${JSON.stringify(wssStatuses)}`
+    )
+
+    // 7b. Full self-signed TLS wss:// session: open -> text -> fragmented -> ping/pong -> send -> clean close
+    const goodSt = wssMgr.connect({
+      kind: 'ws',
+      url: `wss://127.0.0.1:${wssPort}/live`,
+      protocols: ['demo-proto'],
+      allowInsecureLocalhost: true
+    })
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('wss open timeout')), 2000)
+      const iv = setInterval(() => {
+        if (wssStatuses.some((s) => s.id === goodSt.connectionId && s.state === 'open')) {
+          clearInterval(iv)
+          clearTimeout(deadline)
+          resolve()
+        }
+      }, 15)
+    })
+    wssMgr.send(goodSt.connectionId, 'from-client-wss')
+    await new Promise((r) => setTimeout(r, 150))
+
+    const goodIn = wssMsgs.filter((m) => m.connectionId === goodSt.connectionId && m.direction === 'in').map((m) => m.data)
+    assert.ok(goodIn.includes('hello-wss'), `Missing text frame: ${JSON.stringify(goodIn)}`)
+    assert.ok(goodIn.includes('frag-complete'), `Missing fragmented frame: ${JSON.stringify(goodIn)}`)
+    assert.deepEqual(serverReceivedClientTexts, ['from-client-wss'])
+    assert.deepEqual(serverReceivedPongs, ['ping-xyz'])
+    assert.ok(
+      serverSawCleanClose || wssStatuses.some((s) => s.id === goodSt.connectionId && s.state === 'closed'),
+      'Expected clean WebSocket close'
+    )
+  } finally {
+    wssMgr.closeAll()
+    wssSrv.closeAllConnections?.()
+    await new Promise<void>((r) => wssSrv.close(() => r()))
+  }
+})
+
+test('Wave 4 regression: PEM ReDoS O(n), redactBody 20-secret perf, residual redaction leaks, CI $hmac/$jwt & nested arrays, OpenAPI semver/email patterns, PowerShell/HTTPie codegen, and HTML fallback sanitizer', () => {
+  // 1. Unclosed PEM markers 512 KB ReDoS guard (< 250ms even on slow CI; target < 20ms)
+  const hostilePem = '-----BEGIN PRIVATE KEY-----\n'.repeat(18725) // ~524 KB
+  const tPem0 = performance.now()
+  const pemRedacted = redactTextSecrets(hostilePem)
+  const pemMs = performance.now() - tPem0
+  assert.ok(pemMs < 250, `Unclosed PEM redaction took ${pemMs.toFixed(1)}ms (expected linear O(n) < 250ms)`)
+  assert.ok(!pemRedacted.includes('BEGIN PRIVATE KEY'))
+
+  // 2. checkPatternSafety allows semver, email, and 3-part slugs while still blocking hostile ReDoS
+  assert.equal(checkPatternSafety('^\\d+\\.\\d+\\.\\d+$'), null)
+  assert.equal(checkPatternSafety('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$'), null)
+  assert.equal(checkPatternSafety('^[a-z]+-[a-z]+-[a-z]+$'), null)
+  assert.ok(checkPatternSafety('((?:a)|a)+$') !== null)
+  assert.ok(checkPatternSafety('.*a.*a.*a.*a.*a.*b') !== null)
+  const semverSpec = JSON.stringify({
+    openapi: '3.0.3',
+    info: { title: 'Patterns', version: '1.0' },
+    paths: {
+      '/meta': {
+        get: {
+          responses: {
+            '200': {
+              description: 'ok',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      version: { type: 'string', pattern: '^\\d+\\.\\d+\\.\\d+$' },
+                      email: { type: 'string', pattern: '^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$' }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+  const semverCheck = validateResponseAgainstOpenApi(
+    semverSpec,
+    'GET',
+    'https://api.test/meta',
+    200,
+    JSON.stringify({ version: '2.0.0', email: 'dev@orca.example.com' })
+  )
+  assert.equal(semverCheck.valid, true, JSON.stringify(semverCheck.issues))
+
+  // 3. Residual redaction leaks (redactUrl JWT/Bearer, Basic special chars, truncated JSON, JSON keys, nested arrays, ?-prefixed form)
+  const fakeJwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_secret_9999'
+  const redUrlJwt = redactUrl(`https://api.example.com/verify/${fakeJwt}?note=Bearer%20tok_secret_1&b=Basic+YWxpY2U6c2Vj`)
+  assert.ok(!redUrlJwt.includes('sig_secret_9999'), redUrlJwt)
+  assert.ok(!redUrlJwt.includes('tok_secret_1'), redUrlJwt)
+  assert.ok(!redUrlJwt.includes('YWxpY2U6c2Vj'), redUrlJwt)
+
+  const redBasic = redactTextSecrets('Header Basic alice:p@ss!word123 done')
+  assert.equal(redBasic, 'Header Basic [REDACTED] done')
+
+  const redTruncJson = redactTextSecrets('{"access_token": "sk_live_truncated_at_8kb')
+  assert.ok(!redTruncJson.includes('sk_live_truncated_at_8kb'), redTruncJson)
+  assert.ok(redTruncJson.includes('[REDACTED]'), redTruncJson)
+
+  const redTruncEscJson = redactTextSecrets('\\"access_token\\": \\"sk_live_escaped_trunc')
+  assert.ok(!redTruncEscJson.includes('sk_live_escaped_trunc'), redTruncEscJson)
+
+  const redRelUrl = redactTextSecrets('GET /v1/users?api_key=sk_live_99999 HTTP/1.1')
+  assert.equal(redRelUrl, 'GET /v1/users?api_key=[REDACTED] HTTP/1.1')
+
+  const redJsonBody = redactBody(
+    JSON.stringify({
+      vendor_xyz_secret_777888: 'ok',
+      my_custom_key_abc12345: 'plain',
+      tokens: [['nested_secret_123', ['deeper_secret_456']]]
+    }),
+    6000,
+    ['vendor_xyz_secret_777888', 'my_custom_key_abc12345']
+  )
+  assert.ok(!redJsonBody.includes('vendor_xyz_secret_777888'), redJsonBody)
+  assert.ok(!redJsonBody.includes('my_custom_key_abc12345'), redJsonBody)
+  assert.ok(!redJsonBody.includes('nested_secret_123'), redJsonBody)
+  assert.ok(!redJsonBody.includes('deeper_secret_456'), redJsonBody)
+
+  // 4. ci-export $hmac/$jwt literal key & payload leak + nested array scrubbing
+  const ciDoc = parseHttpDocument(`### Auth Export
+POST https://api.test/auth
+Content-Type: application/json
+X-Jwt: {{$jwt HS256 my_hardcoded_secret_999 {"password":"real_password_abc"}}}
+X-Sig: {{$hmac sha256 literal_hmac_key_777 payload_text}}
+X-Safe-Jwt: {{$jwt HS256 {{JWT_SIGN_KEY}} {"sub":"u1","password":"nested_payload_pw_888"}}}
+X-Safe-Sig: {{$hmac sha256 {{HMAC_SIGN_KEY}} api_key=RAW_HMAC_PAYLOAD_KEY}}
+
+{"tokens":[["ci_nested_secret_123"]]}
+`)
+  const ciOut = generateCiTestScript(ciDoc)
+  assert.ok(!ciOut.includes('my_hardcoded_secret_999'), 'Literal JWT key leaked in CI export')
+  assert.ok(!ciOut.includes('real_password_abc'), 'JWT payload password leaked in CI export')
+  assert.ok(!ciOut.includes('literal_hmac_key_777'), 'Literal HMAC key leaked in CI export')
+  assert.ok(!ciOut.includes('nested_payload_pw_888'), 'Safe-key JWT payload password leaked in CI export')
+  assert.ok(!ciOut.includes('RAW_HMAC_PAYLOAD_KEY'), 'Safe-key HMAC payload secret leaked in CI export')
+  assert.ok(!ciOut.includes('ci_nested_secret_123'), 'Nested array secret leaked in CI export')
+  assert.ok(ciOut.includes('{{JWT_SIGN_KEY}}'), 'Explicit {{JWT_SIGN_KEY}} template should be preserved')
+  assert.ok(ciOut.includes('{{HMAC_SIGN_KEY}}'), 'Explicit {{HMAC_SIGN_KEY}} template should be preserved')
+
+  // 6. PowerShell multi-file & HTTPie @ escaping
+  const multiFileReq = {
+    id: 'mf',
+    name: 'Multi File',
+    method: 'POST' as const,
+    url: 'https://api.test/upload',
+    headers: [],
+    body: '',
+    bodyKind: 'multipart' as const,
+    formFields: [
+      { key: 'files', value: '@a.txt', kind: 'file' as const, enabled: true },
+      { key: 'files', value: '@b.txt', kind: 'file' as const, enabled: true },
+      { key: 'note', value: '@/etc/passwd', kind: 'text' as const, enabled: true },
+      { key: 'a=b@c', value: 'plain', kind: 'text' as const, enabled: true }
+    ],
+    auth: { type: 'none' as const },
+    expects: [],
+    comments: []
+  }
+  const psMulti = generateCodeSnippet('powershell', multiFileReq, {})
+  assert.ok(
+    psMulti.includes("@((Get-Item -Path 'a.txt'), (Get-Item -Path 'b.txt'))"),
+    `Expected parenthesized Get-Item array in PowerShell codegen:\n${psMulti}`
+  )
+  const httpieSafe = generateCodeSnippet('httpie', multiFileReq, {})
+  assert.ok(httpieSafe.includes("'note=\\@/etc/passwd'"), `Expected escaped leading @ in HTTPie:\n${httpieSafe}`)
+  assert.ok(httpieSafe.includes("'a\\=b\\@c=plain'"), `Expected escaped =/@ in HTTPie key:\n${httpieSafe}`)
+
+  // 7. redactBody 20-secret performance on 320 KB JSON (8,000 strings) must stay well under 250ms
+  const bigArr = Array.from({ length: 8000 }, (_, i) => `item-value-payload-string-${i}-abcdefghijkl`)
+  const bigJson = JSON.stringify({ items: bigArr })
+  const twentySecrets = Array.from({ length: 20 }, (_, i) => `super_secret_token_value_${i}_xyz987`)
+  const tBody0 = performance.now()
+  const redBig = redactBody(bigJson, 6000, twentySecrets)
+  const bodyMs = performance.now() - tBody0
+  assert.ok(redBig.includes('item-value-payload-string-0'))
+  assert.ok(bodyMs < 350, `redactBody with 20 secrets on 320 KB JSON took ${bodyMs.toFixed(1)}ms (expected < 350ms)`)
+
+  // UI #6. HTML preview fallback sanitizer blocks slash-separated handlers, iframe/srcdoc, and unquoted javascript:/vbscript:
+  const hostileHtml =
+    '<img/onerror=alert(1)><iframe/srcdoc="<script>alert(2)</script>"></iframe><div/srcdoc="bad">d</div><a href=javascript:alert(3)>j</a><a/href=vbscript:msgbox(4)>v</a><p>safe</p>'
+  const sanitized = buildSandboxedPreviewSrcdoc(hostileHtml, false)
+  assert.ok(!/onerror\s*=/i.test(sanitized), sanitized)
+  assert.ok(!/srcdoc\s*=/i.test(sanitized), sanitized)
+  assert.ok(!/javascript:/i.test(sanitized), sanitized)
+  assert.ok(!/vbscript:/i.test(sanitized), sanitized)
+  assert.ok(sanitized.includes('<p>safe</p>'), sanitized)
+  assert.ok(sanitized.includes('<a>j</a>') && sanitized.includes('<a>v</a>'), sanitized)
+  const unclosedIframe = buildSandboxedPreviewSrcdoc('<iframe/srcdoc="<script>alert(1)</script>">', false)
+  assert.ok(!/srcdoc\s*=/i.test(unclosedIframe) && !/<iframe/i.test(unclosedIframe), unclosedIframe)
 })

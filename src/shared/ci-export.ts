@@ -60,16 +60,34 @@ function isSingleBalancedTemplate(val: string): boolean {
   return nest === 0 && j === s.length
 }
 
-function isSafeAuthTemplateExpr(val: string): boolean {
-  const s = (val || '').trim()
-  if (isPureTemplate(s)) return true
-  if (!isSingleBalancedTemplate(s)) return false
-  const inner = s.slice(2, -2).trim()
-  if (/^\$env\s+[A-Za-z_][A-Za-z0-9_.-]*$/.test(inner)) return true
-  if (/^\$(?:hmac|jwt)\s+\S+\s+(?:[A-Za-z_][A-Za-z0-9_.-]*|\{\{[A-Za-z_][A-Za-z0-9_.-]*\}\})\s+[\s\S]+$/i.test(inner)) {
-    return true
+function scrubAuthTemplatePayload(payload: string): string {
+  const trimmed = payload.trim()
+  if (!trimmed) return payload
+  try {
+    const parsed = JSON.parse(trimmed)
+    const { value, changed } = scrubJsonValueForCi(parsed)
+    return changed ? JSON.stringify(value) : trimmed
+  } catch {
+    return scrubTextForCi(trimmed)
   }
-  return false
+}
+
+function sanitizeSafeAuthTemplateExpr(val: string): string | null {
+  const s = (val || '').trim()
+  if (isPureTemplate(s)) return s
+  if (!isSingleBalancedTemplate(s)) return null
+  const inner = s.slice(2, -2).trim()
+  if (/^\$env\s+[A-Za-z_][A-Za-z0-9_.-]*$/.test(inner)) return s
+  // Require an explicit {{VAR}} template for the signing key (never a raw word that could be a literal secret)
+  // and scrub the payload argument so embedded passwords/tokens are never emitted verbatim.
+  const cryptoM = inner.match(
+    /^(\$(?:hmac|jwt)\s+\S+\s+)(\{\{[A-Za-z_][A-Za-z0-9_.-]*\}\})(\s+)([\s\S]+)$/i
+  )
+  if (cryptoM) {
+    const scrubbedPayload = scrubAuthTemplatePayload(cryptoM[4])
+    return `{{${cryptoM[1]}${cryptoM[2]}${cryptoM[3]}${scrubbedPayload}}}`
+  }
+  return null
 }
 
 function decodeKeyIterative(raw: string): string {
@@ -270,12 +288,19 @@ function scrubTextForCi(text: string): string {
 
 function scrubJsonValueForCi(
   value: unknown,
-  seen = new WeakSet<object>()
+  seen = new WeakSet<object>(),
+  sensitivePlaceholder?: string
 ): { value: unknown; changed: boolean } {
   if (value === null || value === undefined) return { value, changed: false }
   if (typeof value === 'string') {
-    const next = scrubTextForCi(value)
+    const next = sensitivePlaceholder
+      ? scrubIfLiteralSecret(value, sensitivePlaceholder)
+      : scrubTextForCi(value)
     return { value: next, changed: next !== value }
+  }
+  if (typeof value === 'number') {
+    if (sensitivePlaceholder) return { value: sensitivePlaceholder, changed: true }
+    return { value, changed: false }
   }
   if (typeof value !== 'object') return { value, changed: false }
   if (seen.has(value)) return { value, changed: false }
@@ -283,7 +308,7 @@ function scrubJsonValueForCi(
   if (Array.isArray(value)) {
     let changed = false
     const nextArr = value.map((item) => {
-      const r = scrubJsonValueForCi(item, seen)
+      const r = scrubJsonValueForCi(item, seen, sensitivePlaceholder)
       if (r.changed) changed = true
       return r.value
     })
@@ -293,38 +318,10 @@ function scrubJsonValueForCi(
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (FORBIDDEN_KEYS.has(k)) continue
-    if (SENSITIVE_JSON_KEY_RE.test(k)) {
-      if (typeof v === 'string') {
-        const scrubbed = scrubIfLiteralSecret(v, toEnvPlaceholder('BODY', k))
-        if (scrubbed !== v) changed = true
-        out[k] = scrubbed
-        continue
-      }
-      if (typeof v === 'number') {
-        changed = true
-        out[k] = toEnvPlaceholder('BODY', k)
-        continue
-      }
-      if (Array.isArray(v)) {
-        const nextArr = v.map((item) => {
-          if (typeof item === 'string') {
-            const scrubbed = scrubIfLiteralSecret(item, toEnvPlaceholder('BODY', k))
-            if (scrubbed !== item) changed = true
-            return scrubbed
-          }
-          if (typeof item === 'number') {
-            changed = true
-            return toEnvPlaceholder('BODY', k)
-          }
-          const r = scrubJsonValueForCi(item, seen)
-          if (r.changed) changed = true
-          return r.value
-        })
-        out[k] = nextArr
-        continue
-      }
-    }
-    const r = scrubJsonValueForCi(v, seen)
+    const nextPlaceholder = SENSITIVE_JSON_KEY_RE.test(k)
+      ? toEnvPlaceholder('BODY', k)
+      : undefined
+    const r = scrubJsonValueForCi(v, seen, nextPlaceholder)
     if (r.changed) changed = true
     out[k] = r.value
   }
@@ -377,12 +374,15 @@ export function generateCiTestScript(
       .map((h) => {
         const hk = h.key.trim()
         if (SENSITIVE_HEADER_RE.test(hk)) {
-          if (isSafeAuthTemplateExpr(h.value)) return h
+          const safeExpr = sanitizeSafeAuthTemplateExpr(h.value)
+          if (safeExpr !== null) return safeExpr === h.value ? h : { ...h, value: safeExpr }
           if (hk.toLowerCase() === 'authorization') {
             const authM = h.value.trim().match(/^(Bearer|Basic|Digest|OAuth|AWS4-HMAC-SHA256)\s+(.+)$/i)
             if (authM) {
-              const rest = authM[2].trim()
-              return isSafeAuthTemplateExpr(rest) ? h : { ...h, value: `${authM[1]} {{API_TOKEN}}` }
+              const safeRest = sanitizeSafeAuthTemplateExpr(authM[2])
+              return safeRest !== null
+                ? { ...h, value: `${authM[1]} ${safeRest}` }
+                : { ...h, value: `${authM[1]} {{API_TOKEN}}` }
             }
           }
           return { ...h, value: toEnvPlaceholder('HEADER', hk) }

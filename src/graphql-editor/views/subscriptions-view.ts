@@ -526,7 +526,8 @@ export function renderGraphqlSubscriptionsView(
     }
 
     const frag = document.createDocumentFragment()
-    filtered.slice(0, 150).forEach((ev, idx) => {
+    const visible = state.newestFirst ? filtered.slice(0, 150) : filtered.slice(-150)
+    visible.forEach((ev, idx) => {
       frag.append(buildSubEventNode(ev, idx >= 40))
     })
     feedEl.append(frag)
@@ -574,8 +575,11 @@ export function renderGraphqlSubscriptionsView(
       }
     }
     feedTruncSlot.textContent = ''
-    if (state.events.length > 150 && !q) {
-      feedTruncSlot.append(renderTruncationNotice(150, state.events.length, 'events'))
+    const totalMatched = q
+      ? state.events.reduce((n, ev) => n + (matchesSubEventFilter(ev, q) ? 1 : 0), 0)
+      : state.events.length
+    if (totalMatched > 150) {
+      feedTruncSlot.append(renderTruncationNotice(150, totalMatched, 'events'))
     }
   }
 

@@ -19,7 +19,7 @@ const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']
 const PURE_TEMPLATE_RE = /^\{\{[^{}\s]+\}\}$/
 
 const FORM_SECRET_RE =
-  /(^|[&\n])((?:client[_-]?secret|client[_-]?assertion|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|private[_-]?key|subscription[_-]?key|jwt|bearer|credential|token|secret|auth|signature|sig|device[_-]?code|oauth[_-]?signature|oauth[_-]?token|x-amz-signature|x-amz-security-token|x-amz-credential)=)([^&\n#]+)/gi
+  /(^|[?&\n])((?:client[_-]?secret|client[_-]?assertion|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|private[_-]?key|subscription[_-]?key|jwt|bearer|credential|token|secret|auth|signature|sig|device[_-]?code|oauth[_-]?signature|oauth[_-]?token|x-amz-signature|x-amz-security-token|x-amz-credential)=)([^&#\r\n\s]+)/gi
 
 const GQL_SECRET_NAME_PART =
   '\\w*(?:password|passwd|passphrase|secret|api_?key|token|private_?key|credential)'
@@ -38,20 +38,18 @@ const JSON_SENSITIVE_KEY_PART =
   '(?:token|password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|auth(?:orization)?|bearer|jwt|cookie|credential|session[_-]?id|sig(?:nature)?|device[_-]?code|x[-_]?amz[-_]?(?:signature|security[-_]?token|credential)|oauth[_-]?(?:signature|token)|client[_-]?assertion|subscription[_-]?key)'
 
 const JSON_ESCAPED_KV_SECRET_RE = new RegExp(
-  `(\\\\"[^"\\\\\\r\\n]{0,64}${JSON_SENSITIVE_KEY_PART}[^"\\\\\\r\\n]{0,64}\\\\"\\s*:\\s*\\\\")((?:\\\\\\\\|\\\\[^"\\r\\n]|[^"\\\\\\r\\n])*)(\\\\")`,
+  `(\\\\"[^"\\\\\\r\\n]{0,64}${JSON_SENSITIVE_KEY_PART}[^"\\\\\\r\\n]{0,64}\\\\"\\s*:\\s*\\\\")((?:\\\\\\\\|\\\\[^"\\r\\n]|[^"\\\\\\r\\n])*)(\\\\"|$)`,
   'gi'
 )
 
 const JSON_KV_SECRET_RE = new RegExp(
-  `((?<!\\\\)"[^"\\\\\\r\\n]{0,64}${JSON_SENSITIVE_KEY_PART}[^"\\\\\\r\\n]{0,64}"\\s*:\\s*")((?:\\\\.|[^"\\\\\\r\\n])*)(")`,
+  `((?<!\\\\)"[^"\\\\\\r\\n]{0,64}${JSON_SENSITIVE_KEY_PART}[^"\\\\\\r\\n]{0,64}"\\s*:\\s*")((?:\\\\.|[^"\\\\\\r\\n])*)("|$)`,
   'gi'
 )
 
-const PEM_PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
-
-const PEM_TRUNCATED_PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\\r|\\n|[A-Za-z0-9+/=\s-])+/g
+const PEM_BEGIN_PRIVATE_KEY_HEADER_RE = /^-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/
+const PEM_END_PRIVATE_KEY_HEADER_RE = /^-----END [A-Z0-9 ]*PRIVATE KEY-----/
+const PEM_MAX_BLOCK_CHARS = 16384
 
 const URL_IN_TEXT_RE = /(?:https?|wss?):\/\/[^\s`"')>]+/gi
 
@@ -59,6 +57,114 @@ const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\
 
 const REDACTED = '[REDACTED]'
 const REDACTED_PRIVATE_KEY = '[REDACTED_PRIVATE_KEY]'
+
+function isPemBodyCharCode(code: number): boolean {
+  return (
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 48 && code <= 57) || // 0-9
+    code === 43 || // +
+    code === 47 || // /
+    code === 61 || // =
+    code === 45 || // -
+    code === 32 || // space
+    code === 9 || // \t
+    code === 10 || // \n
+    code === 13 // \r
+  )
+}
+
+/**
+ * Linear-time O(n) PEM private key scrubber (complete & truncated/JSON-escaped).
+ * Avoids quadratic backtracking on inputs containing repeated unclosed BEGIN markers.
+ */
+function redactPemPrivateKeys(text: string): string {
+  if (!text.includes('-----BEGIN ') || !text.includes('PRIVATE KEY-----')) {
+    return text
+  }
+  const len = text.length
+  const parts: string[] = []
+  let pos = 0
+  let cachedEndIdx = text.indexOf('-----END ')
+
+  while (pos < len) {
+    const beginIdx = text.indexOf('-----BEGIN ', pos)
+    if (beginIdx === -1) {
+      parts.push(text.slice(pos))
+      break
+    }
+    let headerLen = 0
+    if (text.startsWith('-----BEGIN PRIVATE KEY-----', beginIdx)) {
+      headerLen = 27
+    } else {
+      const headerMatch = text
+        .slice(beginIdx, Math.min(len, beginIdx + 80))
+        .match(PEM_BEGIN_PRIVATE_KEY_HEADER_RE)
+      if (headerMatch) headerLen = headerMatch[0].length
+    }
+    if (headerLen === 0) {
+      parts.push(text.slice(pos, beginIdx + 11))
+      pos = beginIdx + 11
+      continue
+    }
+
+    if (beginIdx > pos) parts.push(text.slice(pos, beginIdx))
+    const afterBegin = beginIdx + headerLen
+    const nextBeginIdx = text.indexOf('-----BEGIN ', afterBegin)
+    const capLimit = Math.min(len, afterBegin + PEM_MAX_BLOCK_CHARS)
+    const searchLimit =
+      nextBeginIdx !== -1 && nextBeginIdx < capLimit ? nextBeginIdx : capLimit
+
+    let endMatchEnd = -1
+    if (cachedEndIdx !== -1 && cachedEndIdx < afterBegin) {
+      cachedEndIdx = text.indexOf('-----END ', afterBegin)
+    }
+    let scanEnd = cachedEndIdx
+    while (scanEnd !== -1 && scanEnd < searchLimit) {
+      if (text.startsWith('-----END PRIVATE KEY-----', scanEnd)) {
+        endMatchEnd = scanEnd + 25
+        break
+      }
+      const endMatch = text
+        .slice(scanEnd, Math.min(len, scanEnd + 80))
+        .match(PEM_END_PRIVATE_KEY_HEADER_RE)
+      if (endMatch) {
+        endMatchEnd = scanEnd + endMatch[0].length
+        break
+      }
+      scanEnd = text.indexOf('-----END ', scanEnd + 9)
+      if (scanEnd !== -1) cachedEndIdx = scanEnd
+      else cachedEndIdx = -1
+    }
+
+    if (endMatchEnd !== -1) {
+      parts.push(REDACTED_PRIVATE_KEY)
+      pos = endMatchEnd
+    } else {
+      // Truncated / unclosed PEM private key (including JSON-escaped \r / \n)
+      let k = afterBegin
+      while (k < searchLimit) {
+        const ch = text.charCodeAt(k)
+        if (ch === 92 /* '\\' */ && k + 1 < searchLimit) {
+          const nextCh = text.charCodeAt(k + 1)
+          if (nextCh === 114 /* 'r' */ || nextCh === 110 /* 'n' */) {
+            k += 2
+            continue
+          }
+          break
+        }
+        if (isPemBodyCharCode(ch)) {
+          k += 1
+          continue
+        }
+        break
+      }
+      parts.push(REDACTED_PRIVATE_KEY)
+      pos = k
+    }
+  }
+  return parts.join('')
+}
 
 function encodeBase64Utf8Safe(str: string): string {
   const bytes = new TextEncoder().encode(str)
@@ -99,10 +205,8 @@ function buildSecretVariants(secretValues?: string[]): string[] {
   return Array.from(set).sort((a, b) => b.length - a.length)
 }
 
-function scrubSecretValues(text: string, secretValues?: string[]): string {
-  if (!text || !Array.isArray(secretValues) || secretValues.length === 0) return text
-  const variants = buildSecretVariants(secretValues)
-  if (variants.length === 0) return text
+function scrubSecretVariants(text: string, variants: string[]): string {
+  if (!text || variants.length === 0) return text
   let out = text
   for (const variant of variants) {
     if (out.includes(variant)) {
@@ -161,57 +265,81 @@ function redactHashFragment(hash: string): { value: string; changed: boolean } {
   return { value: res.changed ? `#${res.value}` : hash, changed: res.changed }
 }
 
-export function redactTextSecrets(text: string, secretValues?: string[]): string {
+function redactTextSecretsWithVariants(text: string, variants: string[]): string {
   if (!text) return text
-  const out = text
-    .replace(PEM_PRIVATE_KEY_RE, REDACTED_PRIVATE_KEY)
-    .replace(PEM_TRUNCATED_PRIVATE_KEY_RE, REDACTED_PRIVATE_KEY)
-    .replace(/\b(Bearer[ \t]+)(\[REDACTED\]|[^\s"'`,;)\]]+)/gi, (full, prefix: string, val: string) => {
-      if (val === REDACTED || PURE_TEMPLATE_RE.test(val)) return full
-      return `${prefix}${REDACTED}`
-    })
-    .replace(/\b((?:Bearer|Basic)(?:%20|\+))(\[REDACTED\]|[^\s"'`,;&)\]]+)/gi, (full, prefix: string, val: string) => {
-      if (val === REDACTED || PURE_TEMPLATE_RE.test(val)) return full
-      return `${prefix}${REDACTED}`
-    })
-    .replace(/\b(Basic[ \t]+)(\[REDACTED\]|[A-Za-z0-9+/=._~:-]{4,})/gi, (full, prefix: string, val: string) => {
-      if (val === REDACTED || PURE_TEMPLATE_RE.test(val)) return full
-      return `${prefix}${REDACTED}`
-    })
-    .replace(/\b(AWS4-HMAC-SHA256\s+)(?=[^\r\n]*Credential=)[^\r\n]+/gi, `$1${REDACTED}`)
-    .replace(/\b(Digest\s+)(?=[^\r\n]*(?:username|realm|nonce|response)=)[^\r\n]+/gi, `$1${REDACTED}`)
-    .replace(/\b(OAuth\s+)(?=[^\r\n]*oauth_)[^\r\n]+/gi, `$1${REDACTED}`)
-    .replace(JWT_RE, REDACTED)
-    .replace(FORM_SECRET_RE, (full, lead: string, keyEq: string, val: string) => {
+  let out = redactPemPrivateKeys(text)
+  const hasWsOrEnc =
+    out.includes(' ') || out.includes('\t') || out.includes('+') || out.includes('%20')
+  if (hasWsOrEnc) {
+    out = out
+      .replace(/\b(Bearer[ \t]+)(\[REDACTED\]|[^\s"'`,;)\]]+)/gi, (full, prefix: string, val: string) => {
+        if (val === REDACTED || PURE_TEMPLATE_RE.test(val)) return full
+        return `${prefix}${REDACTED}`
+      })
+      .replace(/\b((?:Bearer|Basic)(?:%20|\+))(\[REDACTED\]|[^\s"'`,;&)#\]]+)/gi, (full, prefix: string, val: string) => {
+        if (val === REDACTED || PURE_TEMPLATE_RE.test(val)) return full
+        return `${prefix}${REDACTED}`
+      })
+      .replace(/\b(Basic[ \t]+)(\[REDACTED\]|[^\s"'`,;)\]]+)/gi, (full, prefix: string, val: string) => {
+        if (val === REDACTED || PURE_TEMPLATE_RE.test(val)) return full
+        return `${prefix}${REDACTED}`
+      })
+  }
+  const hasEq = out.includes('=')
+  if (hasEq) {
+    out = out
+      .replace(/\b(AWS4-HMAC-SHA256\s+)(?=[^\r\n]*Credential=)[^\r\n]+/gi, `$1${REDACTED}`)
+      .replace(/\b(Digest\s+)(?=[^\r\n]*(?:username|realm|nonce|response)=)[^\r\n]+/gi, `$1${REDACTED}`)
+      .replace(/\b(OAuth\s+)(?=[^\r\n]*oauth_)[^\r\n]+/gi, `$1${REDACTED}`)
+  }
+  if (out.includes('eyJ')) {
+    out = out.replace(JWT_RE, REDACTED)
+  }
+  if (hasEq) {
+    out = out.replace(FORM_SECRET_RE, (full, lead: string, keyEq: string, val: string) => {
       if (val.trim() === REDACTED || PURE_TEMPLATE_RE.test(val.trim())) return full
       return `${lead}${keyEq}${REDACTED}`
     })
-    .replace(JSON_ESCAPED_KV_SECRET_RE, (full, prefix: string, val: string, suffix: string) => {
-      const trimmed = val.trim()
-      if (!trimmed || trimmed === REDACTED || PURE_TEMPLATE_RE.test(trimmed)) return full
-      return `${prefix}${REDACTED}${suffix}`
-    })
-    .replace(JSON_KV_SECRET_RE, (full, prefix: string, val: string, suffix: string) => {
-      const trimmed = val.trim()
-      if (!trimmed || trimmed === REDACTED || PURE_TEMPLATE_RE.test(trimmed)) return full
-      return `${prefix}${REDACTED}${suffix}`
-    })
-    .replace(GRAPHQL_BLOCK_ARG_SECRET_RE, (full, lead: string, keyColon: string, val: string) => {
-      const trimmed = val.trim()
-      if (!trimmed || trimmed === REDACTED || PURE_TEMPLATE_RE.test(trimmed)) return full
-      return `${lead}${keyColon}"""${REDACTED}"""`
-    })
-    .replace(GRAPHQL_ARG_SECRET_RE, (full, lead: string, keyColon: string, val: string) => {
-      const trimmed = val.trim()
-      if (!trimmed || trimmed === REDACTED || PURE_TEMPLATE_RE.test(trimmed)) return full
-      return `${lead}${keyColon}"${REDACTED}"`
-    })
-  return scrubSecretValues(out, secretValues)
+  }
+  if (out.includes('"')) {
+    if (out.includes('\\"')) {
+      out = out.replace(JSON_ESCAPED_KV_SECRET_RE, (full, prefix: string, val: string, suffix: string) => {
+        const trimmed = val.trim()
+        if (!trimmed || trimmed === REDACTED || PURE_TEMPLATE_RE.test(trimmed)) return full
+        return `${prefix}${REDACTED}${suffix}`
+      })
+    }
+    if (out.includes(':')) {
+      out = out.replace(JSON_KV_SECRET_RE, (full, prefix: string, val: string, suffix: string) => {
+        const trimmed = val.trim()
+        if (!trimmed || trimmed === REDACTED || PURE_TEMPLATE_RE.test(trimmed)) return full
+        return `${prefix}${REDACTED}${suffix}`
+      })
+      if (out.includes('"""')) {
+        out = out.replace(GRAPHQL_BLOCK_ARG_SECRET_RE, (full, lead: string, keyColon: string, val: string) => {
+          const trimmed = val.trim()
+          if (!trimmed || trimmed === REDACTED || PURE_TEMPLATE_RE.test(trimmed)) return full
+          return `${lead}${keyColon}"""${REDACTED}"""`
+        })
+      }
+      out = out.replace(GRAPHQL_ARG_SECRET_RE, (full, lead: string, keyColon: string, val: string) => {
+        const trimmed = val.trim()
+        if (!trimmed || trimmed === REDACTED || PURE_TEMPLATE_RE.test(trimmed)) return full
+        return `${lead}${keyColon}"${REDACTED}"`
+      })
+    }
+  }
+  return scrubSecretVariants(out, variants)
 }
 
-export function redactHeaders(
+export function redactTextSecrets(text: string, secretValues?: string[]): string {
+  if (!text) return text
+  return redactTextSecretsWithVariants(text, buildSecretVariants(secretValues))
+}
+
+function redactHeadersWithVariants(
   headers: Record<string, string>,
-  secretValues?: string[]
+  variants: string[]
 ): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(headers || {})) {
@@ -228,13 +356,20 @@ export function redactHeaders(
         out[k] = REDACTED
       }
     } else {
-      out[k] = redactInlineUrlsAndSecrets(valStr, secretValues)
+      out[k] = redactInlineUrlsAndSecretsWithVariants(valStr, variants)
     }
   }
   return out
 }
 
-export function redactUrl(url: string, secretValues?: string[]): string {
+export function redactHeaders(
+  headers: Record<string, string>,
+  secretValues?: string[]
+): Record<string, string> {
+  return redactHeadersWithVariants(headers, buildSecretVariants(secretValues))
+}
+
+function redactUrlWithVariants(url: string, variants: string[]): string {
   if (!url) return url
   let result: string
   try {
@@ -293,52 +428,64 @@ export function redactUrl(url: string, secretValues?: string[]): string {
     }
     result = `${working}${hashPart}`
   }
-  return scrubSecretValues(result, secretValues)
+  result = result
+    .replace(JWT_RE, REDACTED)
+    .replace(/\b((?:Bearer|Basic)(?:%20|\+))(\[REDACTED\]|[^\s"'`,;&)#\]]+)/gi, (full, prefix: string, val: string) => {
+      if (val === REDACTED || PURE_TEMPLATE_RE.test(val)) return full
+      return `${prefix}${REDACTED}`
+    })
+    .replace(/\b((?:Bearer|Basic)[ \t]+)(\[REDACTED\]|[^\s"'`,;&)#\]]+)/gi, (full, prefix: string, val: string) => {
+      if (val === REDACTED || PURE_TEMPLATE_RE.test(val)) return full
+      return `${prefix}${REDACTED}`
+    })
+  return scrubSecretVariants(result, variants)
+}
+
+export function redactUrl(url: string, secretValues?: string[]): string {
+  if (!url) return url
+  return redactUrlWithVariants(url, buildSecretVariants(secretValues))
 }
 
 function redactJsonValue(
   value: unknown,
-  secretValues?: string[],
-  seen = new WeakSet<object>()
+  variants: string[],
+  seen = new WeakSet<object>(),
+  insideSensitiveKey = false
 ): unknown {
   if (value === null || value === undefined) return value
-  if (typeof value === 'string') return redactInlineUrlsAndSecrets(value, secretValues)
+  if (typeof value === 'string') {
+    return insideSensitiveKey
+      ? REDACTED
+      : redactInlineUrlsAndSecretsWithVariants(value, variants)
+  }
+  if (typeof value === 'number') {
+    return insideSensitiveKey ? REDACTED : value
+  }
   if (typeof value !== 'object') return value
   if (seen.has(value)) return '[Circular]'
   seen.add(value)
   if (Array.isArray(value)) {
-    return value.map((item) => redactJsonValue(item, secretValues, seen))
+    return value.map((item) => redactJsonValue(item, variants, seen, insideSensitiveKey))
   }
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     if (FORBIDDEN_KEYS.has(k)) continue
-    if (SENSITIVE_JSON_KEY_RE.test(k)) {
-      if (typeof v === 'string' || typeof v === 'number') {
-        out[k] = REDACTED
-      } else if (Array.isArray(v)) {
-        out[k] = v.map((item) =>
-          typeof item === 'string' || typeof item === 'number'
-            ? REDACTED
-            : redactJsonValue(item, secretValues, seen)
-        )
-      } else {
-        out[k] = redactJsonValue(v, secretValues, seen)
-      }
-    } else {
-      out[k] = redactJsonValue(v, secretValues, seen)
-    }
+    const safeKey = scrubSecretVariants(k, variants)
+    if (FORBIDDEN_KEYS.has(safeKey)) continue
+    const keyIsSensitive = SENSITIVE_JSON_KEY_RE.test(k)
+    out[safeKey] = redactJsonValue(v, variants, seen, keyIsSensitive)
   }
   return out
 }
 
-export function redactBody(body: string, maxChars = 6000, secretValues?: string[]): string {
+function redactBodyWithVariants(body: string, maxChars: number, variants: string[]): string {
   if (!body) return ''
   let text = body
   try {
     const parsed = JSON.parse(body)
-    text = JSON.stringify(redactJsonValue(parsed, secretValues), null, 2)
+    text = JSON.stringify(redactJsonValue(parsed, variants), null, 2)
   } catch {
-    text = redactInlineUrlsAndSecrets(body, secretValues)
+    text = redactInlineUrlsAndSecretsWithVariants(body, variants)
   }
   if (text.length > maxChars) {
     return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`
@@ -346,31 +493,48 @@ export function redactBody(body: string, maxChars = 6000, secretValues?: string[
   return text
 }
 
-export function redactSentWire(
+export function redactBody(body: string, maxChars = 6000, secretValues?: string[]): string {
+  if (!body) return ''
+  return redactBodyWithVariants(body, maxChars, buildSecretVariants(secretValues))
+}
+
+function redactSentWireWithVariants(
   wire: SentWireSnapshot,
-  secretValues?: string[]
+  variants: string[]
 ): SentWireSnapshot {
   return {
     method: wire.method,
-    url: redactUrl(wire.url, secretValues),
-    headers: redactHeaders(wire.headers, secretValues),
-    bodyPreview: redactBody(wire.bodyPreview, 8192, secretValues),
+    url: redactUrlWithVariants(wire.url, variants),
+    headers: redactHeadersWithVariants(wire.headers, variants),
+    bodyPreview: redactBodyWithVariants(wire.bodyPreview, 8192, variants),
     bodyBytes: wire.bodyBytes,
     ...(wire.truncated ? { truncated: true } : {})
   }
 }
 
-export function redactInlineUrlsAndSecrets(text: string, secretValues?: string[]): string {
-  if (!text) return text
-  return redactTextSecrets(
-    text.replace(URL_IN_TEXT_RE, (u) => redactUrl(u, secretValues)),
-    secretValues
-  )
+export function redactSentWire(
+  wire: SentWireSnapshot,
+  secretValues?: string[]
+): SentWireSnapshot {
+  return redactSentWireWithVariants(wire, buildSecretVariants(secretValues))
 }
 
-export function redactScriptResult(
+function redactInlineUrlsAndSecretsWithVariants(text: string, variants: string[]): string {
+  if (!text) return text
+  const urlRedacted = text.includes('://')
+    ? text.replace(URL_IN_TEXT_RE, (u) => redactUrlWithVariants(u, variants))
+    : text
+  return redactTextSecretsWithVariants(urlRedacted, variants)
+}
+
+export function redactInlineUrlsAndSecrets(text: string, secretValues?: string[]): string {
+  if (!text) return text
+  return redactInlineUrlsAndSecretsWithVariants(text, buildSecretVariants(secretValues))
+}
+
+function redactScriptResultWithVariants(
   scriptResult: ScriptRunResult,
-  secretValues?: string[]
+  variants: string[]
 ): ScriptRunResult {
   return {
     ...(scriptResult.skipped !== undefined ? { skipped: scriptResult.skipped } : {}),
@@ -382,23 +546,30 @@ export function redactScriptResult(
       ? { postDurationMs: scriptResult.postDurationMs }
       : {}),
     ...(scriptResult.preError
-      ? { preError: redactInlineUrlsAndSecrets(scriptResult.preError, secretValues) }
+      ? { preError: redactInlineUrlsAndSecretsWithVariants(scriptResult.preError, variants) }
       : {}),
     ...(scriptResult.postError
-      ? { postError: redactInlineUrlsAndSecrets(scriptResult.postError, secretValues) }
+      ? { postError: redactInlineUrlsAndSecretsWithVariants(scriptResult.postError, variants) }
       : {}),
     logs: (scriptResult.logs || []).map((entry) => ({
       level: entry.level,
       phase: entry.phase,
-      message: redactInlineUrlsAndSecrets(entry.message, secretValues),
+      message: redactInlineUrlsAndSecretsWithVariants(entry.message, variants),
       timestamp: entry.timestamp
     }))
   }
 }
 
-export function redactHistoryEntry(
-  entry: HistoryEntry,
+export function redactScriptResult(
+  scriptResult: ScriptRunResult,
   secretValues?: string[]
+): ScriptRunResult {
+  return redactScriptResultWithVariants(scriptResult, buildSecretVariants(secretValues))
+}
+
+function redactHistoryEntryWithVariants(
+  entry: HistoryEntry,
+  variants: string[]
 ): HistoryEntry {
   const rawResp: HistoryEntry['response'] =
     entry && entry.response && typeof entry.response === 'object'
@@ -423,51 +594,53 @@ export function redactHistoryEntry(
   const { bodyBase64: _stripBin, ...restResp } = rawResp
   const safeRedirects = (Array.isArray(rawResp.redirects) ? rawResp.redirects : []).map((hop) => ({
     status: hop.status,
-    from: redactUrl(hop.from, secretValues),
-    to: redactUrl(hop.to, secretValues),
+    from: redactUrlWithVariants(hop.from, variants),
+    to: redactUrlWithVariants(hop.to, variants),
     ...(hop.latencyMs !== undefined ? { latencyMs: hop.latencyMs } : {})
   }))
   const safeAssertions = (Array.isArray(rawResp.assertions) ? rawResp.assertions : []).map((a) => ({
-    rule: redactInlineUrlsAndSecrets(a.rule || '', secretValues),
+    rule: redactInlineUrlsAndSecretsWithVariants(a.rule || '', variants),
     passed: a.passed,
-    actual: redactInlineUrlsAndSecrets(a.actual || '', secretValues)
+    actual: redactInlineUrlsAndSecretsWithVariants(a.actual || '', variants)
   }))
   let safeCaptured: Record<string, string> | undefined
   if (rawResp.capturedVars && typeof rawResp.capturedVars === 'object') {
     safeCaptured = {}
     for (const [k, v] of Object.entries(rawResp.capturedVars)) {
       if (FORBIDDEN_KEYS.has(k)) continue
-      safeCaptured[k] = SENSITIVE_JSON_KEY_RE.test(k)
+      const safeKey = scrubSecretVariants(k, variants)
+      if (FORBIDDEN_KEYS.has(safeKey)) continue
+      safeCaptured[safeKey] = SENSITIVE_JSON_KEY_RE.test(k)
         ? REDACTED
-        : redactInlineUrlsAndSecrets(String(v ?? ''), secretValues)
+        : redactInlineUrlsAndSecretsWithVariants(String(v ?? ''), variants)
     }
   }
   const safeSentWire = rawResp.sentWire
-    ? redactSentWire(rawResp.sentWire, secretValues)
+    ? redactSentWireWithVariants(rawResp.sentWire, variants)
     : undefined
   const safeScriptResult = rawResp.scriptResult
-    ? redactScriptResult(rawResp.scriptResult, secretValues)
+    ? redactScriptResultWithVariants(rawResp.scriptResult, variants)
     : undefined
 
   return {
     ...entry,
-    name: redactInlineUrlsAndSecrets(entry.name || '', secretValues),
-    url: redactUrl(entry.url || '', secretValues),
-    resolvedUrl: redactUrl(entry.resolvedUrl || '', secretValues),
-    requestHeaders: redactHeaders(entry.requestHeaders || {}, secretValues),
-    requestBody: redactBody(entry.requestBody || '', 16000, secretValues),
+    name: redactInlineUrlsAndSecretsWithVariants(entry.name || '', variants),
+    url: redactUrlWithVariants(entry.url || '', variants),
+    resolvedUrl: redactUrlWithVariants(entry.resolvedUrl || '', variants),
+    requestHeaders: redactHeadersWithVariants(entry.requestHeaders || {}, variants),
+    requestBody: redactBodyWithVariants(entry.requestBody || '', 16000, variants),
     response: {
       ...restResp,
-      statusText: redactInlineUrlsAndSecrets(rawResp.statusText || '', secretValues),
+      statusText: redactInlineUrlsAndSecretsWithVariants(rawResp.statusText || '', variants),
       ...(rawResp.error
-        ? { error: redactInlineUrlsAndSecrets(rawResp.error, secretValues) }
+        ? { error: redactInlineUrlsAndSecretsWithVariants(rawResp.error, variants) }
         : {}),
       ...(rawResp.errorHint
-        ? { errorHint: redactInlineUrlsAndSecrets(rawResp.errorHint, secretValues) }
+        ? { errorHint: redactInlineUrlsAndSecretsWithVariants(rawResp.errorHint, variants) }
         : {}),
-      url: redactUrl(rawResp.url || '', secretValues),
-      headers: redactHeaders(rawResp.headers || {}, secretValues),
-      body: redactBody(rawResp.body || '', 32000, secretValues),
+      url: redactUrlWithVariants(rawResp.url || '', variants),
+      headers: redactHeadersWithVariants(rawResp.headers || {}, variants),
+      body: redactBodyWithVariants(rawResp.body || '', 32000, variants),
       redirects: safeRedirects,
       assertions: safeAssertions,
       ...(safeSentWire ? { sentWire: safeSentWire } : {}),
@@ -477,13 +650,21 @@ export function redactHistoryEntry(
   }
 }
 
+export function redactHistoryEntry(
+  entry: HistoryEntry,
+  secretValues?: string[]
+): HistoryEntry {
+  return redactHistoryEntryWithVariants(entry, buildSecretVariants(secretValues))
+}
+
 export function buildAgentBrief(
   goal: AgentHandoffGoal,
   entry: HistoryEntry,
   extraInstruction?: string,
   secretValues?: string[]
 ): string {
-  const safe = redactHistoryEntry(entry, secretValues)
+  const variants = buildSecretVariants(secretValues)
+  const safe = redactHistoryEntryWithVariants(entry, variants)
   const r = safe.response
 
   const goalPrompts: Record<AgentHandoffGoal, string> = {
@@ -508,7 +689,7 @@ export function buildAgentBrief(
   ]
 
   if (extraInstruction?.trim()) {
-    const cleanNote = redactInlineUrlsAndSecrets(extraInstruction.trim(), secretValues)
+    const cleanNote = redactInlineUrlsAndSecretsWithVariants(extraInstruction.trim(), variants)
     const clipped =
       cleanNote.length > 2400
         ? `${cleanNote.slice(0, 2400)}\n... [truncated ${cleanNote.length - 2400} chars]`
@@ -533,7 +714,7 @@ export function buildAgentBrief(
   }
 
   if ((safe.requestBody || '').trim()) {
-    lines.push('', '```json', redactBody(safe.requestBody, 3500, secretValues), '```')
+    lines.push('', '```json', redactBodyWithVariants(safe.requestBody, 3500, variants), '```')
   }
 
   const totalMs = r.timing?.totalMs ?? 0
@@ -568,7 +749,7 @@ export function buildAgentBrief(
   }
 
   if ((r.body || '').trim()) {
-    lines.push('', '```json', redactBody(r.body, 5000, secretValues), '```')
+    lines.push('', '```json', redactBodyWithVariants(r.body, 5000, variants), '```')
   }
 
   return lines.join('\n')

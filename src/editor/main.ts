@@ -1,6 +1,7 @@
 import '../protocol'
 import {
   authSchemeLabel,
+  cancelAllTokenFetches,
   cancelPendingAuthFlows,
   type DevicePendingState,
   type OAuthCachedStatus,
@@ -160,13 +161,36 @@ let oauthStatusByReqId = new Map<string, OAuthCachedStatus>()
 let pkcePendingByReqId = new Map<string, PkcePendingState>()
 let devicePendingByReqId = new Map<string, DevicePendingState>()
 
+let lastParseWarningSig = ''
+let dismissedParseWarnings = false
+
+function notifyParseWarningsIfChanged(doc: HttpDocument): void {
+  const warnings = doc.parseWarnings || []
+  const sig = warnings.join('\n')
+  if (sig === lastParseWarningSig) return
+  lastParseWarningSig = sig
+  dismissedParseWarnings = false
+  if (warnings.length > 0) {
+    const summary =
+      warnings.length === 1
+        ? warnings[0]
+        : `${warnings.length} .http directive warnings: ${warnings[0]}`
+    showToast(summary, 'warn')
+  }
+}
+
 function cancelPendingAuthForReq(reqId: string): void {
   cancelPendingAuthFlows(reqId, pkcePendingByReqId, devicePendingByReqId)
 }
 
 function cancelAllPendingAuth(): void {
-  const ids = new Set<string>([...pkcePendingByReqId.keys(), ...devicePendingByReqId.keys()])
+  const ids = new Set<string>([
+    ...pkcePendingByReqId.keys(),
+    ...devicePendingByReqId.keys(),
+    ...httpDoc.requests.map((r) => r.id)
+  ])
   for (const id of ids) cancelPendingAuthForReq(id)
+  cancelAllTokenFetches()
 }
 
 function setBoundedResponse(
@@ -2295,7 +2319,39 @@ function renderTopBar(): void {
   }
   narrowSwitch.append(seg)
 
-  topBar.append(row1, row2, previewEl, narrowSwitch)
+  topBar.append(row1, row2, previewEl)
+
+  const parseWarnings = httpDoc.parseWarnings || []
+  if (parseWarnings.length > 0 && !dismissedParseWarnings) {
+    const warnBar = document.createElement('div')
+    warnBar.className = 'row wrap'
+    warnBar.setAttribute('role', 'alert')
+    warnBar.style.cssText =
+      'padding:4px 8px;border:1px solid var(--as-warn, #d97706);border-radius:var(--as-radius-sm, 6px);background:var(--as-surface-2, transparent);gap:6px;align-items:center;'
+    const badge = document.createElement('span')
+    badge.className = 'badge warn'
+    badge.textContent = parseWarnings.length === 1 ? 'Parse Warning' : `${parseWarnings.length} Warnings`
+    const txt = document.createElement('span')
+    txt.className = 'grow truncate'
+    txt.style.fontSize = '0.75rem'
+    txt.textContent =
+      parseWarnings.length === 1
+        ? parseWarnings[0]
+        : `${parseWarnings[0]} (+${parseWarnings.length - 1} more)`
+    txt.title = parseWarnings.join('\n')
+    const dismissBtn = createIconButton({
+      icon: 'close',
+      label: 'Dismiss parse warnings',
+      onClick: () => {
+        dismissedParseWarnings = true
+        renderTopBar()
+      }
+    })
+    warnBar.append(badge, txt, dismissBtn)
+    topBar.append(warnBar)
+  }
+
+  topBar.append(narrowSwitch)
   syncEnvDropdown()
   syncHistoryButtons()
   syncSendButton()
@@ -5180,6 +5236,7 @@ async function boot(): Promise<void> {
   httpDoc = session.value
   normalizeDocAndSelection()
   undoStack.reset(httpDoc)
+  notifyParseWarningsIfChanged(httpDoc)
   session.onReplace((next) => {
     const prevId = httpDoc.requests[selectedReqIdx]?.id
     cancelAllPendingAuth()
@@ -5187,6 +5244,7 @@ async function boot(): Promise<void> {
     normalizeDocAndSelection(prevId)
     pruneStaleRequestState()
     undoStack.push(httpDoc)
+    notifyParseWarningsIfChanged(httpDoc)
     syncHistoryButtons()
     render()
   })

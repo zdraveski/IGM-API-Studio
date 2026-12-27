@@ -4,7 +4,12 @@ import {
   renderTimingPopoverTrigger,
   renderTimingTab
 } from '../editor/views/telemetry-view'
-import { authSchemeLabel, cancelPendingAuthFlows, renderAuthPanel } from '../shared/auth-panel'
+import {
+  authSchemeLabel,
+  cancelAllTokenFetches,
+  cancelPendingAuthFlows,
+  renderAuthPanel
+} from '../shared/auth-panel'
 import { CODEGEN_TARGETS, generateCodeSnippet } from '../shared/codegen'
 import { createCommandPalette, type CommandPaletteItem } from '../shared/command-palette'
 import { compareAgainstGolden, endpointContractKey } from '../shared/contract-diff'
@@ -1774,6 +1779,7 @@ async function boot(): Promise<void> {
   undoStack.reset(gqlDoc)
   session.onReplace((next) => {
     cancelPendingAuthFlows('graphql-doc')
+    cancelAllTokenFetches()
     gqlDoc = next
     undoStack.push(next)
     renderTopBar()
@@ -1864,6 +1870,7 @@ async function boot(): Promise<void> {
 
 window.addEventListener('pagehide', () => {
   cancelPendingAuthFlows('graphql-doc')
+  cancelAllTokenFetches()
   activeAbort?.abort()
   introspectAbort?.abort()
   if (subFeedRafId !== null) {

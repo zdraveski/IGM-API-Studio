@@ -2033,6 +2033,34 @@ function mergeRequestFields(
   }
 }
 
+function extractUrlPathForMatch(rawUrl: string): string {
+  const s = (rawUrl || '').trim()
+  if (!s) return ''
+  const noQuery = s.split(/[?#]/)[0]
+  const schemeIdx = noQuery.indexOf('://')
+  if (schemeIdx >= 0) {
+    const slashIdx = noQuery.indexOf('/', schemeIdx + 3)
+    return slashIdx >= 0 ? noQuery.slice(slashIdx) : '/'
+  }
+  const tplEnd = noQuery.startsWith('{{') ? noQuery.indexOf('}}') : -1
+  if (tplEnd >= 0) {
+    return noQuery.slice(tplEnd + 2)
+  }
+  return noQuery
+}
+
+function urlPathPrefixSimilarity(urlA: string, urlB: string): number {
+  const a = extractUrlPathForMatch(urlA).replace(/^\/+/, '')
+  const b = extractUrlPathForMatch(urlB).replace(/^\/+/, '')
+  if (!a || !b) return 0
+  const maxLen = Math.max(a.length, b.length)
+  let shared = 0
+  const minLen = Math.min(a.length, b.length)
+  while (shared < minLen && a[shared] === b[shared]) shared += 1
+  if (shared < 2) return 0
+  return shared / maxLen
+}
+
 function matchRequestListsIndexed(
   sources: HttpRequestBlock[],
   targets: HttpRequestBlock[],
@@ -2042,9 +2070,8 @@ function matchRequestListsIndexed(
   const usedTargets = new Set<number>(preUsedTargets || [])
 
   const bySig = new Map<string, number[]>()
+  const byMethodUrlName = new Map<string, number[]>()
   const byMethodUrl = new Map<string, number[]>()
-  const byId = new Map<string, number[]>()
-  const byName = new Map<string, number[]>()
 
   const pushBucket = (map: Map<string, number[]>, key: string, idx: number) => {
     const arr = map.get(key)
@@ -2056,9 +2083,8 @@ function matchRequestListsIndexed(
     if (usedTargets.has(i)) continue
     const t = targets[i]
     pushBucket(bySig, reqSignature(t), i)
+    pushBucket(byMethodUrlName, `${t.method}|${t.url.trim()}|${t.name.trim()}`, i)
     pushBucket(byMethodUrl, `${t.method}|${t.url.trim()}`, i)
-    pushBucket(byId, t.id, i)
-    pushBucket(byName, t.name.trim(), i)
   }
 
   const runPass = (bucketMap: Map<string, number[]>, keyOf: (r: HttpRequestBlock) => string) => {
@@ -2080,11 +2106,132 @@ function matchRequestListsIndexed(
     }
   }
 
-  // Match exact signature and method+url BEFORE falling back to positional ID or name
+  // Pass 1 & 2: exact signature, then method+url+name, then method+url
   runPass(bySig, (r) => reqSignature(r))
+  runPass(byMethodUrlName, (r) => `${r.method}|${r.url.trim()}|${r.name.trim()}`)
   runPass(byMethodUrl, (r) => `${r.method}|${r.url.trim()}`)
-  runPass(byId, (r) => r.id)
-  runPass(byName, (r) => r.name.trim())
+
+  // Pass 3: unique non-empty name among remaining unmatched items
+  const remSourceByName = new Map<string, number[]>()
+  const remTargetByName = new Map<string, number[]>()
+  for (let sIdx = 0; sIdx < sources.length; sIdx++) {
+    if (matched.has(sIdx)) continue
+    const nm = sources[sIdx].name.trim()
+    if (nm) pushBucket(remSourceByName, nm, sIdx)
+  }
+  for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+    if (usedTargets.has(tIdx)) continue
+    const nm = targets[tIdx].name.trim()
+    if (nm) pushBucket(remTargetByName, nm, tIdx)
+  }
+  for (const [nm, sIdxs] of remSourceByName.entries()) {
+    const tIdxs = remTargetByName.get(nm)
+    if (sIdxs.length === 1 && tIdxs && tIdxs.length === 1) {
+      matched.set(sIdxs[0], tIdxs[0])
+      usedTargets.add(tIdxs[0])
+    }
+  }
+
+  // Pass 4: similarity + anchor-offset scoring for remaining unmatched items (handles duplicate names
+  // and URL edits across top-inserts without positional byId misrouting).
+  const remS: number[] = []
+  const remT: number[] = []
+  for (let sIdx = 0; sIdx < sources.length; sIdx++) {
+    if (!matched.has(sIdx)) remS.push(sIdx)
+  }
+  for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+    if (!usedTargets.has(tIdx)) remT.push(tIdx)
+  }
+
+  if (remS.length > 0 && remT.length > 0) {
+    if (remS.length * remT.length <= 2500) {
+      const anchors = Array.from(matched.entries()).sort((a, b) => a[0] - b[0])
+      const candidates: { sIdx: number; tIdx: number; score: number }[] = []
+
+      for (const sIdx of remS) {
+        const s = sources[sIdx]
+        const sName = s.name.trim()
+        const sBody = s.body.trim()
+        const sAuth = s.auth.type !== 'none' ? JSON.stringify(s.auth) : ''
+        for (const tIdx of remT) {
+          const t = targets[tIdx]
+          const tName = t.name.trim()
+          const tBody = t.body.trim()
+          const tAuth = t.auth.type !== 'none' ? JSON.stringify(t.auth) : ''
+
+          const crossesAnchor = anchors.some(([aS, aT]) => (sIdx < aS) !== (tIdx < aT))
+          let nearestDist = Infinity
+          let expectedShift: number | null = null
+          for (const [aS, aT] of anchors) {
+            const dist = Math.abs(sIdx - aS) + Math.abs(tIdx - aT)
+            if (dist < nearestDist) {
+              nearestDist = dist
+              expectedShift = aS - aT
+            }
+          }
+          const matchesAnchorShift = expectedShift !== null && sIdx - tIdx === expectedShift
+
+          const pathSim = urlPathPrefixSimilarity(s.url, t.url)
+          const sameBody = Boolean(sBody && sBody === tBody)
+          const sameScript = Boolean(
+            (s.preScript?.trim() && s.preScript === t.preScript) ||
+              (s.postScript?.trim() && s.postScript === t.postScript)
+          )
+          const sameAuth = Boolean(sAuth && sAuth === tAuth)
+          const sameName = Boolean(sName && sName === tName)
+          const sameMethod = s.method === t.method
+          const hasContentOrUrlOverlap =
+            pathSim >= 0.35 || sameBody || sameScript || sameAuth
+
+          const sameUnshiftedSlot =
+            anchors.length === 0 &&
+            sources.length === targets.length &&
+            sIdx === tIdx &&
+            s.id === t.id &&
+            (sameName || sameMethod)
+
+          if (
+            !hasContentOrUrlOverlap &&
+            !(sameName && matchesAnchorShift && !crossesAnchor) &&
+            !sameUnshiftedSlot
+          ) {
+            continue
+          }
+          if (crossesAnchor && !sameBody && !sameScript && pathSim < 0.5) {
+            continue
+          }
+
+          let score = 0
+          if (sameBody) score += 50
+          if (sameScript) score += 40
+          if (sameAuth) score += 30
+          score += Math.round(pathSim * 45)
+          if (matchesAnchorShift && !crossesAnchor) score += 25
+          if (sameUnshiftedSlot) score += 20
+          if (sameName) score += 15
+          if (sameMethod) score += 10
+          if (crossesAnchor) score -= 35
+
+          candidates.push({ sIdx, tIdx, score })
+        }
+      }
+
+      candidates.sort((a, b) => b.score - a.score || a.sIdx - b.sIdx || a.tIdx - b.tIdx)
+      for (const cand of candidates) {
+        if (matched.has(cand.sIdx) || usedTargets.has(cand.tIdx)) continue
+        matched.set(cand.sIdx, cand.tIdx)
+        usedTargets.add(cand.tIdx)
+      }
+    } else if (sources.length === targets.length) {
+      // Large-file linear fallback only when document lengths did not shift
+      for (const sIdx of remS) {
+        if (!usedTargets.has(sIdx) && sources[sIdx].id === targets[sIdx]?.id) {
+          matched.set(sIdx, sIdx)
+          usedTargets.add(sIdx)
+        }
+      }
+    }
+  }
 
   return matched
 }
@@ -2097,8 +2244,15 @@ export function mergeHttpDocuments(
   const baseText = serializeHttpDocument(base)
   const outsideText = serializeHttpDocument(outside)
   const mineText = serializeHttpDocument(mine)
-  if (mineText === baseText) return outside
-  if (outsideText === baseText) return mine
+  const earlyWarnings = Array.from(
+    new Set([...(outside.parseWarnings || []), ...(mine.parseWarnings || [])])
+  )
+  if (mineText === baseText) {
+    return earlyWarnings.length > 0 ? { ...outside, parseWarnings: earlyWarnings } : outside
+  }
+  if (outsideText === baseText) {
+    return earlyWarnings.length > 0 ? { ...mine, parseWarnings: earlyWarnings } : mine
+  }
 
   // 3-way preamble merge
   const basePre = base.preamble.join('\n')
@@ -2199,13 +2353,18 @@ export function mergeHttpDocuments(
     mergedReqs.push(mine.requests[i])
   }
 
+  const parseWarnings = Array.from(
+    new Set([...(outside.parseWarnings || []), ...(mine.parseWarnings || [])])
+  )
+
   return {
     preamble,
     variables: mergedVars,
     requests: mergedReqs,
     ...(mergedDefaultAuth && mergedDefaultAuth.type !== 'none'
       ? { defaultAuth: mergedDefaultAuth }
-      : {})
+      : {}),
+    ...(parseWarnings.length > 0 ? { parseWarnings } : {})
   }
 }
 

@@ -657,3 +657,43 @@ test('Wave 2 regression: empty named section, fenced scripts with ###/# @end-scr
   assert.ok((mr.captures || []).some((c) => c.varName === 'localTok'))
   assert.ok((mr.pathParams || []).some((p) => p.key === 'id' && p.value === '10'))
 })
+
+test('Wave 4 regression: duplicate-name top-insert + URL edit merge routes body accurately and preserves parseWarnings', () => {
+  // 1. Duplicate-named top-insert (/zero) + concurrent URL edit (/one -> /one-v2) + local body edit on /one
+  const dupUrlBase = parseHttpDocument(
+    '### Request\nGET http://api.test/one\n\n### Request\nGET http://api.test/two\n'
+  )
+  const dupUrlOut = parseHttpDocument(
+    '### Request\nGET http://api.test/zero\n\n### Request\nGET http://api.test/one-v2\n\n### Request\nGET http://api.test/two\n'
+  )
+  const dupUrlMine = structuredClone(dupUrlBase)
+  dupUrlMine.requests[0].body = '{"for":"one"}'
+
+  const dupUrlMerged = mergeHttpDocuments(dupUrlBase, dupUrlOut, dupUrlMine)
+  assert.equal(dupUrlMerged.requests.length, 3)
+  assert.equal(dupUrlMerged.requests.find((r) => r.url.endsWith('/zero'))?.body, '')
+  assert.equal(dupUrlMerged.requests.find((r) => r.url.endsWith('/one-v2'))?.body, '{"for":"one"}')
+  assert.equal(dupUrlMerged.requests.find((r) => r.url.endsWith('/two'))?.body, '')
+
+  // 2. Also works even when no trailing anchor request exists (1 base -> 2 outside)
+  const noAnchorBase = parseHttpDocument('### Request\nGET http://api.test/one\n')
+  const noAnchorOut = parseHttpDocument(
+    '### Request\nGET http://api.test/zero\n\n### Request\nGET http://api.test/one-v2\n'
+  )
+  const noAnchorMine = structuredClone(noAnchorBase)
+  noAnchorMine.requests[0].body = '{"only":"one"}'
+  const noAnchorMerged = mergeHttpDocuments(noAnchorBase, noAnchorOut, noAnchorMine)
+  assert.equal(noAnchorMerged.requests.length, 2)
+  assert.equal(noAnchorMerged.requests.find((r) => r.url.endsWith('/zero'))?.body, '')
+  assert.equal(noAnchorMerged.requests.find((r) => r.url.endsWith('/one-v2'))?.body, '{"only":"one"}')
+
+  // 3. mergeHttpDocuments preserves parseWarnings from malformed # @auth directives
+  const warnBase = parseHttpDocument('### WarnReq\nGET http://api.test/w\n')
+  const warnOut = parseHttpDocument('### WarnReq\n# @auth oauth2 {not-json}\nGET http://api.test/w\n')
+  assert.ok((warnOut.parseWarnings?.length || 0) > 0)
+  const warnMine = structuredClone(warnBase)
+  warnMine.requests[0].headers.push({ key: 'X-Local', value: '1', enabled: true })
+  const warnMerged = mergeHttpDocuments(warnBase, warnOut, warnMine)
+  assert.ok((warnMerged.parseWarnings?.length || 0) > 0)
+  assert.ok(warnMerged.parseWarnings!.some((w) => w.includes('oauth2')))
+})

@@ -332,6 +332,7 @@ shell.append(head, tabBar, mainEl)
 async function openProtoInGrpcStudio(relativePath: string): Promise<void> {
   cancelWsReconnect()
   streamConnectGen += 1
+  streamConnecting = false
   activeTab = 'streams'
   streamKind = 'grpc'
   if (grpcState.activeStreamId || grpcState.openingStream) {
@@ -1941,6 +1942,7 @@ function renderStreamsTab(): void {
   connBtn.type = 'button'
   connBtn.className = activeConn ? 'sm danger' : 'sm primary'
   connBtn.textContent = activeConn ? 'Disconnect' : 'Connect'
+  connBtn.disabled = streamConnecting
   connBtn.addEventListener('click', () => void triggerConnect())
   streamConnBtnEl = connBtn
 

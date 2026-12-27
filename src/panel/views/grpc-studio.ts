@@ -1583,7 +1583,8 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
       }
 
       const frag = document.createDocumentFragment()
-      filtered.slice(0, 150).forEach((frame, idx) => {
+      const visible = state.streamNewestFirst ? filtered.slice(0, 150) : filtered.slice(-150)
+      visible.forEach((frame, idx) => {
         frag.append(buildFrameNode(frame, idx >= 40))
       })
       feedList.append(frag)
@@ -1633,8 +1634,11 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         }
       }
       feedTruncSlot.textContent = ''
-      if (state.streamFrames.length > 150 && !q) {
-        feedTruncSlot.append(renderTruncationNotice(150, state.streamFrames.length, 'frames'))
+      const totalMatched = q
+        ? state.streamFrames.reduce((n, f) => n + (matchesFrameFilter(f, q) ? 1 : 0), 0)
+        : state.streamFrames.length
+      if (totalMatched > 150) {
+        feedTruncSlot.append(renderTruncationNotice(150, totalMatched, 'frames'))
       }
     }
 

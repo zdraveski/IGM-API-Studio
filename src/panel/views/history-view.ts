@@ -415,7 +415,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     }
   }
 
-  const renderContent = (refocusCompareId?: string) => {
+  const renderContent = () => {
     const prevScroll = contentHost.querySelector<HTMLElement>('[data-history-list="true"]')?.scrollTop ?? 0
     contentHost.textContent = ''
     cmpBtn.textContent = state.compareMode ? `Diff (${state.compareIds.length}/2)` : 'Compare 2 Runs'
@@ -463,6 +463,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     // Inline 2-Run Diff panel when compareMode is active
     let cmpCardHost: HTMLDivElement | null = null
     const renderCompareCard = () => {
+      cmpBtn.textContent = state.compareMode ? `Diff (${state.compareIds.length}/2)` : 'Compare 2 Runs'
       if (!cmpCardHost) return
       cmpCardHost.textContent = ''
       const cHead = document.createElement('div')
@@ -721,12 +722,6 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     }
 
     if (prevScroll > 0) listBox.scrollTop = prevScroll
-    if (refocusCompareId) {
-      const nextCb = listBox.querySelector<HTMLInputElement>(
-        `input[type="checkbox"][data-compare-id="${CSS.escape(refocusCompareId)}"]`
-      )
-      nextCb?.focus({ preventScroll: true })
-    }
   }
 
   const debouncedSearch = debounce(() => {

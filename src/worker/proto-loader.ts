@@ -10,7 +10,11 @@ import type {
   ProtoService
 } from '../shared/proto-parser'
 import type { GrpcLoadedProto } from '../shared/types'
-import { validateRelativeWorkspacePath } from './env-loader'
+import {
+  isInsideRoot,
+  resolveContainedWorkspaceFile,
+  validateRelativeWorkspacePath
+} from './env-loader'
 
 export type { GrpcLoadedProto }
 
@@ -36,12 +40,6 @@ const PROTO_SCALAR_TYPES = new Set<string>([
   'bytes',
   'map'
 ])
-
-function isInsideRoot(realRoot: string, realTarget: string): boolean {
-  const rel = path.relative(realRoot, realTarget)
-  if (!rel) return true
-  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
-}
 
 function canonicalKey(realPath: string): string {
   return process.platform === 'win32' ? realPath.toLowerCase() : realPath
@@ -175,18 +173,14 @@ function readContainedProtoFile(realRoot: string, candidatePath: string): {
   realPath: string
   content: string
 } | null {
-  if (!isInsideRoot(realRoot, candidatePath)) return null
+  if (!isInsideRoot(realRoot, candidatePath, false)) return null
   const relFromRoot = path.relative(realRoot, candidatePath)
-  if (validateRelativeWorkspacePath(relFromRoot) !== null) return null
-  if (!fs.existsSync(candidatePath)) return null
-
   let realTarget: string
   try {
-    realTarget = fs.realpathSync(candidatePath)
+    realTarget = resolveContainedWorkspaceFile(relFromRoot, realRoot, 'Proto file').realTarget
   } catch {
     return null
   }
-  if (!isInsideRoot(realRoot, realTarget)) return null
   if (!realTarget.toLowerCase().endsWith('.proto')) return null
 
   let stat: fs.Stats
@@ -217,6 +211,10 @@ function resolveEntryProto(
     throw new Error('Relative .proto file path is required.')
   }
 
+  const rawErr = validateRelativeWorkspacePath(relativePath)
+  if (rawErr) {
+    throw new Error(`Invalid proto file path: ${rawErr}`)
+  }
   const trimmedRel = relativePath.trim()
   const pathErr = validateRelativeWorkspacePath(trimmedRel)
   if (pathErr) {
@@ -227,32 +225,9 @@ function resolveEntryProto(
     throw new Error('Only .proto files can be loaded.')
   }
 
-  let realRoot: string
-  try {
-    realRoot = fs.realpathSync(workspaceRoot)
-  } catch {
-    throw new Error('Workspace root does not exist or cannot be accessed.')
-  }
+  const { realRoot, realTarget: realEntry, normalizedRel: normalizedRelativePath } =
+    resolveContainedWorkspaceFile(trimmedRel, workspaceRoot, 'Proto file')
 
-  const candidate = path.resolve(realRoot, trimmedRel)
-  if (!isInsideRoot(realRoot, candidate) || candidate === realRoot) {
-    throw new Error('Proto file path must stay inside the active workspace.')
-  }
-
-  if (!fs.existsSync(candidate)) {
-    throw new Error(`Proto file not found: ${trimmedRel.replace(/\\/g, '/')}`)
-  }
-
-  let realEntry: string
-  try {
-    realEntry = fs.realpathSync(candidate)
-  } catch {
-    throw new Error(`Unable to resolve proto file: ${trimmedRel.replace(/\\/g, '/')}`)
-  }
-
-  if (!isInsideRoot(realRoot, realEntry) || realEntry === realRoot) {
-    throw new Error('Refusing to load .proto file outside the active workspace.')
-  }
   if (!realEntry.toLowerCase().endsWith('.proto')) {
     throw new Error('Resolved target must be a .proto file.')
   }
@@ -268,7 +243,6 @@ function resolveEntryProto(
   }
 
   const protoText = fs.readFileSync(realEntry, 'utf8')
-  const normalizedRelativePath = toPosixRelative(realRoot, realEntry)
   return { realRoot, realEntry, normalizedRelativePath, protoText }
 }
 

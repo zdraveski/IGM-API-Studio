@@ -26,20 +26,25 @@ const IGNORED_DIRS = new Set([
 
 const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype'])
 const WINDOWS_RESERVED_BASENAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*\.|$)/i
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
 
 /**
  * Validates that a workspace-relative file path is safe across POSIX & Windows:
- * rejects empty/non-string inputs, null bytes, colons (drive letters & Windows NTFS ADS),
- * leading slashes/backslashes, absolute paths, `..` traversal segments, Windows reserved
- * DOS device basenames (CON/PRN/AUX/NUL/COM1-9/LPT1-9), and segments ending in `.` or space.
+ * rejects empty/non-string inputs, all C0/DEL control characters, leading/trailing whitespace,
+ * colons (drive letters & Windows NTFS ADS), leading slashes/backslashes, absolute paths,
+ * `..` traversal segments, Windows reserved DOS device basenames (CON/PRN/AUX/NUL/COM1-9/LPT1-9),
+ * and segments ending in `.` or space.
  * Returns `null` when valid, or an actionable error message string when invalid.
  */
 export function validateRelativeWorkspacePath(rawRel: string): string | null {
   if (typeof rawRel !== 'string' || !rawRel.trim()) {
     return 'Path must be a non-empty relative path inside the active workspace.'
   }
-  if (rawRel.includes('\0') || /[\r\n]/.test(rawRel)) {
+  if (CONTROL_CHAR_RE.test(rawRel)) {
     return 'Path contains invalid control characters.'
+  }
+  if (rawRel !== rawRel.trim()) {
+    return 'Path must not contain leading or trailing whitespace.'
   }
   if (rawRel.includes(':')) {
     return 'Path must be relative to the active workspace and must not contain ":" characters.'
@@ -74,10 +79,101 @@ export function validateRelativeWorkspacePath(rawRel: string): string | null {
   return null
 }
 
-function isInsideRoot(realRoot: string, realTarget: string): boolean {
+export function isInsideRoot(
+  realRoot: string,
+  realTarget: string,
+  allowRoot = true
+): boolean {
   const rel = path.relative(realRoot, realTarget)
-  if (!rel) return true
+  if (!rel) return allowRoot
   return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+}
+
+/**
+ * Resolves an existing workspace-relative file strictly inside `workspaceRoot`,
+ * validating raw + normalized inputs before any filesystem probe and checking
+ * intermediate symlinks/junctions via `fs.lstatSync` + `fs.realpathSync` to prevent
+ * outside-workspace traversal or target-existence oracle leaks.
+ */
+export function resolveContainedWorkspaceFile(
+  rawPath: string,
+  workspaceRoot: string,
+  label = 'File'
+): { realRoot: string; realTarget: string; normalizedRel: string } {
+  const formatErr = (msg: string): Error => {
+    if (label === 'File') return new Error(msg)
+    const lowerFirst = `${msg.charAt(0).toLowerCase()}${msg.slice(1)}`
+    return new Error(`${label} ${lowerFirst}`)
+  }
+
+  const rawErr = validateRelativeWorkspacePath(rawPath)
+  if (rawErr) {
+    throw formatErr(rawErr)
+  }
+  const clean = rawPath.replace(/\\/g, '/').trim()
+  const cleanErr = validateRelativeWorkspacePath(clean)
+  if (cleanErr) {
+    throw formatErr(cleanErr)
+  }
+
+  let realRoot: string
+  try {
+    realRoot = fs.realpathSync(workspaceRoot)
+  } catch {
+    throw new Error('Workspace root does not exist or cannot be accessed.')
+  }
+
+  const candidate = path.resolve(realRoot, clean)
+  if (!isInsideRoot(realRoot, candidate, false)) {
+    throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
+  }
+
+  // Inspect intermediate segments before touching the final target so symlinks/junctions
+  // pointing outside the workspace fail uniformly with an outside-workspace error even
+  // when the external target does not exist.
+  const relParts = path.relative(realRoot, candidate).split(path.sep).filter(Boolean)
+  let cur = realRoot
+  for (let i = 0; i < relParts.length - 1; i++) {
+    cur = path.join(cur, relParts[i])
+    let segStat: fs.Stats
+    try {
+      segStat = fs.lstatSync(cur)
+    } catch {
+      throw new Error(`${label} not found: ${clean}`)
+    }
+    if (segStat.isSymbolicLink()) {
+      let realSeg: string
+      try {
+        realSeg = fs.realpathSync(cur)
+      } catch {
+        throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
+      }
+      if (!isInsideRoot(realRoot, realSeg, true)) {
+        throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
+      }
+    }
+  }
+
+  let lst: fs.Stats
+  try {
+    lst = fs.lstatSync(candidate)
+  } catch {
+    throw new Error(`${label} not found: ${clean}`)
+  }
+  let realTarget: string
+  try {
+    realTarget = fs.realpathSync(candidate)
+  } catch {
+    if (lst.isSymbolicLink()) {
+      throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
+    }
+    throw new Error(`${label} not found: ${clean}`)
+  }
+  if (!isInsideRoot(realRoot, realTarget, false)) {
+    throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
+  }
+  const normalizedRel = path.relative(realRoot, realTarget).replace(/\\/g, '/')
+  return { realRoot, realTarget, normalizedRel }
 }
 
 function unescapeDoubleQuoted(val: string): string {

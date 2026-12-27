@@ -116,7 +116,8 @@ const EXPR_PREFIX_KEYWORDS = new Set<string>([
   'in',
   'instanceof',
   'new',
-  'yield'
+  'yield',
+  'extends'
 ])
 
 const STMT_PREFIX_KEYWORDS = new Set<string>([
@@ -165,11 +166,16 @@ type LexParenKind =
 
 type LexBraceKind = 'brace-block' | 'brace-expr' | 'brace-template'
 
+interface PendingClassHeader {
+  kind: 'brace-block' | 'brace-expr'
+  inExtends: boolean
+}
+
 interface LexScope {
   open: '(' | '[' | '{'
   kind: LexParenKind | 'bracket' | LexBraceKind
   ternaryDepth: number
-  pendingClassKind: 'brace-block' | 'brace-expr' | null
+  pendingClasses: PendingClassHeader[]
   pendingFnKind: 'paren-fn-decl' | 'paren-fn-expr' | null
 }
 
@@ -244,7 +250,7 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
       open: '{',
       kind: 'brace-block',
       ternaryDepth: 0,
-      pendingClassKind: null,
+      pendingClasses: [],
       pendingFnKind: null
     }
   ]
@@ -325,7 +331,7 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
           open: '{',
           kind: 'brace-template',
           ternaryDepth: 0,
-          pendingClassKind: null,
+          pendingClasses: [],
           pendingFnKind: null
         })
         return
@@ -476,14 +482,22 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
       const ident = decoded
       const isMember = isMemberAccessAt(tokens.length - 1)
       if (!isMember) {
+        const cur = topScope()
+        const inClassExtends =
+          cur.pendingClasses.length > 0 &&
+          cur.pendingClasses[cur.pendingClasses.length - 1].inExtends
         if (ident === 'class') {
-          topScope().pendingClassKind = isStatementPosition(sawNewline)
-            ? 'brace-block'
-            : 'brace-expr'
+          cur.pendingClasses.push({
+            kind: !inClassExtends && isStatementPosition(sawNewline) ? 'brace-block' : 'brace-expr',
+            inExtends: false
+          })
+        } else if (ident === 'extends' && cur.pendingClasses.length > 0) {
+          cur.pendingClasses[cur.pendingClasses.length - 1].inExtends = true
         } else if (ident === 'function') {
-          topScope().pendingFnKind = isStatementPosition(sawNewline)
-            ? 'paren-fn-decl'
-            : 'paren-fn-expr'
+          cur.pendingFnKind =
+            !inClassExtends && isStatementPosition(sawNewline)
+              ? 'paren-fn-decl'
+              : 'paren-fn-expr'
         }
       }
       tokens.push({ kind: 'ident', value: ident, lineBefore: sawNewline })
@@ -578,11 +592,18 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
       ) {
         parenKind = 'paren-block-header'
       }
+      if (
+        cur.pendingClasses.length > 0 &&
+        !cur.pendingClasses[cur.pendingClasses.length - 1].inExtends
+      ) {
+        // Method shorthand named `class(...)` inside an object/class body
+        cur.pendingClasses.pop()
+      }
       scopeStack.push({
         open: '(',
         kind: parenKind,
         ternaryDepth: 0,
-        pendingClassKind: null,
+        pendingClasses: [],
         pendingFnKind: null
       })
       tokens.push({ kind: 'punct', value: '(', lineBefore: sawNewline })
@@ -614,7 +635,7 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
         open: '[',
         kind: 'bracket',
         ternaryDepth: 0,
-        pendingClassKind: null,
+        pendingClasses: [],
         pendingFnKind: null
       })
       tokens.push({ kind: 'punct', value: '[', lineBefore: sawNewline })
@@ -636,17 +657,38 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
     if (ch === '{') {
       const cur = topScope()
       const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null
+      const prevIsKeyword = prev?.kind === 'ident' && !isMemberAccessAt(tokens.length - 2)
+      const pendingClass =
+        cur.pendingClasses.length > 0
+          ? cur.pendingClasses[cur.pendingClasses.length - 1]
+          : null
       let braceKind: 'brace-block' | 'brace-expr'
-      if (cur.pendingClassKind) {
-        braceKind = cur.pendingClassKind
-        cur.pendingClassKind = null
+      if (
+        pendingClass &&
+        pendingClass.inExtends &&
+        prevIsKeyword &&
+        (prev.value === 'extends' || prev.value === 'new')
+      ) {
+        // Object literal inside `class ... extends { ... }` or `class ... extends new { ... }`
+        braceKind = 'brace-expr'
+      } else if (
+        pendingClass &&
+        pendingClass.inExtends &&
+        prev?.kind === 'punct' &&
+        prev.value === ')' &&
+        (prev.closedParenKind === 'paren-fn-expr' || prev.closedParenKind === 'paren-fn-decl')
+      ) {
+        // Function expression body inside `class ... extends function() { ... }`
+        braceKind = 'brace-expr'
+      } else if (pendingClass) {
+        cur.pendingClasses.pop()
+        braceKind = pendingClass.kind
       } else if (prev?.kind === 'punct' && prev.value === '=>') {
         braceKind = 'brace-block'
       } else if (prev?.kind === 'punct' && prev.value === ')') {
         braceKind = prev.closedParenKind === 'paren-fn-expr' ? 'brace-expr' : 'brace-block'
       } else if (
-        prev?.kind === 'ident' &&
-        !isMemberAccessAt(tokens.length - 2) &&
+        prevIsKeyword &&
         (prev.value === 'else' ||
           prev.value === 'do' ||
           prev.value === 'try' ||
@@ -662,7 +704,7 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
         open: '{',
         kind: braceKind,
         ternaryDepth: 0,
-        pendingClassKind: null,
+        pendingClasses: [],
         pendingFnKind: null
       })
       tokens.push({ kind: 'punct', value: '{', lineBefore: sawNewline })
@@ -707,6 +749,8 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
 
     if (ch === ':') {
       const cur = topScope()
+      cur.pendingClasses.length = 0
+      cur.pendingFnKind = null
       let isLabelOrCaseColon = false
       if (cur.ternaryDepth > 0) {
         cur.ternaryDepth -= 1
@@ -724,8 +768,8 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
       continue
     }
 
-    if (ch === ';') {
-      topScope().pendingClassKind = null
+    if (ch === ';' || ch === ',') {
+      topScope().pendingClasses.length = 0
       topScope().pendingFnKind = null
     }
 
@@ -1680,17 +1724,13 @@ function executeSandboxedScript(
     return out
   }
 
-  const denyDynamicImport = () => {
-    throw new TypeError(ASYNC_DISABLED_MSG)
-  }
-
   try {
-    // Compile user script strictly as a FunctionBody inside ctx (prevents wrapper breakout)
+    // Compile user script strictly as a FunctionBody inside ctx (prevents wrapper breakout).
+    // Dynamic `import()` is rejected ahead of compilation by checkDisallowedScriptSyntax().
     const userFn = vm.compileFunction(`'use strict';\n${scriptText}\n`, [], {
       parsingContext: ctx,
-      filename,
-      importModuleDynamically: denyDynamicImport
-    } as unknown as vm.CompileFunctionOptions)
+      filename
+    })
     Object.defineProperty(sandbox, '__apiStudioUserFn', {
       value: userFn,
       writable: false,
@@ -1698,9 +1738,8 @@ function executeSandboxedScript(
       configurable: true
     })
     const runner = new vm.Script(`'use strict'; globalThis.__apiStudioExec();`, {
-      filename: 'api-studio-exec.js',
-      importModuleDynamically: denyDynamicImport
-    } as unknown as vm.ScriptOptions)
+      filename: 'api-studio-exec.js'
+    })
     runner.runInContext(ctx, {
       timeout: timeoutMs,
       breakOnSigint: true,

@@ -262,6 +262,13 @@ export function cancelPendingAuthFlows(
   }
 }
 
+export function cancelAllTokenFetches(): void {
+  for (const [scopeId, abort] of tokenFetchAbortByScope.entries()) {
+    abort.abort()
+    tokenFetchAbortByScope.delete(scopeId)
+  }
+}
+
 export function pruneJwtDrafts(keepScopes: Set<string>): void {
   for (const [scope, draft] of jwtDraftByScope.entries()) {
     if (!keepScopes.has(scope) && !draft.busy) {
@@ -730,13 +737,15 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
       }
       const expNum = Number(draft.expiresInSec)
       const expiresInSec = Number.isFinite(expNum) && expNum > 0 ? Math.round(expNum) : undefined
+      const signedAlg = draft.algorithm
       draft.busy = true
+      algSel.disabled = true
       applyBtn.disabled = true
       copyBtn.disabled = true
       try {
         const envName = getEnv()
         const signed = await orca.plugin.request('auth.signJwt', {
-          algorithm: draft.algorithm,
+          algorithm: signedAlg,
           payload: parsedPayload,
           secret: draft.secret,
           ...(expiresInSec !== undefined ? { expiresInSec } : {}),
@@ -749,16 +758,17 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           opts.onChange({ type: 'bearer', token: signed.token }, { rerender: false, coalesceMs: 0 })
           updateRawWarn(signed.token)
           renderJwtInspector(signed.token)
-          showToast(`Signed ${draft.algorithm} JWT and applied to Bearer token`, 'ok')
+          showToast(`Signed ${signedAlg} JWT and applied to Bearer token`, 'ok')
         } else {
           await copyText(signed.token)
-          showToast(`Signed ${draft.algorithm} JWT copied to clipboard`, 'ok')
+          showToast(`Signed ${signedAlg} JWT copied to clipboard`, 'ok')
         }
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Failed to sign JWT', 'err')
       } finally {
         draft.busy = false
         if (applyBtn.isConnected) {
+          algSel.disabled = locked
           applyBtn.disabled = locked
           if (copyBtn.isConnected) copyBtn.disabled = false
         } else {

@@ -58,7 +58,7 @@ const MAX_ARRAY_VALIDATE_ITEMS = 500
 const MAX_PATTERN_LENGTH = 200
 const MAX_PATTERN_INPUT_LENGTH = 4096
 const MAX_QUANTIFIER_BOUND = 1000
-const MAX_UNBOUNDED_QUANTIFIERS = 2
+const MAX_UNBOUNDED_QUANTIFIERS = 6
 
 const PARAM_SEG_RE =
   /^(?:\{\{[^}]+\}\}|\{[^}]+\}|:[A-Za-z_][A-Za-z0-9_-]*|\[\[\.\.\.[^\]]+\]\]|\[\.\.\.[^\]]+\]|\[[^\]]+\]|<[^>]+>)$/

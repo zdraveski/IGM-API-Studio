@@ -47,7 +47,7 @@ import {
   signJwtToken,
   signOAuth1Header
 } from './auth-signer'
-import { validateRelativeWorkspacePath } from './env-loader'
+import { resolveContainedWorkspaceFile } from './env-loader'
 import { runPostScript, runPreScript } from './script-runner'
 
 export interface ExecuteOptions {
@@ -104,51 +104,6 @@ export function resolveTemplateNode(input: string, variables: Record<string, str
   return resolveTemplate(input, variables, NODE_TEMPLATE_OPTIONS)
 }
 
-function isInsideRoot(realRoot: string, realTarget: string): boolean {
-  const rel = path.relative(realRoot, realTarget)
-  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-    return false
-  }
-  return true
-}
-
-function resolveContainedWorkspaceFile(
-  rawPath: string,
-  workspaceRoot: string,
-  label: string
-): string {
-  const pathErr = validateRelativeWorkspacePath(rawPath)
-  if (pathErr) {
-    const lowerFirst = `${pathErr.charAt(0).toLowerCase()}${pathErr.slice(1)}`
-    throw new Error(`${label} ${lowerFirst}`)
-  }
-  const realRoot = fs.realpathSync(workspaceRoot)
-  const clean = rawPath.replace(/\\/g, '/').trim()
-  const candidate = path.resolve(realRoot, clean)
-  if (!isInsideRoot(realRoot, candidate)) {
-    throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
-  }
-  let lst: fs.Stats
-  try {
-    lst = fs.lstatSync(candidate)
-  } catch {
-    throw new Error(`${label} not found: ${clean}`)
-  }
-  let realTarget: string
-  try {
-    realTarget = fs.realpathSync(candidate)
-  } catch {
-    if (lst.isSymbolicLink()) {
-      throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
-    }
-    throw new Error(`${label} not found: ${clean}`)
-  }
-  if (!isInsideRoot(realRoot, realTarget)) {
-    throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
-  }
-  return realTarget
-}
-
 export function loadWorkspacePemFile(
   relPath: string | null | undefined,
   workspaceRoot?: string | null,
@@ -159,7 +114,7 @@ export function loadWorkspacePemFile(
   if (!workspaceRoot) {
     throw new Error(`${label} requires an active local workspace.`)
   }
-  const realTarget = resolveContainedWorkspaceFile(raw, workspaceRoot, label)
+  const { realTarget } = resolveContainedWorkspaceFile(raw, workspaceRoot, label)
   const stat = fs.statSync(realTarget)
   if (!stat.isFile() || stat.size > MAX_PEM_FILE_BYTES) {
     throw new Error(`${label} must be a regular file under 1 MB.`)
@@ -392,15 +347,31 @@ function parseContentEncodings(rawEncoding: string | string[] | undefined): stri
 
 function createAutoDeflateStream(): stream.Transform {
   let inner: zlib.Inflate | zlib.InflateRaw | null = null
+  let innerEnded = false
   let headerBuf: Buffer = Buffer.alloc(0)
   let failed = false
   let pendingWriteCb: ((err?: Error | null) => void) | null = null
   let pendingFlushCb: ((err?: Error | null) => void) | null = null
 
+  const settleFlush = () => {
+    const fcb = pendingFlushCb
+    pendingFlushCb = null
+    if (fcb && !failed) fcb()
+  }
+
   const attachInner = (z: zlib.Inflate | zlib.InflateRaw) => {
     inner = z
+    innerEnded = false
     z.on('data', (d: Buffer) => {
       if (!failed) out.push(d)
+    })
+    z.once('end', () => {
+      innerEnded = true
+      settleFlush()
+    })
+    z.once('close', () => {
+      innerEnded = true
+      settleFlush()
     })
     z.on('error', (err) => {
       if (failed) return
@@ -418,6 +389,11 @@ function createAutoDeflateStream(): stream.Transform {
   const out = new stream.Transform({
     transform(chunk: Buffer, _enc, cb) {
       if (failed) {
+        cb()
+        return
+      }
+      if (inner && (innerEnded || inner.readableEnded || inner.destroyed || inner.writableEnded)) {
+        // Ignore trailing bytes after the deflate stream has already finished (Z_STREAM_END)
         cb()
         return
       }
@@ -465,21 +441,21 @@ function createAutoDeflateStream(): stream.Transform {
         const toWrite = headerBuf
         headerBuf = Buffer.alloc(0)
         pendingFlushCb = cb
-        inner!.once('end', () => {
-          const fcb = pendingFlushCb
-          pendingFlushCb = null
-          if (fcb && !failed) fcb()
-        })
         inner!.end(toWrite)
+        if (innerEnded || inner!.readableEnded || inner!.destroyed) {
+          settleFlush()
+        }
+        return
+      }
+      if (innerEnded || inner.readableEnded || inner.destroyed) {
+        cb()
         return
       }
       pendingFlushCb = cb
-      inner.once('end', () => {
-        const fcb = pendingFlushCb
-        pendingFlushCb = null
-        if (fcb && !failed) fcb()
-      })
       inner.end()
+      if (innerEnded || inner.readableEnded || inner.destroyed) {
+        settleFlush()
+      }
     },
     destroy(err, cb) {
       failed = true
@@ -588,7 +564,7 @@ function resolveSafeUploadPath(
   if (!workspaceRoot) {
     throw new Error(`${label}s require an active local workspace.`)
   }
-  const realTarget = resolveContainedWorkspaceFile(cleanPath, workspaceRoot, label)
+  const { realTarget } = resolveContainedWorkspaceFile(cleanPath, workspaceRoot, label)
   const stat = fs.statSync(realTarget)
   if (!stat.isFile()) {
     throw new Error(`${label} target must be a regular file: ${cleanPath}`)
@@ -722,11 +698,12 @@ function buildRedactedSentWire(params: {
   )
 }
 
-function buildMultipartBody(
+export function buildMultipartBody(
   fields: FormFieldRow[],
   variables: Record<string, string>,
   workspaceRoot?: string | null,
-  skipTemplate = false
+  skipTemplate = false,
+  boundaryGenerator?: () => string
 ): { buffer: Buffer; contentType: string; summary: string } {
   const resolveVal = (s: string) => (skipTemplate ? s : resolveTemplateNode(s, variables))
 
@@ -758,7 +735,8 @@ function buildMultipartBody(
   }
 
   // RFC 2046 §5.1.1 / RFC 7578: cryptographically strong boundary guaranteed absent from all parts
-  const newBoundary = () => `----OrcaApiStudio${crypto.randomBytes(16).toString('hex')}`
+  const newBoundary =
+    boundaryGenerator || (() => `----OrcaApiStudio${crypto.randomBytes(16).toString('hex')}`)
   let boundary = newBoundary()
   while (
     resolvedParts.some((p) =>

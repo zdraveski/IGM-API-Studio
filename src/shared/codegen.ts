@@ -848,9 +848,11 @@ export function generateCodeSnippet(
     }
     if (isMultipart || isForm) {
       for (const f of activeFields) {
-        const safeKey = f.key.replace(/:/g, '\\:')
+        const safeKey = f.key.replace(/([\\:=@])/g, '\\$1')
         if (f.kind === 'file') {
           parts.push(`'${escShellSingle(`${safeKey}@${f.value.replace(/^@/, '')}`)}'`)
+        } else if (f.value.startsWith('@')) {
+          parts.push(`'${escShellSingle(`${safeKey}=\\${f.value}`)}'`)
         } else {
           parts.push(`'${escShellSingle(`${safeKey}=${f.value}`)}'`)
         }
@@ -896,7 +898,7 @@ export function generateCodeSnippet(
     for (const f of activeFields) {
       const valExpr =
         f.kind === 'file'
-          ? `Get-Item -Path '${escPsSingle(f.value.replace(/^@/, ''))}'`
+          ? `(Get-Item -Path '${escPsSingle(f.value.replace(/^@/, ''))}')`
           : `'${escPsSingle(f.value)}'`
       const low = f.key.toLowerCase()
       const existing = grouped.get(low)

@@ -31,7 +31,7 @@ API Studio requests only the **7** minimal Orca capabilities required for its fu
 - **Disabled by Default:** The `allowScripts` plugin setting defaults to `false`; untrusted repositories cannot execute embedded script blocks without explicit user opt-in.
 - **Strict Synchronous Lexer Gate:** Before constructing a `node:vm` context, a dedicated JavaScript lexer rejects `async`, `await`, `for await`, and dynamic `import()`—handling Unicode identifier escapes (`\u...`), exotic line terminators, comments, template literals, regex-vs-division contexts, and Annex-B edge cases.
 - **VM & Bridge Isolation (`src/worker/script-runner.ts`):**
-  - Contexts are created with `codeGeneration: { strings: false, wasm: false }` (blocking `eval`, `new Function`, and `WebAssembly`) and `importModuleDynamically` explicitly denied.
+  - Contexts are created with `codeGeneration: { strings: false, wasm: false }` (blocking `eval`, `new Function`, and `WebAssembly`); dynamic `import()` is rejected ahead of compilation by the synchronous lexer (and Node VM contexts without `--experimental-vm-modules` cannot invoke dynamic import loaders).
   - VM-realm `Promise` and `queueMicrotask` are locked down and frozen to prevent microtask starvation or async-hook corruption.
   - All exposed APIs (`env`, `req`, `res`, `assert`, `crypto`, `console`) are constructed strictly inside the VM realm over a primitive-string-only host bridge so host prototypes and `Function` constructors are unreachable; thrown hostile objects/Proxies are formatted inside the VM timeout (`50..5000ms`).
   - All `req` and `env` mutations enforce strict validation, rejecting control characters / CRLF header injection and prototype-pollution keys (`FORBIDDEN_KEYS`: `__proto__`, `constructor`, `prototype`).

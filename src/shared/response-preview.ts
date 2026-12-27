@@ -758,10 +758,10 @@ function stripUnsafeHtmlFallback(source: string): string {
       .replace(/<\/?embed\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
       .replace(/<\/?base\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
       .replace(/<\/?meta\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
-      .replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-      .replace(/\s+srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/[\s/]+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/[\s/]+srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
       .replace(
-        /\s+[a-z0-9_:-]+\s*=\s*(?:"[\s\u0000-\u0020]*(?:javascript|vbscript):[^"]*"|'[\s\u0000-\u0020]*(?:javascript|vbscript):[^']*')/gi,
+        /[\s/]+[a-z0-9_:-]+\s*=\s*(?:"[\s\u0000-\u0020]*(?:javascript|vbscript):[^"]*"|'[\s\u0000-\u0020]*(?:javascript|vbscript):[^']*'|[\s\u0000-\u0020]*(?:javascript|vbscript):[^\s>]*)/gi,
         ''
       )
     if (out === prev) break
