@@ -4,11 +4,13 @@
   "id": "api-studio",
   "name": "API Studio",
   "version": "2.0.0",
-  "description": "Zero-dependency API Studio for Orca: visual .http/.rest & .graphql editors, OpenAPI 2-way URL sync & live schema validator, Bruno/Hoppscotch/Postman/HAR/Insomnia/cURL import & reverse export, 14-lang codegen, AWS SigV4/Digest/OAuth2/OAuth1/JWT + gated VM scripts, gRPC 4-mode streaming/reflection/gRPC-Web, GraphQL WS subscriptions, MCP Studio, Recording Proxy, Data/Chain/Workspace runners, Response Studio, Mod+K, and Agent handoff.",
+  "description": "Git-native, zero-dependency API workbench for Orca with visual .http and .graphql editors. Includes gRPC & MCP studios, recording proxy, OpenAPI sync, CI export, and Agent handoff.",
   "icon": "images/icon.png",
   "author": {
     "name": "zdraveski"
   },
+  "homepage": "https://github.com/zdraveski/IGM-API-Studio#readme",
+  "repository": "https://github.com/zdraveski/IGM-API-Studio",
   "license": "MIT",
   "engines": {
     "orca": ">=1.4.291"
@@ -244,32 +246,44 @@
   ],
   "cover": {
     "path": "images/cover.png",
-    "alt": "API Studio visual .http editor showing a live 200 OK JSON response, passing assertions, Agent handoff, and sidebar"
+    "alt": "API Studio hero cover showing the dark visual .http editor, live 200 OK JSON response, passing assertions, and workspace explorer"
   },
   "screenshots": [
     {
       "path": "images/screenshot-dark.png",
-      "alt": "API Studio visual .http editor with live 200 OK JSON response, Tests 2/2, Contract and Benchmark tabs, and the sidebar panel",
-      "caption": "Visual .http custom editor with live JSON response, tests, contract diff, benchmark, and sidebar",
+      "alt": "Dark HTTP Studio and Workspace Explorer showing POST Create Order in staging, 200 OK JSON response, 42 ms timing, and 3/3 passing tests",
+      "caption": "HTTP Studio & Workspace Explorer (Dark) — visual .http editor, staging env, 200 OK JSON, timing & 3/3 tests",
       "theme": "dark"
     },
     {
       "path": "images/screenshot-light.png",
-      "alt": "API Studio visual .http editor in Light Mode showing live 200 OK JSON response, Tests 2/2, Agent menu, and sidebar panel",
-      "caption": "Visual .http custom editor and sidebar panel in Light Mode",
+      "alt": "Light HTTP Studio showing GET List Orders with OAuth 2.0 Client Credentials cached token, 200 OK JSON response, 3/3 tests, and sidebar",
+      "caption": "HTTP Studio & OAuth 2.0 (Light) — light-theme .http editor, cached OAuth 2.0 auth, 200 OK JSON & workspace sidebar",
       "theme": "light"
     },
     {
       "path": "images/screenshot-graphql-dark.png",
-      "alt": "GraphQL Studio custom editor for .graphql files with query editor, variables JSON, headers, and live schema introspection",
-      "caption": "Dedicated GraphQL Studio custom editor with live __schema introspection",
+      "alt": "Dark GraphQL Studio showing the introspected Schema Explorer with queries, mutations, subscriptions, and types alongside a 200 OK JSON response",
+      "caption": "GraphQL Studio & Live Schema Explorer (Dark) — introspected queries, mutations, subscriptions, types & 200 OK JSON",
       "theme": "dark"
     },
     {
       "path": "images/screenshot-graphql-light.png",
-      "alt": "GraphQL Studio custom editor in Light Mode with query editor, variables JSON, live response, and sidebar panel",
-      "caption": "GraphQL Studio custom editor and sidebar panel in Light Mode",
+      "alt": "Light GraphQL Studio showing OrderUpdated subscription, JSON variables, and live Subscriptions (3 · Live) graphql-transport-ws event feed",
+      "caption": "GraphQL Studio & Live Subscriptions (Light) — .graphql operations, JSON variables & live graphql-transport-ws feed",
       "theme": "light"
+    },
+    {
+      "path": "images/screenshot-grpc-mcp-dark.png",
+      "alt": "Dark v2.0 showcase: gRPC Studio HTTP/2 bidirectional streaming with Server Reflection v1, MCP JSON-Schema tool forms, and Recording Proxy",
+      "caption": "gRPC Studio, MCP Form Studio & Recording Proxy (Dark) — HTTP/2 reflection & streaming, MCP forms & proxy capture",
+      "theme": "dark"
+    },
+    {
+      "path": "images/screenshot-tools-dark.png",
+      "alt": "Dark pro workflows: Environment Matrix with Orca Keyring secrets, Timing Waterfall & TLS 1.3 inspector, CSV/JSON runner, and Mod+K palette",
+      "caption": "Pro Workflows (Dark) — Environment Matrix with Keyring secrets, Timing/TLS 1.3, CSV/JSON runner & Mod+K palette",
+      "theme": "dark"
     }
   ]
 }

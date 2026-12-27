@@ -286,7 +286,7 @@ function openGqlCodegenDialog(): void {
 
   const maskRow = document.createElement('label')
   maskRow.className = 'row'
-  maskRow.style.cssText = 'font-size:0.75rem;cursor:pointer;'
+  maskRow.style.cssText = 'font-size:0.75rem;min-block-size:24px;cursor:pointer;'
   const maskCb = document.createElement('input')
   maskCb.type = 'checkbox'
   maskCb.checked = codegenMaskSecrets

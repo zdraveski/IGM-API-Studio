@@ -387,7 +387,7 @@ for (const target of CODEGEN_TARGETS) {
 codeHead.append(codeTitle, codeLangSel)
 const codeMaskRow = document.createElement('label')
 codeMaskRow.className = 'row'
-codeMaskRow.style.cssText = 'font-size:0.75rem;cursor:pointer;'
+codeMaskRow.style.cssText = 'font-size:0.75rem;min-block-size:24px;cursor:pointer;'
 const codeMaskCb = document.createElement('input')
 codeMaskCb.type = 'checkbox'
 codeMaskCb.checked = true

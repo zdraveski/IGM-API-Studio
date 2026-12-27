@@ -312,7 +312,7 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       if ((baseCounts.get(parts.base.toLowerCase()) || 0) > 1) {
         const dirHint = document.createElement('span')
         dirHint.className = 'muted'
-        dirHint.style.cssText = 'margin-inline-start:6px;font-size:0.72rem;opacity:0.8;'
+        dirHint.style.cssText = 'margin-inline-start:6px;font-size:0.75rem;'
         dirHint.textContent = parts.dir.replace(/\/+$/, '') || '.'
         lbl.append(dirHint)
       }
