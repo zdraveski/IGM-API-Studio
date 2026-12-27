@@ -239,3 +239,27 @@ test('3-way mergeHttpDocuments avoids duplicates on top-insert, respects externa
   assert.equal(merged.requests[1].body, '{"local":true}')
   assert.ok(merged.requests[1].headers.some((h) => h.key === 'X-Outside'))
 })
+
+test('parses divider-less top # @sleep/# @retry directives and preserves them through 3-way merge', () => {
+  const dividerless = `# @sleep 25ms\n# @retry 2 50ms\nGET http://localhost/top\n`
+  const parsed = parseHttpDocument(dividerless)
+  assert.equal(parsed.preamble.length, 0)
+  assert.equal(parsed.requests.length, 1)
+  assert.equal(parsed.requests[0].sleepMs, 25)
+  assert.equal(parsed.requests[0].retryCount, 2)
+  assert.equal(parsed.requests[0].retryDelayMs, 50)
+
+  const base = parseHttpDocument(`### Health\nGET http://localhost/health\n`)
+  const outside = parseHttpDocument(
+    `### Health\n# @sleep 150ms\nGET http://localhost/health\nX-Agent: 1\n`
+  )
+  const mine = structuredClone(base)
+  mine.requests[0].retryCount = 3
+  mine.requests[0].retryDelayMs = 250
+
+  const merged = mergeHttpDocuments(base, outside, mine)
+  assert.equal(merged.requests[0].sleepMs, 150)
+  assert.equal(merged.requests[0].retryCount, 3)
+  assert.equal(merged.requests[0].retryDelayMs, 250)
+  assert.ok(merged.requests[0].headers.some((h) => h.key === 'X-Agent'))
+})

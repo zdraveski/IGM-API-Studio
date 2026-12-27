@@ -410,6 +410,8 @@ export function parseHttpDocument(text: string): HttpDocument {
         if (
           EXPECT_RE.test(trimmed) ||
           SET_CAPTURE_RE.test(trimmed) ||
+          SLEEP_RE.test(trimmed) ||
+          RETRY_RE.test(trimmed) ||
           AUTH_APIKEY_RE.test(trimmed) ||
           AUTH_OAUTH2_RE.test(trimmed) ||
           NAME_TAG_RE.test(trimmed)
@@ -1114,6 +1116,9 @@ function mergeRequestFields(
     auth: pick('auth'),
     expects: pick('expects'),
     captures: pick('captures'),
+    ...(pick('sleepMs') !== undefined ? { sleepMs: pick('sleepMs') } : {}),
+    ...(pick('retryCount') !== undefined ? { retryCount: pick('retryCount') } : {}),
+    ...(pick('retryDelayMs') !== undefined ? { retryDelayMs: pick('retryDelayMs') } : {}),
     comments: pick('comments')
   }
 }

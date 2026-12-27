@@ -190,6 +190,7 @@ export async function executeGrpcUnaryCall(options: GrpcCallOptions): Promise<Gr
 
   return await new Promise<GrpcCallResult>((resolve) => {
     let settled = false
+    let streamEnded = false
     let req: http2.ClientHttp2Stream | null = null
     const respHeaders: Record<string, string> = {}
     const respTrailers: Record<string, string> = {}
@@ -239,12 +240,36 @@ export async function executeGrpcUnaryCall(options: GrpcCallOptions): Promise<Gr
     options.signal?.addEventListener('abort', onAbort, { once: true })
 
     client.on('error', (err) => {
-      fail(14, err instanceof Error ? err.message : String(err))
+      if (!settled && !streamEnded) fail(14, err instanceof Error ? err.message : String(err))
+    })
+    client.on('goaway', (errorCode, lastStreamID) => {
+      if (
+        !settled &&
+        !streamEnded &&
+        (errorCode !== 0 || !req || req.id === undefined || lastStreamID < req.id)
+      ) {
+        fail(14, `HTTP/2 GOAWAY received (code ${errorCode}).`)
+      }
+    })
+    client.on('close', () => {
+      if (!settled && !streamEnded) {
+        fail(14, 'gRPC HTTP/2 session closed before completing response.')
+      }
     })
 
     req = client.request(reqHeaders)
     req.on('error', (err) => {
-      fail(14, err instanceof Error ? err.message : String(err))
+      if (!settled && !streamEnded) fail(14, err instanceof Error ? err.message : String(err))
+    })
+    req.on('close', () => {
+      if (!settled && !streamEnded) {
+        const rst = req?.rstCode ?? 0
+        if (rst !== 0) {
+          fail(rst === 8 ? 1 : 14, `gRPC stream reset by peer (HTTP/2 RST_STREAM code ${rst}).`)
+        } else if (!respHeaders[':status']) {
+          fail(14, 'gRPC stream closed without response headers.')
+        }
+      }
     })
 
     req.on('response', (hdrs) => {
@@ -270,9 +295,19 @@ export async function executeGrpcUnaryCall(options: GrpcCallOptions): Promise<Gr
     })
 
     req.on('end', () => {
+      streamEnded = true
       void (async () => {
+        const rst = req?.rstCode ?? 0
+        if (rst !== 0) {
+          fail(rst === 8 ? 1 : 14, `gRPC stream reset by peer (HTTP/2 RST_STREAM code ${rst}).`)
+          return
+        }
+        if (respHeaders[':status'] === undefined) {
+          fail(14, 'gRPC stream ended without HTTP/2 :status response header.')
+          return
+        }
         const rawStatusStr = respTrailers['grpc-status'] ?? respHeaders['grpc-status']
-        const httpStatus = Number(respHeaders[':status'] || 200)
+        const httpStatus = Number(respHeaders[':status'])
         const grpcStatus =
           rawStatusStr !== undefined && /^\d+$/.test(rawStatusStr.trim())
             ? Number(rawStatusStr.trim())
@@ -289,30 +324,43 @@ export async function executeGrpcUnaryCall(options: GrpcCallOptions): Promise<Gr
         }
 
         let responseJson: unknown = undefined
-        if (combined.byteLength >= 5) {
+        if (combined.byteLength > 0) {
+          if (combined.byteLength < 5) {
+            fail(13, `Truncated gRPC frame header (${combined.byteLength} bytes).`)
+            return
+          }
           const compressedFlag = combined.readUInt8(0)
+          if (compressedFlag !== 0 && compressedFlag !== 1) {
+            fail(13, `Unsupported gRPC compression flag: ${compressedFlag}.`)
+            return
+          }
           const msgLen = combined.readUInt32BE(1)
-          if (5 + msgLen <= combined.byteLength) {
-            let msgBuf: Buffer = combined.subarray(5, 5 + msgLen)
-            if (compressedFlag === 1) {
-              try {
-                msgBuf = await gunzipBounded(msgBuf, MAX_GRPC_BODY_BYTES)
-              } catch (err) {
-                fail(13, err instanceof Error ? err.message : 'Failed to decompress gRPC payload.')
-                return
-              }
-            }
+          if (5 + msgLen > combined.byteLength) {
+            fail(
+              13,
+              `Truncated gRPC frame payload (expected ${msgLen} bytes, received ${combined.byteLength - 5}).`
+            )
+            return
+          }
+          let msgBuf: Buffer = combined.subarray(5, 5 + msgLen)
+          if (compressedFlag === 1) {
             try {
-              responseJson = decodeProtoMessage(schema, method.outputType, new Uint8Array(msgBuf))
+              msgBuf = await gunzipBounded(msgBuf, MAX_GRPC_BODY_BYTES)
             } catch (err) {
-              fail(
-                13,
-                `Failed to decode Protobuf response (${method.outputType}): ${err instanceof Error ? err.message : String(err)}`
-              )
+              fail(13, err instanceof Error ? err.message : 'Failed to decompress gRPC payload.')
               return
             }
           }
-        } else if (grpcStatus === 0 && combined.byteLength === 0) {
+          try {
+            responseJson = decodeProtoMessage(schema, method.outputType, new Uint8Array(msgBuf))
+          } catch (err) {
+            fail(
+              13,
+              `Failed to decode Protobuf response (${method.outputType}): ${err instanceof Error ? err.message : String(err)}`
+            )
+            return
+          }
+        } else if (grpcStatus === 0 && httpStatus < 400) {
           responseJson = {}
         }
 

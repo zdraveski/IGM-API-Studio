@@ -2573,6 +2573,101 @@ test('imports HAR 1.2 (filtering static assets & cookies) and Insomnia v4 collec
     key: 'X-Api-Key',
     value: '{{apiKey}}'
   })
+
+  // Hardening: HAR scrubs non-Bearer Auth, Proxy-Authorization, X-Api-Key/X-CSRF-Token,
+  // sensitive query params, keeps sibling origins intact, normalizes uppercase/default-port origin,
+  // strips CR/LF, tolerates null array entries, and bounds huge postData bodies.
+  const hostileHar = JSON.stringify({
+    log: {
+      entries: [
+        null,
+        {
+          _resourceType: 'fetch',
+          request: {
+            method: 'POST',
+            url: 'https://API.TEST:443/v1/items?api_key=RAW_Q_SECRET&page=2',
+            headers: [
+              null,
+              { name: 'Authorization', value: 'Token ghp_RAW_TOKEN' },
+              { name: 'Proxy-Authorization', value: 'Basic RAW_PROXY_CREDS' },
+              { name: 'X-Api-Key', value: 'RAW_API_KEY_99' },
+              { name: 'X-CSRF-Token', value: 'RAW_CSRF_99' },
+              { name: 'X-Custom', value: 'ok\r\nInjected: bad' }
+            ],
+            postData: { mimeType: 'text/plain', text: 'A'.repeat(250_000) }
+          },
+          response: { content: { mimeType: 'application/json' } }
+        },
+        {
+          _resourceType: 'fetch',
+          request: {
+            method: 'GET',
+            url: 'https://api.test/v1/orders',
+            headers: []
+          },
+          response: { content: { mimeType: 'application/json' } }
+        },
+        {
+          _resourceType: 'fetch',
+          request: {
+            method: 'GET',
+            url: 'https://api.test.evil.net/v1/leak',
+            headers: []
+          },
+          response: { content: { mimeType: 'application/json' } }
+        }
+      ]
+    }
+  })
+  const hostileHarDoc = importHarArchive(hostileHar)
+  assert.equal(hostileHarDoc.requests.length, 3)
+  assert.equal(hostileHarDoc.requests[0].url, '{{baseUrl}}/v1/items?api_key={{PARAM_API_KEY}}&page=2')
+  assert.equal(hostileHarDoc.requests[2].url, 'https://api.test.evil.net/v1/leak')
+  const hMap = new Map(hostileHarDoc.requests[0].headers.map((h) => [h.key.toLowerCase(), h.value]))
+  assert.equal(hMap.get('authorization'), 'Token {{API_TOKEN}}')
+  assert.equal(hMap.get('proxy-authorization'), 'Basic {{API_TOKEN}}')
+  assert.equal(hMap.get('x-api-key'), '{{HEADER_X_API_KEY}}')
+  assert.equal(hMap.get('x-csrf-token'), '{{HEADER_X_CSRF_TOKEN}}')
+  assert.equal(hMap.get('x-custom'), 'ok Injected: bad')
+  const serializedHar = serializeHttpDocument(hostileHarDoc)
+  for (const secret of ['RAW_Q_SECRET', 'ghp_RAW_TOKEN', 'RAW_PROXY_CREDS', 'RAW_API_KEY_99', 'RAW_CSRF_99']) {
+    assert.ok(!serializedHar.includes(secret), `HAR import leaked ${secret}`)
+  }
+  assert.ok(hostileHarDoc.requests[0].body.length <= 200_100)
+
+  // Hardening: Insomnia preserves #fragment when appending query params, strips OS paths from multipart
+  // file names, strips CR/LF from env/header values, and tolerates null items.
+  const hostileInsomnia = JSON.stringify({
+    _type: 'export',
+    __export_format: 4,
+    resources: [
+      null,
+      { _id: 'env_1', _type: 'environment', data: { baseUrl: 'https://ins.test\r\n@evil = 1' } },
+      {
+        _id: 'req_2',
+        _type: 'request',
+        name: 'Upload\nDoc',
+        method: 'POST',
+        url: '{{ _.baseUrl }}/upload#sec',
+        parameters: [null, { name: 'mode', value: 'fast' }],
+        headers: [null, { name: 'X-Note', value: 'line1\r\nline2' }],
+        body: {
+          mimeType: 'multipart/form-data',
+          params: [
+            null,
+            { name: 'doc', type: 'file', fileName: 'C:\\Users\\alice\\secrets\\report.pdf' }
+          ]
+        }
+      }
+    ]
+  })
+  const hostileInsDoc = importInsomniaExport(hostileInsomnia)
+  assert.equal(hostileInsDoc.variables[0]?.value, 'https://ins.test @evil = 1')
+  assert.equal(hostileInsDoc.requests[0].name, 'Upload Doc')
+  assert.equal(hostileInsDoc.requests[0].url, '{{baseUrl}}/upload?mode=fast#sec')
+  assert.equal(hostileInsDoc.requests[0].headers[0]?.value, 'line1 line2')
+  assert.equal(hostileInsDoc.requests[0].bodyKind, 'multipart')
+  assert.equal(hostileInsDoc.requests[0].formFields?.[0]?.value, './report.pdf')
 })
 
 test('supports # @sleep and # @retry flow directives with backoff, abort cancellation, and CI export parity', async () => {
@@ -2628,12 +2723,10 @@ GET http://127.0.0.1:${port}/flaky
     assert.ok(/cancel/i.test(cancelled.response.error || ''))
     assert.ok(Date.now() - cancelStart < 1000)
 
-    // CI export preserves sleep & retry and succeeds on flaky server
-    hits = 0
+    // CI export preserves sleep & retry and succeeds on flaky server — including WITHOUT # @expect status
+    const noExpectDoc = parseHttpDocument(`### Flaky No Expect\n# @retry 3 30ms\nGET http://127.0.0.1:${port}/flaky\n`)
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-retry-ci-'))
     try {
-      const sp = path.join(tmpDir, 'retry.test.mjs')
-      fs.writeFileSync(sp, generateCiTestScript(doc), 'utf8')
       const isoEnv: NodeJS.ProcessEnv = {
         PATH: process.env.PATH || '',
         HOME: tmpDir,
@@ -2643,14 +2736,57 @@ GET http://127.0.0.1:${port}/flaky
       }
       if (process.env.SYSTEMROOT) isoEnv.SYSTEMROOT = process.env.SYSTEMROOT
       if (process.env.COMSPEC) isoEnv.COMSPEC = process.env.COMSPEC
+
+      hits = 0
+      const sp = path.join(tmpDir, 'retry.test.mjs')
+      fs.writeFileSync(sp, generateCiTestScript(doc), 'utf8')
       const { stdout } = await execFileAsync(process.execPath, ['--test', '--test-reporter=tap', sp], {
         env: isoEnv,
         cwd: tmpDir,
         timeout: 15000
       })
       assert.ok(stdout.includes('ok ') && hits === 3)
+
+      hits = 0
+      const spNoExp = path.join(tmpDir, 'retry-no-expect.test.mjs')
+      fs.writeFileSync(spNoExp, generateCiTestScript(noExpectDoc), 'utf8')
+      const { stdout: stdout2 } = await execFileAsync(
+        process.execPath,
+        ['--test', '--test-reporter=tap', spNoExp],
+        { env: isoEnv, cwd: tmpDir, timeout: 15000 }
+      )
+      assert.ok(stdout2.includes('ok ') && hits === 3)
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+
+    // Worker RPC http.send preserves sleepMs/retryCount/retryDelayMs while http.benchmark zeroes them
+    const host = mockHost({
+      results: {
+        'workspace.readContext': { workspaceId: 'ws-flow', branch: 'main', displayName: 'flow', terminals: [] },
+        'workspace.list': { workspaces: [], truncated: false },
+        'secrets.protection': { status: 'os-keyring' },
+        'statusBar.update': { ok: true }
+      },
+      settings: { defaultTimeoutMs: 5000, followRedirects: false, allowInsecureLocalhost: true }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      hits = 0
+      const rpcRes = await worker.request('http.send', { request: doc.requests[0] })
+      assert.equal(rpcRes.response.status, 200)
+      assert.equal(rpcRes.response.attempts, 3)
+
+      const b0 = Date.now()
+      const benchRes = await worker.request('http.benchmark', {
+        request: { ...doc.requests[0], sleepMs: 10_000, retryCount: 5, retryDelayMs: 5000 },
+        count: 2,
+        concurrency: 1
+      })
+      assert.equal(benchRes.totalRequests, 2)
+      assert.ok(Date.now() - b0 < 2000, 'http.benchmark must not sleep or retry')
+    } finally {
+      await worker.deactivate()
     }
   } finally {
     srv.closeAllConnections?.()
@@ -2800,10 +2936,86 @@ test('executes OAuth 2.0 Authorization Code + PKCE end-to-end with state verific
     assert.equal(apiRes.response.status, 200)
     assert.equal(lastSeenAuth, 'Bearer pkce-live-access-token')
     assert.equal(tokenHits, 1)
+
+    // 4. Malformed callback request-target returns HTTP 400 without crashing callback listener
+    const malStart = await worker.request('auth.startOAuthPkce', {
+      authUrl: `http://127.0.0.1:${port}/authorize`,
+      tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+      clientId: 'mal-client'
+    })
+    const malPort = Number(new URL(malStart.callbackUrl).port)
+    const rawResp = await new Promise<string>((resolve, reject) => {
+      const sock = net.connect(malPort, '127.0.0.1', () => {
+        sock.write('GET http://[bad HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+      })
+      let data = ''
+      sock.setEncoding('utf8')
+      sock.on('data', (c) => {
+        data += c
+      })
+      sock.on('end', () => resolve(data))
+      sock.on('error', reject)
+    })
+    assert.ok(rawResp.startsWith('HTTP/1.1 400'), `expected HTTP 400, got: ${rawResp.slice(0, 60)}`)
   } finally {
     await worker.deactivate()
     oauthSrv.closeAllConnections?.()
     await new Promise<void>((r) => oauthSrv.close(() => r()))
+  }
+
+  // 5. Cancelling (via worker.deactivate) during a slow post-callback token exchange aborts POST promptly
+  let slowTokenReceived!: () => void
+  const slowTokenArrived = new Promise<void>((r) => {
+    slowTokenReceived = r
+  })
+  const slowTimers: ReturnType<typeof setTimeout>[] = []
+  const slowOAuthSrv = http.createServer((req, res) => {
+    if (req.url === '/slow-token') {
+      slowTokenReceived()
+      const t = setTimeout(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ access_token: 'late-token', expires_in: 60 }))
+        }
+      }, 15_000)
+      slowTimers.push(t)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise<void>((r) => slowOAuthSrv.listen(0, '127.0.0.1', r))
+  const slowPort = (slowOAuthSrv.address() as { port: number }).port
+  const slowHost = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-pkce2', branch: 'main', displayName: 'pkce2', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 15_000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const slowWorker = await mountWorker(workerModule, { host: slowHost })
+  try {
+    const started = await slowWorker.request('auth.startOAuthPkce', {
+      authUrl: `http://127.0.0.1:${slowPort}/authorize`,
+      tokenUrl: `http://127.0.0.1:${slowPort}/slow-token`,
+      clientId: 'slow-client'
+    })
+    const st = new URL(started.authorizeUrl).searchParams.get('state') || ''
+    const awaitP = slowWorker.request('auth.awaitOAuthPkce', { sessionId: started.sessionId })
+    awaitP.catch(() => undefined)
+    const cbRes = await fetch(`${started.callbackUrl}?code=slow-code&state=${encodeURIComponent(st)}`)
+    assert.equal(cbRes.status, 200)
+    await slowTokenArrived
+    const tCancel = Date.now()
+    await slowWorker.deactivate()
+    await assert.rejects(() => awaitP, /cancel/i)
+    assert.ok(Date.now() - tCancel < 2000, 'Slow PKCE token POST must abort promptly on cancel')
+  } finally {
+    for (const t of slowTimers) clearTimeout(t)
+    slowOAuthSrv.closeAllConnections?.()
+    await new Promise<void>((r) => slowOAuthSrv.close(() => r()))
   }
 })
 
@@ -2831,6 +3043,8 @@ message Complex {
   Meta meta = 6;
   repeated string tags = 7;
   map<string, int32> counts = 8;
+  map<bool, string> flags = 9;
+  repeated fixed64 bigIds = 10;
 }
 `
   const richSchema = parseProtoSchema(richProto)
@@ -2844,17 +3058,60 @@ message Complex {
     role: 'ADMIN',
     meta: { region: 'eu', delta: -42 },
     tags: ['alpha', 'beta'],
-    counts: { a: 1, b: 7 }
+    counts: { a: 1, b: 7 },
+    flags: { false: 'no', true: 'yes' },
+    bigIds: ['9223372036854775807']
   }
   const wire = encodeProtoMessage(richSchema, 'Complex', orig)
   const decoded = decodeProtoMessage(richSchema, 'Complex', wire)
   assert.deepEqual(decoded, orig)
 
-  // 2. Real HTTP/2 gRPC server testing unary OK, gzipped reply, and UNAUTHENTICATED trailers
+  // Protobuf wire hardening: omitted proto3 map value defaults to 0 (not ""), __proto__ map key
+  // does not pollute prototype, packed fixed64 preserves >MAX_SAFE_INTEGER and rejects truncated
+  // tails, and invalid fieldNumber 0 throws.
+  // Field 8 (counts: map<string,int32>) entry with only key "zero" (tag 0x0a len 4 "zero"), no value field 2
+  const omittedMapValWire = new Uint8Array([0x42, 0x06, 0x0a, 0x04, 0x7a, 0x65, 0x72, 0x6f])
+  const decOmitted = decodeProtoMessage(richSchema, 'Complex', omittedMapValWire)
+  assert.deepEqual(decOmitted.counts, { zero: 0 })
+
+  // Field 8 entry with key "__proto__" and value 42
+  const protoKeyBytes = Buffer.from('__proto__', 'utf8')
+  const entryBuf = Buffer.concat([
+    Buffer.from([0x0a, protoKeyBytes.length]),
+    protoKeyBytes,
+    Buffer.from([0x10, 42])
+  ])
+  const protoMapWire = Uint8Array.from([0x42, entryBuf.length, ...entryBuf])
+  const decProtoKey = decodeProtoMessage(richSchema, 'Complex', protoMapWire)
+  const countsObj = decProtoKey.counts as Record<string, unknown>
+  assert.equal(Object.getPrototypeOf(countsObj), Object.prototype)
+  assert.equal(Object.prototype.hasOwnProperty.call(countsObj, '__proto__'), true)
+  assert.equal(countsObj['__proto__'], 42)
+
+  // Packed fixed64 field 10 (tag (10<<3)|2 = 0x52) with 9223372036854775807n (0x7fffffffffffffff LE)
+  const packedF64 = Buffer.alloc(10)
+  packedF64[0] = 0x52
+  packedF64[1] = 8
+  packedF64.writeBigUInt64LE(9223372036854775807n, 2)
+  const decPacked = decodeProtoMessage(richSchema, 'Complex', new Uint8Array(packedF64))
+  assert.deepEqual(decPacked.bigIds, ['9223372036854775807'])
+
+  // Truncated packed fixed64 (5 bytes instead of multiple of 8) must throw
+  assert.throws(
+    () => decodeProtoMessage(richSchema, 'Complex', new Uint8Array([0x52, 5, 1, 2, 3, 4, 5])),
+    /truncated/i
+  )
+  // Field number 0 on wire must throw
+  assert.throws(
+    () => decodeProtoMessage(richSchema, 'Complex', new Uint8Array([0x00, 0x01])),
+    /field number/i
+  )
+
+  // 2. Real HTTP/2 gRPC server testing unary OK, gzipped reply + immediate GOAWAY(0), UNAUTHENTICATED,
+  //    RST_STREAM abort before headers, truncated LPM frame, and unsupported compression flag
   const sampleSchema = parseProtoSchema(SAMPLE_GRPC_PROTO)
   let seenAuth = ''
-  let sendGzip = false
-  let sendAuthErr = false
+  let mode: 'ok' | 'gzip-goaway' | 'auth-err' | 'rst-cancel' | 'truncated-lpm' | 'bad-comp' = 'ok'
 
   const h2Srv = http2.createServer()
   h2Srv.on('stream', (stream, headers) => {
@@ -2863,7 +3120,31 @@ message Complex {
     const bufs: Buffer[] = []
     stream.on('data', (c: Buffer) => bufs.push(c))
     stream.on('end', () => {
-      if (sendAuthErr) {
+      if (mode === 'rst-cancel') {
+        stream.close(http2.constants.NGHTTP2_CANCEL)
+        return
+      }
+      if (mode === 'truncated-lpm') {
+        stream.respond(
+          { ':status': 200, 'content-type': 'application/grpc' },
+          { waitForTrailers: true }
+        )
+        stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }))
+        // Declares 999 bytes but sends 0 payload bytes
+        const badFrame = Buffer.from([0, 0, 0, 3, 231])
+        stream.end(badFrame)
+        return
+      }
+      if (mode === 'bad-comp') {
+        stream.respond(
+          { ':status': 200, 'content-type': 'application/grpc' },
+          { waitForTrailers: true }
+        )
+        stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }))
+        stream.end(Buffer.from([2, 0, 0, 0, 0]))
+        return
+      }
+      if (mode === 'auth-err') {
         stream.respond(
           {
             ':status': 200,
@@ -2887,9 +3168,10 @@ message Complex {
         message: `Hello ${reqObj.name} x${reqObj.count} [${((reqObj.tags as string[]) || []).join(',')}]`,
         ok: true
       })
-      const payloadBuf = sendGzip ? zlib.gzipSync(Buffer.from(replyBytes)) : Buffer.from(replyBytes)
+      const useGzip = mode === 'gzip-goaway'
+      const payloadBuf = useGzip ? zlib.gzipSync(Buffer.from(replyBytes)) : Buffer.from(replyBytes)
       const frame = Buffer.allocUnsafe(5 + payloadBuf.byteLength)
-      frame.writeUInt8(sendGzip ? 1 : 0, 0)
+      frame.writeUInt8(useGzip ? 1 : 0, 0)
       frame.writeUInt32BE(payloadBuf.byteLength, 1)
       payloadBuf.copy(frame, 5)
 
@@ -2899,6 +3181,9 @@ message Complex {
       )
       stream.on('wantTrailers', () => {
         stream.sendTrailers({ 'grpc-status': '0', 'x-rpc-server': 'test-h2' })
+        if (useGzip) {
+          stream.session?.close()
+        }
       })
       stream.end(frame)
     })
@@ -2935,7 +3220,7 @@ message Complex {
     assert.deepEqual(r1.responseJson, { message: 'Hello Orca x3 [fast,native]', ok: true })
     assert.equal(r1.trailers['x-rpc-server'], 'test-h2')
 
-    sendGzip = true
+    mode = 'gzip-goaway'
     const r2 = await worker.request('grpc.call', {
       targetUrl: `http://127.0.0.1:${port}`,
       protoText: SAMPLE_GRPC_PROTO,
@@ -2946,8 +3231,7 @@ message Complex {
     assert.equal(r2.ok, true)
     assert.deepEqual(r2.responseJson, { message: 'Hello Gzip x1 []', ok: true })
 
-    sendGzip = false
-    sendAuthErr = true
+    mode = 'auth-err'
     const r3 = await worker.request('grpc.call', {
       targetUrl: `http://127.0.0.1:${port}`,
       protoText: SAMPLE_GRPC_PROTO,
@@ -2959,6 +3243,41 @@ message Complex {
     assert.equal(r3.grpcStatus, 16)
     assert.equal(r3.grpcStatusName, 'UNAUTHENTICATED')
     assert.equal(r3.grpcMessage, 'bad token')
+
+    mode = 'rst-cancel'
+    const r4 = await worker.request('grpc.call', {
+      targetUrl: `http://127.0.0.1:${port}`,
+      protoText: SAMPLE_GRPC_PROTO,
+      serviceName: 'greeter.v1.Greeter',
+      methodName: 'SayHello',
+      payloadJson: '{}'
+    })
+    assert.equal(r4.ok, false)
+    assert.notEqual(r4.grpcStatus, 0)
+
+    mode = 'truncated-lpm'
+    const r5 = await worker.request('grpc.call', {
+      targetUrl: `http://127.0.0.1:${port}`,
+      protoText: SAMPLE_GRPC_PROTO,
+      serviceName: 'greeter.v1.Greeter',
+      methodName: 'SayHello',
+      payloadJson: '{}'
+    })
+    assert.equal(r5.ok, false)
+    assert.equal(r5.grpcStatus, 13)
+    assert.ok(/truncated/i.test(r5.error || ''))
+
+    mode = 'bad-comp'
+    const r6 = await worker.request('grpc.call', {
+      targetUrl: `http://127.0.0.1:${port}`,
+      protoText: SAMPLE_GRPC_PROTO,
+      serviceName: 'greeter.v1.Greeter',
+      methodName: 'SayHello',
+      payloadJson: '{}'
+    })
+    assert.equal(r6.ok, false)
+    assert.equal(r6.grpcStatus, 13)
+    assert.ok(/compression/i.test(r6.error || ''))
   } finally {
     await worker.deactivate()
     await new Promise<void>((r) => h2Srv.close(() => r()))

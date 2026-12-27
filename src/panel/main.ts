@@ -126,6 +126,7 @@ let mcpLastLatencyMs = 0
 
 // gRPC / Protobuf Unary Inspector state
 let grpcProtoText = SAMPLE_GRPC_PROTO
+let grpcLastParsedProto = SAMPLE_GRPC_PROTO
 let grpcSchema: ProtoSchema = parseProtoSchema(SAMPLE_GRPC_PROTO)
 let grpcSelectedKey = grpcSchema.services[0]?.methods[0]
   ? `${grpcSchema.services[0].fullName}/${grpcSchema.services[0].methods[0].name}`
@@ -1456,7 +1457,7 @@ async function discoverMcpServer(): Promise<void> {
     showToast(err instanceof Error ? err.message : 'MCP connection failed', 'err')
   } finally {
     mcpBusy = false
-    if (activeTab === 'streams') renderBody()
+    if (activeTab === 'streams' && streamKind === 'mcp') renderBody()
   }
 }
 
@@ -1510,7 +1511,7 @@ async function invokeMcpTool(): Promise<void> {
     showToast(err instanceof Error ? err.message : 'MCP tool call failed', 'err')
   } finally {
     mcpBusy = false
-    if (activeTab === 'streams') renderBody()
+    if (activeTab === 'streams' && streamKind === 'mcp') renderBody()
   }
 }
 
@@ -1541,15 +1542,42 @@ async function invokeGrpcCall(): Promise<void> {
     showToast('Enter a gRPC server URL first (e.g. http://127.0.0.1:50051).', 'warn')
     return
   }
+  if (grpcProtoText !== grpcLastParsedProto) {
+    try {
+      grpcSchema = parseProtoSchema(grpcProtoText)
+      grpcLastParsedProto = grpcProtoText
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to parse .proto schema.', 'err')
+      return
+    }
+  }
   const methods = listUnaryGrpcMethods(grpcSchema)
   const chosen = methods.find((m) => m.key === grpcSelectedKey) || methods[0]
   if (!chosen) {
     showToast('Paste a .proto schema with at least one service rpc and click Parse.', 'warn')
     return
   }
+  grpcSelectedKey = chosen.key
+  if (chosen.streaming) {
+    showToast('Streaming RPCs are not supported yet — choose a unary RPC method.', 'warn')
+    return
+  }
+  const trimmedPay = grpcPayloadJson.trim()
+  if (trimmedPay) {
+    try {
+      const parsed = JSON.parse(trimmedPay)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        showToast('gRPC request payload must be a JSON object.', 'err')
+        return
+      }
+    } catch {
+      showToast('gRPC request payload must be valid JSON.', 'err')
+      return
+    }
+  }
   grpcBusy = true
   grpcAbort = new AbortController()
-  if (activeTab === 'streams') renderBody()
+  if (activeTab === 'streams' && streamKind === 'grpc') renderBody()
   try {
     const res = await orca.plugin.request(
       'grpc.call',
@@ -1576,7 +1604,7 @@ async function invokeGrpcCall(): Promise<void> {
   } finally {
     grpcBusy = false
     grpcAbort = null
-    if (activeTab === 'streams') renderBody()
+    if (activeTab === 'streams' && streamKind === 'grpc') renderBody()
   }
 }
 
@@ -1589,7 +1617,7 @@ function renderStreamsTab(): void {
   row1.className = 'row wrap'
   const kindSel = document.createElement('select')
   kindSel.setAttribute('aria-label', 'Stream, MCP, or gRPC protocol')
-  kindSel.disabled = Boolean(activeConn)
+  kindSel.disabled = Boolean(activeConn || grpcBusy || mcpBusy)
   for (const [val, txt] of [
     ['ws', 'WebSocket'],
     ['sse', 'SSE / AI Stream'],
@@ -1673,6 +1701,7 @@ function renderStreamsTab(): void {
     sampleBtn.textContent = 'Sample'
     sampleBtn.addEventListener('click', () => {
       grpcProtoText = SAMPLE_GRPC_PROTO
+      grpcLastParsedProto = SAMPLE_GRPC_PROTO
       grpcSchema = parseProtoSchema(grpcProtoText)
       const methods = listUnaryGrpcMethods(grpcSchema)
       grpcSelectedKey = methods[0]?.key || ''
@@ -1686,22 +1715,27 @@ function renderStreamsTab(): void {
     parseBtn.className = 'sm'
     parseBtn.textContent = 'Parse .proto'
     parseBtn.addEventListener('click', () => {
-      grpcSchema = parseProtoSchema(grpcProtoText)
-      const methods = listUnaryGrpcMethods(grpcSchema)
-      if (methods.length === 0) {
-        showToast('No service RPC definitions found in .proto schema.', 'warn')
-      } else {
-        if (!methods.some((m) => m.key === grpcSelectedKey)) {
-          grpcSelectedKey = methods[0].key
-          grpcPayloadJson = JSON.stringify(
-            buildSampleProtoPayload(grpcSchema, methods[0].inputType),
-            null,
-            2
-          )
+      try {
+        grpcSchema = parseProtoSchema(grpcProtoText)
+        grpcLastParsedProto = grpcProtoText
+        const methods = listUnaryGrpcMethods(grpcSchema)
+        if (methods.length === 0) {
+          showToast('No service RPC definitions found in .proto schema.', 'warn')
+        } else {
+          if (!methods.some((m) => m.key === grpcSelectedKey)) {
+            grpcSelectedKey = methods[0].key
+            grpcPayloadJson = JSON.stringify(
+              buildSampleProtoPayload(grpcSchema, methods[0].inputType),
+              null,
+              2
+            )
+          }
+          showToast(`Parsed ${plural(methods.length, 'RPC method')}`, 'ok')
         }
-        showToast(`Parsed ${plural(methods.length, 'RPC method')}`, 'ok')
+        renderBody()
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to parse .proto schema.', 'err')
       }
-      renderBody()
     })
     protoHead.append(protoLbl, sampleBtn, parseBtn)
 
@@ -1804,7 +1838,7 @@ function renderStreamsTab(): void {
         const pre = document.createElement('pre')
         pre.className = 'code-view'
         pre.style.maxBlockSize = '220px'
-        renderHighlightedJson(pre, JSON.stringify(grpcResult.responseJson, null, 2))
+        renderHighlightedJson(pre, resText)
         resCard.append(pre)
       }
       const trEntries = Object.entries(grpcResult.trailers || {})

@@ -107,6 +107,15 @@ function normalizeRequestInput(raw: unknown): HttpRequestBlock {
     auth: r.auth && typeof r.auth === 'object' ? r.auth : { type: 'none' },
     expects: Array.isArray(r.expects) ? r.expects : [],
     ...(Array.isArray(r.captures) ? { captures: r.captures } : {}),
+    ...(typeof r.sleepMs === 'number' && Number.isFinite(r.sleepMs) && r.sleepMs > 0
+      ? { sleepMs: clampInt(r.sleepMs, 0, 0, 60_000) }
+      : {}),
+    ...(typeof r.retryCount === 'number' && Number.isFinite(r.retryCount) && r.retryCount > 0
+      ? { retryCount: clampInt(r.retryCount, 0, 0, 10) }
+      : {}),
+    ...(typeof r.retryDelayMs === 'number' && Number.isFinite(r.retryDelayMs) && r.retryDelayMs > 0
+      ? { retryDelayMs: clampInt(r.retryDelayMs, 500, 50, 30_000) }
+      : {}),
     comments: Array.isArray(r.comments) ? r.comments : []
   }
 }
@@ -979,9 +988,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const { merged } = await resolveVariables(input.envName, input.fileVariables)
     const req = await resolveRequestOAuth(reqRaw, merged, ctx.signal)
+    const benchReq: HttpRequestBlock = { ...req, sleepMs: 0, retryCount: 0 }
 
     return await runHttpBenchmark(
-      req,
+      benchReq,
       {
         variables: merged,
         timeoutMs: settings.defaultTimeoutMs,
@@ -1382,8 +1392,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       rejectCb = rej
     })
 
+    const pkceAc = new AbortController()
     const srv = http.createServer((req, res) => {
-      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      let reqUrl: URL
+      try {
+        reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Malformed OAuth callback URL.')
+        return
+      }
       if (reqUrl.pathname !== callbackPath) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
         res.end('Not found')
@@ -1446,7 +1464,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const closeServer = () => {
       clearTimeout(timeoutTimer)
-      activePkceCleanup.delete(cancel)
       srv.closeAllConnections?.()
       try {
         srv.close()
@@ -1455,6 +1472,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
     const cancel = () => {
+      pkceAc.abort()
       if (!settled) {
         settled = true
         rejectCb(new Error('OAuth 2.0 PKCE sign-in cancelled.'))
@@ -1462,6 +1480,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       closeServer()
     }
     const timeoutTimer = setTimeout(() => {
+      pkceAc.abort()
       if (!settled) {
         settled = true
         rejectCb(new Error('OAuth 2.0 PKCE sign-in timed out waiting for browser callback (120s).'))
@@ -1473,6 +1492,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const exchangePromise = codePromise
       .then(async (code) => {
         closeServer()
+        if (pkceAc.signal.aborted) {
+          throw new Error('OAuth 2.0 PKCE sign-in cancelled.')
+        }
         const formPairs: [string, string][] = [
           ['grant_type', 'authorization_code'],
           ['code', code],
@@ -1481,7 +1503,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ['code_verifier', codeVerifier]
         ]
         if (clientSecret) formPairs.push(['client_secret', clientSecret])
-        const exchanged = await exchangeOAuthForm(tokenUrlStr, formPairs)
+        const exchanged = await exchangeOAuthForm(tokenUrlStr, formPairs, pkceAc.signal)
+        if (pkceAc.signal.aborted) {
+          throw new Error('OAuth 2.0 PKCE sign-in cancelled.')
+        }
         const cacheKey = buildOAuthCacheKey({
           tokenUrl: tokenUrlStr,
           grantType: 'authorization_code',
@@ -1509,6 +1534,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       })
       .finally(() => {
         closeServer()
+        activePkceCleanup.delete(cancel)
         pkceSessions.delete(sessionId)
       })
     // Prevent unhandled rejection if caller cancels before awaiting

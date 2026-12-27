@@ -403,7 +403,10 @@ function pushVarintBig(out: number[], value: bigint): void {
 }
 
 function pushTag(out: number[], fieldNumber: number, wireType: number): void {
-  pushVarintBig(out, BigInt((fieldNumber << 3) | (wireType & 7)))
+  if (!Number.isInteger(fieldNumber) || fieldNumber <= 0) {
+    throw new Error(`Invalid Protobuf field number: ${fieldNumber}`)
+  }
+  pushVarintBig(out, (BigInt(fieldNumber) << 3n) | BigInt(wireType & 7))
 }
 
 function pushLengthDelimited(out: number[], fieldNumber: number, payload: Uint8Array): void {
@@ -456,8 +459,12 @@ function encodeScalarField(
     return
   }
   if (typeName === 'bool') {
+    const truthy =
+      typeof val === 'string'
+        ? !['false', '0', ''].includes(val.trim().toLowerCase())
+        : Boolean(val)
     pushTag(out, fieldNumber, 0)
-    pushVarintBig(out, val ? 1n : 0n)
+    pushVarintBig(out, truthy ? 1n : 0n)
     return
   }
   if (typeName === 'int32' || typeName === 'uint32') {
@@ -616,6 +623,37 @@ function isPackableType(schema: ProtoSchema, typeName: string): boolean {
   )
 }
 
+function protoDefaultValue(schema: ProtoSchema, typeName: string): unknown {
+  if (typeName === 'string' || typeName === 'bytes') return ''
+  if (typeName === 'bool') return false
+  if (
+    [
+      'int32',
+      'int64',
+      'uint32',
+      'uint64',
+      'sint32',
+      'sint64',
+      'fixed32',
+      'fixed64',
+      'sfixed32',
+      'sfixed64',
+      'float',
+      'double'
+    ].includes(typeName)
+  ) {
+    return 0
+  }
+  const en = lookupEnum(schema, typeName)
+  if (en) return en.namesByValue[0] ?? 0
+  return {}
+}
+
+function formatBigInt64(v: bigint, signed: boolean): number | string {
+  const norm = signed ? BigInt.asIntN(64, v) : BigInt.asUintN(64, v)
+  return norm >= -9007199254740991n && norm <= 9007199254740991n ? Number(norm) : norm.toString()
+}
+
 export function decodeProtoMessage(
   schema: ProtoSchema,
   messageName: string,
@@ -636,7 +674,12 @@ export function decodeProtoMessage(
       if (!Array.isArray(out[key])) out[key] = []
       ;(out[key] as unknown[]).push(val)
     } else {
-      out[key] = val
+      Object.defineProperty(out, key, {
+        value: val,
+        enumerable: true,
+        writable: true,
+        configurable: true
+      })
     }
   }
 
@@ -645,6 +688,9 @@ export function decodeProtoMessage(
     const tagRes = readVarintBig(buf, pos)
     pos = tagRes.next
     const fieldNumber = Number(tagRes.value >> 3n)
+    if (!Number.isSafeInteger(fieldNumber) || fieldNumber <= 0) {
+      throw new Error(`Invalid Protobuf field number: ${fieldNumber}`)
+    }
     const wireType = Number(tagRes.value & 7n)
     const field = fieldsByNum.get(fieldNumber)
 
@@ -658,13 +704,8 @@ export function decodeProtoMessage(
       pos += 8
       let val: unknown
       if (field?.type === 'double') val = dv.getFloat64(0, true)
-      else if (field?.type === 'sfixed64') {
-        const b = dv.getBigInt64(0, true)
-        val = b >= -9007199254740991n && b <= 9007199254740991n ? Number(b) : b.toString()
-      } else {
-        const b = dv.getBigUint64(0, true)
-        val = b <= 9007199254740991n ? Number(b) : b.toString()
-      }
+      else if (field?.type === 'sfixed64') val = formatBigInt64(dv.getBigInt64(0, true), true)
+      else val = formatBigInt64(dv.getBigUint64(0, true), false)
       pushVal(field, fieldNumber, val)
     } else if (wireType === 2) {
       const lenRes = readVarintBig(buf, pos)
@@ -690,15 +731,35 @@ export function decodeProtoMessage(
           }
         }
         const entry = decodeProtoMessage(entrySchema, '__MapEntry__', slice, depth + 1)
-        if (!out[field.name] || typeof out[field.name] !== 'object') out[field.name] = {}
-        const mk = String(entry.key ?? '')
-        ;(out[field.name] as Record<string, unknown>)[mk] = entry.value ?? ''
+        if (!out[field.name] || typeof out[field.name] !== 'object') {
+          Object.defineProperty(out, field.name, {
+            value: {},
+            enumerable: true,
+            writable: true,
+            configurable: true
+          })
+        }
+        const rawKey = Object.prototype.hasOwnProperty.call(entry, 'key')
+          ? entry.key
+          : protoDefaultValue(schema, field.mapKeyType)
+        const rawVal = Object.prototype.hasOwnProperty.call(entry, 'value')
+          ? entry.value
+          : protoDefaultValue(schema, field.mapValType)
+        const mk = String(rawKey ?? '')
+        Object.defineProperty(out[field.name] as Record<string, unknown>, mk, {
+          value: rawVal,
+          enumerable: true,
+          writable: true,
+          configurable: true
+        })
       } else if (field?.repeated && isPackableType(schema, field.type)) {
         // Packed repeated numeric/bool/enum values
         let p = 0
         while (p < slice.length) {
           if (['fixed32', 'sfixed32', 'float'].includes(field.type)) {
-            if (p + 4 > slice.length) break
+            if (p + 4 > slice.length) {
+              throw new Error('Truncated packed 32-bit Protobuf field.')
+            }
             const dv = new DataView(slice.buffer, slice.byteOffset + p, 4)
             p += 4
             pushVal(
@@ -711,7 +772,9 @@ export function decodeProtoMessage(
                   : dv.getUint32(0, true)
             )
           } else if (['fixed64', 'sfixed64', 'double'].includes(field.type)) {
-            if (p + 8 > slice.length) break
+            if (p + 8 > slice.length) {
+              throw new Error('Truncated packed 64-bit Protobuf field.')
+            }
             const dv = new DataView(slice.buffer, slice.byteOffset + p, 8)
             p += 8
             pushVal(
@@ -719,7 +782,9 @@ export function decodeProtoMessage(
               fieldNumber,
               field.type === 'double'
                 ? dv.getFloat64(0, true)
-                : Number(field.type === 'sfixed64' ? dv.getBigInt64(0, true) : dv.getBigUint64(0, true))
+                : field.type === 'sfixed64'
+                  ? formatBigInt64(dv.getBigInt64(0, true), true)
+                  : formatBigInt64(dv.getBigUint64(0, true), false)
             )
           } else {
             const vr = readVarintBig(slice, p)

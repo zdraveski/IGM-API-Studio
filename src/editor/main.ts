@@ -102,8 +102,15 @@ let gqlVarsDraftByReqId = new Map<string, string>()
 let oauthStatusByReqId = new Map<string, { expiresAt?: number; scope?: string }>()
 let pkcePendingByReqId = new Map<
   string,
-  { authorizeUrl: string; callbackUrl: string; abort: AbortController }
+  { authorizeUrl: string; callbackUrl: string; abort: AbortController; starting?: boolean }
 >()
+
+function cancelPendingPkce(reqId: string): void {
+  const existing = pkcePendingByReqId.get(reqId)
+  if (!existing) return
+  existing.abort.abort()
+  pkcePendingByReqId.delete(reqId)
+}
 let introspectingReqId: string | null = null
 let introspectAbort: AbortController | null = null
 let introspectGen = 0
@@ -1504,6 +1511,7 @@ function renderTopBar(): void {
         onSelect: () => {
           if (httpDoc.requests.length <= 1) return
           const removed = activeRequest()
+          cancelPendingPkce(removed.id)
           const next = httpDoc.requests.filter((_, i) => i !== selectedReqIdx)
           selectedReqIdx = Math.max(0, selectedReqIdx - 1)
           commitDoc({ ...httpDoc, requests: next })
@@ -1851,6 +1859,7 @@ function renderRequestPane(): void {
       sel.append(opt)
     }
     sel.addEventListener('change', () => {
+      cancelPendingPkce(activeRequest().id)
       const t = sel.value
       const nextAuth =
         t === 'bearer'
@@ -2212,7 +2221,8 @@ function renderRequestPane(): void {
         if (rerender) renderRequestPane()
       }
 
-      gtSel.addEventListener('change', () =>
+      gtSel.addEventListener('change', () => {
+        cancelPendingPkce(activeRequest().id)
         syncOAuth(
           {
             grantType:
@@ -2224,7 +2234,7 @@ function renderRequestPane(): void {
           },
           true
         )
-      )
+      })
       urlInp.addEventListener('input', () => syncOAuth({ tokenUrl: urlInp.value }))
       cidInp.addEventListener('input', () => syncOAuth({ clientId: cidInp.value }))
       scInp.addEventListener('input', () => syncOAuth({ scope: scInp.value }))
@@ -2237,21 +2247,32 @@ function renderRequestPane(): void {
         const pkceBtn = document.createElement('button')
         pkceBtn.type = 'button'
         pkceBtn.className = pendingPkce ? 'sm danger' : 'sm primary'
-        pkceBtn.textContent = pendingPkce ? 'Cancel Sign-In' : 'Sign In (Browser PKCE)'
-        pkceBtn.disabled = locked
+        pkceBtn.textContent = pendingPkce
+          ? pendingPkce.starting
+            ? 'Starting…'
+            : 'Cancel Sign-In'
+          : 'Sign In (Browser PKCE)'
+        pkceBtn.disabled = locked || Boolean(pendingPkce?.starting)
         pkceBtn.addEventListener('click', async () => {
           const targetReq = activeRequest()
           const reqId = targetReq.id
           const existing = pkcePendingByReqId.get(reqId)
           if (existing) {
-            existing.abort.abort()
-            pkcePendingByReqId.delete(reqId)
-            renderRequestPane()
+            if (existing.starting) return
+            cancelPendingPkce(reqId)
+            if (activeRequest().id === reqId && reqTab === 'auth') renderRequestPane()
             return
           }
           const curAuth = targetReq.auth
           if (curAuth.type !== 'oauth2') return
-          pkceBtn.disabled = true
+          const abort = new AbortController()
+          pkcePendingByReqId.set(reqId, {
+            authorizeUrl: '',
+            callbackUrl: '',
+            abort,
+            starting: true
+          })
+          if (activeRequest().id === reqId && reqTab === 'auth') renderRequestPane()
           try {
             const started = await orca.plugin.request('auth.startOAuthPkce', {
               authUrl: curAuth.authUrl || '',
@@ -2264,24 +2285,30 @@ function renderRequestPane(): void {
               fileVariables: fileVarsMap(),
               ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
             })
-            const abort = new AbortController()
+            // Start worker await immediately BEFORE shell.openExternal so abort reaches worker reliably
+            const awaitPromise = orca.plugin.request(
+              'auth.awaitOAuthPkce',
+              { sessionId: started.sessionId },
+              { signal: abort.signal }
+            )
+            if (abort.signal.aborted) {
+              await awaitPromise.catch(() => undefined)
+              return
+            }
             pkcePendingByReqId.set(reqId, {
               authorizeUrl: started.authorizeUrl,
               callbackUrl: started.callbackUrl,
-              abort
+              abort,
+              starting: false
             })
-            if (activeRequest().id === reqId) renderRequestPane()
+            if (activeRequest().id === reqId && reqTab === 'auth') renderRequestPane()
             try {
               await orca.host.call('shell.openExternal', { url: started.authorizeUrl })
             } catch {
               await copyText(started.authorizeUrl)
               showToast('Authorize URL copied — open it in your browser to finish sign-in.', 'info')
             }
-            const tok = await orca.plugin.request(
-              'auth.awaitOAuthPkce',
-              { sessionId: started.sessionId },
-              { signal: abort.signal }
-            )
+            const tok = await awaitPromise
             oauthStatusByReqId.set(reqId, {
               expiresAt: tok.expiresAt,
               scope: tok.scope
@@ -2291,15 +2318,21 @@ function renderRequestPane(): void {
               'ok'
             )
           } catch (err) {
-            showToast(err instanceof Error ? err.message : 'PKCE sign-in failed', 'err')
+            if (abort.signal.aborted) {
+              showToast('PKCE sign-in cancelled.', 'info')
+            } else {
+              showToast(err instanceof Error ? err.message : 'PKCE sign-in failed', 'err')
+            }
           } finally {
-            pkcePendingByReqId.delete(reqId)
-            if (activeRequest().id === reqId) renderRequestPane()
+            if (pkcePendingByReqId.get(reqId)?.abort === abort) {
+              pkcePendingByReqId.delete(reqId)
+            }
+            if (activeRequest().id === reqId && reqTab === 'auth') renderRequestPane()
           }
         })
         fetchRow.append(pkceBtn)
 
-        if (pendingPkce) {
+        if (pendingPkce && pendingPkce.authorizeUrl) {
           const openBtn = document.createElement('button')
           openBtn.type = 'button'
           openBtn.className = 'sm ghost'
@@ -3180,13 +3213,19 @@ function renderRequestPane(): void {
     bkfInp.step = '100'
     bkfInp.inputMode = 'numeric'
     bkfInp.value = String(req.retryDelayMs || 500)
-    bkfInp.disabled = locked
+    bkfInp.disabled = locked || !(req.retryCount && req.retryCount > 0)
     bkfGrp.append(bkfLbl, bkfInp)
 
-    const syncFlow = () => {
+    const syncFlow = (clampInputs = false) => {
       const s = Math.min(60_000, Math.max(0, Math.round(Number(slpInp.value) || 0)))
       const rc = Math.min(10, Math.max(0, Math.round(Number(rtyInp.value) || 0)))
       const rd = Math.min(30_000, Math.max(50, Math.round(Number(bkfInp.value) || 500)))
+      bkfInp.disabled = locked || rc <= 0
+      if (clampInputs) {
+        slpInp.value = String(s)
+        rtyInp.value = String(rc)
+        bkfInp.value = String(rd)
+      }
       updateActiveRequest(
         (item) => {
           const next = { ...item }
@@ -3205,9 +3244,12 @@ function renderRequestPane(): void {
         450
       )
     }
-    slpInp.addEventListener('input', syncFlow)
-    rtyInp.addEventListener('input', syncFlow)
-    bkfInp.addEventListener('input', syncFlow)
+    slpInp.addEventListener('input', () => syncFlow(false))
+    rtyInp.addEventListener('input', () => syncFlow(false))
+    bkfInp.addEventListener('input', () => syncFlow(false))
+    slpInp.addEventListener('change', () => syncFlow(true))
+    rtyInp.addEventListener('change', () => syncFlow(true))
+    bkfInp.addEventListener('change', () => syncFlow(true))
 
     flowRow.append(slpGrp, rtyGrp, bkfGrp)
     content.append(flowRow)

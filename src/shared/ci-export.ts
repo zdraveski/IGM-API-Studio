@@ -350,6 +350,7 @@ test('API Studio .http suite', async (t) => {
       const baseBackoff = Math.min(30_000, Math.max(50, req.retryDelayMs || 500))
       let lastErr = null
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        let retryAfterMs = 0
         try {
       let url = resolveTemplate(req.url)
       if (!/^https?:\\/\\//i.test(url)) url = \`http://\${url}\`
@@ -417,6 +418,8 @@ test('API Studio .http suite', async (t) => {
 
       const t0 = performance.now()
       const res = await fetch(url, { method: req.method, headers, body })
+      const raRaw = res.headers.get('retry-after') || ''
+      if (/^\\d+$/.test(raRaw.trim())) retryAfterMs = Math.min(10_000, Number(raRaw.trim()) * 1000)
       const elapsedMs = Math.round((performance.now() - t0) * 10) / 10
       const text = await res.text()
       let json = undefined
@@ -491,12 +494,16 @@ test('API Studio .http suite', async (t) => {
           if (err?.name === 'AssertionError') throw err
         }
       }
+      if (attempt < maxAttempts && (res.status === 429 || res.status >= 500)) {
+        await sleep(retryAfterMs > 0 ? retryAfterMs : Math.min(30_000, baseBackoff * attempt))
+        continue
+      }
       lastErr = null
       break
         } catch (err) {
           lastErr = err
           if (attempt < maxAttempts) {
-            await sleep(Math.min(30_000, baseBackoff * attempt))
+            await sleep(retryAfterMs > 0 ? retryAfterMs : Math.min(30_000, baseBackoff * attempt))
             continue
           }
           throw err

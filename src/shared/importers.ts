@@ -1,9 +1,12 @@
 import {
+  buildUrlWithParams,
   createEmptyRequest,
   decodeBase64Utf8,
   encodePreservingTemplates,
+  parseQueryParams,
   serializeHttpDocument
 } from './http-parser'
+import { SENSITIVE_HEADER_RE, SENSITIVE_PARAM_RE } from './redaction'
 import { parseSimpleYaml } from './yaml-parser'
 import type {
   AuthConfig,
@@ -975,6 +978,43 @@ function isLikelyStaticHarEntry(entry: {
   return false
 }
 
+const MAX_HAR_BODY_CHARS = 200_000
+const MAX_INSOMNIA_REQUESTS = 150
+
+function sanitizeSingleLine(val: unknown): string {
+  return String(val ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .trim()
+}
+
+function sanitizeFileBasename(raw: unknown, fallback = 'file.bin'): string {
+  const s = sanitizeSingleLine(raw)
+  const base = s.split(/[\\/]/).pop()?.replace(/^\.+/, '') || ''
+  return base || fallback
+}
+
+function toImportPlaceholder(prefix: string, name: string): string {
+  const clean = name
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toUpperCase()
+  return `{{${prefix}${clean ? `_${clean}` : ''}}}`
+}
+
+function scrubHarQueryParams(url: string): string {
+  const { baseUrl, params, hash } = parseQueryParams(url)
+  if (params.length === 0) return url
+  let changed = false
+  const next = params.map((p) => {
+    if (SENSITIVE_PARAM_RE.test(p.key.trim()) && p.value && !p.value.includes('{{')) {
+      changed = true
+      return { ...p, value: toImportPlaceholder('PARAM', p.key.trim()) }
+    }
+    return p
+  })
+  return changed ? buildUrlWithParams(baseUrl, next, hash) : url
+}
+
 export function importHarArchive(
   jsonText: string,
   options?: { includeAssets?: boolean; maxEntries?: number }
@@ -995,11 +1035,11 @@ export function importHarArchive(
     request?: {
       method?: string
       url?: string
-      headers?: { name?: string; value?: string }[]
+      headers?: unknown
       postData?: {
         mimeType?: string
         text?: string
-        params?: { name?: string; value?: string; fileName?: string }[]
+        params?: unknown
       }
     }
     response?: { content?: { mimeType?: string } }
@@ -1014,7 +1054,7 @@ export function importHarArchive(
   // Detect most common origin across imported entries for clean @baseUrl variable
   const originCounts = new Map<string, number>()
   for (const e of chosen) {
-    const u = e.request?.url || ''
+    const u = typeof e.request?.url === 'string' ? e.request.url.trim() : ''
     try {
       const origin = new URL(u).origin
       originCounts.set(origin, (originCounts.get(origin) || 0) + 1)
@@ -1039,27 +1079,51 @@ export function importHarArchive(
   let idx = 0
   for (const entry of chosen) {
     const r = entry.request
-    if (!r || typeof r.url !== 'string' || !/^https?:\/\//i.test(r.url.trim())) continue
-    const rawMethod = (r.method || 'GET').toUpperCase() as HttpMethod
+    if (!r || typeof r !== 'object' || typeof r.url !== 'string' || !/^https?:\/\//i.test(r.url.trim())) {
+      continue
+    }
+    const rawMethod = String(r.method || 'GET').toUpperCase() as HttpMethod
     const method: HttpMethod = VALID_METHODS.has(rawMethod) ? rawMethod : 'GET'
-    const fullUrl = r.url.trim()
+    const fullUrl = sanitizeSingleLine(r.url)
+    let parsedUrl: URL | null = null
+    try {
+      parsedUrl = new URL(fullUrl)
+    } catch {
+      continue
+    }
+    const scrubbedUrl = scrubHarQueryParams(fullUrl)
     const finalUrl =
-      useBaseUrl && fullUrl.startsWith(topOrigin)
-        ? `{{baseUrl}}${fullUrl.slice(topOrigin.length)}`
-        : fullUrl
+      useBaseUrl && parsedUrl.origin === topOrigin
+        ? scrubbedUrl.replace(/^https?:\/\/[^/?#]+/i, '{{baseUrl}}')
+        : scrubbedUrl
 
     const headers: KeyValueRow[] = []
     let auth: AuthConfig = { type: 'none' }
-    for (const h of r.headers || []) {
-      const key = (h.name || '').trim()
-      const val = String(h.value ?? '')
+    const rawHeaders = Array.isArray(r.headers) ? r.headers : []
+    for (const hRaw of rawHeaders) {
+      if (!hRaw || typeof hRaw !== 'object') continue
+      const h = hRaw as { name?: unknown; value?: unknown }
+      const key = sanitizeSingleLine(h.name)
+      const val = sanitizeSingleLine(h.value)
       if (!key || isNoiseHarHeader(key)) continue
-      if (key.toLowerCase() === 'authorization' && /^Bearer\s+/i.test(val)) {
-        auth = { type: 'bearer', token: '{{API_TOKEN}}' }
+      const lowKey = key.toLowerCase()
+      if (lowKey === 'authorization' || lowKey === 'proxy-authorization') {
+        if (lowKey === 'authorization' && /^Bearer\s+/i.test(val)) {
+          auth = { type: 'bearer', token: '{{API_TOKEN}}' }
+        } else if (lowKey === 'authorization' && /^Basic\s+/i.test(val)) {
+          auth = { type: 'basic', username: '{{USERNAME}}', password: '{{PASSWORD}}' }
+        } else {
+          const scheme = val.split(/\s+/)[0]
+          headers.push({
+            key,
+            value: scheme && val.includes(' ') ? `${scheme} {{API_TOKEN}}` : '{{API_TOKEN}}',
+            enabled: true
+          })
+        }
         continue
       }
-      if (key.toLowerCase() === 'authorization' && /^Basic\s+/i.test(val)) {
-        auth = { type: 'basic', username: '{{USERNAME}}', password: '{{PASSWORD}}' }
+      if (SENSITIVE_HEADER_RE.test(key)) {
+        headers.push({ key, value: toImportPlaceholder('HEADER', key), enabled: true })
         continue
       }
       headers.push({ key, value: val, enabled: true })
@@ -1068,43 +1132,54 @@ export function importHarArchive(
     let body = ''
     let bodyKind: BodyKind = 'raw'
     let formFields: FormFieldRow[] | undefined
-    const pd = r.postData
+    const pd = r.postData && typeof r.postData === 'object' ? r.postData : undefined
     if (pd && !['GET', 'HEAD'].includes(method)) {
-      const mime = (pd.mimeType || '').toLowerCase()
-      if (mime.includes('application/x-www-form-urlencoded') && Array.isArray(pd.params) && pd.params.length > 0) {
+      const mime = String(pd.mimeType || '').toLowerCase()
+      const pdParams = Array.isArray(pd.params)
+        ? pd.params.filter((p): p is { name?: unknown; value?: unknown; fileName?: unknown } =>
+            Boolean(p && typeof p === 'object')
+          )
+        : []
+      if (mime.includes('application/x-www-form-urlencoded') && pdParams.length > 0) {
         bodyKind = 'form'
-        formFields = pd.params.map((p) => ({
-          key: String(p.name || ''),
-          value: String(p.value ?? ''),
-          kind: 'text' as const,
-          enabled: true
-        }))
-      } else if (mime.includes('multipart/form-data') && Array.isArray(pd.params) && pd.params.length > 0) {
+        formFields = pdParams
+          .map((p) => ({
+            key: sanitizeSingleLine(p.name),
+            value: sanitizeSingleLine(p.value),
+            kind: 'text' as const,
+            enabled: true
+          }))
+          .filter((f) => f.key)
+      } else if (mime.includes('multipart/form-data') && pdParams.length > 0) {
         bodyKind = 'multipart'
-        formFields = pd.params.map((p) => ({
-          key: String(p.name || ''),
-          value: p.fileName ? `./${p.fileName}` : String(p.value ?? ''),
-          kind: (p.fileName ? 'file' : 'text') as 'text' | 'file',
-          enabled: true
-        }))
+        formFields = pdParams
+          .map((p) => {
+            const hasFile = typeof p.fileName === 'string' && p.fileName.trim().length > 0
+            return {
+              key: sanitizeSingleLine(p.name),
+              value: hasFile
+                ? `./${sanitizeFileBasename(p.fileName)}`
+                : sanitizeSingleLine(p.value),
+              kind: (hasFile ? 'file' : 'text') as 'text' | 'file',
+              enabled: true
+            }
+          })
+          .filter((f) => f.key)
       } else if (typeof pd.text === 'string' && pd.text.trim()) {
-        body = pd.text
-        try {
-          body = JSON.stringify(JSON.parse(pd.text), null, 2)
-        } catch {
-          // keep raw text
+        if (pd.text.length > MAX_HAR_BODY_CHARS) {
+          body = `${pd.text.slice(0, MAX_HAR_BODY_CHARS)}\n/* [truncated ${pd.text.length - MAX_HAR_BODY_CHARS} chars during HAR import] */`
+        } else {
+          body = pd.text
+          try {
+            body = JSON.stringify(JSON.parse(pd.text), null, 2)
+          } catch {
+            // keep raw text
+          }
         }
       }
     }
 
-    let pathLabel = fullUrl
-    try {
-      const u = new URL(fullUrl)
-      pathLabel = `${u.pathname}${u.search}`.slice(0, 48) || '/'
-    } catch {
-      pathLabel = fullUrl.slice(0, 48)
-    }
-
+    const pathLabel = parsedUrl.pathname.slice(0, 48) || '/'
     idx += 1
     requests.push({
       id: `har-${idx}`,
@@ -1126,7 +1201,9 @@ export function importHarArchive(
     throw new Error('No HTTP(S) requests found in HAR archive.')
   }
   return {
-    preamble: [`# Imported from HAR (${requests.length} requests; browser cookies & noise headers stripped)`],
+    preamble: [
+      `# Imported from HAR (${requests.length} requests; browser cookies, credentials & noise headers scrubbed)`
+    ],
     variables,
     requests
   }
@@ -1155,7 +1232,7 @@ export function importInsomniaExport(jsonOrYamlText: string): HttpDocument {
   for (const res of resources) {
     if (res._type === 'request_group' && typeof res._id === 'string') {
       groupsById.set(res._id, {
-        name: typeof res.name === 'string' ? res.name : 'Folder',
+        name: sanitizeSingleLine(res.name) || 'Folder',
         parentId: typeof res.parentId === 'string' ? res.parentId : undefined
       })
     }
@@ -1178,11 +1255,12 @@ export function importInsomniaExport(jsonOrYamlText: string): HttpDocument {
   for (const res of resources) {
     if (res._type === 'environment' && res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
       for (const [k, v] of Object.entries(res.data as Record<string, unknown>)) {
-        if (!k.trim() || seenVars.has(k)) continue
-        seenVars.add(k)
+        const cleanKey = sanitizeSingleLine(k)
+        if (!cleanKey || seenVars.has(cleanKey)) continue
+        seenVars.add(cleanKey)
         variables.push({
-          key: k.trim(),
-          value: typeof v === 'string' ? v : JSON.stringify(v ?? ''),
+          key: cleanKey,
+          value: sanitizeSingleLine(typeof v === 'string' ? v : JSON.stringify(v ?? '')),
           enabled: true
         })
       }
@@ -1196,61 +1274,77 @@ export function importInsomniaExport(jsonOrYamlText: string): HttpDocument {
   let idx = 0
   for (const res of resources) {
     if (res._type !== 'request') continue
+    if (requests.length >= MAX_INSOMNIA_REQUESTS) break
     const rawMethod = String(res.method || 'GET').toUpperCase() as HttpMethod
     const method: HttpMethod = VALID_METHODS.has(rawMethod) ? rawMethod : 'GET'
-    let url = normalizeInsomniaTpl(String(res.url || '').trim())
+    let url = sanitizeSingleLine(normalizeInsomniaTpl(String(res.url || '')))
     if (!url) continue
 
-    const queryParams = Array.isArray(res.parameters)
-      ? (res.parameters as { name?: string; value?: string; disabled?: boolean }[])
-          .filter((p) => !p.disabled && p.name)
-          .map(
-            (p) =>
-              `${encodePreservingTemplates(normalizeInsomniaTpl(p.name!))}=${encodePreservingTemplates(normalizeInsomniaTpl(String(p.value ?? '')))}`
-          )
-      : []
-    if (queryParams.length > 0) {
-      url += (url.includes('?') ? '&' : '?') + queryParams.join('&')
+    const rawParams = Array.isArray(res.parameters) ? res.parameters : []
+    const extraParams: KeyValueRow[] = []
+    for (const pRaw of rawParams) {
+      if (!pRaw || typeof pRaw !== 'object') continue
+      const p = pRaw as { name?: unknown; value?: unknown; disabled?: unknown }
+      const pName = sanitizeSingleLine(normalizeInsomniaTpl(String(p.name ?? '')))
+      if (!pName || p.disabled) continue
+      extraParams.push({
+        key: pName,
+        value: sanitizeSingleLine(normalizeInsomniaTpl(String(p.value ?? ''))),
+        enabled: true
+      })
+    }
+    if (extraParams.length > 0) {
+      const parsedQ = parseQueryParams(url)
+      url = buildUrlWithParams(parsedQ.baseUrl, [...parsedQ.params, ...extraParams], parsedQ.hash)
     }
 
     const headers: KeyValueRow[] = []
     if (Array.isArray(res.headers)) {
-      for (const h of res.headers as { name?: string; value?: string; disabled?: boolean }[]) {
-        if (!h.name) continue
+      for (const hRaw of res.headers) {
+        if (!hRaw || typeof hRaw !== 'object') continue
+        const h = hRaw as { name?: unknown; value?: unknown; disabled?: unknown }
+        const hKey = sanitizeSingleLine(h.name)
+        if (!hKey) continue
         headers.push({
-          key: String(h.name).trim(),
-          value: normalizeInsomniaTpl(String(h.value ?? '')),
+          key: hKey,
+          value: sanitizeSingleLine(normalizeInsomniaTpl(String(h.value ?? ''))),
           enabled: !h.disabled
         })
       }
     }
 
     let auth: AuthConfig = { type: 'none' }
-    const insAuth = res.authentication as Record<string, unknown> | undefined
+    const insAuth =
+      res.authentication && typeof res.authentication === 'object'
+        ? (res.authentication as Record<string, unknown>)
+        : undefined
     if (insAuth && !insAuth.disabled) {
       const aType = String(insAuth.type || '').toLowerCase()
       if (aType === 'bearer') {
-        auth = { type: 'bearer', token: normalizeInsomniaTpl(String(insAuth.token || '')) }
+        auth = {
+          type: 'bearer',
+          token: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.token ?? '')))
+        }
       } else if (aType === 'basic') {
         auth = {
           type: 'basic',
-          username: normalizeInsomniaTpl(String(insAuth.username || '')),
-          password: normalizeInsomniaTpl(String(insAuth.password || ''))
+          username: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.username ?? ''))),
+          password: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.password ?? '')))
         }
       } else if (aType === 'apikey') {
         auth = {
           type: 'apikey',
           in: String(insAuth.addTo || '').toLowerCase() === 'queryparams' ? 'query' : 'header',
-          key: normalizeInsomniaTpl(String(insAuth.key || 'X-API-Key')),
-          value: normalizeInsomniaTpl(String(insAuth.value || ''))
+          key: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.key ?? 'X-API-Key'))) || 'X-API-Key',
+          value: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.value ?? '')))
         }
       } else if (aType === 'oauth2') {
         const gtRaw = String(insAuth.grantType || '').toLowerCase()
         auth = {
           type: 'oauth2',
-          tokenUrl: normalizeInsomniaTpl(String(insAuth.accessTokenUrl || '')),
+          tokenUrl: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.accessTokenUrl ?? ''))),
           ...(insAuth.authorizationUrl
-            ? { authUrl: normalizeInsomniaTpl(String(insAuth.authorizationUrl)) }
+            ? { authUrl: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.authorizationUrl))) }
             : {}),
           grantType:
             gtRaw === 'authorization_code'
@@ -1258,9 +1352,11 @@ export function importInsomniaExport(jsonOrYamlText: string): HttpDocument {
               : gtRaw === 'refresh_token'
                 ? 'refresh_token'
                 : 'client_credentials',
-          clientId: normalizeInsomniaTpl(String(insAuth.clientId || '')),
-          clientSecret: normalizeInsomniaTpl(String(insAuth.clientSecret || '')),
-          ...(insAuth.scope ? { scope: normalizeInsomniaTpl(String(insAuth.scope)) } : {})
+          clientId: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.clientId ?? ''))),
+          clientSecret: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.clientSecret ?? ''))),
+          ...(insAuth.scope
+            ? { scope: sanitizeSingleLine(normalizeInsomniaTpl(String(insAuth.scope))) }
+            : {})
         }
       }
     }
@@ -1268,48 +1364,58 @@ export function importInsomniaExport(jsonOrYamlText: string): HttpDocument {
     let body = ''
     let bodyKind: BodyKind = 'raw'
     let formFields: FormFieldRow[] | undefined
-    const insBody = res.body as {
-      mimeType?: string
-      text?: string
-      params?: { name?: string; value?: string; fileName?: string; type?: string; disabled?: boolean }[]
-    } | undefined
+    const insBody =
+      res.body && typeof res.body === 'object'
+        ? (res.body as {
+            mimeType?: unknown
+            text?: unknown
+            params?: unknown
+          })
+        : undefined
     if (insBody && !['GET', 'HEAD'].includes(method)) {
-      const mime = (insBody.mimeType || '').toLowerCase()
-      if (mime.includes('application/x-www-form-urlencoded') && Array.isArray(insBody.params)) {
+      const mimeStr = sanitizeSingleLine(insBody.mimeType)
+      const mime = mimeStr.toLowerCase()
+      const bParams = Array.isArray(insBody.params)
+        ? insBody.params.filter(
+            (p): p is { name?: unknown; value?: unknown; fileName?: unknown; type?: unknown; disabled?: unknown } =>
+              Boolean(p && typeof p === 'object')
+          )
+        : []
+      if (mime.includes('application/x-www-form-urlencoded') && bParams.length > 0) {
         bodyKind = 'form'
-        formFields = insBody.params
-          .filter((p) => p.name)
+        formFields = bParams
           .map((p) => ({
-            key: normalizeInsomniaTpl(String(p.name || '')),
-            value: normalizeInsomniaTpl(String(p.value ?? '')),
+            key: sanitizeSingleLine(normalizeInsomniaTpl(String(p.name ?? ''))),
+            value: sanitizeSingleLine(normalizeInsomniaTpl(String(p.value ?? ''))),
             kind: 'text' as const,
             enabled: !p.disabled
           }))
-      } else if (mime.includes('multipart/form-data') && Array.isArray(insBody.params)) {
+          .filter((f) => f.key)
+      } else if (mime.includes('multipart/form-data') && bParams.length > 0) {
         bodyKind = 'multipart'
-        formFields = insBody.params
-          .filter((p) => p.name)
+        formFields = bParams
           .map((p) => {
-            const isFile = p.type === 'file' || Boolean(p.fileName)
+            const isFile = p.type === 'file' || (typeof p.fileName === 'string' && p.fileName.trim().length > 0)
             return {
-              key: normalizeInsomniaTpl(String(p.name || '')),
+              key: sanitizeSingleLine(normalizeInsomniaTpl(String(p.name ?? ''))),
               value: isFile
-                ? `./${p.fileName || 'file.bin'}`
-                : normalizeInsomniaTpl(String(p.value ?? '')),
+                ? `./${sanitizeFileBasename(p.fileName)}`
+                : sanitizeSingleLine(normalizeInsomniaTpl(String(p.value ?? ''))),
               kind: (isFile ? 'file' : 'text') as 'text' | 'file',
               enabled: !p.disabled
             }
           })
+          .filter((f) => f.key)
       } else if (typeof insBody.text === 'string' && insBody.text.trim()) {
         body = normalizeInsomniaTpl(insBody.text)
-        if (mime && !headers.some((h) => h.key.toLowerCase() === 'content-type')) {
-          headers.push({ key: 'Content-Type', value: insBody.mimeType!, enabled: true })
+        if (mimeStr && !headers.some((h) => h.key.toLowerCase() === 'content-type')) {
+          headers.push({ key: 'Content-Type', value: mimeStr, enabled: true })
         }
       }
     }
 
     const prefix = folderPrefix(typeof res.parentId === 'string' ? res.parentId : undefined)
-    const baseName = typeof res.name === 'string' && res.name.trim() ? res.name.trim() : `${method} ${url}`
+    const baseName = sanitizeSingleLine(res.name) || `${method} ${url}`
     idx += 1
     requests.push({
       id: `ins-${idx}`,
