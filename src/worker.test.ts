@@ -1829,6 +1829,39 @@ Content-Disposition: form-data; name="file"; filename="note.txt"
     )
     const combined = `${stdout}\n${stderr}`
     assert.ok(combined.includes('ok ') && combined.includes('Login'), combined)
+
+    // Generated CI multipart upload must reject ../ traversal outside cwd
+    const outsideSecret = path.join(os.tmpdir(), `ci-escape-${Date.now()}.txt`)
+    fs.writeFileSync(outsideSecret, 'TOP_SECRET_OUTSIDE', 'utf8')
+    try {
+      const escDoc = parseHttpDocument(`### Escape Upload
+POST http://127.0.0.1:${port}/upload
+Content-Type: multipart/form-data; boundary=----ApiStudioFormBoundary
+
+------ApiStudioFormBoundary
+Content-Disposition: form-data; name="file"; filename="esc.txt"
+
+< ${path.relative(tmpDir, outsideSecret).replace(/\\/g, '/')}
+------ApiStudioFormBoundary--
+`)
+      const escScript = path.join(tmpDir, 'escape.test.mjs')
+      fs.writeFileSync(escScript, generateCiTestScript(escDoc), 'utf8')
+      let failed = false
+      try {
+        await execFileAsync(process.execPath, ['--test', '--test-reporter=tap', escScript], {
+          env: isolatedEnv,
+          cwd: tmpDir,
+          timeout: 15000
+        })
+      } catch (err) {
+        failed = true
+        const errOut = `${(err as { stdout?: string }).stdout || ''}${(err as { stderr?: string }).stderr || ''}`
+        assert.ok(errOut.includes('Upload path outside cwd'), errOut)
+      }
+      assert.equal(failed, true)
+    } finally {
+      fs.rmSync(outsideSecret, { force: true })
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
     srv.closeAllConnections?.()
@@ -2086,6 +2119,29 @@ GET http://127.0.0.1:${port}/protected
     await worker.request('secret.set', { key: 'TOP_SECRET', value: 'ULTRA_PRIVATE_999' })
 
     // 1. Two http.send calls with same oauth2 config must cache token (only 1 token endpoint hit)
+    // Also verify skipTemplate: true preserves {{$timestamp}} literally in form bodies (e.g. OAuth2 secrets)
+    const rawFormRes = await executeHttpRequest(
+      {
+        id: 'form-skip',
+        name: 'Form Skip',
+        method: 'POST',
+        url: `http://127.0.0.1:${port}/oauth/token`,
+        headers: [],
+        body: '',
+        bodyKind: 'form',
+        formFields: [
+          { key: 'grant_type', value: 'client_credentials', kind: 'text', enabled: true },
+          { key: 'client_secret', value: 'sec-{{$timestamp}}-end', kind: 'text', enabled: true }
+        ],
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, skipTemplate: true, timeoutMs: 3000, followRedirects: false, allowInsecureLocalhost: true }
+    )
+    assert.ok(rawFormRes.resolvedBody.includes(encodeURIComponent('sec-{{$timestamp}}-end')))
+    tokenFetches = 0
+
     const r1 = await worker.request('http.send', { request: oauthDoc.requests[0] })
     const r2 = await worker.request('http.send', { request: oauthDoc.requests[0] })
     assert.equal(r1.response.status, 200)

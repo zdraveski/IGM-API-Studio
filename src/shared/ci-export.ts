@@ -375,10 +375,15 @@ test('API Studio .http suite', async (t) => {
             const v = resolveTemplate(f.value)
             if (f.kind === 'file') {
               const relFile = v.replace(/^@/, '').trim()
+              assert.ok(relFile && !path.isAbsolute(relFile), \`Upload path must be relative to cwd: \${relFile}\`)
               const absFile = path.resolve(realRoot, relFile)
               const realFile = fs.realpathSync(absFile)
               const relCheck = path.relative(realRoot, realFile)
-              assert.ok(!relCheck.startsWith('..') && !path.isAbsolute(relCheck), \`Upload path outside cwd: \${relFile}\`)
+              assert.ok(
+                relCheck !== '' && relCheck !== '..' && !relCheck.startsWith('..' + path.sep) && !path.isAbsolute(relCheck),
+                \`Upload path outside cwd: \${relFile}\`
+              )
+              assert.ok(fs.statSync(realFile).isFile(), \`Upload path is not a regular file: \${relFile}\`)
               form.append(k, new Blob([fs.readFileSync(realFile)]), path.basename(realFile))
             } else {
               form.append(k, v)

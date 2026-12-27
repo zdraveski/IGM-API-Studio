@@ -315,16 +315,18 @@ function resolveSafeUploadPath(cleanPath: string, workspaceRoot?: string | null)
 function buildMultipartBody(
   fields: FormFieldRow[],
   variables: Record<string, string>,
-  workspaceRoot?: string | null
+  workspaceRoot?: string | null,
+  skipTemplate = false
 ): { buffer: Buffer; contentType: string; summary: string } {
   const boundary = `----OrcaApiStudio${Date.now().toString(16)}${Math.random().toString(16).slice(2, 8)}`
   const parts: Buffer[] = []
   const summaryLines: string[] = []
+  const resolveVal = (s: string) => (skipTemplate ? s : resolveTemplateNode(s, variables))
 
   for (const field of fields) {
     if (!field.enabled || !field.key.trim()) continue
-    const fieldName = resolveTemplateNode(field.key.trim(), variables).replace(/["\r\n]/g, '')
-    const resolvedVal = resolveTemplateNode(field.value, variables)
+    const fieldName = resolveVal(field.key.trim()).replace(/["\r\n]/g, '')
+    const resolvedVal = resolveVal(field.value)
 
     if (field.kind === 'file') {
       const cleanPath = resolvedVal.replace(/^@/, '').trim()
@@ -955,7 +957,12 @@ export async function executeHttpRequest(
 
     if (request.bodyKind === 'multipart') {
       const fields = request.formFields || []
-      const mp = buildMultipartBody(fields, options.variables, options.workspaceRoot)
+      const mp = buildMultipartBody(
+        fields,
+        options.variables,
+        options.workspaceRoot,
+        Boolean(options.skipTemplate)
+      )
       bodyBuffer = mp.buffer
       resolvedBody = mp.summary
       deleteHeaderCaseInsensitive(hopHeaders, 'content-type')
@@ -968,7 +975,7 @@ export async function executeHttpRequest(
         .filter((f) => f.enabled && f.key.trim())
         .map(
           (f) =>
-            `${encodeURIComponent(resolveTemplateNode(f.key.trim(), options.variables))}=${encodeURIComponent(resolveTemplateNode(f.value, options.variables))}`
+            `${encodeURIComponent(tpl(f.key.trim()))}=${encodeURIComponent(tpl(f.value))}`
         )
         .join('&')
       bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null

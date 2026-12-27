@@ -172,6 +172,13 @@ const DEMO_MOCK_ROUTES: MockRouteRule[] = [
 
 async function startDemoMock(): Promise<void> {
   try {
+    if (webhookStatus.mockRoutes.length === 0) {
+      try {
+        webhookStatus = await orca.plugin.request('webhook.status', undefined)
+      } catch {
+        // keep current status snapshot
+      }
+    }
     const mergedRoutes =
       webhookStatus.mockRoutes.length > 0 ? webhookStatus.mockRoutes : DEMO_MOCK_ROUTES
     webhookStatus = await orca.plugin.request('mock.setRoutes', { routes: mergedRoutes })
@@ -179,20 +186,22 @@ async function startDemoMock(): Promise<void> {
       webhookStatus = await orca.plugin.request('webhook.start', {})
     }
     if (webhookStatus.url) {
+      const existingDemoVars = workspace?.customEnvs?.demo || {}
       await orca.plugin.request('env.saveCustom', {
         name: 'demo',
-        variables: { baseUrl: webhookStatus.url }
+        variables: { ...existingDemoVars, baseUrl: webhookStatus.url }
       })
       await orca.plugin.request('env.select', { name: 'demo' })
       quickUrl = `${webhookStatus.url}/health`
       await refreshWorkspace(true)
       showToast(`Demo Mock live at ${webhookStatus.url} — Env: demo selected`, 'ok')
     }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not start Demo Mock', 'err')
+  } finally {
     renderHeader()
     renderTabs()
     renderBody()
-  } catch (err) {
-    showToast(err instanceof Error ? err.message : 'Could not start Demo Mock', 'err')
   }
 }
 let selectedWebhookId = ''
@@ -3091,8 +3100,11 @@ async function boot(): Promise<void> {
         if (activeTab === 'webhooks') renderWebhookHitsSection()
         return
       }
-      if (activeTab === 'webhooks' && !isEditingPanelInput()) renderBody()
-      else if (activeTab === 'webhooks') renderWebhookHitsSection()
+      if ((activeTab === 'webhooks' || activeTab === 'files') && !isEditingPanelInput()) {
+        renderBody()
+      } else if (activeTab === 'webhooks') {
+        renderWebhookHitsSection()
+      }
     })
 
     orca.plugin.on('webhook.hit', (hit) => {

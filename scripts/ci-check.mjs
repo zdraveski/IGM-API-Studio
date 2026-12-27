@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency cross-OS CI verification script for API Studio for Orca.
- * Runs in plain Node 22+ without requiring the Orca desktop binary or npm packages:
+ * Runs in plain Node 22.18+ without requiring the Orca desktop binary or npm packages:
  *   1. Strips TypeScript types from every src/**\/*.ts file (syntax & erasable TS check)
  *   2. Verifies zero UI/shared modules import node:* built-ins (browser ESM safety)
  *   3. Validates orca-plugin.json manifest & all referenced entry/template/image assets
@@ -12,10 +12,16 @@
 import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
-import { registerHooks, stripTypeScriptTypes } from 'node:module'
+import * as mod from 'node:module'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+if (typeof mod.registerHooks !== 'function' || typeof mod.stripTypeScriptTypes !== 'function') {
+  console.error(`scripts/ci-check.mjs requires Node 22.18+ (detected ${process.version}).`)
+  process.exit(1)
+}
+const { registerHooks, stripTypeScriptTypes } = mod
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
