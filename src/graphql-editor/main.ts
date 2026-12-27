@@ -1813,7 +1813,7 @@ async function boot(): Promise<void> {
 
 window.addEventListener('pagehide', () => {
   cancelPendingAuthFlows('graphql-doc')
-  sendAbort?.abort()
+  activeAbort?.abort()
   introspectAbort?.abort()
   if (subState.starting) {
     subState.cancelledStart = true

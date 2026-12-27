@@ -7981,6 +7981,8 @@ test('Round 1 regression: script-runner double-Proxy timeout escape, async/Promi
       '{ } /`/; (async () => { throw new Error("boom") })()',
       'new Promise.prototype.constructor(() => {})',
       'Promise.prototype.constructor.reject(new Error("boom"))',
+      "true ?.1 : {} / 2; (async () => { throw new Error('BOOM_TERNARY'); })(); //",
+      "true ?.1 : {} / 2; import('node:fs'); //",
       'const a = `unterminated',
       'const s = "unterminated'
     ]

@@ -23,7 +23,7 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const HTML_VOID_ELEMENTS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'
 ])
-const HTML_RAW_TEXT_ELEMENTS = new Set(['style', 'title', 'textarea', 'xmp', 'noembed', 'noframes', 'plaintext'])
+const HTML_RAW_TEXT_ELEMENTS = new Set(['style', 'xmp', 'noembed', 'noframes', 'plaintext'])
 
 const SANDBOX_CSP_META =
   `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none';">`
@@ -641,7 +641,9 @@ function escapeHtmlText(v: string): string {
 function serializeSanitizedNode(node: Node, insideRawTag = false): string {
   if (node.nodeType === 3) {
     const txt = node.nodeValue || ''
-    return insideRawTag ? txt : escapeHtmlText(txt)
+    return insideRawTag
+      ? txt.replace(/<\/(style|xmp|noembed|noframes)/gi, '<\\/$1')
+      : escapeHtmlText(txt)
   }
   if (node.nodeType !== 1) return ''
   const el = node as Element

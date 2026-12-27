@@ -476,7 +476,13 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
       continue
     }
     const two = src.slice(i, i + 2)
-    if (two === '=>' || two === '++' || two === '--' || two === '?.' || two === '??') {
+    if (
+      two === '=>' ||
+      two === '++' ||
+      two === '--' ||
+      two === '??' ||
+      (two === '?.' && !(src[i + 2] >= '0' && src[i + 2] <= '9'))
+    ) {
       tokens.push({ kind: 'punct', value: two, lineBefore: sawNewline })
       sawNewline = false
       i += 2

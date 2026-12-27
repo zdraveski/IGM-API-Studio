@@ -1347,12 +1347,14 @@ addUnitCheck('round1-script-runner-hardening', () => {
   assert.equal(proxyRes.ok, false)
   assert.ok(performance.now() - t0 < 450)
 
-  // Async/Promise bypasses (#90-#2)
+  // Async/Promise bypasses (#90-#2, #111-#1)
   for (const bad of [
     "import('node:fs')",
     'class C { async #m(){} }',
     'if (true) /`/; (async () => {})()',
-    'new Promise.prototype.constructor(() => {})'
+    'new Promise.prototype.constructor(() => {})',
+    "true ?.1 : {} / 2; (async () => { throw new Error('BOOM_TERNARY'); })(); //",
+    "true ?.1 : {} / 2; import('node:fs'); //"
   ]) {
     assert.equal(
       scriptRunner.runPreScript(bad, baseReq, { allowScripts: true, vars: {}, timeoutMs: 120 }).ok,
@@ -1710,12 +1712,72 @@ addUnitCheck('round1-ui-pure-state', async () => {
   const big = { items: Array.from({ length: 250 }, (_, i) => ({ id: i, a: i, b: i })), meta: { total: 42 } }
   assert.deepEqual(responsePreview.evaluateJsonPathExpression(big, '$..total'), { ok: true, matches: [42] })
 
-  // 2. buildSandboxedPreviewSrcdoc strips meta refresh, base, script (#87-#9)
+  // 2. buildSandboxedPreviewSrcdoc strips meta refresh, base, script (#87-#9, #109-#2)
   const sd = responsePreview.buildSandboxedPreviewSrcdoc(
     '<head><base href="https://e.test/"><meta http-equiv="refresh" content="0;url=https://e.test/"><script>x()</script></head><body>OK</body>',
     false
   )
   assert.ok(sd.includes('Content-Security-Policy') && !/<base\b/i.test(sd) && !/<script\b/i.test(sd) && !/refresh/i.test(sd))
+
+  // 2b. DOMParser branch: RCDATA (<textarea>, <title>) escaped & raw <style> closing-tag breakout neutralized (#109-#2)
+  const origDomParser = globalThis.DOMParser
+  try {
+    const mkText = (v) => ({ nodeType: 3, nodeValue: v })
+    const mkEl = (tag, attrs = {}, children = []) => {
+      const attrMap = new Map(Object.entries(attrs))
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        childNodes: [...children],
+        get attributes() {
+          return [...attrMap.entries()].map(([name, value]) => ({ name, value }))
+        },
+        getAttribute: (k) => attrMap.get(k) ?? null,
+        setAttribute: (k, v) => attrMap.set(k, v),
+        get firstChild() {
+          return this.childNodes[0] || null
+        },
+        insertBefore(n, ref) {
+          const idx = ref ? this.childNodes.indexOf(ref) : -1
+          if (idx >= 0) this.childNodes.splice(idx, 0, n)
+          else this.childNodes.push(n)
+          return n
+        },
+        remove() {
+          this._removed = true
+        }
+      }
+      return el
+    }
+    globalThis.DOMParser = class {
+      parseFromString() {
+        const styleEl = mkEl('style', {}, [mkText('body{}</style><meta http-equiv="refresh" content="0;url=https://evil.test">')])
+        const titleEl = mkEl('title', {}, [mkText('</title><meta http-equiv="refresh" content="0;url=https://evil.test">')])
+        const taEl = mkEl('textarea', {}, [mkText('</textarea><meta http-equiv="refresh" content="0;url=https://evil.test">')])
+        const head = mkEl('head', {}, [titleEl, styleEl])
+        const body = mkEl('body', {}, [taEl])
+        const docEl = mkEl('html', {}, [head, body])
+        return {
+          head,
+          documentElement: docEl,
+          createElement: (t) => mkEl(t),
+          querySelectorAll: () => []
+        }
+      }
+    }
+    const domSd = responsePreview.buildSandboxedPreviewSrcdoc(
+      '<textarea>&lt;/textarea&gt;&lt;meta http-equiv="refresh" content="0;url=https://evil.test"&gt;</textarea><style>body{}</style><meta http-equiv="refresh">',
+      false
+    )
+    assert.ok(domSd.includes('Content-Security-Policy'), 'CSP meta missing in DOMParser output')
+    assert.equal(domSd.includes('</textarea><meta'), false, 'textarea RCDATA must not break out into live meta')
+    assert.equal(domSd.includes('&lt;/textarea&gt;&lt;meta'), true, 'textarea escaped text should be preserved')
+    assert.equal(domSd.includes('</title><meta'), false, 'title RCDATA must not break out into live meta')
+    assert.equal(domSd.includes('</style><meta'), false, 'nested </style inside style text must be neutralized')
+    assert.equal(domSd.includes('<\\/style>'), true, 'nested </style should be neutralized to <\\/style>')
+  } finally {
+    globalThis.DOMParser = origDomParser
+  }
 
   // 3. startGraphqlSubscription double-call guard + early applyGraphqlSubEvent (#87-#3, #11)
   const origOrca = globalThis.orca

@@ -1173,10 +1173,7 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           }
           if (abort.signal.aborted) return
           showToast(err instanceof Error ? err.message : 'Could not start Device Flow', 'err')
-          if (startBtn.isConnected) {
-            startBtn.disabled = locked
-            startBtn.textContent = 'Start Device Flow'
-          }
+          rerender()
         }
       })
       fetchRow.append(startBtn)

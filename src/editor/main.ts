@@ -5159,6 +5159,7 @@ async function boot(): Promise<void> {
 window.addEventListener('pagehide', () => {
   cancelAllPendingAuth()
   activeSendAbort?.abort()
+  activeBenchAbort?.abort()
   introspectAbort?.abort()
 })
 

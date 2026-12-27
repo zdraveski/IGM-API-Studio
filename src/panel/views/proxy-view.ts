@@ -161,7 +161,7 @@ export function refreshProxyTrafficInPlace(): boolean {
 
 export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
   const { state } = opts
-  const st = state.status
+  let st = state.status
 
   const root = document.createElement('div')
   root.className = 'stack'
@@ -712,7 +712,13 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
 
   liveProxyRef = {
     root,
-    refresh: () => renderTrafficList()
+    refresh: () => {
+      st = state.status
+      countEl.textContent = `${st.totalCaptured} captured`
+      clearBtn.disabled = st.entries.length === 0 || state.busyAction !== ''
+      exportBtn.disabled = !st.entries.some((e) => e.kind === 'http') || state.busyAction !== ''
+      renderTrafficList()
+    }
   }
 
   root.append(listWrap)
