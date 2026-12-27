@@ -560,3 +560,100 @@ Content-Type: application/octet-stream
   session.dispose()
   host.dispose()
 })
+
+test('Wave 2 regression: empty named section, fenced scripts with ###/# @end-script, < 100 raw body, looksLikeGraphqlQuery \\b, dual auth idempotency, and positional-ID/list 3-way merge', () => {
+  // 1. Empty named section does NOT grow bare "GET " lines across repeated parse -> serialize cycles
+  let emptyText = '### Empty Named\n'
+  for (let i = 0; i < 4; i++) {
+    const d = parseHttpDocument(emptyText)
+    assert.equal(d.requests.length, 1)
+    assert.equal(d.requests[0].name, 'Empty Named')
+    assert.equal(d.requests[0].url, '')
+    emptyText = serializeHttpDocument(d)
+    assert.equal(emptyText, '### Empty Named\n')
+  }
+
+  // 2. # @pre-script containing ### and # @end-script round-trips cleanly via fenced delimiter
+  const trickyScript = `const heading = '### Not a split';\nconst s = \`\n# @end-script\n\`;\nenv.set('ok', '1');`
+  const scriptDoc = parseHttpDocument(
+    serializeHttpDocument({
+      preamble: [],
+      variables: [],
+      requests: [
+        {
+          id: 's1',
+          name: 'Fenced Script',
+          method: 'GET',
+          url: 'https://api.test/ok',
+          headers: [],
+          body: '',
+          bodyKind: 'raw',
+          auth: { type: 'none' },
+          expects: [],
+          captures: [],
+          preScript: trickyScript,
+          postScript: trickyScript,
+          comments: []
+        }
+      ]
+    })
+  )
+  assert.equal(scriptDoc.requests.length, 1)
+  assert.equal(scriptDoc.requests[0].preScript, trickyScript)
+  assert.equal(scriptDoc.requests[0].postScript, trickyScript)
+
+  // 3. Raw body "< 100" stays raw (not misclassified as binary file)
+  const ltDoc = parseHttpDocument('### Threshold\nPOST https://api.test/t\nContent-Type: text/plain\n\n< 100\n')
+  assert.equal(ltDoc.requests[0].bodyKind, 'raw')
+  assert.equal(ltDoc.requests[0].body, '< 100')
+  const ltReparsed = parseHttpDocument(serializeHttpDocument(ltDoc))
+  assert.equal(ltReparsed.requests[0].bodyKind, 'raw')
+  assert.equal(ltReparsed.requests[0].body, '< 100')
+
+  // 4. looksLikeGraphqlQuery uses word boundary \b ("querying ..." stays raw)
+  const rawQueryWord = parseHttpDocument(
+    '### Search\nPOST https://api.test/search\nContent-Type: application/json\n\n{"query":"querying the database"}\n'
+  )
+  assert.equal(rawQueryWord.requests[0].bodyKind, 'raw')
+  const realGql = parseHttpDocument(
+    '### GQL\nPOST https://api.test/gql\nContent-Type: application/json\n\n{"query":"query GetUser { user { id } }"}\n'
+  )
+  assert.equal(realGql.requests[0].bodyKind, 'graphql')
+
+  // 5. Duplicate Authorization headers parse & serialize idempotently
+  const dual1 = parseHttpDocument('### Dual\nGET https://api.test/dual\nAuthorization: Bearer tok1\nAuthorization: Bearer tok2\n')
+  const dual2 = parseHttpDocument(serializeHttpDocument(dual1))
+  assert.deepEqual(dual2.requests[0].headers, dual1.requests[0].headers)
+  assert.deepEqual(dual2.requests[0].auth, { type: 'bearer', token: 'tok1' })
+
+  // 6. 3-way merge positional-ID top-insert of same-named request maps edits to the right request
+  const dupBase = parseHttpDocument('### Request\nGET http://api.test/one\n\n### Request\nGET http://api.test/two\n')
+  const dupOut = parseHttpDocument(
+    '### Request\nGET http://api.test/zero\n\n### Request\nGET http://api.test/one\n\n### Request\nGET http://api.test/two\n'
+  )
+  const dupMine = structuredClone(dupBase)
+  dupMine.requests[0].body = '{"for":"one"}'
+  const dupMerged = mergeHttpDocuments(dupBase, dupOut, dupMine)
+  assert.equal(dupMerged.requests.length, 3)
+  assert.equal(dupMerged.requests.find((r) => r.url.endsWith('/zero'))?.body, '')
+  assert.equal(dupMerged.requests.find((r) => r.url.endsWith('/one'))?.body, '{"for":"one"}')
+
+  // 7. 3-way merge concurrent non-overlapping header, pathParam, expect, and capture additions
+  const listBase = parseHttpDocument('### Orders\nGET http://api.test/orders/:id\nAccept: application/json\n')
+  const listOut = parseHttpDocument(
+    '### Orders\n# @path id = 10\n# @expect status 200\n# @set outId = $.id\nGET http://api.test/orders/:id\nAccept: application/json\nX-Agent: 1\n'
+  )
+  const listMine = structuredClone(listBase)
+  listMine.requests[0].headers.push({ key: 'X-Local', value: '2', enabled: true })
+  listMine.requests[0].expects.push({ raw: 'time < 500', kind: 'time', operator: '<', expected: '500' })
+  listMine.requests[0].captures = [{ varName: 'localTok', jsonPath: '$.tok', raw: 'localTok = $.tok' }]
+  const listMerged = mergeHttpDocuments(listBase, listOut, listMine)
+  const mr = listMerged.requests[0]
+  assert.ok(mr.headers.some((h) => h.key === 'X-Agent'))
+  assert.ok(mr.headers.some((h) => h.key === 'X-Local'))
+  assert.ok(mr.expects.some((e) => e.raw === 'status 200'))
+  assert.ok(mr.expects.some((e) => e.raw === 'time < 500'))
+  assert.ok((mr.captures || []).some((c) => c.varName === 'outId'))
+  assert.ok((mr.captures || []).some((c) => c.varName === 'localTok'))
+  assert.ok((mr.pathParams || []).some((p) => p.key === 'id' && p.value === '10'))
+})

@@ -24,6 +24,56 @@ const IGNORED_DIRS = new Set([
   'coverage'
 ])
 
+const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype'])
+const WINDOWS_RESERVED_BASENAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\s*\.|$)/i
+
+/**
+ * Validates that a workspace-relative file path is safe across POSIX & Windows:
+ * rejects empty/non-string inputs, null bytes, colons (drive letters & Windows NTFS ADS),
+ * leading slashes/backslashes, absolute paths, `..` traversal segments, Windows reserved
+ * DOS device basenames (CON/PRN/AUX/NUL/COM1-9/LPT1-9), and segments ending in `.` or space.
+ * Returns `null` when valid, or an actionable error message string when invalid.
+ */
+export function validateRelativeWorkspacePath(rawRel: string): string | null {
+  if (typeof rawRel !== 'string' || !rawRel.trim()) {
+    return 'Path must be a non-empty relative path inside the active workspace.'
+  }
+  if (rawRel.includes('\0') || /[\r\n]/.test(rawRel)) {
+    return 'Path contains invalid control characters.'
+  }
+  if (rawRel.includes(':')) {
+    return 'Path must be relative to the active workspace and must not contain ":" characters.'
+  }
+  if (
+    rawRel.startsWith('/') ||
+    rawRel.startsWith('\\') ||
+    path.isAbsolute(rawRel) ||
+    path.win32.isAbsolute(rawRel) ||
+    path.posix.isAbsolute(rawRel)
+  ) {
+    return 'Path must be relative to the active workspace.'
+  }
+  const segments = rawRel.split(/[/\\]/)
+  let hasTargetSegment = false
+  for (const seg of segments) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      return 'Path must stay inside the active workspace (outside workspace).'
+    }
+    if (seg.endsWith('.') || seg.endsWith(' ')) {
+      return 'Path segment must not end with a dot or space inside the active workspace.'
+    }
+    if (WINDOWS_RESERVED_BASENAME_RE.test(seg)) {
+      return 'Path uses a reserved device name and is not allowed inside the active workspace.'
+    }
+    hasTargetSegment = true
+  }
+  if (!hasTargetSegment) {
+    return 'Path must reference a file inside the active workspace.'
+  }
+  return null
+}
+
 function isInsideRoot(realRoot: string, realTarget: string): boolean {
   const rel = path.relative(realRoot, realTarget)
   if (!rel) return true
@@ -98,7 +148,10 @@ export function parseDotEnv(content: string): Record<string, string> {
   return vars
 }
 
-export function loadWorkspaceEnvironments(rootPath: string | null): EnvironmentProfile[] {
+export function loadWorkspaceEnvironments(
+  rootPath: string | null,
+  warnings?: string[]
+): EnvironmentProfile[] {
   const profiles: EnvironmentProfile[] = []
   if (!rootPath || !fs.existsSync(rootPath)) return profiles
 
@@ -167,28 +220,36 @@ export function loadWorkspaceEnvironments(rootPath: string | null): EnvironmentP
     const text = readSafeText(fileName)
     if (!text) return
     try {
-      const raw = JSON.parse(text) as Record<string, unknown>
+      const parsed: unknown = JSON.parse(text)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        warnings?.push(`${fileName} must contain a JSON object at the top level.`)
+        return
+      }
+      const raw = parsed as Record<string, unknown>
       const sharedObj = raw['$shared']
       if (sharedObj && typeof sharedObj === 'object' && !Array.isArray(sharedObj)) {
         for (const [k, v] of Object.entries(sharedObj as Record<string, unknown>)) {
+          if (FORBIDDEN_KEYS.has(k)) continue
           if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
             sharedVars[k] = String(v)
           }
         }
       }
       for (const [envName, val] of Object.entries(raw)) {
-        if (envName === '$shared' || envName === '$schema') continue
+        if (envName === '$shared' || envName === '$schema' || FORBIDDEN_KEYS.has(envName)) continue
         if (!val || typeof val !== 'object' || Array.isArray(val)) continue
         const existing = clientEnvs.get(envName) || {}
         for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          if (FORBIDDEN_KEYS.has(k)) continue
           if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
             existing[k] = String(v)
           }
         }
         clientEnvs.set(envName, existing)
       }
-    } catch {
-      // Ignore malformed JSON
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      warnings?.push(`Failed to parse ${fileName}: ${msg}`)
     }
   }
 
@@ -214,53 +275,33 @@ export function loadWorkspaceEnvironments(rootPath: string | null): EnvironmentP
 
 export function scanWorkspaceHttpFiles(
   rootPath: string | null,
-  maxFiles = 60,
-  maxDepth = 5
+  maxFiles = 100,
+  maxDepth = 6
 ): WorkspaceHttpFile[] {
-  if (!rootPath || !fs.existsSync(rootPath)) return []
   const results: WorkspaceHttpFile[] = []
-
-  function walk(dir: string, depth: number) {
-    if (depth > maxDepth || results.length >= maxFiles) return
-    let entries: fs.Dirent[]
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true })
-    } catch {
-      return
-    }
-    for (const entry of entries) {
-      if (results.length >= maxFiles) break
-      if (entry.isDirectory()) {
-        if (IGNORED_DIRS.has(entry.name) || entry.name.startsWith('.')) continue
-        walk(path.join(dir, entry.name), depth + 1)
-      } else if (entry.isFile()) {
-        const lower = entry.name.toLowerCase()
-        if (!lower.endsWith('.http') && !lower.endsWith('.rest')) continue
-        const fullPath = path.join(dir, entry.name)
-        const relativePath = path.relative(rootPath!, fullPath).replace(/\\/g, '/')
-        try {
-          const stat = fs.statSync(fullPath)
-          if (stat.size > 512 * 1024) continue
-          const doc = parseHttpDocument(fs.readFileSync(fullPath, 'utf8'))
-          results.push({
-            relativePath,
-            fullPath,
-            name: entry.name,
-            requestCount: doc.requests.length,
-            requests: doc.requests.map((r) => ({
-              name: r.name,
-              method: r.method,
-              url: r.url
-            }))
-          })
-        } catch {
-          // Skip unreadable file
-        }
+  walkWorkspaceFiles(
+    rootPath,
+    { extensions: ['.http', '.rest'], maxFiles, maxDepth },
+    (info, stat) => {
+      if (stat.size > 512 * 1024) return
+      try {
+        const doc = parseHttpDocument(fs.readFileSync(info.fullPath, 'utf8'))
+        results.push({
+          relativePath: info.relativePath,
+          fullPath: info.fullPath,
+          name: info.name,
+          requestCount: doc.requests.length,
+          requests: doc.requests.map((r) => ({
+            name: r.name,
+            method: r.method,
+            url: r.url
+          }))
+        })
+      } catch {
+        // Skip unreadable file
       }
     }
-  }
-
-  walk(rootPath, 0)
+  )
   results.sort((a, b) => a.relativePath.localeCompare(b.relativePath))
   return results
 }
@@ -447,10 +488,12 @@ export function safeWriteWorkspaceFile(
   content: string,
   overwrite = false
 ): string {
-  const cleanName = fileName
-    .replace(/\\/g, '/')
-    .replace(/^\/+/, '')
-    .trim()
+  const rawInput = typeof fileName === 'string' ? fileName : ''
+  const pathErr = validateRelativeWorkspacePath(rawInput)
+  if (pathErr) {
+    throw new Error(pathErr)
+  }
+  const cleanName = rawInput.replace(/\\/g, '/').trim()
   const lower = cleanName.toLowerCase()
   const allowedExts = [
     '.http',
@@ -467,7 +510,11 @@ export function safeWriteWorkspaceFile(
   ]
   const finalName = allowedExts.some((ext) => lower.endsWith(ext))
     ? cleanName
-    : `${cleanName || 'requests'}.http`
+    : `${cleanName}.http`
+  const finalErr = validateRelativeWorkspacePath(finalName)
+  if (finalErr) {
+    throw new Error(finalErr)
+  }
 
   const realRoot = fs.realpathSync(rootPath)
   let target = path.resolve(realRoot, finalName)

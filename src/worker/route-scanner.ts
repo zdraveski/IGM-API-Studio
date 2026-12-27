@@ -56,10 +56,24 @@ function normalizeNextSegments(raw: string): string {
   )
 }
 
+function isInsideRoot(realRoot: string, realTarget: string): boolean {
+  const rel = path.relative(realRoot, realTarget)
+  if (!rel) return true
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+}
+
+function lstatIfExists(p: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(p)
+  } catch {
+    return null
+  }
+}
+
 function scanNextJsRoute(relPath: string, content: string): DiscoveredRoute[] {
   const out: DiscoveredRoute[] = []
-  // App Router: (src/)?app/.../route.(ts|js|tsx|jsx)
-  const appMatch = relPath.match(/^(?:src\/)?app((?:\/[^/]+)*)\/route\.(?:[cm]?[jt]sx?)$/i)
+  // App Router (root or monorepo sub-app): (**/)(src/)?app/.../route.(ts|js|tsx|jsx)
+  const appMatch = relPath.match(/(?:^|\/)(?:src\/)?app((?:\/[^/]+)*)\/route\.(?:[cm]?[jt]sx?)$/i)
   if (appMatch) {
     const routePath = normalizeNextSegments(appMatch[1] || '/')
     const found = new Set<HttpMethod>()
@@ -87,9 +101,9 @@ function scanNextJsRoute(relPath: string, content: string): DiscoveredRoute[] {
     }
     return out
   }
-  // Pages API: (src/)?pages/api(/...)?.(ts|js|tsx|jsx)
+  // Pages API (root or monorepo sub-app): (**/)(src/)?pages/api(/...)?.(ts|js|tsx|jsx)
   const pagesMatch = relPath.match(
-    /^(?:src\/)?pages(\/api(?:\/.*?)?)(?:\/index)?\.(?:[cm]?[jt]sx?)$/i
+    /(?:^|\/)(?:src\/)?pages(\/api(?:\/.*?)?)(?:\/index)?\.(?:[cm]?[jt]sx?)$/i
   )
   if (pagesMatch) {
     const routePath = normalizeNextSegments(pagesMatch[1])
@@ -108,7 +122,7 @@ function scanJsTsRoutes(relPath: string, content: string): DiscoveredRoute[] {
   const out: DiscoveredRoute[] = []
   // Require leading '/' on route string so app.get('port') / app.get('env') are ignored
   const re =
-    /\b(?:app|router|fastify|server|api|hono|route)\.(get|post|put|patch|delete|head|options)\s*\(\s*['"`](\/[^'"`\n]{0,180})['"`]/gi
+    /\b(?:app|router|fastify|server|api|hono|route|[A-Za-z_][A-Za-z0-9_]*(?:Router|Routes|App|Api))\.(get|post|put|patch|delete|head|options)\s*\(\s*['"`](\/[^'"`\n]{0,180})['"`]/gi
   let m: RegExpExecArray | null
   while ((m = re.exec(content)) !== null) {
     const method = m[1].toUpperCase() as HttpMethod
@@ -240,8 +254,15 @@ export function scanWorkspaceRoutes(
   maxFiles = 400
 ): DiscoveredRoute[] {
   if (!rootPath || !fs.existsSync(rootPath)) return []
+  let realRoot: string
+  try {
+    realRoot = fs.realpathSync(rootPath)
+  } catch {
+    return []
+  }
   const found: DiscoveredRoute[] = []
   const seen = new Set<string>()
+  const visitedDirs = new Set<string>([realRoot])
   let scannedFiles = 0
 
   const addRoute = (r: DiscoveredRoute) => {
@@ -260,16 +281,27 @@ export function scanWorkspaceRoutes(
     } catch {
       return
     }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
     for (const entry of entries) {
       if (scannedFiles >= maxFiles || found.length >= maxRoutes) break
+      if (entry.isSymbolicLink()) continue
+      const candidate = path.join(dir, entry.name)
+      const lst = lstatIfExists(candidate)
+      if (!lst || lst.isSymbolicLink()) continue
+
       if (entry.isDirectory()) {
         if (IGNORED_DIRS.has(entry.name) || entry.name.startsWith('.')) continue
-        walk(path.join(dir, entry.name), depth + 1)
+        let realDir: string
+        try {
+          realDir = fs.realpathSync(candidate)
+        } catch {
+          continue
+        }
+        if (!isInsideRoot(realRoot, realDir) || visitedDirs.has(realDir)) continue
+        visitedDirs.add(realDir)
+        walk(realDir, depth + 1)
       } else if (entry.isFile()) {
         const lower = entry.name.toLowerCase()
-        const full = path.join(dir, entry.name)
-        const rel = path.relative(rootPath!, full).replace(/\\/g, '/')
-
         const isOpenApi = OPENAPI_FILE_RE.test(entry.name)
         const isCode =
           /\.(?:[cm]?[jt]sx?|py|go|cs)$/i.test(lower) &&
@@ -278,11 +310,20 @@ export function scanWorkspaceRoutes(
           !lower.includes('.spec.')
         if (!isOpenApi && !isCode) continue
 
+        let realFull: string
+        try {
+          realFull = fs.realpathSync(candidate)
+        } catch {
+          continue
+        }
+        if (!isInsideRoot(realRoot, realFull)) continue
+        const rel = path.relative(realRoot, realFull).replace(/\\/g, '/')
+
         scannedFiles += 1
         try {
-          const stat = fs.statSync(full)
-          if (stat.size > 512 * 1024) continue
-          const text = fs.readFileSync(full, 'utf8')
+          const stat = fs.statSync(realFull)
+          if (!stat.isFile() || stat.size > 512 * 1024) continue
+          const text = fs.readFileSync(realFull, 'utf8')
           if (isOpenApi) {
             try {
               const doc = importOpenApiSpec(text)
@@ -317,7 +358,7 @@ export function scanWorkspaceRoutes(
     }
   }
 
-  walk(rootPath, 0)
+  walk(realRoot, 0)
   return found
 }
 

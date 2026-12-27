@@ -24,9 +24,22 @@ const HTML_VOID_ELEMENTS = new Set([
   'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'
 ])
 const HTML_RAW_TEXT_ELEMENTS = new Set(['style', 'xmp', 'noembed', 'noframes', 'plaintext'])
-
-const SANDBOX_CSP_META =
-  `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none';">`
+const DISALLOWED_PREVIEW_TAGS = new Set([
+  'script',
+  'base',
+  'iframe',
+  'frame',
+  'frameset',
+  'object',
+  'embed',
+  'applet',
+  'foreignobject'
+])
+const VALID_HTML_ATTR_NAME_RE = /^[A-Za-z_:][A-Za-z0-9_.:-]*$/
+const DANGEROUS_URL_SCHEME_RE = /^(?:javascript|vbscript):/i
+const SANDBOX_CSP_CONTENT =
+  "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none';"
+const SANDBOX_CSP_META = `<meta http-equiv="Content-Security-Policy" content="${SANDBOX_CSP_CONTENT}">`
 
 type JsonPathStep =
   | { kind: 'prop'; key: string; recursive: boolean }
@@ -97,6 +110,9 @@ function findMatchingBracket(src: string, openIdx: number): number {
 }
 
 function parseJsonPathSteps(rawExpr: string): { ok: true; steps: JsonPathStep[] } | { ok: false; error: string } {
+  if (typeof rawExpr !== 'string') {
+    return { ok: false, error: 'Enter a JSONPath expression (e.g. $.items[*].name).' }
+  }
   const trimmed = rawExpr.trim()
   if (!trimmed) return { ok: false, error: 'Enter a JSONPath expression (e.g. $.items[*].name).' }
   if (trimmed.length > 512) return { ok: false, error: 'JSONPath expression is too long (max 512 chars).' }
@@ -136,7 +152,7 @@ function parseJsonPathSteps(rawExpr: string): { ok: true; steps: JsonPathStep[] 
         steps.push({ kind: 'wildcard', recursive })
       } else if (inner.startsWith('?')) {
         let body = inner.slice(1).trim()
-        if (body.startsWith('(') && body.endsWith(')')) {
+        while (isWrappedInParens(body)) {
           body = body.slice(1, -1).trim()
         }
         if (!body) return { ok: false, error: 'Empty filter predicate in JSONPath.' }
@@ -254,14 +270,47 @@ function splitLogicalClauses(expr: string, op: '&&' | '||'): string[] {
   return parts.filter(Boolean)
 }
 
-function evalSingleFilterClause(item: unknown, clause: string): boolean {
-  let clean = clause.trim()
-  if (clean.startsWith('(') && clean.endsWith(')')) {
-    clean = clean.slice(1, -1).trim()
+function isWrappedInParens(s: string): boolean {
+  if (s.length < 2 || s[0] !== '(' || s[s.length - 1] !== ')') return false
+  let depth = 0
+  let inQuote = ''
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    if (inQuote) {
+      if (ch === '\\') {
+        i += 1
+        continue
+      }
+      if (ch === inQuote) inQuote = ''
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      inQuote = ch
+      continue
+    }
+    if (ch === '(') depth += 1
+    else if (ch === ')') {
+      depth -= 1
+      if (depth === 0 && i < s.length - 1) return false
+    }
+  }
+  return depth === 0
+}
+
+function evalSingleFilterClause(item: unknown, clause: string, depth = 0): boolean {
+  if (depth > 32) return false
+  const clean = clause.trim()
+  if (!clean) return false
+  if (isWrappedInParens(clean)) {
+    return evalFilterPredicate(item, clean.slice(1, -1), depth + 1)
+  }
+  if (clean.startsWith('!') && !clean.startsWith('!=')) {
+    return !evalSingleFilterClause(item, clean.slice(1), depth + 1)
   }
   const ops = ['===', '!==', '==', '!=', '>=', '<=', '>', '<'] as const
   let opMatch: { op: (typeof ops)[number]; idx: number } | null = null
   let inQuote = ''
+  let parenDepth = 0
   for (let i = 0; i < clean.length; i++) {
     const ch = clean[i]
     if (inQuote) {
@@ -276,6 +325,15 @@ function evalSingleFilterClause(item: unknown, clause: string): boolean {
       inQuote = ch
       continue
     }
+    if (ch === '(') {
+      parenDepth += 1
+      continue
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1)
+      continue
+    }
+    if (parenDepth > 0) continue
     for (const op of ops) {
       if (clean.startsWith(op, i)) {
         opMatch = { op, idx: i }
@@ -337,11 +395,12 @@ function evalSingleFilterClause(item: unknown, clause: string): boolean {
   }
 }
 
-function evalFilterPredicate(item: unknown, expr: string): boolean {
+function evalFilterPredicate(item: unknown, expr: string, depth = 0): boolean {
+  if (depth > 32) return false
   const orClauses = splitLogicalClauses(expr, '||')
   for (const orPart of orClauses) {
     const andClauses = splitLogicalClauses(orPart, '&&')
-    if (andClauses.every((c) => evalSingleFilterClause(item, c))) {
+    if (andClauses.every((c) => evalSingleFilterClause(item, c, depth + 1))) {
       return true
     }
   }
@@ -461,8 +520,9 @@ function cellToString(val: unknown): string {
 function detectDelimiter(text: string, contentType?: string): ',' | '\t' {
   const ct = (contentType || '').toLowerCase()
   if (ct.includes('tab-separated') || ct.includes('tsv')) return '\t'
-  const firstNewline = text.indexOf('\n')
-  const firstLine = firstNewline >= 0 ? text.slice(0, firstNewline) : text
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const firstNewline = normalized.indexOf('\n')
+  const firstLine = firstNewline >= 0 ? normalized.slice(0, firstNewline) : normalized
   let commas = 0
   let tabs = 0
   let inQuotes = false
@@ -569,6 +629,7 @@ export function parseCsvPreviewRows(
   maxRows = 500,
   contentType?: string
 ): CsvPreviewData | null {
+  if (typeof text !== 'string') return null
   const clean = text.replace(/^\uFEFF/, '')
   const trimmed = clean.trim()
   if (!trimmed) return null
@@ -638,7 +699,11 @@ function escapeHtmlText(v: string): string {
   return v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-function serializeSanitizedNode(node: Node, insideRawTag = false): string {
+function serializeSanitizedNode(
+  node: Node,
+  insideRawTag = false,
+  allowedCspMeta?: Element
+): string {
   if (node.nodeType === 3) {
     const txt = node.nodeValue || ''
     return insideRawTag
@@ -648,13 +713,17 @@ function serializeSanitizedNode(node: Node, insideRawTag = false): string {
   if (node.nodeType !== 1) return ''
   const el = node as Element
   const tag = el.tagName.toLowerCase()
-  if (tag === 'script' || tag === 'base') return ''
-  if (tag === 'meta') {
-    const equiv = (el.getAttribute('http-equiv') || '').trim().toLowerCase()
-    if (equiv === 'refresh') return ''
+  if (DISALLOWED_PREVIEW_TAGS.has(tag)) return ''
+  if (tag === 'meta' && el !== allowedCspMeta && el.hasAttribute('http-equiv')) {
+    return ''
   }
   let attrs = ''
   for (const attr of Array.from(el.attributes)) {
+    if (!VALID_HTML_ATTR_NAME_RE.test(attr.name)) continue
+    const attrLow = attr.name.toLowerCase()
+    if (attrLow.startsWith('on') || attrLow === 'srcdoc') continue
+    const normalizedVal = attr.value.replace(/[\u0000-\u0020]+/g, '')
+    if (DANGEROUS_URL_SCHEME_RE.test(normalizedVal)) continue
     attrs += ` ${attr.name}="${escapeHtmlAttr(attr.value)}"`
   }
   if (HTML_VOID_ELEMENTS.has(tag)) {
@@ -663,9 +732,42 @@ function serializeSanitizedNode(node: Node, insideRawTag = false): string {
   const rawChild = HTML_RAW_TEXT_ELEMENTS.has(tag)
   let inner = ''
   for (const child of Array.from(el.childNodes)) {
-    inner += serializeSanitizedNode(child, rawChild)
+    inner += serializeSanitizedNode(child, rawChild, allowedCspMeta)
   }
   return `<${tag}${attrs}>${inner}</${tag}>`
+}
+
+function stripUnsafeHtmlFallback(source: string): string {
+  let out = source
+  let iter = 0
+  while (iter < 20) {
+    const prev = out
+    out = out
+      .replace(/<script\b[\s\S]*?(?:<\/script\s*>|$)/gi, '')
+      .replace(/<\/?script\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .replace(/<iframe\b[\s\S]*?(?:<\/iframe\s*>|$)/gi, '')
+      .replace(/<\/?iframe\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .replace(/<object\b[\s\S]*?(?:<\/object\s*>|$)/gi, '')
+      .replace(/<\/?object\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .replace(/<applet\b[\s\S]*?(?:<\/applet\s*>|$)/gi, '')
+      .replace(/<\/?applet\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .replace(/<frameset\b[\s\S]*?(?:<\/frameset\s*>|$)/gi, '')
+      .replace(/<\/?(?:frame|frameset)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .replace(/<foreignobject\b[\s\S]*?(?:<\/foreignobject\s*>|$)/gi, '')
+      .replace(/<\/?foreignobject\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .replace(/<\/?embed\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .replace(/<\/?base\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .replace(/<\/?meta\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi, '')
+      .replace(/\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(/\s+srcdoc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+      .replace(
+        /\s+[a-z0-9_:-]+\s*=\s*(?:"[\s\u0000-\u0020]*(?:javascript|vbscript):[^"]*"|'[\s\u0000-\u0020]*(?:javascript|vbscript):[^']*')/gi,
+        ''
+      )
+    if (out === prev) break
+    iter += 1
+  }
+  return out
 }
 
 export function buildSandboxedPreviewSrcdoc(rawSource: string, isSvg: boolean): string {
@@ -676,30 +778,24 @@ export function buildSandboxedPreviewSrcdoc(rawSource: string, isSvg: boolean): 
 
   if (typeof DOMParser !== 'undefined') {
     const doc = new DOMParser().parseFromString(wrapped, 'text/html')
-    for (const el of Array.from(doc.querySelectorAll('base, script'))) {
+    for (const el of Array.from(
+      doc.querySelectorAll(
+        'base, script, iframe, frame, frameset, object, embed, applet, foreignobject, meta[http-equiv]'
+      )
+    )) {
       el.remove()
-    }
-    for (const meta of Array.from(doc.querySelectorAll('meta[http-equiv]'))) {
-      const equiv = (meta.getAttribute('http-equiv') || '').trim().toLowerCase()
-      if (equiv === 'refresh') meta.remove()
     }
     const cspMeta = doc.createElement('meta')
     cspMeta.setAttribute('http-equiv', 'Content-Security-Policy')
-    cspMeta.setAttribute(
-      'content',
-      "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none';"
-    )
+    cspMeta.setAttribute('content', SANDBOX_CSP_CONTENT)
     const head =
       doc.head || doc.documentElement.insertBefore(doc.createElement('head'), doc.documentElement.firstChild)
     head.insertBefore(cspMeta, head.firstChild)
-    return `<!doctype html>${serializeSanitizedNode(doc.documentElement)}`
+    return `<!doctype html>${serializeSanitizedNode(doc.documentElement, false, cspMeta)}`
   }
 
   // Fallback for non-DOM environments (Node unit tests)
-  const stripped = wrapped
-    .replace(/<base\b[^>]*>/gi, '')
-    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
-    .replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"[^"]*refresh[^"]*"|'[^']*refresh[^']*'|refresh\b)[^>]*>/gi, '')
+  const stripped = stripUnsafeHtmlFallback(wrapped)
   return `<!doctype html>${SANDBOX_CSP_META}${stripped}`
 }
 
@@ -811,9 +907,10 @@ export function renderSortableDataTable(
 
   const renderRows = () => {
     tbody.textContent = ''
+    const dir = sortDir
     const displayRows =
-      sortCol >= 0 && sortDir !== 'none'
-        ? [...rows].sort((ra, rb) => compareCells(ra[sortCol] ?? '', rb[sortCol] ?? '', sortDir))
+      sortCol >= 0 && dir !== 'none'
+        ? [...rows].sort((ra, rb) => compareCells(ra[sortCol] ?? '', rb[sortCol] ?? '', dir))
         : rows
 
     if (displayRows.length === 0) {
@@ -908,16 +1005,19 @@ export function renderSortableDataTable(
   return outer
 }
 
-function decodeBase64ToBytes(raw: string): Uint8Array {
+function decodeBase64ToBytes(raw: string): Uint8Array<ArrayBuffer> {
   const clean = raw.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '')
-  if (!clean) return new Uint8Array(0)
+  if (!clean) return new Uint8Array(new ArrayBuffer(0))
   try {
     const bin = atob(clean)
-    const out = new Uint8Array(bin.length)
+    const out = new Uint8Array(new ArrayBuffer(bin.length))
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
     return out
   } catch {
-    return new TextEncoder().encode(raw)
+    const encoded = new TextEncoder().encode(raw)
+    const copy = new Uint8Array(new ArrayBuffer(encoded.byteLength))
+    copy.set(encoded)
+    return copy
   }
 }
 
@@ -1039,6 +1139,10 @@ function countOccurrences(haystack: string, needle: string): number {
   return count
 }
 
+export type ResponseSearchBarElement = HTMLDivElement & {
+  refresh: () => boolean
+}
+
 /**
  * Creates a Ctrl+F response search bar with live match counter (`3 / 12`),
  * Previous/Next match stepping, and Escape reset.
@@ -1046,8 +1150,8 @@ function countOccurrences(haystack: string, needle: string): number {
 export function createResponseSearchBar(
   getText: () => string,
   onHighlight: (query: string, activeIdx: number, total: number) => void
-): HTMLDivElement {
-  const bar = document.createElement('div')
+): ResponseSearchBarElement {
+  const bar = document.createElement('div') as ResponseSearchBarElement
   bar.className = 'filter-bar'
   bar.setAttribute('role', 'search')
   bar.setAttribute('aria-label', 'Find in response')
@@ -1154,6 +1258,20 @@ export function createResponseSearchBar(
       }
     }
   })
+
+  bar.refresh = (): boolean => {
+    currentQuery = inp.value
+    if (!currentQuery) {
+      activeIdx = -1
+      totalMatches = 0
+      syncUi(false)
+      return false
+    }
+    totalMatches = countOccurrences(getText(), currentQuery)
+    activeIdx = totalMatches > 0 ? Math.min(Math.max(0, activeIdx), totalMatches - 1) : -1
+    syncUi(true)
+    return true
+  }
 
   bar.append(inp, counter, prevBtn, nextBtn, clearBtn)
   return bar

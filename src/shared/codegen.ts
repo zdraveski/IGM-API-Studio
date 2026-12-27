@@ -2,10 +2,19 @@ import {
   appendQueryParamSafe,
   applyPathParams,
   buildEffectiveHeaders,
+  type CodegenOptions,
   resolveEffectiveAuth,
   resolveTemplate,
   toCurlCommand
 } from './http-parser'
+import {
+  redactBody,
+  redactHeaders,
+  redactInlineUrlsAndSecrets,
+  redactUrl,
+  SENSITIVE_JSON_KEY_RE,
+  SENSITIVE_PARAM_RE
+} from './redaction'
 import type { CodegenTarget, EffectiveAuthConfig, HttpRequestBlock } from './types'
 
 export const CODEGEN_TARGETS: readonly { id: CodegenTarget; label: string }[] = [
@@ -46,6 +55,10 @@ function escShellSingle(s: string): string {
   return s.replace(/'/g, "'\\''")
 }
 
+function sanitizeLineComment(s: string): string {
+  return s.replace(/[\r\n]+/g, ' ')
+}
+
 function phpStringLiteral(s: string): string {
   if (/[\r\n\t]/.test(s)) {
     const escaped = s
@@ -58,6 +71,57 @@ function phpStringLiteral(s: string): string {
     return `"${escaped}"`
   }
   return `'${escSingle(s)}'`
+}
+
+function rubyDoubleQuoted(s: string): string {
+  let out = '"'
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    const code = s.charCodeAt(i)
+    if (ch === '\\') out += '\\\\'
+    else if (ch === '"') out += '\\"'
+    else if (ch === '#' && (s[i + 1] === '{' || s[i + 1] === '$' || s[i + 1] === '@')) {
+      out += '\\#'
+    } else if (ch === '\r') out += '\\r'
+    else if (ch === '\n') out += '\\n'
+    else if (ch === '\t') out += '\\t'
+    else if (code < 0x20 || code === 0x7f) {
+      out += `\\u{${code.toString(16).padStart(4, '0')}}`
+    } else {
+      out += ch
+    }
+  }
+  return out + '"'
+}
+
+function rubyStringLiteral(s: string): string {
+  if (/[\r\n\t\x00-\x1f\x7f]/.test(s)) {
+    return rubyDoubleQuoted(s)
+  }
+  return `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+}
+
+function rustStringLiteral(s: string): string {
+  let out = '"'
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
+    const code = s.charCodeAt(i)
+    if (ch === '\\') out += '\\\\'
+    else if (ch === '"') out += '\\"'
+    else if (ch === '\n') out += '\\n'
+    else if (ch === '\r') out += '\\r'
+    else if (ch === '\t') out += '\\t'
+    else if (code < 0x20 || code === 0x7f) {
+      out += `\\u{${code.toString(16).padStart(4, '0')}}`
+    } else {
+      out += ch
+    }
+  }
+  return out + '"'
+}
+
+function escPsSingle(s: string): string {
+  return s.replace(/['\u2018\u2019\u201A\u201B]/g, (q) => q + q)
 }
 
 function toPythonLiteral(val: unknown, indent = 0): string {
@@ -88,12 +152,14 @@ export function generateCodeSnippet(
   target: CodegenTarget,
   request: HttpRequestBlock,
   variables: Record<string, string> = {},
-  defaultAuth?: EffectiveAuthConfig
+  defaultAuth?: EffectiveAuthConfig,
+  options?: CodegenOptions
 ): string {
   if (target === 'curl') {
-    return toCurlCommand(request, variables, defaultAuth)
+    return toCurlCommand(request, variables, defaultAuth, options)
   }
 
+  const maskSecrets = Boolean(options?.maskSecrets)
   const effectiveAuth = resolveEffectiveAuth(request.auth, defaultAuth)
   let url = resolveTemplate(
     applyPathParams(request.url.trim(), request.pathParams, variables),
@@ -107,8 +173,14 @@ export function generateCodeSnippet(
       resolveTemplate(effectiveAuth.value, variables)
     )
   }
+  if (maskSecrets) {
+    url = redactUrl(url)
+  }
 
-  const headers = buildEffectiveHeaders(request, variables, undefined, defaultAuth)
+  let headers = buildEffectiveHeaders(request, variables, undefined, defaultAuth)
+  if (maskSecrets) {
+    headers = redactHeaders(headers)
+  }
   const hasAuthHeader = Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')
   if (!hasAuthHeader) {
     if (effectiveAuth.type === 'oauth2') {
@@ -125,11 +197,19 @@ export function generateCodeSnippet(
   const canHaveBody = !['GET', 'HEAD'].includes(request.method)
   const activeFields = (request.formFields || [])
     .filter((f) => f.enabled && f.key.trim())
-    .map((f) => ({
-      key: resolveTemplate(f.key.trim(), variables),
-      value: resolveTemplate(f.value, variables),
-      kind: f.kind
-    }))
+    .map((f) => {
+      const key = resolveTemplate(f.key.trim(), variables)
+      const rawVal = resolveTemplate(f.value, variables)
+      let value = rawVal
+      if (maskSecrets && f.kind !== 'file') {
+        if (SENSITIVE_PARAM_RE.test(key) || SENSITIVE_JSON_KEY_RE.test(key)) {
+          value = '[REDACTED]'
+        } else {
+          value = redactInlineUrlsAndSecrets(rawVal)
+        }
+      }
+      return { key, value, kind: f.kind }
+    })
 
   const isBinary =
     canHaveBody && request.bodyKind === 'binary' && Boolean(request.binaryFilePath?.trim())
@@ -148,13 +228,17 @@ export function generateCodeSnippet(
     headers['Content-Type'] = 'application/x-www-form-urlencoded'
   }
 
-  const body = isForm
+  const rawResolvedBody = isForm
     ? activeFields
         .map((f) => `${encodeURIComponent(f.key)}=${encodeURIComponent(f.value)}`)
         .join('&')
     : isBinary
       ? ''
       : resolveTemplate(request.body || '', variables)
+  const body =
+    !isForm && !isMultipart && !isBinary && maskSecrets && rawResolvedBody.trim().length > 0
+      ? redactBody(rawResolvedBody, 128_000)
+      : rawResolvedBody
   const hasRawBody = !isForm && !isMultipart && !isBinary && body.trim().length > 0 && canHaveBody
 
   let parsedJsonBody: unknown = undefined
@@ -181,7 +265,7 @@ export function generateCodeSnippet(
       for (const f of activeFields) {
         if (f.kind === 'file') {
           const p = f.value.replace(/^@/, '')
-          lines.push(`// Attach file: ${p}`)
+          lines.push(`// Attach file: ${sanitizeLineComment(p)}`)
           lines.push(
             `form.append('${escSingle(f.key)}', new Blob([]), '${escSingle(baseFileName(p))}')`
           )
@@ -197,7 +281,7 @@ export function generateCodeSnippet(
       }
       lines.push('')
     } else if (isBinary) {
-      lines.push(`// Load binary file: ${binaryPath}`)
+      lines.push(`// Load binary file: ${sanitizeLineComment(binaryPath)}`)
       lines.push(`const payload = new Blob([])`)
       lines.push('')
     }
@@ -219,7 +303,7 @@ export function generateCodeSnippet(
           : `  body: ${JSON.stringify(body)},`
       )
     }
-    lines.push(`})`, `const data = await response.json()`, `console.log(response.status, data)`)
+    lines.push(`})`, `const data = await response.text()`, `console.log(response.status, data)`)
     return lines.join('\n')
   }
 
@@ -287,7 +371,7 @@ export function generateCodeSnippet(
         if (f.kind === 'file') {
           const p = f.value.replace(/^@/, '')
           lines.push(
-            `form.append('${escSingle(f.key)}', new Blob([]), '${escSingle(baseFileName(p))}') // ${p}`
+            `form.append('${escSingle(f.key)}', new Blob([]), '${escSingle(baseFileName(p))}') // ${sanitizeLineComment(p)}`
           )
         } else {
           lines.push(`form.append('${escSingle(f.key)}', '${escSingle(f.value)}')`)
@@ -312,7 +396,7 @@ export function generateCodeSnippet(
     if (isMultipart || isForm) {
       lines.push(`  data: form,`)
     } else if (isBinary) {
-      lines.push(`  data: new Uint8Array(), // read binary from ${binaryPath}`)
+      lines.push(`  data: new Uint8Array(), // read binary from ${sanitizeLineComment(binaryPath)}`)
     } else if (hasRawBody) {
       lines.push(
         isJsonBody
@@ -334,32 +418,39 @@ export function generateCodeSnippet(
     const args = [`"${escDouble(url)}"`]
     if (headerEntries.length > 0) args.push('headers=headers')
 
+    let hasBodyKwarg = false
     if (isMultipart) {
       const textFields = activeFields.filter((f) => f.kind !== 'file')
       const fileFields = activeFields.filter((f) => f.kind === 'file')
       if (textFields.length > 0) {
-        const obj: Record<string, string> = {}
-        for (const f of textFields) obj[f.key] = f.value
-        lines.push(`data = ${toPythonLiteral(obj)}`)
+        const pairs = textFields.map(
+          (f) => `  (${JSON.stringify(f.key)}, ${JSON.stringify(f.value)})`
+        )
+        lines.push(`data = [\n${pairs.join(',\n')}\n]`)
         args.push('data=data')
+        hasBodyKwarg = true
       }
       if (fileFields.length > 0) {
         const fPairs = fileFields.map(
           (f) =>
-            `  ${JSON.stringify(f.key)}: open(${JSON.stringify(f.value.replace(/^@/, ''))}, "rb")`
+            `  (${JSON.stringify(f.key)}, open(${JSON.stringify(f.value.replace(/^@/, ''))}, "rb"))`
         )
-        lines.push(`files = {\n${fPairs.join(',\n')}\n}`)
+        lines.push(`files = [\n${fPairs.join(',\n')}\n]`)
         args.push('files=files')
+        hasBodyKwarg = true
       }
     } else if (isForm) {
-      const obj: Record<string, string> = {}
-      for (const f of activeFields) obj[f.key] = f.value
-      lines.push(`data = ${toPythonLiteral(obj)}`)
+      const pairs = activeFields.map(
+        (f) => `  (${JSON.stringify(f.key)}, ${JSON.stringify(f.value)})`
+      )
+      lines.push(`data = [\n${pairs.join(',\n')}\n]`)
       args.push('data=data')
+      hasBodyKwarg = true
     } else if (isBinary) {
       lines.push(`with open(${JSON.stringify(binaryPath)}, "rb") as f:`)
       lines.push(`  payload = f.read()`)
       args.push(lib === 'httpx' ? 'content=payload' : 'data=payload')
+      hasBodyKwarg = true
     } else if (hasRawBody) {
       lines.push(
         isJsonBody
@@ -367,21 +458,30 @@ export function generateCodeSnippet(
           : `payload = ${JSON.stringify(body)}`
       )
       args.push(isJsonBody ? 'json=payload' : lib === 'httpx' ? 'content=payload' : 'data=payload')
+      hasBodyKwarg = true
     }
-    lines.push(
-      `res = ${lib}.${request.method.toLowerCase()}(${args.join(', ')}, timeout=30)`,
-      `print(res.status_code, res.text)`
-    )
+    const callExpr =
+      lib === 'httpx' && request.method === 'DELETE' && hasBodyKwarg
+        ? `httpx.request("DELETE", ${args.join(', ')}, timeout=30)`
+        : `${lib}.${request.method.toLowerCase()}(${args.join(', ')}, timeout=30)`
+    lines.push(`res = ${callExpr}`, `print(res.status_code, res.text)`)
     return lines.join('\n')
   }
 
   // --- 6. Go (net/http) ---
   if (target === 'go') {
+    const hasMultipartFiles = isMultipart && activeFields.some((f) => f.kind === 'file')
     const imports = ['"fmt"', '"io"', '"net/http"']
-    if (isMultipart) imports.push('"bytes"', '"mime/multipart"', '"os"')
-    else if (isBinary) imports.push('"bytes"', '"os"')
-    else if (isForm) imports.push('"net/url"', '"strings"')
-    else if (hasRawBody) imports.push('"strings"')
+    if (isMultipart) {
+      imports.push('"bytes"', '"mime/multipart"')
+      if (hasMultipartFiles) imports.push('"os"')
+    } else if (isBinary) {
+      imports.push('"bytes"', '"os"')
+    } else if (isForm) {
+      imports.push('"net/url"', '"strings"')
+    } else if (hasRawBody) {
+      imports.push('"strings"')
+    }
 
     const lines = [
       `package main`,
@@ -394,15 +494,20 @@ export function generateCodeSnippet(
     ]
     if (isMultipart) {
       lines.push(`\tvar buf bytes.Buffer`, `\tw := multipart.NewWriter(&buf)`)
+      let fileIdx = 0
       for (const f of activeFields) {
         if (f.kind === 'file') {
           const p = f.value.replace(/^@/, '')
+          const fVar = `f${fileIdx}`
+          const pwVar = `pw${fileIdx}`
+          fileIdx += 1
           lines.push(
-            `\tf, err := os.Open("${escDouble(p)}")`,
+            `\t${fVar}, err := os.Open("${escDouble(p)}")`,
             `\tif err != nil { panic(err) }`,
-            `\tdefer f.Close()`,
-            `\tpw, _ := w.CreateFormFile("${escDouble(f.key)}", "${escDouble(baseFileName(p))}")`,
-            `\tio.Copy(pw, f)`
+            `\tdefer ${fVar}.Close()`,
+            `\t${pwVar}, err := w.CreateFormFile("${escDouble(f.key)}", "${escDouble(baseFileName(p))}")`,
+            `\tif err != nil { panic(err) }`,
+            `\t_, _ = io.Copy(${pwVar}, ${fVar})`
           )
         } else {
           lines.push(`\t_ = w.WriteField("${escDouble(f.key)}", "${escDouble(f.value)}")`)
@@ -421,7 +526,7 @@ export function generateCodeSnippet(
     } else if (isForm) {
       lines.push(`\tform := url.Values{}`)
       for (const f of activeFields) {
-        lines.push(`\tform.Set("${escDouble(f.key)}", "${escDouble(f.value)}")`)
+        lines.push(`\tform.Add("${escDouble(f.key)}", "${escDouble(f.value)}")`)
       }
       lines.push(
         `\treq, err := http.NewRequest("${request.method}", "${escDouble(url)}", strings.NewReader(form.Encode()))`
@@ -462,32 +567,34 @@ export function generateCodeSnippet(
     ]
     if (isMultipart) {
       lines.push(`    let mut form = reqwest::multipart::Form::new();`)
+      let fileIdx = 0
       for (const f of activeFields) {
         if (f.kind === 'file') {
           const p = f.value.replace(/^@/, '')
+          const bVar = `bytes_${fileIdx++}`
           lines.push(
-            `    let bytes = std::fs::read("${escDouble(p)}")?;`,
-            `    form = form.part("${escDouble(f.key)}", reqwest::multipart::Part::bytes(bytes).file_name("${escDouble(baseFileName(p))}"));`
+            `    let ${bVar} = std::fs::read(${rustStringLiteral(p)})?;`,
+            `    form = form.part(${rustStringLiteral(f.key)}, reqwest::multipart::Part::bytes(${bVar}).file_name(${rustStringLiteral(baseFileName(p))}));`
           )
         } else {
-          lines.push(`    form = form.text("${escDouble(f.key)}", "${escDouble(f.value)}");`)
+          lines.push(`    form = form.text(${rustStringLiteral(f.key)}, ${rustStringLiteral(f.value)});`)
         }
       }
     } else if (isForm) {
       const pairs = activeFields
-        .map((f) => `("${escDouble(f.key)}", "${escDouble(f.value)}")`)
+        .map((f) => `(${rustStringLiteral(f.key)}, ${rustStringLiteral(f.value)})`)
         .join(', ')
       lines.push(`    let params = [${pairs}];`)
     } else if (isBinary) {
-      lines.push(`    let body = std::fs::read("${escDouble(binaryPath)}")?;`)
+      lines.push(`    let body = std::fs::read(${rustStringLiteral(binaryPath)})?;`)
     }
 
     const methodFn = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(request.method)
-      ? `.${request.method.toLowerCase()}("${escDouble(url)}")`
-      : `.request(reqwest::Method::from_bytes(b"${request.method}")?, "${escDouble(url)}")`
+      ? `.${request.method.toLowerCase()}(${rustStringLiteral(url)})`
+      : `.request(reqwest::Method::from_bytes(b"${request.method}")?, ${rustStringLiteral(url)})`
     lines.push(`    let res = client${methodFn}`)
     for (const [k, v] of headerEntries) {
-      lines.push(`        .header("${escDouble(k)}", "${escDouble(v)}")`)
+      lines.push(`        .header(${rustStringLiteral(k)}, ${rustStringLiteral(v)})`)
     }
     if (isMultipart) {
       lines.push(`        .multipart(form)`)
@@ -496,7 +603,7 @@ export function generateCodeSnippet(
     } else if (isBinary) {
       lines.push(`        .body(body)`)
     } else if (hasRawBody) {
-      lines.push(`        .body(${JSON.stringify(body)})`)
+      lines.push(`        .body(${rustStringLiteral(body)})`)
     }
     lines.push(
       `        .send()`,
@@ -512,14 +619,14 @@ export function generateCodeSnippet(
   if (target === 'php') {
     const lines = [
       `<?php`,
-      `$ch = curl_init('${escSingle(url)}');`,
+      `$ch = curl_init(${phpStringLiteral(url)});`,
       `curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);`,
       `curl_setopt($ch, CURLOPT_CUSTOMREQUEST, '${request.method}');`
     ]
     if (headerEntries.length > 0) {
       lines.push(`curl_setopt($ch, CURLOPT_HTTPHEADER, [`)
       for (const [k, v] of headerEntries) {
-        lines.push(`    '${escSingle(`${k}: ${v}`)}',`)
+        lines.push(`    ${phpStringLiteral(`${k}: ${v}`)},`)
       }
       lines.push(`]);`)
     }
@@ -528,21 +635,21 @@ export function generateCodeSnippet(
       for (const f of activeFields) {
         if (f.kind === 'file') {
           lines.push(
-            `    '${escSingle(f.key)}' => new CURLFile('${escSingle(f.value.replace(/^@/, ''))}'),`
+            `    ${phpStringLiteral(f.key)} => new CURLFile(${phpStringLiteral(f.value.replace(/^@/, ''))}),`
           )
         } else {
-          lines.push(`    '${escSingle(f.key)}' => ${phpStringLiteral(f.value)},`)
+          lines.push(`    ${phpStringLiteral(f.key)} => ${phpStringLiteral(f.value)},`)
         }
       }
       lines.push(`]);`)
     } else if (isForm) {
       lines.push(`curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query([`)
       for (const f of activeFields) {
-        lines.push(`    '${escSingle(f.key)}' => ${phpStringLiteral(f.value)},`)
+        lines.push(`    ${phpStringLiteral(f.key)} => ${phpStringLiteral(f.value)},`)
       }
       lines.push(`]));`)
     } else if (isBinary) {
-      lines.push(`curl_setopt($ch, CURLOPT_POSTFIELDS, file_get_contents('${escSingle(binaryPath)}'));`)
+      lines.push(`curl_setopt($ch, CURLOPT_POSTFIELDS, file_get_contents(${phpStringLiteral(binaryPath)}));`)
     } else if (hasRawBody) {
       lines.push(`curl_setopt($ch, CURLOPT_POSTFIELDS, ${phpStringLiteral(body)});`)
     }
@@ -571,34 +678,34 @@ export function generateCodeSnippet(
       `require 'net/http'`,
       `require 'uri'`,
       ``,
-      `uri = URI.parse('${escSingle(url)}')`,
+      `uri = URI.parse(${rubyStringLiteral(url)})`,
       `req = Net::HTTP::${cls}.new(uri)`
     ]
     for (const [k, v] of headerEntries) {
-      lines.push(`req['${escSingle(k)}'] = '${escSingle(v)}'`)
+      lines.push(`req[${rubyStringLiteral(k)}] = ${rubyStringLiteral(v)}`)
     }
     if (isMultipart) {
       lines.push(`req.set_form([`)
       for (const f of activeFields) {
         if (f.kind === 'file') {
           lines.push(
-            `  ['${escSingle(f.key)}', File.open('${escSingle(f.value.replace(/^@/, ''))}', 'rb')],`
+            `  [${rubyStringLiteral(f.key)}, File.open(${rubyStringLiteral(f.value.replace(/^@/, ''))}, 'rb')],`
           )
         } else {
-          lines.push(`  ['${escSingle(f.key)}', '${escSingle(f.value)}'],`)
+          lines.push(`  [${rubyStringLiteral(f.key)}, ${rubyStringLiteral(f.value)}],`)
         }
       }
       lines.push(`], 'multipart/form-data')`)
     } else if (isForm) {
-      lines.push(`req.set_form_data({`)
+      lines.push(`req.set_form_data([`)
       for (const f of activeFields) {
-        lines.push(`  '${escSingle(f.key)}' => '${escSingle(f.value)}',`)
+        lines.push(`  [${rubyStringLiteral(f.key)}, ${rubyStringLiteral(f.value)}],`)
       }
-      lines.push(`})`)
+      lines.push(`])`)
     } else if (isBinary) {
-      lines.push(`req.body = File.binread('${escSingle(binaryPath)}')`)
+      lines.push(`req.body = File.binread(${rubyStringLiteral(binaryPath)})`)
     } else if (hasRawBody) {
-      lines.push(`req.body = ${JSON.stringify(body)}`)
+      lines.push(`req.body = ${rubyDoubleQuoted(body)}`)
     }
     lines.push(
       `res = Net::HTTP.start(uri.hostname, uri.port, use_ssl: uri.scheme == 'https') { |http| http.request(req) }`,
@@ -609,9 +716,14 @@ export function generateCodeSnippet(
 
   // --- 10. C# (HttpClient) ---
   if (target === 'csharp') {
+    const needsIo = isBinary || (isMultipart && activeFields.some((f) => f.kind === 'file'))
+    const usings = ['using System;']
+    if (isForm) usings.push('using System.Collections.Generic;')
+    if (needsIo) usings.push('using System.IO;')
+    usings.push('using System.Net.Http;', 'using System.Text;')
+
     const lines = [
-      `using System.Net.Http;`,
-      `using System.Text;`,
+      ...usings,
       ``,
       `using var client = new HttpClient();`,
       `using var request = new HttpRequestMessage(new HttpMethod("${request.method}"), "${escDouble(url)}");`
@@ -636,9 +748,9 @@ export function generateCodeSnippet(
       }
       lines.push(`request.Content = content;`)
     } else if (isForm) {
-      lines.push(`request.Content = new FormUrlEncodedContent(new Dictionary<string, string> {`)
+      lines.push(`request.Content = new FormUrlEncodedContent(new List<KeyValuePair<string, string>> {`)
       for (const f of activeFields) {
-        lines.push(`    ["${escDouble(f.key)}"] = "${escDouble(f.value)}",`)
+        lines.push(`    new KeyValuePair<string, string>("${escDouble(f.key)}", "${escDouble(f.value)}"),`)
       }
       lines.push(`});`)
     } else if (isBinary) {
@@ -660,23 +772,48 @@ export function generateCodeSnippet(
 
   // --- 11. Java (java.net.http.HttpClient) ---
   if (target === 'java') {
-    const lines = [
+    const hasMultipartFiles = isMultipart && activeFields.some((f) => f.kind === 'file')
+    const imports = [
       `import java.net.URI;`,
       `import java.net.http.HttpClient;`,
       `import java.net.http.HttpRequest;`,
-      `import java.net.http.HttpResponse;`,
-      ...(isBinary ? [`import java.nio.file.Path;`] : []),
-      ``,
-      `HttpClient client = HttpClient.newHttpClient();`
+      `import java.net.http.HttpResponse;`
     ]
+    if (isMultipart) {
+      imports.push(`import java.io.ByteArrayOutputStream;`, `import java.nio.charset.StandardCharsets;`)
+      if (hasMultipartFiles) {
+        imports.push(`import java.nio.file.Files;`, `import java.nio.file.Path;`)
+      }
+    } else if (isBinary) {
+      imports.push(`import java.nio.file.Path;`)
+    }
+    const lines = [...imports, ``, `HttpClient client = HttpClient.newHttpClient();`]
     let bodyPublisher = 'HttpRequest.BodyPublishers.noBody()'
     if (isBinary) {
       bodyPublisher = `HttpRequest.BodyPublishers.ofFile(Path.of("${escDouble(binaryPath)}"))`
     } else if (isForm) {
       bodyPublisher = `HttpRequest.BodyPublishers.ofString("${escDouble(body)}")`
     } else if (isMultipart) {
-      lines.push(`// Multipart fields: ${activeFields.map((f) => f.key).join(', ')}`)
-      bodyPublisher = `HttpRequest.BodyPublishers.ofString("")`
+      lines.push(
+        `String boundary = "----ApiStudioJavaBoundary";`,
+        `ByteArrayOutputStream baos = new ByteArrayOutputStream();`
+      )
+      for (const f of activeFields) {
+        if (f.kind === 'file') {
+          const p = f.value.replace(/^@/, '')
+          lines.push(
+            `baos.write(("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"${escDouble(f.key)}\\"; filename=\\"${escDouble(baseFileName(p))}\\"\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n").getBytes(StandardCharsets.UTF_8));`,
+            `baos.write(Files.readAllBytes(Path.of("${escDouble(p)}")));`,
+            `baos.write("\\r\\n".getBytes(StandardCharsets.UTF_8));`
+          )
+        } else {
+          lines.push(
+            `baos.write(("--" + boundary + "\\r\\nContent-Disposition: form-data; name=\\"${escDouble(f.key)}\\"\\r\\n\\r\\n${escDouble(f.value)}\\r\\n").getBytes(StandardCharsets.UTF_8));`
+          )
+        }
+      }
+      lines.push(`baos.write(("--" + boundary + "--\\r\\n").getBytes(StandardCharsets.UTF_8));`)
+      bodyPublisher = `HttpRequest.BodyPublishers.ofByteArray(baos.toByteArray())`
     } else if (hasRawBody) {
       bodyPublisher = `HttpRequest.BodyPublishers.ofString(${JSON.stringify(body)})`
     }
@@ -685,6 +822,9 @@ export function generateCodeSnippet(
       `    .uri(URI.create("${escDouble(url)}"))`,
       `    .method("${request.method}", ${bodyPublisher})`
     )
+    if (isMultipart) {
+      lines.push(`    .header("Content-Type", "multipart/form-data; boundary=" + boundary)`)
+    }
     for (const [k, v] of headerEntries) {
       lines.push(`    .header("${escDouble(k)}", "${escDouble(v)}")`)
     }
@@ -699,7 +839,8 @@ export function generateCodeSnippet(
   // --- 12. HTTPie ---
   if (target === 'httpie') {
     const parts: string[] = ['http']
-    if (isForm || isMultipart) parts.push('--form')
+    if (isMultipart) parts.push('--multipart')
+    else if (isForm) parts.push('--form')
     parts.push(request.method, `'${escShellSingle(url)}'`)
     for (const [k, v] of headerEntries) {
       if ((isForm || isMultipart) && k.toLowerCase() === 'content-type') continue
@@ -707,10 +848,11 @@ export function generateCodeSnippet(
     }
     if (isMultipart || isForm) {
       for (const f of activeFields) {
+        const safeKey = f.key.replace(/:/g, '\\:')
         if (f.kind === 'file') {
-          parts.push(`'${escShellSingle(`${f.key}@${f.value.replace(/^@/, '')}`)}'`)
+          parts.push(`'${escShellSingle(`${safeKey}@${f.value.replace(/^@/, '')}`)}'`)
         } else {
-          parts.push(`'${escShellSingle(`${f.key}=${f.value}`)}'`)
+          parts.push(`'${escShellSingle(`${safeKey}=${f.value}`)}'`)
         }
       }
       return parts.join(' \\\n  ')
@@ -726,40 +868,76 @@ export function generateCodeSnippet(
 
   // --- 13. PowerShell (Invoke-RestMethod) ---
   const psLines: string[] = []
-  if (headerEntries.length > 0) {
+  const dedupedPsHeaders: [string, string][] = []
+  const psHeaderIdxByLower = new Map<string, number>()
+  for (const [k, v] of headerEntries) {
+    const low = k.toLowerCase()
+    const existing = psHeaderIdxByLower.get(low)
+    if (existing !== undefined) {
+      dedupedPsHeaders[existing][1] = `${dedupedPsHeaders[existing][1]}, ${v}`
+    } else {
+      psHeaderIdxByLower.set(low, dedupedPsHeaders.length)
+      dedupedPsHeaders.push([k, v])
+    }
+  }
+  if (dedupedPsHeaders.length > 0) {
     psLines.push('$headers = @{')
-    for (const [k, v] of headerEntries) {
-      psLines.push(`  '${k.replace(/'/g, "''")}' = '${v.replace(/'/g, "''")}'`)
+    for (const [k, v] of dedupedPsHeaders) {
+      psLines.push(`  '${escPsSingle(k)}' = '${escPsSingle(v)}'`)
     }
     psLines.push('}')
   }
   const cmdParts = [
-    `Invoke-RestMethod -Method ${request.method} -Uri '${url.replace(/'/g, "''")}'`
+    `Invoke-RestMethod -Method ${request.method} -Uri '${escPsSingle(url)}'`
   ]
-  if (headerEntries.length > 0) cmdParts.push('-Headers $headers')
+  if (dedupedPsHeaders.length > 0) cmdParts.push('-Headers $headers')
   if (isMultipart) {
-    psLines.push('$form = @{')
+    const grouped = new Map<string, { key: string; exprs: string[] }>()
     for (const f of activeFields) {
       const valExpr =
         f.kind === 'file'
-          ? `Get-Item -Path '${f.value.replace(/^@/, '').replace(/'/g, "''")}'`
-          : `'${f.value.replace(/'/g, "''")}'`
-      psLines.push(`  '${f.key.replace(/'/g, "''")}' = ${valExpr}`)
+          ? `Get-Item -Path '${escPsSingle(f.value.replace(/^@/, ''))}'`
+          : `'${escPsSingle(f.value)}'`
+      const low = f.key.toLowerCase()
+      const existing = grouped.get(low)
+      if (existing) existing.exprs.push(valExpr)
+      else grouped.set(low, { key: f.key, exprs: [valExpr] })
+    }
+    psLines.push('$form = @{')
+    for (const entry of grouped.values()) {
+      const rhs =
+        entry.exprs.length === 1 ? entry.exprs[0] : `@(${entry.exprs.join(', ')})`
+      psLines.push(`  '${escPsSingle(entry.key)}' = ${rhs}`)
     }
     psLines.push('}')
     cmdParts.push('-Form $form')
   } else if (isForm) {
-    psLines.push('$body = @{')
+    const seenFormLower = new Set<string>()
+    let hasDupFormKey = false
     for (const f of activeFields) {
-      psLines.push(`  '${f.key.replace(/'/g, "''")}' = '${f.value.replace(/'/g, "''")}'`)
+      const low = f.key.toLowerCase()
+      if (seenFormLower.has(low)) {
+        hasDupFormKey = true
+        break
+      }
+      seenFormLower.add(low)
     }
-    psLines.push('}')
-    cmdParts.push('-Body $body')
+    if (hasDupFormKey) {
+      psLines.push(`$body = '${escPsSingle(body)}'`)
+      cmdParts.push('-Body $body')
+    } else {
+      psLines.push('$body = @{')
+      for (const f of activeFields) {
+        psLines.push(`  '${escPsSingle(f.key)}' = '${escPsSingle(f.value)}'`)
+      }
+      psLines.push('}')
+      cmdParts.push('-Body $body')
+    }
   } else if (isBinary) {
-    cmdParts.push(`-InFile '${binaryPath.replace(/'/g, "''")}'`)
+    cmdParts.push(`-InFile '${escPsSingle(binaryPath)}'`)
   } else if (hasRawBody) {
-    if (/^'@/m.test(body)) {
-      psLines.push(`$body = '${body.replace(/'/g, "''")}'`)
+    if (/^['\u2018\u2019\u201A\u201B]@/m.test(body)) {
+      psLines.push(`$body = '${escPsSingle(body)}'`)
     } else {
       psLines.push(`$body = @'\n${body}\n'@`)
     }

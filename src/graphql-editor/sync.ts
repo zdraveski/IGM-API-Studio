@@ -92,7 +92,7 @@ function parseJsonAuthDirective(
 }
 
 export function parseGraphqlDocument(text: string): GraphqlDocument {
-  const lines = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')
+  const lines = text.replace(/^\uFEFF+/, '').replace(/\r\n?/g, '\n').split('\n')
   let endpoint = 'http://localhost:4000/graphql'
   const headers: KeyValueRow[] = []
   let auth: AuthConfig = { type: 'none' }
@@ -100,6 +100,7 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
   const leadingComments: string[] = []
   const queryLines: string[] = []
   let inHeaderMeta = true
+  let sawHeaderDirective = false
 
   for (const line of lines) {
     if (inHeaderMeta) {
@@ -107,11 +108,13 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
       const ep = trimmed.match(ENDPOINT_RE)
       if (ep) {
         endpoint = ep[1].trim()
+        sawHeaderDirective = true
         continue
       }
       const ab = trimmed.match(AUTH_BEARER_RE)
       if (ab) {
         auth = { type: 'bearer', token: ab[1].trim() }
+        sawHeaderDirective = true
         continue
       }
       const abas = trimmed.match(AUTH_BASIC_RE)
@@ -133,6 +136,7 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
             auth = { type: 'basic', username: raw, password: '' }
           }
         }
+        sawHeaderDirective = true
         continue
       }
       const aak = trimmed.match(AUTH_APIKEY_RE)
@@ -143,44 +147,52 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
           key: aak[2].trim(),
           value: (aak[3] || '').trim()
         }
+        sawHeaderDirective = true
         continue
       }
       const aoa2 = trimmed.match(AUTH_OAUTH2_RE)
       if (aoa2) {
         const parsed = parseJsonAuthDirective('oauth2', aoa2[1])
         if (parsed) auth = parsed
+        sawHeaderDirective = true
         continue
       }
       const asig = trimmed.match(AUTH_SIGV4_RE)
       if (asig) {
         const parsed = parseJsonAuthDirective('aws-sigv4', asig[1])
         if (parsed) auth = parsed
+        sawHeaderDirective = true
         continue
       }
       const adig = trimmed.match(AUTH_DIGEST_RE)
       if (adig) {
         const parsed = parseJsonAuthDirective('digest', adig[1])
         if (parsed) auth = parsed
+        sawHeaderDirective = true
         continue
       }
       const aoa1 = trimmed.match(AUTH_OAUTH1_RE)
       if (aoa1) {
         const parsed = parseJsonAuthDirective('oauth1', aoa1[1])
         if (parsed) auth = parsed
+        sawHeaderDirective = true
         continue
       }
       if (AUTH_NONE_RE.test(trimmed)) {
         auth = { type: 'none' }
+        sawHeaderDirective = true
         continue
       }
       const hdr = trimmed.match(HEADER_DIRECTIVE_RE)
       if (hdr) {
         headers.push({ key: hdr[1].trim(), value: hdr[2].trim(), enabled: true })
+        sawHeaderDirective = true
         continue
       }
       const disHdr = trimmed.match(DISABLED_HEADER_DIRECTIVE_RE)
       if (disHdr) {
         headers.push({ key: disHdr[1].trim(), value: disHdr[2].trim(), enabled: false })
+        sawHeaderDirective = true
         continue
       }
       const vMatch = trimmed.match(VARS_DIRECTIVE_RE)
@@ -191,9 +203,11 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
         } catch {
           variables = rawVars
         }
+        sawHeaderDirective = true
         continue
       }
       if (trimmed === '' && queryLines.length === 0) {
+        if (sawHeaderDirective) inHeaderMeta = false
         continue
       }
       if (trimmed.startsWith('#')) {
@@ -469,8 +483,47 @@ export function serializeGraphqlDocument(doc: GraphqlDocument): string {
     }
   }
   if (out.length > 0) out.push('')
-  out.push(doc.query.replace(/\r\n/g, '\n').trimEnd())
+  out.push(doc.query.replace(/\r\n?/g, '\n').trimEnd())
   return out.join('\n') + '\n'
+}
+
+function canonicalJsonValue(val: unknown): unknown {
+  if (val === null || typeof val !== 'object') return val
+  if (Array.isArray(val)) return val.map(canonicalJsonValue)
+  const rec = val as Record<string, unknown>
+  const sorted: Record<string, unknown> = {}
+  for (const k of Object.keys(rec).sort()) {
+    sorted[k] = canonicalJsonValue(rec[k])
+  }
+  return sorted
+}
+
+function canonicalJson(raw: string): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return '{}'
+  try {
+    return JSON.stringify(canonicalJsonValue(JSON.parse(trimmed)))
+  } catch {
+    return trimmed
+  }
+}
+
+function indexHeaderOccurrences(rows: KeyValueRow[]): {
+  entries: { id: string; row: KeyValueRow }[]
+  map: Map<string, KeyValueRow>
+} {
+  const counts = new Map<string, number>()
+  const entries: { id: string; row: KeyValueRow }[] = []
+  const map = new Map<string, KeyValueRow>()
+  for (const row of rows) {
+    const low = row.key.toLowerCase()
+    const occ = counts.get(low) ?? 0
+    counts.set(low, occ + 1)
+    const id = `${low}#${occ}`
+    entries.push({ id, row })
+    map.set(id, row)
+  }
+  return { entries, map }
 }
 
 function mergeHeadersByKey(
@@ -484,16 +537,15 @@ function mergeHeadersByKey(
   if (mStr === bStr) return outside
   if (oStr === bStr) return mine
 
-  const bMap = new Map(base.map((h) => [h.key.toLowerCase(), h]))
-  const oMap = new Map(outside.map((h) => [h.key.toLowerCase(), h]))
-  const mMap = new Map(mine.map((h) => [h.key.toLowerCase(), h]))
+  const bIdx = indexHeaderOccurrences(base)
+  const oIdx = indexHeaderOccurrences(outside)
+  const mIdx = indexHeaderOccurrences(mine)
   const merged: KeyValueRow[] = []
   const seen = new Set<string>()
-  for (const oh of outside) {
-    const k = oh.key.toLowerCase()
-    seen.add(k)
-    const bh = bMap.get(k)
-    const mh = mMap.get(k)
+  for (const { id, row: oh } of oIdx.entries) {
+    seen.add(id)
+    const bh = bIdx.map.get(id)
+    const mh = mIdx.map.get(id)
     if (!mh) {
       if (!bh) merged.push(oh)
     } else if (bh && JSON.stringify(mh) !== JSON.stringify(bh)) {
@@ -502,9 +554,8 @@ function mergeHeadersByKey(
       merged.push(oh)
     }
   }
-  for (const mh of mine) {
-    const k = mh.key.toLowerCase()
-    if (!seen.has(k) && !oMap.has(k) && !bMap.has(k)) {
+  for (const { id, row: mh } of mIdx.entries) {
+    if (!seen.has(id) && !oIdx.map.has(id) && !bIdx.map.has(id)) {
       merged.push(mh)
     }
   }
@@ -528,7 +579,10 @@ export function mergeGraphqlDocuments(
     endpoint: mine.endpoint !== base.endpoint ? mine.endpoint : outside.endpoint,
     headers: mergeHeadersByKey(base.headers, outside.headers, mine.headers),
     ...(resolvedAuth && resolvedAuth.type !== 'none' ? { auth: resolvedAuth } : {}),
-    variables: mine.variables !== base.variables ? mine.variables : outside.variables,
+    variables:
+      canonicalJson(mine.variables) !== canonicalJson(base.variables)
+        ? mine.variables
+        : outside.variables,
     query: mine.query !== base.query ? mine.query : outside.query
   }
 }

@@ -135,6 +135,7 @@ export interface HttpDocument {
   requests: HttpRequestBlock[]
   preamble: string[]
   defaultAuth?: EffectiveAuthConfig
+  parseWarnings?: string[]
 }
 
 export interface TimingBreakdown {
@@ -314,6 +315,7 @@ export interface WorkspaceSnapshot {
   secretKeys: string[]
   secretsAvailable: boolean
   allowScripts?: boolean
+  warnings?: string[]
 }
 
 export interface StreamMessage {

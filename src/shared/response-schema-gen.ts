@@ -10,6 +10,39 @@
 const MAX_DEPTH = 16
 const MAX_ARRAY_SAMPLE = 200
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const RESERVED_TS_TYPE_NAMES = new Set([
+  'Record',
+  'Array',
+  'ReadonlyArray',
+  'Partial',
+  'Required',
+  'Readonly',
+  'Pick',
+  'Omit',
+  'Exclude',
+  'Extract',
+  'NonNullable',
+  'Parameters',
+  'ReturnType',
+  'InstanceType',
+  'Promise',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Date',
+  'RegExp',
+  'Object',
+  'Function',
+  'Error',
+  'Symbol',
+  'BigInt',
+  'String',
+  'Number',
+  'Boolean',
+  'Uint8Array',
+  'ArrayBuffer'
+])
 
 const ISO_DATETIME_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
@@ -202,17 +235,21 @@ function splitNullable(node: SchemaNode): { base: SchemaNode; nullable: boolean 
   return { base: { kind: 'union', variants: nonNull }, nullable: true }
 }
 
+function avoidReservedTsName(name: string): string {
+  return RESERVED_TS_TYPE_NAMES.has(name) ? `${name}Obj` : name
+}
+
 // --- 1. TypeScript Interface Generator ---
 
 export function generateTypeScriptInterface(jsonText: string, rootName = 'Response'): string {
   const parsed = parseJsonOrThrow(jsonText)
   const rootNode = inferSchema(parsed)
-  const cleanRoot = sanitizePascalName(rootName, 'Response')
-  const usedNames = new Set<string>([cleanRoot])
+  const cleanRoot = avoidReservedTsName(sanitizePascalName(rootName, 'Response'))
+  const usedNames = new Set<string>([...RESERVED_TS_TYPE_NAMES, cleanRoot])
   const declarations: string[] = []
 
   const allocName = (hint: string): string => {
-    const base = sanitizePascalName(hint, 'RecordItem')
+    const base = avoidReservedTsName(sanitizePascalName(hint, 'RecordItem'))
     if (!usedNames.has(base)) {
       usedNames.add(base)
       return base
@@ -289,7 +326,7 @@ export function generateTypeScriptInterface(jsonText: string, rootName = 'Respon
 export function generateZodSchema(jsonText: string, rootName = 'Response'): string {
   const parsed = parseJsonOrThrow(jsonText)
   const rootNode = inferSchema(parsed)
-  const cleanRoot = sanitizePascalName(rootName, 'Response')
+  const cleanRoot = avoidReservedTsName(sanitizePascalName(rootName, 'Response'))
 
   const renderZod = (node: SchemaNode, indent: number, depth: number): string => {
     if (depth > MAX_DEPTH) return 'z.unknown()'

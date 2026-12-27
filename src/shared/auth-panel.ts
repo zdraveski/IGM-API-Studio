@@ -80,7 +80,9 @@ interface JwtSignerDraft {
 const defaultOAuthStatusByScope = new Map<string, OAuthCachedStatus>()
 const defaultPkcePendingByScope = new Map<string, PkcePendingState>()
 const defaultDevicePendingByScope = new Map<string, DevicePendingState>()
+const tokenFetchAbortByScope = new Map<string, AbortController>()
 const jwtDraftByScope = new Map<string, JwtSignerDraft>()
+const MAX_JWT_DRAFTS = 50
 let defaultRailAuthExpanded = false
 
 const JWT_ALGORITHMS: JwtAlgorithm[] = ['HS256', 'HS384', 'HS512', 'RS256', 'ES256']
@@ -253,21 +255,48 @@ export function cancelPendingAuthFlows(
     if (dev.pollTimer !== undefined) globalThis.clearTimeout(dev.pollTimer)
     deviceMap.delete(scopeId)
   }
+  const tokenAbort = tokenFetchAbortByScope.get(scopeId)
+  if (tokenAbort) {
+    tokenAbort.abort()
+    tokenFetchAbortByScope.delete(scopeId)
+  }
+}
+
+export function pruneJwtDrafts(keepScopes: Set<string>): void {
+  for (const [scope, draft] of jwtDraftByScope.entries()) {
+    if (!keepScopes.has(scope) && !draft.busy) {
+      jwtDraftByScope.delete(scope)
+    }
+  }
 }
 
 function getJwtDraft(scopeId: string): JwtSignerDraft {
   let draft = jwtDraftByScope.get(scopeId)
-  if (!draft) {
-    draft = {
-      algorithm: 'HS256',
-      secret: '{{JWT_SECRET}}',
-      expiresInSec: '3600',
-      payload: '{\n  "sub": "user_123",\n  "role": "developer"\n}',
-      open: false,
-      busy: false
-    }
+  if (draft) {
+    jwtDraftByScope.delete(scopeId)
     jwtDraftByScope.set(scopeId, draft)
+    return draft
   }
+  while (jwtDraftByScope.size >= MAX_JWT_DRAFTS) {
+    let evicted = false
+    for (const [oldScope, oldDraft] of jwtDraftByScope.entries()) {
+      if (!oldDraft.busy) {
+        jwtDraftByScope.delete(oldScope)
+        evicted = true
+        break
+      }
+    }
+    if (!evicted) break
+  }
+  draft = {
+    algorithm: 'HS256',
+    secret: '{{JWT_SECRET}}',
+    expiresInSec: '3600',
+    payload: '{\n  "sub": "user_123",\n  "role": "developer"\n}',
+    open: false,
+    busy: false
+  }
+  jwtDraftByScope.set(scopeId, draft)
   return draft
 }
 
@@ -729,8 +758,12 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
         showToast(err instanceof Error ? err.message : 'Failed to sign JWT', 'err')
       } finally {
         draft.busy = false
-        if (applyBtn.isConnected) applyBtn.disabled = locked
-        if (copyBtn.isConnected) copyBtn.disabled = false
+        if (applyBtn.isConnected) {
+          applyBtn.disabled = locked
+          if (copyBtn.isConnected) copyBtn.disabled = false
+        } else {
+          rerender()
+        }
       }
     }
 
@@ -1041,8 +1074,13 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
     if (liveOa.grantType === 'device_code') {
       const pendingDev = deviceMap.get(opts.scopeId)
 
-      const pollOnce = async (state: DevicePendingState, manual = false) => {
+      const pollOnce = async (state: DevicePendingState, _manual = false) => {
+        if (state.polling) return
         if (deviceMap.get(opts.scopeId)?.sessionId !== state.sessionId) return
+        if (state.pollTimer !== undefined) {
+          globalThis.clearTimeout(state.pollTimer)
+          state.pollTimer = undefined
+        }
         if (Date.now() >= state.expiresAt) {
           cancelPendingAuthFlows(opts.scopeId, pkceMap, deviceMap)
           showToast('Device authorization code expired. Start a new flow.', 'warn')
@@ -1050,7 +1088,7 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           return
         }
         state.polling = true
-        if (manual) rerender()
+        rerender()
         try {
           const res = await orca.plugin.request('auth.pollOAuthDevice', {
             sessionId: state.sessionId
@@ -1077,6 +1115,10 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
               res.status === 'slow_down'
                 ? `Waiting for approval (backoff ${nextSec}s)…`
                 : `Waiting for browser approval (polling every ${nextSec}s)…`
+            if (state.pollTimer !== undefined) {
+              globalThis.clearTimeout(state.pollTimer)
+              state.pollTimer = undefined
+            }
             state.pollTimer = globalThis.setTimeout(() => void pollOnce(state, false), nextSec * 1000)
             rerender()
             return
@@ -1185,6 +1227,7 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
         pollBtn.textContent = pendingDev.polling ? 'Polling…' : 'Poll Now'
         pollBtn.disabled = pendingDev.polling
         pollBtn.addEventListener('click', () => {
+          if (pendingDev.polling) return
           if (pendingDev.pollTimer !== undefined) {
             globalThis.clearTimeout(pendingDev.pollTimer)
             pendingDev.pollTimer = undefined
@@ -1293,7 +1336,7 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           const awaitPromise = orca.plugin.request(
             'auth.awaitOAuthPkce',
             { sessionId: started.sessionId },
-            { signal: abort.signal }
+            { signal: abort.signal, timeoutMs: 120_000 }
           )
           if (abort.signal.aborted) {
             await awaitPromise.catch(() => undefined)
@@ -1367,20 +1410,28 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
       fetchBtn.textContent = 'Fetch Token Now'
       fetchBtn.disabled = locked
       fetchBtn.addEventListener('click', async () => {
+        tokenFetchAbortByScope.get(opts.scopeId)?.abort()
+        const abort = new AbortController()
+        tokenFetchAbortByScope.set(opts.scopeId, abort)
         fetchBtn.disabled = true
         try {
           const envName = getEnv()
-          const tok = await orca.plugin.request('auth.fetchOAuthToken', {
-            tokenUrl: liveOa.tokenUrl,
-            grantType: liveOa.grantType === 'refresh_token' ? 'refresh_token' : 'client_credentials',
-            clientId: liveOa.clientId,
-            clientSecret: liveOa.clientSecret,
-            ...(liveOa.refreshToken ? { refreshToken: liveOa.refreshToken } : {}),
-            ...(liveOa.scope ? { scope: liveOa.scope } : {}),
-            ...(liveOa.audience ? { audience: liveOa.audience } : {}),
-            fileVariables: getVars(),
-            ...(envName ? { envName } : {})
-          })
+          const tok = await orca.plugin.request(
+            'auth.fetchOAuthToken',
+            {
+              tokenUrl: liveOa.tokenUrl,
+              grantType: liveOa.grantType === 'refresh_token' ? 'refresh_token' : 'client_credentials',
+              clientId: liveOa.clientId,
+              clientSecret: liveOa.clientSecret,
+              ...(liveOa.refreshToken ? { refreshToken: liveOa.refreshToken } : {}),
+              ...(liveOa.scope ? { scope: liveOa.scope } : {}),
+              ...(liveOa.audience ? { audience: liveOa.audience } : {}),
+              fileVariables: getVars(),
+              ...(envName ? { envName } : {})
+            },
+            { signal: abort.signal, timeoutMs: 120_000 }
+          )
+          if (abort.signal.aborted || tokenFetchAbortByScope.get(opts.scopeId) !== abort) return
           oauthStatusMap.set(opts.scopeId, {
             expiresAt: tok.expiresAt,
             scope: tok.scope
@@ -1391,7 +1442,12 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           )
           rerender()
         } catch (err) {
+          if (abort.signal.aborted || tokenFetchAbortByScope.get(opts.scopeId) !== abort) return
           showToast(err instanceof Error ? err.message : 'OAuth token fetch failed', 'err')
+        } finally {
+          if (tokenFetchAbortByScope.get(opts.scopeId) === abort) {
+            tokenFetchAbortByScope.delete(opts.scopeId)
+          }
           if (fetchBtn.isConnected) fetchBtn.disabled = locked
         }
       })

@@ -36,7 +36,7 @@ export {}
 declare module 'orca' {
   interface PluginRequests {
     'workspace.snapshot': {
-      input?: { refresh?: boolean }
+      input: { refresh?: boolean } | undefined
       output: WorkspaceSnapshot
     }
     'workspace.openFile': {
@@ -48,10 +48,12 @@ declare module 'orca' {
       output: { opened: boolean }
     }
     'editor.consumePendingFocus': {
-      input?: {
-        token?: string
-        signatures?: { id: string; method: string; url: string; name: string }[]
-      }
+      input:
+        | {
+            token?: string
+            signatures?: { id: string; method: string; url: string; name: string }[]
+          }
+        | undefined
       output: { focus: RequestFocusTarget | null }
     }
     'workspace.createHttpFile': {
@@ -104,7 +106,7 @@ declare module 'orca' {
       output: { cookies: CookieEntry[] }
     }
     'cookies.clear': {
-      input?: { domain?: string }
+      input: { domain?: string } | undefined
       output: { cookies: CookieEntry[] }
     }
     'http.send': {
@@ -138,11 +140,11 @@ declare module 'orca' {
       output: BenchmarkResult
     }
     'history.list': {
-      input?: { limit?: number }
+      input: { limit?: number } | undefined
       output: { entries: HistoryEntry[] }
     }
     'history.clear': {
-      input?: { keepPinned?: boolean }
+      input: { keepPinned?: boolean } | undefined
       output: { ok: true }
     }
     'history.delete': {
@@ -208,12 +210,14 @@ declare module 'orca' {
       output: WebhookServerStatus
     }
     'webhook.start': {
-      input?: {
-        port?: number
-        replyStatus?: number
-        replyContentType?: string
-        replyBody?: string
-      }
+      input:
+        | {
+            port?: number
+            replyStatus?: number
+            replyContentType?: string
+            replyBody?: string
+          }
+        | undefined
       output: WebhookServerStatus
     }
     'webhook.stop': {
@@ -238,7 +242,7 @@ declare module 'orca' {
       output: RecordingProxyStatus
     }
     'proxy.start': {
-      input?: { port?: number }
+      input: { port?: number } | undefined
       output: RecordingProxyStatus
     }
     'proxy.stop': {
@@ -248,12 +252,14 @@ declare module 'orca' {
       output: RecordingProxyStatus
     }
     'proxy.exportHttp': {
-      input?: {
-        entryIds?: string[]
-        fileName?: string
-        excludeStatic?: boolean
-        overwrite?: boolean
-      }
+      input:
+        | {
+            entryIds?: string[]
+            fileName?: string
+            excludeStatic?: boolean
+            overwrite?: boolean
+          }
+        | undefined
       output: { relativePath: string; opened: boolean; count: number }
     }
     'agent.handoff': {
@@ -492,7 +498,12 @@ declare module 'orca' {
   interface PluginPanelEvents {
     'workspace.updated': WorkspaceSnapshot
     'editor.focusRequest': RequestFocusTarget
-    'history.updated': { latest: HistoryEntry; total: number }
+    'history.updated': {
+      latest?: HistoryEntry
+      total: number
+      entries?: HistoryEntry[]
+      removedId?: string
+    }
     'history.cleared': { ok: true }
     'cookies.updated': { cookies: CookieEntry[] }
     'stream.status': StreamStatus

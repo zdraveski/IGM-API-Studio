@@ -10,6 +10,7 @@ import type {
   ProtoService
 } from '../shared/proto-parser'
 import type { GrpcLoadedProto } from '../shared/types'
+import { validateRelativeWorkspacePath } from './env-loader'
 
 export type { GrpcLoadedProto }
 
@@ -51,10 +52,11 @@ function toPosixRelative(realRoot: string, realTarget: string): string {
 }
 
 function isAbsoluteOrUnsafeSpecifier(rawPath: string): boolean {
-  if (!rawPath || /[\0\r\n]/.test(rawPath)) return true
-  if (path.isAbsolute(rawPath)) return true
+  if (!rawPath || /[\0\r\n:]/.test(rawPath)) return true
+  if (path.isAbsolute(rawPath) || path.win32.isAbsolute(rawPath) || path.posix.isAbsolute(rawPath)) {
+    return true
+  }
   if (rawPath.startsWith('/') || rawPath.startsWith('\\')) return true
-  if (/^[A-Za-z]:/.test(rawPath)) return true
   return false
 }
 
@@ -150,7 +152,7 @@ function splitTopLevelStatements(src: string): string[] {
   return stmts
 }
 
-export function extractProtoImports(protoText: string): string[] {
+function extractProtoImports(protoText: string): string[] {
   const topLevel = stripCommentsAndBodies(protoText || '')
   const imports: string[] = []
   const seen = new Set<string>()
@@ -174,6 +176,8 @@ function readContainedProtoFile(realRoot: string, candidatePath: string): {
   content: string
 } | null {
   if (!isInsideRoot(realRoot, candidatePath)) return null
+  const relFromRoot = path.relative(realRoot, candidatePath)
+  if (validateRelativeWorkspacePath(relFromRoot) !== null) return null
   if (!fs.existsSync(candidatePath)) return null
 
   let realTarget: string
@@ -214,13 +218,9 @@ function resolveEntryProto(
   }
 
   const trimmedRel = relativePath.trim()
-  if (isAbsoluteOrUnsafeSpecifier(trimmedRel)) {
-    throw new Error('Proto file path must be relative to the workspace root.')
-  }
-
-  const rawSegments = trimmedRel.split(/[\\/]+/).filter(Boolean)
-  if (rawSegments.length === 0 || rawSegments.some((seg) => seg === '..')) {
-    throw new Error('Proto file path cannot traverse outside the workspace root.')
+  const pathErr = validateRelativeWorkspacePath(trimmedRel)
+  if (pathErr) {
+    throw new Error(`Invalid proto file path: ${pathErr}`)
   }
 
   if (!trimmedRel.toLowerCase().endsWith('.proto')) {

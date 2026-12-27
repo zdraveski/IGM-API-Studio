@@ -415,7 +415,8 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     }
   }
 
-  const renderContent = () => {
+  const renderContent = (refocusCompareId?: string) => {
+    const prevScroll = contentHost.querySelector<HTMLElement>('[data-history-list="true"]')?.scrollTop ?? 0
     contentHost.textContent = ''
     cmpBtn.textContent = state.compareMode ? `Diff (${state.compareIds.length}/2)` : 'Compare 2 Runs'
 
@@ -460,9 +461,10 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     }
 
     // Inline 2-Run Diff panel when compareMode is active
-    if (state.compareMode) {
-      const cmpCard = document.createElement('div')
-      cmpCard.className = 'card stack-sm'
+    let cmpCardHost: HTMLDivElement | null = null
+    const renderCompareCard = () => {
+      if (!cmpCardHost) return
+      cmpCardHost.textContent = ''
       const cHead = document.createElement('div')
       cHead.className = 'row wrap'
       const cTitle = document.createElement('strong')
@@ -476,7 +478,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       swapBtn.addEventListener('click', () => {
         if (state.compareIds.length === 2) {
           state.compareIds = [state.compareIds[1], state.compareIds[0]]
-          renderContent()
+          renderCompareCard()
         }
       })
       const exitBtn = document.createElement('button')
@@ -490,14 +492,14 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
         renderContent()
       })
       cHead.append(cTitle, swapBtn, exitBtn)
-      cmpCard.append(cHead)
+      cmpCardHost.append(cHead)
 
       if (state.compareIds.length < 2) {
         const hint = document.createElement('div')
         hint.className = 'muted'
         hint.style.fontSize = '0.75rem'
         hint.textContent = 'Check any 2 entries below to compare their response bodies.'
-        cmpCard.append(hint)
+        cmpCardHost.append(hint)
       } else {
         const leftEntry = entries.find((e) => e.id === state.compareIds[0])
         const rightEntry = entries.find((e) => e.id === state.compareIds[1])
@@ -506,7 +508,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
           cap.className = 'mono muted'
           cap.style.fontSize = '0.75rem'
           cap.textContent = `A: ${leftEntry.method} ${leftEntry.name} (${leftEntry.response.status || 'ERR'})  vs  B: ${rightEntry.method} ${rightEntry.name} (${rightEntry.response.status || 'ERR'})`
-          cmpCard.append(
+          cmpCardHost.append(
             cap,
             renderDiffView({
               leftBody: leftEntry.response.body,
@@ -517,7 +519,12 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
           )
         }
       }
-      contentHost.append(cmpCard)
+    }
+    if (state.compareMode) {
+      cmpCardHost = document.createElement('div')
+      cmpCardHost.className = 'card stack-sm'
+      renderCompareCard()
+      contentHost.append(cmpCardHost)
     }
 
     const cur =
@@ -528,9 +535,11 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     // History List
     const listBox = document.createElement('div')
     listBox.className = 'stack-sm'
+    listBox.dataset.historyList = 'true'
     listBox.style.cssText = 'max-block-size:210px;overflow:auto;'
 
     const shown = filtered.slice(0, 120)
+    const compareCheckboxes: HTMLInputElement[] = []
     shown.forEach((h, idx) => {
       const isSelected = h.id === cur?.id
       const rowWrap = document.createElement('div')
@@ -540,6 +549,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       if (state.compareMode) {
         const cb = document.createElement('input')
         cb.type = 'checkbox'
+        cb.dataset.compareId = h.id
         cb.checked = state.compareIds.includes(h.id)
         cb.addEventListener('change', () => {
           if (cb.checked) {
@@ -547,8 +557,13 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
           } else {
             state.compareIds = state.compareIds.filter((x) => x !== h.id)
           }
-          renderContent()
+          for (const other of compareCheckboxes) {
+            const oid = other.dataset.compareId || ''
+            other.checked = state.compareIds.includes(oid)
+          }
+          renderCompareCard()
         })
+        compareCheckboxes.push(cb)
         rowWrap.append(createCheckboxHitbox(cb, `Select ${h.name} for diff comparison`))
       }
 
@@ -703,6 +718,14 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
 
       detail.append(dHead, urlLine, actRow, pre)
       contentHost.append(detail)
+    }
+
+    if (prevScroll > 0) listBox.scrollTop = prevScroll
+    if (refocusCompareId) {
+      const nextCb = listBox.querySelector<HTMLInputElement>(
+        `input[type="checkbox"][data-compare-id="${CSS.escape(refocusCompareId)}"]`
+      )
+      nextCb?.focus({ preventScroll: true })
     }
   }
 

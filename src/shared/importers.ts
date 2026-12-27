@@ -45,6 +45,23 @@ const VALID_METHODS = new Set<HttpMethod>([
   'OPTIONS'
 ])
 
+const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype'])
+
+function decodeKeyIterative(raw: string): string {
+  let cur = raw
+  for (let i = 0; i < 2; i++) {
+    if (!cur.includes('%')) break
+    try {
+      const next = decodeURIComponent(cur)
+      if (next === cur) break
+      cur = next
+    } catch {
+      break
+    }
+  }
+  return cur
+}
+
 const VALUE_SKIP_FLAGS = new Set([
   '-o',
   '--output',
@@ -75,7 +92,8 @@ const VALUE_SKIP_FLAGS = new Set([
 ])
 
 function tokenizeShell(command: string): string[] {
-  const cleaned = command
+  const safeCmd = typeof command === 'string' ? command : String(command ?? '')
+  const cleaned = safeCmd
     .replace(/\\\r?\n/g, ' ')
     .replace(/\^\r?\n/g, ' ')
     .trim()
@@ -317,32 +335,98 @@ export function importCurl(input: string): HttpRequestBlock {
   }
 }
 
+function findPmParam(arr: unknown, key: string): string {
+  if (!Array.isArray(arr)) return ''
+  for (const item of arr) {
+    if (item && typeof item === 'object' && (item as { key?: unknown }).key === key) {
+      return String((item as { value?: unknown }).value ?? '')
+    }
+  }
+  return ''
+}
+
 function parsePostmanAuth(rawAuth: unknown): AuthConfig | null {
   if (!rawAuth || typeof rawAuth !== 'object') return null
-  const a = rawAuth as {
-    type?: string
-    bearer?: { key: string; value: string }[]
-    basic?: { key: string; value: string }[]
-    apikey?: { key: string; value: string }[]
-  }
+  const a = rawAuth as Record<string, unknown>
   if (a.type === 'noauth') return { type: 'none' }
   if (a.type === 'bearer' && Array.isArray(a.bearer)) {
-    const tok = a.bearer.find((x) => x.key === 'token')?.value || ''
-    return { type: 'bearer', token: tok }
+    return { type: 'bearer', token: findPmParam(a.bearer, 'token') }
   }
   if (a.type === 'basic' && Array.isArray(a.basic)) {
     return {
       type: 'basic',
-      username: a.basic.find((x) => x.key === 'username')?.value || '',
-      password: a.basic.find((x) => x.key === 'password')?.value || ''
+      username: findPmParam(a.basic, 'username'),
+      password: findPmParam(a.basic, 'password')
     }
   }
   if (a.type === 'apikey' && Array.isArray(a.apikey)) {
     return {
       type: 'apikey',
-      key: a.apikey.find((x) => x.key === 'key')?.value || 'X-API-Key',
-      value: a.apikey.find((x) => x.key === 'value')?.value || '',
-      in: a.apikey.find((x) => x.key === 'in')?.value === 'query' ? 'query' : 'header'
+      key: findPmParam(a.apikey, 'key') || 'X-API-Key',
+      value: findPmParam(a.apikey, 'value'),
+      in: findPmParam(a.apikey, 'in') === 'query' ? 'query' : 'header'
+    }
+  }
+  if (a.type === 'awsv4' && Array.isArray(a.awsv4)) {
+    const sess = findPmParam(a.awsv4, 'sessionToken')
+    return {
+      type: 'aws-sigv4',
+      accessKeyId: findPmParam(a.awsv4, 'accessKey') || findPmParam(a.awsv4, 'accessKeyId'),
+      secretAccessKey: findPmParam(a.awsv4, 'secretKey') || findPmParam(a.awsv4, 'secretAccessKey'),
+      ...(sess ? { sessionToken: sess } : {}),
+      region: findPmParam(a.awsv4, 'region') || 'us-east-1',
+      service: findPmParam(a.awsv4, 'service') || 'execute-api'
+    }
+  }
+  if (a.type === 'digest' && Array.isArray(a.digest)) {
+    const algRaw = findPmParam(a.digest, 'algorithm').toUpperCase()
+    const algorithm = algRaw === 'SHA-256' ? 'SHA-256' : algRaw === 'MD5' ? 'MD5' : undefined
+    return {
+      type: 'digest',
+      username: findPmParam(a.digest, 'username'),
+      password: findPmParam(a.digest, 'password'),
+      ...(algorithm ? { algorithm } : {})
+    }
+  }
+  if (a.type === 'oauth1' && Array.isArray(a.oauth1)) {
+    const token = findPmParam(a.oauth1, 'token')
+    const tokenSecret = findPmParam(a.oauth1, 'tokenSecret')
+    const sigRaw = findPmParam(a.oauth1, 'signatureMethod').toUpperCase()
+    const signatureMethod =
+      sigRaw === 'HMAC-SHA256' ? 'HMAC-SHA256' : sigRaw === 'HMAC-SHA1' ? 'HMAC-SHA1' : undefined
+    return {
+      type: 'oauth1',
+      consumerKey: findPmParam(a.oauth1, 'consumerKey'),
+      consumerSecret: findPmParam(a.oauth1, 'consumerSecret'),
+      ...(token ? { token } : {}),
+      ...(tokenSecret ? { tokenSecret } : {}),
+      ...(signatureMethod ? { signatureMethod } : {})
+    }
+  }
+  if (a.type === 'oauth2' && Array.isArray(a.oauth2)) {
+    const gtRaw = (findPmParam(a.oauth2, 'grant_type') || findPmParam(a.oauth2, 'grantType')).toLowerCase()
+    const grantType =
+      gtRaw === 'refresh_token'
+        ? 'refresh_token'
+        : gtRaw === 'authorization_code'
+          ? 'authorization_code'
+          : gtRaw === 'device_code'
+            ? 'device_code'
+            : 'client_credentials'
+    const authUrl = findPmParam(a.oauth2, 'authUrl')
+    const scope = findPmParam(a.oauth2, 'scope')
+    const audience = findPmParam(a.oauth2, 'audience')
+    const refreshToken = findPmParam(a.oauth2, 'refreshToken')
+    return {
+      type: 'oauth2',
+      tokenUrl: findPmParam(a.oauth2, 'accessTokenUrl') || findPmParam(a.oauth2, 'tokenUrl'),
+      ...(authUrl ? { authUrl } : {}),
+      grantType,
+      clientId: findPmParam(a.oauth2, 'clientId'),
+      clientSecret: findPmParam(a.oauth2, 'clientSecret'),
+      ...(refreshToken ? { refreshToken } : {}),
+      ...(scope ? { scope } : {}),
+      ...(audience ? { audience } : {})
     }
   }
   return null
@@ -433,21 +517,29 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
 
       let body = ''
       let bodyKind: BodyKind = 'raw'
+      let binaryFilePath: string | undefined
       let formFields: FormFieldRow[] | undefined
       if (req.body && typeof req.body === 'object') {
         const b = req.body as {
           mode?: string
           raw?: string
+          file?: { src?: string }
           urlencoded?: { key?: string; value?: string; disabled?: boolean }[]
           formdata?: { key?: string; value?: string; src?: string; type?: string; disabled?: boolean }[]
           graphql?: { query?: string; variables?: string }
         }
         if (b.mode === 'raw' && typeof b.raw === 'string') {
           body = b.raw
+        } else if (b.mode === 'file' && b.file && typeof b.file === 'object') {
+          const src = sanitizeSingleLine(b.file.src ?? '')
+          if (src) {
+            bodyKind = 'binary'
+            binaryFilePath = src
+          }
         } else if (b.mode === 'urlencoded' && Array.isArray(b.urlencoded)) {
           bodyKind = 'form'
           formFields = b.urlencoded
-            .filter((x) => x.key)
+            .filter((x) => x?.key)
             .map((x) => ({
               key: x.key!,
               value: String(x.value ?? ''),
@@ -471,7 +563,7 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
         } else if (b.mode === 'formdata' && Array.isArray(b.formdata)) {
           bodyKind = 'multipart'
           formFields = b.formdata
-            .filter((x) => x.key)
+            .filter((x) => x?.key)
             .map((x) => ({
               key: x.key!,
               value: x.type === 'file' ? String(x.src ?? x.value ?? '') : String(x.value ?? ''),
@@ -510,6 +602,7 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
         headers,
         body,
         bodyKind,
+        ...(binaryFilePath ? { binaryFilePath } : {}),
         ...(formFields ? { formFields } : {}),
         auth,
         expects: [],
@@ -535,6 +628,9 @@ function resolvePointer(root: Record<string, unknown>, ref: string): unknown {
   let cur: unknown = root
   for (const seg of parts) {
     if (!cur || typeof cur !== 'object') return undefined
+    if (FORBIDDEN_KEYS.has(seg) || !Object.prototype.hasOwnProperty.call(cur, seg)) {
+      return undefined
+    }
     cur = (cur as Record<string, unknown>)[seg]
   }
   return cur
@@ -553,6 +649,9 @@ function sampleFromSchema(
       return sampleFromSchema(resolved as Record<string, unknown>, rootSpec, schemas, depth + 1)
     }
     const refName = schema.$ref.split('/').pop() || ''
+    if (!refName || FORBIDDEN_KEYS.has(refName) || !Object.prototype.hasOwnProperty.call(schemas, refName)) {
+      return {}
+    }
     return sampleFromSchema(schemas[refName], rootSpec, schemas, depth + 1)
   }
   if (Array.isArray(schema.allOf)) {
@@ -560,7 +659,9 @@ function sampleFromSchema(
     for (const sub of schema.allOf) {
       const part = sampleFromSchema(sub as Record<string, unknown>, rootSpec, schemas, depth + 1)
       if (part && typeof part === 'object' && !Array.isArray(part)) {
-        Object.assign(merged, part)
+        for (const [pk, pv] of Object.entries(part as Record<string, unknown>)) {
+          if (!FORBIDDEN_KEYS.has(pk)) merged[pk] = pv
+        }
       }
     }
     return merged
@@ -594,6 +695,7 @@ function sampleFromSchema(
   if (props && typeof props === 'object') {
     const obj: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(props)) {
+      if (FORBIDDEN_KEYS.has(k)) continue
       obj[k] = sampleFromSchema(v, rootSpec, schemas, depth + 1)
     }
     return obj
@@ -614,8 +716,33 @@ function inferOpenApiAuth(
   for (const item of secList) {
     if (!item || typeof item !== 'object') continue
     for (const schemeName of Object.keys(item as Record<string, unknown>)) {
+      if (FORBIDDEN_KEYS.has(schemeName) || !Object.prototype.hasOwnProperty.call(schemes, schemeName)) {
+        continue
+      }
       const def = schemes[schemeName]
       if (!def || typeof def !== 'object') continue
+      const studioExt =
+        def['x-api-studio-auth'] && typeof def['x-api-studio-auth'] === 'object'
+          ? (def['x-api-studio-auth'] as Record<string, unknown>)
+          : null
+      if (studioExt?.type === 'aws-sigv4') {
+        return {
+          type: 'aws-sigv4',
+          accessKeyId: '{{AWS_ACCESS_KEY_ID}}',
+          secretAccessKey: '{{AWS_SECRET_ACCESS_KEY}}',
+          region: String(studioExt.region || 'us-east-1'),
+          service: String(studioExt.service || 'execute-api')
+        }
+      }
+      if (studioExt?.type === 'oauth1') {
+        const sigM = studioExt.signatureMethod === 'HMAC-SHA256' ? 'HMAC-SHA256' : 'HMAC-SHA1'
+        return {
+          type: 'oauth1',
+          consumerKey: '{{OAUTH1_CONSUMER_KEY}}',
+          consumerSecret: '{{OAUTH1_CONSUMER_SECRET}}',
+          signatureMethod: sigM
+        }
+      }
       const type = String(def.type || '').toLowerCase()
       const scheme = String(def.scheme || '').toLowerCase()
       if (type === 'http' && scheme === 'bearer') {
@@ -623,6 +750,9 @@ function inferOpenApiAuth(
       }
       if (type === 'http' && scheme === 'basic') {
         return { type: 'basic', username: '{{API_USER}}', password: '{{API_PASSWORD}}' }
+      }
+      if (type === 'http' && scheme === 'digest') {
+        return { type: 'digest', username: '{{DIGEST_USER}}', password: '{{DIGEST_PASSWORD}}' }
       }
       if (type === 'apikey') {
         const keyName = typeof def.name === 'string' && def.name ? def.name : 'X-API-Key'
@@ -736,6 +866,7 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
 
       let body = ''
       let bodyKind: BodyKind = 'raw'
+      let binaryFilePath: string | undefined
       let formFields: FormFieldRow[] | undefined
       let reqBody = op.requestBody as
         | {
@@ -753,6 +884,12 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
       const jsonContent = jsonMimeKey ? contentMap[jsonMimeKey] : undefined
       const formContent = contentMap['application/x-www-form-urlencoded']
       const mpContent = contentMap['multipart/form-data']
+      const binMimeKey = Object.keys(contentMap).find(
+        (k) =>
+          k === 'application/octet-stream' ||
+          contentMap[k]?.schema?.contentMediaType === 'application/octet-stream' ||
+          contentMap[k]?.schema?.format === 'binary'
+      )
 
       if (jsonContent) {
         headers.push({ key: 'Content-Type', value: jsonMimeKey!, enabled: true })
@@ -790,11 +927,27 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
             }
           })
         }
+      } else if (binMimeKey) {
+        bodyKind = 'binary'
+        const exPath = contentMap[binMimeKey]?.example
+        binaryFilePath = typeof exPath === 'string' && exPath.trim() ? exPath.trim() : './file.bin'
+        headers.push({ key: 'Content-Type', value: binMimeKey, enabled: true })
       } else {
-        const swBodyParam = params.find((p) => p.in === 'body' && p.schema)
-        if (swBodyParam?.schema) {
-          headers.push({ key: 'Content-Type', value: 'application/json', enabled: true })
-          body = JSON.stringify(sampleFromSchema(swBodyParam.schema, spec, schemas), null, 2)
+        const otherMimeKey = Object.keys(contentMap)[0]
+        if (otherMimeKey && contentMap[otherMimeKey]) {
+          headers.push({ key: 'Content-Type', value: otherMimeKey, enabled: true })
+          const entry = contentMap[otherMimeKey]
+          if (typeof entry.example === 'string') {
+            body = entry.example
+          } else if (entry.example !== undefined) {
+            body = String(entry.example)
+          }
+        } else {
+          const swBodyParam = params.find((p) => p.in === 'body' && p.schema)
+          if (swBodyParam?.schema) {
+            headers.push({ key: 'Content-Type', value: 'application/json', enabled: true })
+            body = JSON.stringify(sampleFromSchema(swBodyParam.schema, spec, schemas), null, 2)
+          }
         }
       }
 
@@ -816,6 +969,7 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
         headers,
         body,
         bodyKind,
+        ...(binaryFilePath ? { binaryFilePath } : {}),
         ...(formFields ? { formFields } : {}),
         auth,
         expects: [],
@@ -969,15 +1123,18 @@ function isNoiseHarHeader(name: string): boolean {
   return HAR_NOISE_HEADERS.has(low)
 }
 
-function isLikelyStaticHarEntry(entry: {
-  _resourceType?: string
-  request?: { method?: string; url?: string }
-  response?: { content?: { mimeType?: string } }
-}): boolean {
+function isLikelyStaticHarEntry(
+  entry: {
+    _resourceType?: string
+    request?: { method?: string; url?: string }
+    response?: { content?: { mimeType?: string } }
+  },
+  keepOptions = false
+): boolean {
   const rt = (entry._resourceType || '').toLowerCase()
   if (['image', 'stylesheet', 'font', 'media', 'manifest', 'other'].includes(rt)) return true
   const m = (entry.request?.method || '').toUpperCase()
-  if (m === 'OPTIONS') return true
+  if (m === 'OPTIONS' && !keepOptions) return true
   const url = entry.request?.url || ''
   if (HAR_STATIC_EXT_RE.test(url)) return true
   const mime = (entry.response?.content?.mimeType || '').toLowerCase()
@@ -1019,25 +1176,51 @@ function toImportPlaceholder(prefix: string, name: string): string {
 
 function scrubHarQueryParams(url: string): string {
   const { baseUrl, params, hash } = parseQueryParams(url)
-  if (params.length === 0) return url
   let changed = false
   const next = params.map((p) => {
-    if (SENSITIVE_PARAM_RE.test(p.key.trim()) && p.value && !p.value.includes('{{')) {
+    const decodedKey = decodeKeyIterative(p.key.trim())
+    if (SENSITIVE_PARAM_RE.test(decodedKey) && p.value && !isTemplateValue(p.value)) {
       changed = true
-      return { ...p, value: toImportPlaceholder('PARAM', p.key.trim()) }
+      return { ...p, value: toImportPlaceholder('PARAM', decodedKey) }
     }
     return p
   })
-  return changed ? buildUrlWithParams(baseUrl, next, hash) : url
+  let nextHash = hash
+  if (hash && hash.length > 1 && hash.includes('=')) {
+    const hashBody = hash.slice(1)
+    const hqIdx = hashBody.indexOf('?')
+    const prefix = hqIdx >= 0 ? hashBody.slice(0, hqIdx + 1) : ''
+    const paramStr = hqIdx >= 0 ? hashBody.slice(hqIdx + 1) : hashBody
+    let hashChanged = false
+    const scrubbedParts = paramStr.split('&').map((part) => {
+      const eq = part.indexOf('=')
+      if (eq <= 0) return part
+      const k = part.slice(0, eq)
+      const v = part.slice(eq + 1)
+      const decodedKey = decodeKeyIterative(k.trim())
+      if (v && !isTemplateValue(v) && SENSITIVE_PARAM_RE.test(decodedKey)) {
+        hashChanged = true
+        return `${k}=${toImportPlaceholder('PARAM', decodedKey)}`
+      }
+      return part
+    })
+    if (hashChanged) {
+      changed = true
+      nextHash = `#${prefix}${scrubbedParts.join('&')}`
+    }
+  }
+  return changed ? buildUrlWithParams(baseUrl, next, nextHash) : url
 }
 
 export function importHarArchive(
   jsonText: string,
   options?: { includeAssets?: boolean; maxEntries?: number }
 ): HttpDocument {
-  let parsed: { log?: { entries?: unknown[] } }
+  let parsed: { log?: { creator?: { name?: string }; entries?: unknown[] } }
   try {
-    parsed = JSON.parse(jsonText.replace(/^\uFEFF/, '')) as { log?: { entries?: unknown[] } }
+    parsed = JSON.parse(String(jsonText ?? '').replace(/^\uFEFF+/, '')) as {
+      log?: { creator?: { name?: string }; entries?: unknown[] }
+    }
   } catch {
     throw new Error('Invalid HAR JSON. Export a HAR archive from browser DevTools Network tab.')
   }
@@ -1045,6 +1228,7 @@ export function importHarArchive(
   if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
     throw new Error('HAR archive contains no log.entries.')
   }
+  const keepOptions = parsed?.log?.creator?.name === 'Orca API Studio'
 
   type HarEntry = {
     _resourceType?: string
@@ -1064,7 +1248,7 @@ export function importHarArchive(
   const allEntries = rawEntries.filter((e): e is HarEntry => Boolean(e && typeof e === 'object'))
   const filtered = options?.includeAssets
     ? allEntries
-    : allEntries.filter((e) => !isLikelyStaticHarEntry(e))
+    : allEntries.filter((e) => !isLikelyStaticHarEntry(e, keepOptions))
   const chosen = (filtered.length > 0 ? filtered : allEntries).slice(0, options?.maxEntries ?? 100)
 
   // Detect most common origin across imported entries for clean @baseUrl variable
@@ -1075,7 +1259,7 @@ export function importHarArchive(
       const origin = new URL(u).origin
       originCounts.set(origin, (originCounts.get(origin) || 0) + 1)
     } catch {
-      // ignore invalid URL
+      // ignore template / invalid URL
     }
   }
   let topOrigin = ''
@@ -1095,21 +1279,26 @@ export function importHarArchive(
   let idx = 0
   for (const entry of chosen) {
     const r = entry.request
-    if (!r || typeof r !== 'object' || typeof r.url !== 'string' || !/^https?:\/\//i.test(r.url.trim())) {
-      continue
-    }
+    if (!r || typeof r !== 'object' || typeof r.url !== 'string') continue
+    const trimmedUrl = r.url.trim()
+    const isHttpUrl = /^https?:\/\//i.test(trimmedUrl)
+    const isTplUrl = /^\{\{[^{}\s]+\}\}/.test(trimmedUrl)
+    if (!isHttpUrl && !isTplUrl) continue
+
     const rawMethod = String(r.method || 'GET').toUpperCase() as HttpMethod
     const method: HttpMethod = VALID_METHODS.has(rawMethod) ? rawMethod : 'GET'
-    const fullUrl = sanitizeSingleLine(r.url)
+    const fullUrl = sanitizeSingleLine(trimmedUrl)
     let parsedUrl: URL | null = null
-    try {
-      parsedUrl = new URL(fullUrl)
-    } catch {
-      continue
+    if (isHttpUrl) {
+      try {
+        parsedUrl = new URL(fullUrl)
+      } catch {
+        continue
+      }
     }
     const scrubbedUrl = scrubHarQueryParams(fullUrl)
     const finalUrl =
-      useBaseUrl && parsedUrl.origin === topOrigin
+      useBaseUrl && parsedUrl && parsedUrl.origin === topOrigin
         ? scrubbedUrl.replace(/^https?:\/\/[^/?#]+/i, '{{baseUrl}}')
         : scrubbedUrl
 
@@ -1195,7 +1384,9 @@ export function importHarArchive(
       }
     }
 
-    const pathLabel = parsedUrl.pathname.slice(0, 48) || '/'
+    const pathLabel = parsedUrl
+      ? parsedUrl.pathname.slice(0, 48) || '/'
+      : fullUrl.replace(/^\{\{[^{}\s]+\}\}/, '').split(/[?#]/, 1)[0].slice(0, 48) || '/'
     idx += 1
     requests.push({
       id: `har-${idx}`,
@@ -1272,11 +1463,16 @@ export function importInsomniaExport(jsonOrYamlText: string): HttpDocument {
     if (res._type === 'environment' && res.data && typeof res.data === 'object' && !Array.isArray(res.data)) {
       for (const [k, v] of Object.entries(res.data as Record<string, unknown>)) {
         const cleanKey = sanitizeSingleLine(k)
-        if (!cleanKey || seenVars.has(cleanKey)) continue
+        if (!cleanKey || FORBIDDEN_KEYS.has(cleanKey) || seenVars.has(cleanKey)) continue
         seenVars.add(cleanKey)
+        const rawVal = sanitizeSingleLine(typeof v === 'string' ? v : JSON.stringify(v ?? ''))
+        const safeVal =
+          SENSITIVE_JSON_KEY_RE.test(cleanKey) && rawVal && !isTemplateValue(rawVal)
+            ? toImportPlaceholder('SECRET', cleanKey)
+            : rawVal
         variables.push({
           key: cleanKey,
-          value: sanitizeSingleLine(typeof v === 'string' ? v : JSON.stringify(v ?? '')),
+          value: safeVal,
           enabled: true
         })
       }
@@ -2250,12 +2446,12 @@ export function importHoppscotchCollection(jsonText: string): HttpDocument {
 // --- Secret-Scrubbing Helpers for Reverse Exporters ---
 
 function isTemplateValue(val: string): boolean {
-  const t = val.trim()
-  return t.length > 4 && t.startsWith('{{') && t.endsWith('}}') && !/\s/.test(t)
+  const t = (val || '').trim()
+  return /^\{\{[^{}\s]+\}\}$/.test(t)
 }
 
 function scrubSecretVal(val: string, placeholder: string): string {
-  const t = val.trim()
+  const t = (val || '').trim()
   if (!t) return ''
   if (isTemplateValue(t)) return t
   return placeholder
@@ -2271,12 +2467,16 @@ function scrubAuthForExport(
       return { type: 'none' }
     case 'bearer':
       return { type: 'bearer', token: scrubSecretVal(eff.token, '{{API_TOKEN}}') }
-    case 'basic':
+    case 'basic': {
+      const hasPass = Boolean(eff.password && eff.password.trim())
       return {
         type: 'basic',
-        username: eff.username,
+        username: hasPass
+          ? redactTextSecrets(scrubInlineUrlsForExport(eff.username))
+          : scrubSecretVal(eff.username, '{{API_USERNAME}}'),
         password: scrubSecretVal(eff.password, '{{API_PASSWORD}}')
       }
+    }
     case 'apikey':
       return {
         type: 'apikey',
@@ -2287,6 +2487,10 @@ function scrubAuthForExport(
     case 'oauth2':
       return {
         ...eff,
+        tokenUrl: scrubUrlForExport(eff.tokenUrl),
+        ...(eff.authUrl ? { authUrl: scrubUrlForExport(eff.authUrl) } : {}),
+        ...(eff.deviceAuthUrl ? { deviceAuthUrl: scrubUrlForExport(eff.deviceAuthUrl) } : {}),
+        ...(eff.redirectUri ? { redirectUri: scrubUrlForExport(eff.redirectUri) } : {}),
         clientSecret: scrubSecretVal(eff.clientSecret, '{{OAUTH_CLIENT_SECRET}}'),
         ...(eff.refreshToken
           ? { refreshToken: scrubSecretVal(eff.refreshToken, '{{OAUTH_REFRESH_TOKEN}}') }
@@ -2320,18 +2524,12 @@ function scrubAuthForExport(
 
 function scrubInlineUrlsForExport(text: string): string {
   if (!text || !text.includes('://')) return text
-  return text.replace(/https?:\/\/[^\s`"')>]+/gi, (u) => scrubUrlForExport(u))
+  return text.replace(/(?:https?|wss?):\/\/[^\s`"')>]+/gi, (u) => scrubUrlForExport(u))
 }
 
 function scrubGraphqlQuerySecretsForExport(query: string): string {
   if (!query) return query
-  return query.replace(
-    /(\b(?:password|passwd|passphrase|secret|client_?secret|api_?key|access_?token|refresh_?token|id_?token|token|private_?key|credential)\s*:\s*)"([^"\r\n]*)"/gi,
-    (full, prefix: string, val: string) => {
-      if (!val.trim() || val.includes('{{')) return full
-      return `${prefix}"[REDACTED]"`
-    }
-  )
+  return redactTextSecrets(scrubInlineUrlsForExport(query))
 }
 
 function scrubFormFieldValForPostman(key: string, value: string): string {
@@ -2375,11 +2573,20 @@ function scrubHeadersForExport(headers: KeyValueRow[]): KeyValueRow[] {
 
 function scrubUrlForExport(rawUrl: string): string {
   const scrubbedQuery = scrubHarQueryParams(rawUrl)
-  // Strip any literal user:pass@ userinfo while keeping {{templates}} intact
+  // Strip any literal user:pass@ or passwordless token@ userinfo while keeping pure {{templates}} intact
   return scrubbedQuery.replace(
-    /(https?:\/\/)([^/?#@\s]+)(@)/i,
+    /((?:https?|wss?):\/\/)([^/?#@\s]+)(@)/i,
     (_m, proto: string, userinfo: string, at: string) => {
       if (isTemplateValue(userinfo)) return `${proto}${userinfo}${at}`
+      const sep = userinfo.indexOf(':')
+      if (sep >= 0) {
+        const user = userinfo.slice(0, sep)
+        const pass = userinfo.slice(sep + 1)
+        if (pass) {
+          return `${proto}${user}:${isTemplateValue(pass) ? pass : '{{PASSWORD}}'}${at}`
+        }
+        return `${proto}${isTemplateValue(user) ? user : '{{USER}}'}:${at}`
+      }
       return `${proto}{{USER}}:{{PASSWORD}}${at}`
     }
   )
@@ -2419,6 +2626,7 @@ function inferInlineJsonSchema(val: unknown, depth = 0): Record<string, unknown>
   const properties: Record<string, unknown> = {}
   const required: string[] = []
   for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(k)) continue
     properties[k] = inferInlineJsonSchema(v, depth + 1)
     required.push(k)
   }
@@ -2431,14 +2639,19 @@ function inferInlineJsonSchema(val: unknown, depth = 0): Record<string, unknown>
 
 export function exportToOpenApi31(
   doc: HttpDocument,
-  meta?: { title?: string; version?: string }
+  meta?: { title?: string; version?: string; serverUrl?: string }
 ): string {
   const safeVars = scrubVarsForExport(doc.variables || [])
   const baseUrlVar = safeVars.find((v) => v.enabled && v.key.trim().toLowerCase() === 'baseurl')?.value
-  let serverUrl =
-    baseUrlVar && /^https?:\/\//i.test(baseUrlVar)
-      ? scrubUrlForExport(baseUrlVar).split(/[?#]/, 1)[0].replace(/\/$/, '')
+  const explicitServerUrl =
+    meta?.serverUrl && /^https?:\/\//i.test(meta.serverUrl.trim())
+      ? scrubUrlForExport(meta.serverUrl.trim()).split(/[?#]/, 1)[0].replace(/\/$/, '')
       : ''
+  let serverUrl =
+    explicitServerUrl ||
+    (baseUrlVar && /^https?:\/\//i.test(baseUrlVar)
+      ? scrubUrlForExport(baseUrlVar).split(/[?#]/, 1)[0].replace(/\/$/, '')
+      : '')
   if (!serverUrl) {
     for (const r of doc.requests) {
       const cleanReqUrl = scrubUrlForExport(r.url.trim())
@@ -2451,16 +2664,33 @@ export function exportToOpenApi31(
   }
   if (!serverUrl) serverUrl = 'http://localhost:3000'
 
+  let serverBasePath = ''
+  try {
+    const parsedSrv = new URL(serverUrl)
+    serverBasePath = parsedSrv.pathname.replace(/\/+$/, '')
+  } catch {
+    serverBasePath = ''
+  }
+
   const securitySchemes: Record<string, Record<string, unknown>> = {}
   const paths: Record<string, Record<string, unknown>> = {}
 
   for (const req of doc.requests) {
     const cleanUrl = scrubUrlForExport(req.url.trim())
     const { baseUrl: rawPathBase, params: queryParams } = parseQueryParams(cleanUrl)
+    const usedBaseUrlVar = /^\{\{baseUrl\}\}/i.test(rawPathBase)
     let routePath = rawPathBase
       .replace(/^\{\{baseUrl\}\}/i, '')
       .replace(/^https?:\/\/[^/]+/i, '')
     if (!routePath.startsWith('/')) routePath = `/${routePath}`
+    if (
+      !usedBaseUrlVar &&
+      serverBasePath &&
+      serverBasePath !== '/' &&
+      (routePath === serverBasePath || routePath.startsWith(`${serverBasePath}/`))
+    ) {
+      routePath = routePath.slice(serverBasePath.length) || '/'
+    }
 
     // Convert :param and {{param}} path segments to OpenAPI {param}
     const pathParamNames: string[] = []
@@ -2482,7 +2712,7 @@ export function exportToOpenApi31(
     for (const pn of pathParamNames) {
       const explicitVal = (req.pathParams || []).find((p) => p.enabled && p.key === pn)?.value
       const safeExplicit =
-        explicitVal && !explicitVal.includes('{{') && !SENSITIVE_PARAM_RE.test(pn)
+        explicitVal && !isTemplateValue(explicitVal) && !SENSITIVE_PARAM_RE.test(pn)
           ? redactTextSecrets(scrubInlineUrlsForExport(explicitVal))
           : ''
       parameters.push({
@@ -2496,7 +2726,7 @@ export function exportToOpenApi31(
     for (const q of queryParams) {
       if (!q.enabled || !q.key.trim()) continue
       const safeQVal =
-        q.value && !q.value.includes('{{') && !SENSITIVE_PARAM_RE.test(q.key.trim())
+        q.value && !isTemplateValue(q.value) && !SENSITIVE_PARAM_RE.test(decodeKeyIterative(q.key.trim()))
           ? redactTextSecrets(scrubInlineUrlsForExport(q.value))
           : ''
       parameters.push({
@@ -2529,6 +2759,32 @@ export function exportToOpenApi31(
     } else if (effAuth.type === 'basic') {
       securitySchemes.basicAuth = { type: 'http', scheme: 'basic' }
       opSecurity.push({ basicAuth: [] })
+    } else if (effAuth.type === 'digest') {
+      securitySchemes.digestAuth = { type: 'http', scheme: 'digest' }
+      opSecurity.push({ digestAuth: [] })
+    } else if (effAuth.type === 'aws-sigv4') {
+      securitySchemes.awsSigV4Auth = {
+        type: 'apiKey',
+        name: 'Authorization',
+        in: 'header',
+        'x-amazon-apigateway-authtype': 'awsSigv4',
+        'x-api-studio-auth': {
+          type: 'aws-sigv4',
+          region: effAuth.region,
+          service: effAuth.service
+        }
+      }
+      opSecurity.push({ awsSigV4Auth: [] })
+    } else if (effAuth.type === 'oauth1') {
+      securitySchemes.oauth1Auth = {
+        type: 'http',
+        scheme: 'oauth',
+        'x-api-studio-auth': {
+          type: 'oauth1',
+          signatureMethod: effAuth.signatureMethod || 'HMAC-SHA1'
+        }
+      }
+      opSecurity.push({ oauth1Auth: [] })
     } else if (effAuth.type === 'apikey') {
       const sName = `apiKey_${effAuth.key.replace(/[^A-Za-z0-9]/g, '_') || 'Header'}`
       securitySchemes[sName] = {
@@ -2584,7 +2840,8 @@ export function exportToOpenApi31(
         requestBody = {
           content: {
             'application/octet-stream': {
-              schema: { type: 'string', contentMediaType: 'application/octet-stream' }
+              schema: { type: 'string', format: 'binary', contentMediaType: 'application/octet-stream' },
+              ...(req.binaryFilePath ? { example: req.binaryFilePath } : {})
             }
           }
         }
@@ -2607,7 +2864,8 @@ export function exportToOpenApi31(
           requestBody = {
             content: {
               [ct.split(';')[0].trim() || 'text/plain']: {
-                schema: { type: 'string' }
+                schema: { type: 'string' },
+                example: redactedText
               }
             }
           }
@@ -2819,8 +3077,9 @@ export function exportToPostmanV21(doc: HttpDocument, meta?: { name?: string }):
           `pm.test("Status is ${ex.expected.trim()}", () => pm.response.to.have.status(${ex.expected.trim()}));`
         )
       } else if (ex.kind === 'contains' && ex.expected) {
+        const safeExpected = redactTextSecrets(scrubInlineUrlsForExport(ex.expected))
         testLines.push(
-          `pm.test("Body contains expected text", () => pm.expect(pm.response.text()).to.include(${JSON.stringify(ex.expected)}));`
+          `pm.test("Body contains expected text", () => pm.expect(pm.response.text()).to.include(${JSON.stringify(safeExpected)}));`
         )
       } else if (ex.kind === 'time' && /^\d+$/.test(ex.expected.trim())) {
         testLines.push(
@@ -2895,7 +3154,7 @@ export function exportToPostmanV21(doc: HttpDocument, meta?: { name?: string }):
 
 export function exportToHar12(
   doc: HttpDocument,
-  historyByReqId?: Map<string, HistoryEntry>
+  historyByReqId?: Map<string, HistoryEntry> | Record<string, HistoryEntry>
 ): string {
   const safeVars: Record<string, string> = {}
   for (const v of scrubVarsForExport(doc.variables || [])) {
@@ -2906,11 +3165,29 @@ export function exportToHar12(
 
   const entries: Record<string, unknown>[] = []
   for (const req of doc.requests) {
-    const hist = historyByReqId?.get(req.id)
-    const rawResolved = hist?.resolvedUrl
+    const hist =
+      historyByReqId instanceof Map
+        ? historyByReqId.get(req.id)
+        : historyByReqId && Object.prototype.hasOwnProperty.call(historyByReqId, req.id)
+          ? historyByReqId[req.id]
+          : undefined
+    const effAuth = scrubAuthForExport(req.auth, doc.defaultAuth)
+    let rawResolved = hist?.resolvedUrl
       ? hist.resolvedUrl
       : resolveTemplate(applyPathParams(req.url.trim(), req.pathParams, safeVars), safeVars)
-    const finalUrl = redactUrl(scrubUrlForExport(rawResolved))
+    if (!hist?.resolvedUrl && effAuth.type === 'apikey' && effAuth.in === 'query' && effAuth.key.trim()) {
+      const parsedQ = parseQueryParams(rawResolved)
+      if (!parsedQ.params.some((p) => p.enabled && p.key === effAuth.key.trim())) {
+        rawResolved = buildUrlWithParams(
+          parsedQ.baseUrl,
+          [...parsedQ.params, { key: effAuth.key.trim(), value: effAuth.value, enabled: true }],
+          parsedQ.hash
+        )
+      }
+    }
+    const finalUrl = hist?.resolvedUrl
+      ? redactUrl(hist.resolvedUrl)
+      : redactTextSecrets(scrubUrlForExport(rawResolved))
 
     const rawHdrObj: Record<string, string> = {}
     if (hist?.requestHeaders) {
@@ -2919,6 +3196,30 @@ export function exportToHar12(
       for (const h of scrubHeadersForExport(req.headers || [])) {
         if (h.enabled && h.key.trim()) {
           rawHdrObj[h.key.trim()] = resolveTemplate(h.value, safeVars)
+        }
+      }
+      const hasAuthHdr = Object.keys(rawHdrObj).some((k) => k.toLowerCase() === 'authorization')
+      if (!hasAuthHdr) {
+        if (effAuth.type === 'bearer' && effAuth.token) {
+          rawHdrObj['Authorization'] = `Bearer ${effAuth.token}`
+        } else if (effAuth.type === 'basic' && (effAuth.username || effAuth.password)) {
+          rawHdrObj['Authorization'] = 'Basic [REDACTED]'
+        } else if (effAuth.type === 'oauth2') {
+          rawHdrObj['Authorization'] = 'Bearer {{OAUTH_ACCESS_TOKEN}}'
+        } else if (effAuth.type === 'aws-sigv4') {
+          rawHdrObj['Authorization'] = 'AWS4-HMAC-SHA256 [REDACTED]'
+        } else if (effAuth.type === 'digest') {
+          rawHdrObj['Authorization'] = 'Digest [REDACTED]'
+        } else if (effAuth.type === 'oauth1') {
+          rawHdrObj['Authorization'] = 'OAuth [REDACTED]'
+        }
+      }
+      if (effAuth.type === 'apikey' && effAuth.in === 'header' && effAuth.key.trim()) {
+        const hasKeyHdr = Object.keys(rawHdrObj).some(
+          (k) => k.toLowerCase() === effAuth.key.trim().toLowerCase()
+        )
+        if (!hasKeyHdr) {
+          rawHdrObj[effAuth.key.trim()] = effAuth.value || toImportPlaceholder('API_KEY', effAuth.key)
         }
       }
     }

@@ -1,12 +1,91 @@
 import { endpointContractKey } from './contract-diff'
 import { resolveEffectiveAuth } from './http-parser'
 import {
+  redactInlineUrlsAndSecrets,
   redactTextSecrets,
   SENSITIVE_HEADER_RE,
   SENSITIVE_JSON_KEY_RE,
   SENSITIVE_PARAM_RE
 } from './redaction'
 import type { AuthConfig, EffectiveAuthConfig, GoldenSnapshot, HttpDocument } from './types'
+
+const PURE_TEMPLATE_RE = /^\{\{[^{}\s]+\}\}$/
+const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype'])
+
+function isPureTemplate(val: string): boolean {
+  return PURE_TEMPLATE_RE.test((val || '').trim())
+}
+
+function isSingleBalancedTemplate(val: string): boolean {
+  const s = (val || '').trim()
+  if (!s.startsWith('{{') || !s.endsWith('}}')) return false
+  let nest = 1
+  let singleBraces = 0
+  let inQuote = false
+  let escaped = false
+  let j = 2
+  while (j < s.length && nest > 0) {
+    const ch = s[j]
+    if (ch === '{' && s[j + 1] === '{') {
+      nest += 1
+      j += 2
+      continue
+    }
+    if (ch === '}' && s[j + 1] === '}') {
+      if (nest === 1 && !inQuote && singleBraces > 0) {
+        singleBraces -= 1
+        j += 1
+      } else {
+        nest -= 1
+        j += 2
+      }
+      continue
+    }
+    if (inQuote) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inQuote = false
+      j += 1
+      continue
+    }
+    if (ch === '"' && singleBraces > 0) {
+      inQuote = true
+      j += 1
+      continue
+    }
+    if (ch === '{') singleBraces += 1
+    else if (ch === '}' && singleBraces > 0) singleBraces -= 1
+    j += 1
+  }
+  return nest === 0 && j === s.length
+}
+
+function isSafeAuthTemplateExpr(val: string): boolean {
+  const s = (val || '').trim()
+  if (isPureTemplate(s)) return true
+  if (!isSingleBalancedTemplate(s)) return false
+  const inner = s.slice(2, -2).trim()
+  if (/^\$env\s+[A-Za-z_][A-Za-z0-9_.-]*$/.test(inner)) return true
+  if (/^\$(?:hmac|jwt)\s+\S+\s+(?:[A-Za-z_][A-Za-z0-9_.-]*|\{\{[A-Za-z_][A-Za-z0-9_.-]*\}\})\s+[\s\S]+$/i.test(inner)) {
+    return true
+  }
+  return false
+}
+
+function decodeKeyIterative(raw: string): string {
+  let cur = raw
+  for (let i = 0; i < 2; i++) {
+    if (!cur.includes('%')) break
+    try {
+      const next = decodeURIComponent(cur)
+      if (next === cur) break
+      cur = next
+    } catch {
+      break
+    }
+  }
+  return cur
+}
 
 function toEnvPlaceholder(prefix: string, name: string): string {
   const clean = name
@@ -18,7 +97,7 @@ function toEnvPlaceholder(prefix: string, name: string): string {
 
 function scrubIfLiteralSecret(val: string, placeholder: string): string {
   const trimmed = (val || '').trim()
-  if (!trimmed || trimmed.includes('{{')) return val
+  if (!trimmed || isPureTemplate(trimmed)) return val
   return placeholder
 }
 
@@ -34,9 +113,12 @@ function scrubAuthForCi(
     }
   }
   if (eff.type === 'basic') {
+    const hasPass = Boolean(eff.password && eff.password.trim())
     return {
       type: 'basic',
-      username: eff.username,
+      username: hasPass
+        ? scrubTextForCi(eff.username)
+        : scrubIfLiteralSecret(eff.username, '{{API_USERNAME}}'),
       password: scrubIfLiteralSecret(eff.password, '{{API_PASSWORD}}')
     }
   }
@@ -102,64 +184,80 @@ function scrubAuthForCi(
   return eff
 }
 
-function scrubUrlForCi(rawUrl: string): string {
-  if (!rawUrl) return rawUrl
-  let out = rawUrl.replace(/(:\/\/)([^/@\s]+)(@)/g, (full, p1: string, userinfo: string, p3: string) => {
-    if (userinfo.includes('{{')) return full
-    const sep = userinfo.indexOf(':')
-    if (sep >= 0) {
-      const user = userinfo.slice(0, sep)
-      const pass = userinfo.slice(sep + 1)
-      return pass ? `${p1}${user}:{{URL_PASSWORD}}${p3}` : `${p1}{{URL_TOKEN}}:${p3}`
-    }
-    return `${p1}{{URL_TOKEN}}${p3}`
-  })
-  const qIdx = out.indexOf('?')
-  if (qIdx >= 0) {
-    const hashIdx = out.indexOf('#', qIdx)
-    const before = out.slice(0, qIdx)
-    const query = hashIdx >= 0 ? out.slice(qIdx + 1, hashIdx) : out.slice(qIdx + 1)
-    const hash = hashIdx >= 0 ? out.slice(hashIdx) : ''
-    const nextParts = query.split('&').map((part) => {
+function scrubQueryOrHashParamsForCi(raw: string): string {
+  if (!raw || !raw.includes('=')) return raw
+  return raw
+    .split('&')
+    .map((part) => {
       const eq = part.indexOf('=')
       if (eq <= 0) return part
       const k = part.slice(0, eq)
       const v = part.slice(eq + 1)
-      if (!v || v.includes('{{')) return part
-      let decodedKey = k
-      try {
-        decodedKey = decodeURIComponent(k)
-      } catch {
-        // keep raw
-      }
+      if (!v || isPureTemplate(v)) return part
+      const decodedKey = decodeKeyIterative(k.trim())
       if (SENSITIVE_PARAM_RE.test(decodedKey)) {
         return `${k}=${toEnvPlaceholder('PARAM', decodedKey)}`
       }
       return part
     })
-    out = `${before}?${nextParts.join('&')}${hash}`
+    .join('&')
+}
+
+function scrubUrlForCi(rawUrl: string): string {
+  if (!rawUrl) return rawUrl
+  let out = rawUrl.replace(/(:\/\/)([^/@\s]+)(@)/g, (full, p1: string, userinfo: string, p3: string) => {
+    if (isPureTemplate(userinfo)) return full
+    const sep = userinfo.indexOf(':')
+    if (sep >= 0) {
+      const user = userinfo.slice(0, sep)
+      const pass = userinfo.slice(sep + 1)
+      if (pass) {
+        const safePass = isPureTemplate(pass) ? pass : '{{URL_PASSWORD}}'
+        return `${p1}${user}:${safePass}${p3}`
+      }
+      const safeUser = isPureTemplate(user) ? user : '{{URL_TOKEN}}'
+      return `${p1}${safeUser}:${p3}`
+    }
+    return `${p1}{{URL_TOKEN}}${p3}`
+  })
+  const hashIdx = out.indexOf('#')
+  let hash = ''
+  if (hashIdx >= 0) {
+    const rawHash = out.slice(hashIdx + 1)
+    const hqIdx = rawHash.indexOf('?')
+    hash =
+      hqIdx >= 0
+        ? `#${rawHash.slice(0, hqIdx + 1)}${scrubQueryOrHashParamsForCi(rawHash.slice(hqIdx + 1))}`
+        : `#${scrubQueryOrHashParamsForCi(rawHash)}`
+    out = out.slice(0, hashIdx)
   }
-  return out
+  const qIdx = out.indexOf('?')
+  if (qIdx >= 0) {
+    const before = out.slice(0, qIdx)
+    const query = out.slice(qIdx + 1)
+    out = `${before}?${scrubQueryOrHashParamsForCi(query)}`
+  }
+  return `${out}${hash}`
 }
 
 function scrubTextForCi(text: string): string {
   if (!text) return text
-  const urlScrubbed = text.replace(/https?:\/\/[^\s`"')>]+/gi, (u) => scrubUrlForCi(u))
-  // Preserve {{...}} template expressions inside query/form key=val pairs while redacting literals
+  const urlScrubbed = text.replace(/(?:https?|wss?):\/\/[^\s`"')>]+/gi, (u) => scrubUrlForCi(u))
+  // Preserve pure {{...}} template expressions inside query/form key=val pairs while redacting literals
   const tplSaved: string[] = []
   const formSafe = urlScrubbed
     .replace(
-      /(^|[?&\n\s])((?:client[_-]?secret|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|auth|signature|sig|device[_-]?code|oauth[_-]?signature|oauth[_-]?token|x-amz-signature|x-amz-security-token|x-amz-credential)=)([^&#\n\s]+)/gi,
+      /(^|[?&\n\s])((?:client[_-]?secret|client[_-]?assertion|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|private[_-]?key|subscription[_-]?key|jwt|bearer|credential|token|secret|auth|signature|sig|device[_-]?code|oauth[_-]?signature|oauth[_-]?token|x-amz-signature|x-amz-security-token|x-amz-credential)=)([^&#\n\s]+)/gi,
       (full, sep: string, keyEq: string, val: string) => {
-        if (val.includes('{{')) {
+        if (isPureTemplate(val)) {
           const idx = tplSaved.push(full) - 1
           return `\u0000TPL${idx}\u0000`
         }
         return `${sep}${keyEq}[REDACTED]`
       }
     )
-    .replace(/\b(Bearer(?:\+|%20))([^\s&#"'`]+)/gi, (full, prefix: string, val: string) => {
-      if (val.includes('{{')) {
+    .replace(/\b((?:Bearer|Basic)(?:\+|%20))([^\s&#"'`]+)/gi, (full, prefix: string, val: string) => {
+      if (isPureTemplate(val)) {
         const idx = tplSaved.push(full) - 1
         return `\u0000TPL${idx}\u0000`
       }
@@ -170,24 +268,13 @@ function scrubTextForCi(text: string): string {
   return redacted.replace(/\u0000TPL(\d+)\u0000/g, (_m, idx: string) => tplSaved[Number(idx)] ?? _m)
 }
 
-function scrubGraphqlInlineSecretsForCi(text: string): string {
-  if (!text) return text
-  return text.replace(
-    /(\b(?:password|passwd|passphrase|secret|client_?secret|api_?key|access_?token|refresh_?token|id_?token|token|private_?key|credential)\s*:\s*)"([^"\r\n]*)"/gi,
-    (full, prefix: string, val: string) => {
-      if (!val.trim() || val.includes('{{')) return full
-      return `${prefix}"[REDACTED]"`
-    }
-  )
-}
-
 function scrubJsonValueForCi(
   value: unknown,
   seen = new WeakSet<object>()
 ): { value: unknown; changed: boolean } {
   if (value === null || value === undefined) return { value, changed: false }
   if (typeof value === 'string') {
-    const next = scrubGraphqlInlineSecretsForCi(scrubTextForCi(value))
+    const next = scrubTextForCi(value)
     return { value: next, changed: next !== value }
   }
   if (typeof value !== 'object') return { value, changed: false }
@@ -205,6 +292,7 @@ function scrubJsonValueForCi(
   let changed = false
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(k)) continue
     if (SENSITIVE_JSON_KEY_RE.test(k)) {
       if (typeof v === 'string') {
         const scrubbed = scrubIfLiteralSecret(v, toEnvPlaceholder('BODY', k))
@@ -215,6 +303,24 @@ function scrubJsonValueForCi(
       if (typeof v === 'number') {
         changed = true
         out[k] = toEnvPlaceholder('BODY', k)
+        continue
+      }
+      if (Array.isArray(v)) {
+        const nextArr = v.map((item) => {
+          if (typeof item === 'string') {
+            const scrubbed = scrubIfLiteralSecret(item, toEnvPlaceholder('BODY', k))
+            if (scrubbed !== item) changed = true
+            return scrubbed
+          }
+          if (typeof item === 'number') {
+            changed = true
+            return toEnvPlaceholder('BODY', k)
+          }
+          const r = scrubJsonValueForCi(item, seen)
+          if (r.changed) changed = true
+          return r.value
+        })
+        out[k] = nextArr
         continue
       }
     }
@@ -232,7 +338,7 @@ function scrubBodyForCi(rawBody: string): string {
     const { value, changed } = scrubJsonValueForCi(parsed)
     return changed ? JSON.stringify(value, null, 2) : rawBody
   } catch {
-    return scrubGraphqlInlineSecretsForCi(scrubTextForCi(rawBody))
+    return scrubTextForCi(rawBody)
   }
 }
 
@@ -260,7 +366,7 @@ export function generateCiTestScript(
 
   const goldenMap: Record<string, { status: number; body: string }> = {}
   for (const g of goldens) {
-    goldenMap[g.key] = { status: g.status, body: g.body }
+    goldenMap[g.key] = { status: g.status, body: scrubBodyForCi(g.body || '') }
   }
 
   const requestsSpec = doc.requests.map((r) => {
@@ -271,9 +377,13 @@ export function generateCiTestScript(
       .map((h) => {
         const hk = h.key.trim()
         if (SENSITIVE_HEADER_RE.test(hk)) {
-          if (h.value.includes('{{')) return h
-          if (hk.toLowerCase() === 'authorization' && /^Bearer\s+/i.test(h.value.trim())) {
-            return { ...h, value: 'Bearer {{API_TOKEN}}' }
+          if (isSafeAuthTemplateExpr(h.value)) return h
+          if (hk.toLowerCase() === 'authorization') {
+            const authM = h.value.trim().match(/^(Bearer|Basic|Digest|OAuth|AWS4-HMAC-SHA256)\s+(.+)$/i)
+            if (authM) {
+              const rest = authM[2].trim()
+              return isSafeAuthTemplateExpr(rest) ? h : { ...h, value: `${authM[1]} {{API_TOKEN}}` }
+            }
           }
           return { ...h, value: toEnvPlaceholder('HEADER', hk) }
         }
@@ -282,7 +392,7 @@ export function generateCiTestScript(
       })
     const safePathParams = (r.pathParams || []).map((p) => {
       const pk = p.key.trim()
-      if (pk && SENSITIVE_PARAM_RE.test(pk) && !p.value.includes('{{')) {
+      if (pk && SENSITIVE_PARAM_RE.test(pk) && !isPureTemplate(p.value)) {
         return { ...p, value: scrubIfLiteralSecret(p.value, toEnvPlaceholder('PARAM', pk)) }
       }
       const scrubbedVal = scrubTextForCi(p.value)
@@ -298,6 +408,27 @@ export function generateCiTestScript(
       const scrubbedVal = scrubTextForCi(fv)
       return scrubbedVal === fv ? f : { ...f, value: scrubbedVal }
     })
+    const safeExpects = (r.expects || []).map((exp) => {
+      const isSensitiveTarget =
+        (exp.kind === 'header' && Boolean(exp.target && SENSITIVE_HEADER_RE.test(exp.target))) ||
+        (exp.kind === 'json' && Boolean(exp.target && SENSITIVE_JSON_KEY_RE.test(exp.target)))
+      const schemeM = (exp.expected || '').trim().match(/^(Bearer|Basic|Digest)\s+\S+/i)
+      const redactedPrefix = schemeM ? `${schemeM[1]} ` : undefined
+      const safeExpected = isSensitiveTarget
+        ? scrubIfLiteralSecret(exp.expected, redactedPrefix ? `${redactedPrefix}[REDACTED]` : '[REDACTED]')
+        : redactInlineUrlsAndSecrets(scrubTextForCi(exp.expected))
+      const wasRedacted = Boolean(exp.expected && exp.expected.trim() && safeExpected !== exp.expected)
+      const safeRaw =
+        wasRedacted && exp.expected
+          ? redactInlineUrlsAndSecrets(scrubTextForCi(exp.raw.split(exp.expected).join(safeExpected)))
+          : redactInlineUrlsAndSecrets(scrubTextForCi(exp.raw))
+      return {
+        ...exp,
+        raw: safeRaw,
+        expected: safeExpected,
+        ...(wasRedacted ? { redactedExpected: true, ...(redactedPrefix ? { redactedPrefix } : {}) } : {})
+      }
+    })
     return {
       name: r.name ? scrubTextForCi(r.name) : `${r.method} ${safeUrl}`,
       method: r.method,
@@ -312,7 +443,7 @@ export function generateCiTestScript(
           ? ''
           : scrubBodyForCi(r.body),
       formFields: safeFormFields,
-      expects: r.expects,
+      expects: safeExpects,
       captures: r.captures || [],
       ...(r.sleepMs ? { sleepMs: r.sleepMs } : {}),
       ...(r.retryCount ? { retryCount: r.retryCount } : {}),
@@ -381,13 +512,48 @@ function evalTemplateExpr(full, expr, depth) {
     const m = t.match(/^\\$hmac\\s+(sha256|sha512|sha1)\\s+(\\S+)\\s+([\\s\\S]+)$/i)
     if (m) {
       const alg = m[1].toLowerCase()
-      const sk = m[2].trim()
+      const rawSk = m[2].trim()
+      const sk = rawSk.includes('{{') ? resolveTemplate(rawSk, depth + 1) : rawSk
       const secret = Object.prototype.hasOwnProperty.call(runtimeVars, sk) ? runtimeVars[sk] : sk
       const data = resolveTemplate(m[3].trim(), depth + 1)
       return crypto.createHmac(alg, secret).update(data, 'utf8').digest('hex')
     }
   }
+  if (t.startsWith('$jwt ')) {
+    const m = t.match(/^\\$jwt\\s+(HS256|HS384|HS512|RS256|ES256)\\s+(\\S+)\\s+([\\s\\S]+)$/i)
+    if (m) {
+      const alg = m[1].toUpperCase()
+      const rawSk = m[2].trim()
+      const sk = rawSk.includes('{{') ? resolveTemplate(rawSk, depth + 1) : rawSk
+      const secret = Object.prototype.hasOwnProperty.call(runtimeVars, sk) ? runtimeVars[sk] : sk
+      const payloadJson = resolveTemplate(m[3].trim(), depth + 1)
+      return signJwtCi(alg, secret, payloadJson)
+    }
+  }
   return Object.prototype.hasOwnProperty.call(runtimeVars, t) ? runtimeVars[t] : full
+}
+
+function signJwtCi(alg, secret, payloadJson) {
+  const upper = String(alg || '').toUpperCase()
+  const payload = JSON.parse(payloadJson)
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('JWT payload must be a JSON object')
+  }
+  const hdr = { alg: upper, typ: 'JWT' }
+  const encSeg = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url')
+  const signingInput = \`\${encSeg(hdr)}.\${encSeg(payload)}\`
+  let sigBuf
+  if (upper === 'HS256' || upper === 'HS384' || upper === 'HS512') {
+    const hashAlg = upper === 'HS384' ? 'sha384' : upper === 'HS512' ? 'sha512' : 'sha256'
+    sigBuf = crypto.createHmac(hashAlg, secret).update(signingInput, 'utf8').digest()
+  } else if (upper === 'RS256') {
+    sigBuf = crypto.sign('sha256', Buffer.from(signingInput, 'utf8'), secret)
+  } else if (upper === 'ES256') {
+    sigBuf = crypto.sign('sha256', Buffer.from(signingInput, 'utf8'), { key: secret, dsaEncoding: 'ieee-p1363' })
+  } else {
+    throw new Error(\`Unsupported JWT algorithm: \${upper}\`)
+  }
+  return \`\${signingInput}.\${sigBuf.toString('base64url')}\`
 }
 
 function resolveTemplate(input, depth = 0) {
@@ -402,17 +568,42 @@ function resolveTemplate(input, depth = 0) {
     }
     out += input.slice(i, open)
     let nest = 1
+    let singleBraces = 0
+    let inQuote = false
+    let escaped = false
     let j = open + 2
     while (j < input.length && nest > 0) {
-      if (input[j] === '{' && input[j + 1] === '{') {
+      const ch = input[j]
+      if (ch === '{' && input[j + 1] === '{') {
         nest += 1
         j += 2
-      } else if (input[j] === '}' && input[j + 1] === '}') {
-        nest -= 1
-        j += 2
-      } else {
-        j += 1
+        continue
       }
+      if (ch === '}' && input[j + 1] === '}') {
+        if (nest === 1 && !inQuote && singleBraces > 0) {
+          singleBraces -= 1
+          j += 1
+        } else {
+          nest -= 1
+          j += 2
+        }
+        continue
+      }
+      if (inQuote) {
+        if (escaped) escaped = false
+        else if (ch === '\\\\') escaped = true
+        else if (ch === '"') inQuote = false
+        j += 1
+        continue
+      }
+      if (ch === '"' && singleBraces > 0) {
+        inQuote = true
+        j += 1
+        continue
+      }
+      if (ch === '{') singleBraces += 1
+      else if (ch === '}' && singleBraces > 0) singleBraces -= 1
+      j += 1
     }
     if (nest !== 0) {
       out += input.slice(open)
@@ -656,11 +847,17 @@ function signOAuth1Header(method, url, headers, body, auth) {
   if (token) oauthParams.oauth_token = token
   const rawParams = Object.entries(oauthParams)
   const qStr = parsedUrl.search.startsWith('?') ? parsedUrl.search.slice(1) : parsedUrl.search
-  if (qStr) rawParams.push(...parseFormEncodedPairs(qStr))
+  if (qStr) {
+    for (const pair of parseFormEncodedPairs(qStr)) {
+      if (pair[0] !== 'oauth_signature') rawParams.push(pair)
+    }
+  }
   const ctEntry = Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')
   const mediaType = (ctEntry?.[1] || '').split(';')[0].trim().toLowerCase()
   if (mediaType === 'application/x-www-form-urlencoded' && (typeof body === 'string' || Buffer.isBuffer(body))) {
-    rawParams.push(...parseFormEncodedPairs(typeof body === 'string' ? body : body.toString('utf8')))
+    for (const pair of parseFormEncodedPairs(typeof body === 'string' ? body : body.toString('utf8'))) {
+      if (pair[0] !== 'oauth_signature') rawParams.push(pair)
+    }
   }
   const encoded = rawParams.map(([k, v]) => [rfc3986Encode(k), rfc3986Encode(v)])
   encoded.sort((a, b) => compareAscii(a[0], b[0]) || compareAscii(a[1], b[1]))
@@ -757,14 +954,26 @@ function buildDigestAuthHeader(method, url, body, auth, challenge) {
     else h.update(d)
     return h.digest('hex')
   }
-  const qop = challenge.qop?.includes('auth') ? 'auth' : challenge.qop?.includes('auth-int') ? 'auth-int' : undefined
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData
+  const isHashableBody =
+    typeof body === 'string' || Buffer.isBuffer(body) || body instanceof Uint8Array
+  const qop = challenge.qop?.includes('auth')
+    ? 'auth'
+    : !isFormData && isHashableBody && challenge.qop?.includes('auth-int')
+      ? 'auth-int'
+      : challenge.qop?.includes('auth-int')
+        ? 'auth'
+        : undefined
   const parsedUrl = new URL(url)
   const digestUri = (parsedUrl.pathname || '/') + parsedUrl.search
   const nc = '00000001'
   const cnonce = qop || spec.sess ? crypto.randomBytes(16).toString('hex') : ''
   let ha1 = hash(\`\${username}:\${challenge.realm}:\${password}\`)
   if (spec.sess) ha1 = hash(\`\${ha1}:\${challenge.nonce}:\${cnonce}\`)
-  const ha2 = qop === 'auth-int' ? hash(\`\${method.toUpperCase()}:\${digestUri}:\${hash(body ?? '')}\`) : hash(\`\${method.toUpperCase()}:\${digestUri}\`)
+  const ha2 =
+    qop === 'auth-int'
+      ? hash(\`\${method.toUpperCase()}:\${digestUri}:\${hash(isHashableBody ? body : '')}\`)
+      : hash(\`\${method.toUpperCase()}:\${digestUri}\`)
   const resp = qop ? hash(\`\${ha1}:\${challenge.nonce}:\${nc}:\${cnonce}:\${qop}:\${ha2}\`) : hash(\`\${ha1}:\${challenge.nonce}:\${ha2}\`)
   const escQ = (s) => String(s).replace(/[\\r\\n]/g, '').replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"')
   const outUser = challenge.userhash ? hash(\`\${username}:\${challenge.realm}\`) : username
@@ -870,7 +1079,14 @@ test('API Studio .http suite', async (t) => {
               form.append(k, v)
             }
           }
-          body = form
+          if (req.auth?.type === 'digest' || req.auth?.type === 'aws-sigv4') {
+            const mpRes = new Response(form)
+            const mpCt = mpRes.headers.get('content-type')
+            if (mpCt) headers['Content-Type'] = mpCt
+            body = Buffer.from(await mpRes.arrayBuffer())
+          } else {
+            body = form
+          }
         } else if (req.bodyKind === 'form') {
           headers['Content-Type'] = 'application/x-www-form-urlencoded'
           body = req.formFields
@@ -954,16 +1170,30 @@ test('API Studio .http suite', async (t) => {
 
       // Assertions (# @expect)
       for (const exp of req.expects) {
+        const expVal = /^\\{\\{[^{}\\s]+\\}\\}$/.test((exp.expected || '').trim())
+          ? resolveTemplate(exp.expected)
+          : exp.expected
         if (exp.kind === 'status') {
-          assert.ok(compareNum(res.status, exp.operator || '==', Number(exp.expected)), \`Expected \${exp.raw}, got \${res.status}\`)
+          assert.ok(compareNum(res.status, exp.operator || '==', Number(expVal)), \`Expected \${exp.raw}, got \${res.status}\`)
         } else if (exp.kind === 'time') {
-          assert.ok(compareNum(elapsedMs, exp.operator || '<', Number(exp.expected)), \`Expected \${exp.raw}, got \${elapsedMs}ms\`)
+          assert.ok(compareNum(elapsedMs, exp.operator || '<', Number(expVal)), \`Expected \${exp.raw}, got \${elapsedMs}ms\`)
         } else if (exp.kind === 'header') {
           const val = res.headers.get(exp.target || '')
           if (exp.operator === 'exists') assert.notEqual(val, null, \`Missing header \${exp.target}\`)
-          else if (exp.operator === '==') assert.equal((val || '').toLowerCase(), exp.expected.toLowerCase())
-          else if (exp.operator === '!=') assert.notEqual((val || '').toLowerCase(), exp.expected.toLowerCase())
-          else assert.ok((val || '').toLowerCase().includes(exp.expected.toLowerCase()), \`Expected \${exp.raw}, got \${val}\`)
+          else if (exp.redactedExpected) {
+            if (exp.operator !== '!=') {
+              assert.ok(val !== null && val.trim().length > 0, \`Expected \${exp.raw}, got \${val}\`)
+              if (exp.redactedPrefix) {
+                assert.ok(
+                  val.toLowerCase().startsWith(exp.redactedPrefix.toLowerCase()) &&
+                    val.trim().length > exp.redactedPrefix.trim().length,
+                  \`Expected \${exp.raw}, got \${val}\`
+                )
+              }
+            }
+          } else if (exp.operator === '==') assert.equal((val || '').toLowerCase(), expVal.toLowerCase())
+          else if (exp.operator === '!=') assert.notEqual((val || '').toLowerCase(), expVal.toLowerCase())
+          else assert.ok((val || '').toLowerCase().includes(expVal.toLowerCase()), \`Expected \${exp.raw}, got \${val}\`)
         } else if (exp.kind === 'json') {
           assert.notEqual(json, undefined, \`Expected valid JSON for \${exp.raw}\`)
           const { found, value } = resolveJsonPath(json, exp.target || '$')
@@ -972,14 +1202,32 @@ test('API Studio .http suite', async (t) => {
           } else {
             assert.ok(found, \`Missing JSONPath \${exp.target}\`)
             const s = typeof value === 'string' ? value : JSON.stringify(value)
-            if (exp.operator === 'contains') assert.ok(s.toLowerCase().includes(exp.expected.toLowerCase()))
-            else if (typeof value === 'number' && exp.expected.trim() !== '' && Number.isFinite(Number(exp.expected))) {
-              assert.ok(compareNum(value, exp.operator || '==', Number(exp.expected)), \`Expected \${exp.raw}, got \${value}\`)
-            } else if (exp.operator === '!=') assert.notEqual(s, exp.expected)
-            else assert.equal(s, exp.expected, \`Expected \${exp.raw}, got \${s}\`)
+            if (exp.redactedExpected) {
+              if (exp.operator !== '!=') {
+                assert.ok(s.trim().length > 0, \`Expected \${exp.raw}, got \${s}\`)
+                if (exp.redactedPrefix) {
+                  assert.ok(
+                    s.toLowerCase().startsWith(exp.redactedPrefix.toLowerCase()) &&
+                      s.trim().length > exp.redactedPrefix.trim().length,
+                    \`Expected \${exp.raw}, got \${s}\`
+                  )
+                }
+              }
+            } else if (exp.operator === 'contains') assert.ok(s.toLowerCase().includes(expVal.toLowerCase()))
+            else if (typeof value === 'number' && expVal.trim() !== '' && Number.isFinite(Number(expVal))) {
+              assert.ok(compareNum(value, exp.operator || '==', Number(expVal)), \`Expected \${exp.raw}, got \${value}\`)
+            } else if (exp.operator === '!=') assert.notEqual(s, expVal)
+            else assert.equal(s, expVal, \`Expected \${exp.raw}, got \${s}\`)
           }
         } else {
-          assert.ok(text.includes(exp.expected), \`Expected response to contain "\${exp.expected}"\`)
+          if (exp.redactedExpected) {
+            assert.ok(text.length > 0, \`Expected non-empty response for \${exp.raw}\`)
+            if (exp.redactedPrefix) {
+              assert.ok(text.toLowerCase().includes(exp.redactedPrefix.toLowerCase()), \`Expected \${exp.raw}\`)
+            }
+          } else {
+            assert.ok(text.includes(expVal), \`Expected response to contain "\${expVal}"\`)
+          }
         }
       }
 
@@ -987,12 +1235,17 @@ test('API Studio .http suite', async (t) => {
       if (req.goldenKey && GOLDENS[req.goldenKey]) {
         const g = GOLDENS[req.goldenKey]
         assert.equal(res.status, g.status, \`Golden status regression: expected \${g.status}, got \${res.status}\`)
-        try {
-          const gJson = JSON.parse(g.body)
+        if (typeof g.body === 'string' && g.body.trim()) {
+          let gJson
+          try {
+            gJson = JSON.parse(g.body)
+          } catch (parseErr) {
+            assert.fail(
+              \`Golden snapshot "\${req.goldenKey}" contains invalid or truncated JSON (\${parseErr?.message || parseErr}); re-pin the golden snapshot.\`
+            )
+          }
           assert.notEqual(json, undefined, 'Golden contract expects JSON response')
           assertContractCompatible(gJson, json)
-        } catch (err) {
-          if (err?.name === 'AssertionError') throw err
         }
       }
       if (attempt < maxAttempts && (res.status === 429 || res.status >= 500)) {

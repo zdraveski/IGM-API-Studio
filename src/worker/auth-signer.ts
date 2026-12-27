@@ -223,7 +223,7 @@ function canonicalizeAwsQuery(rawSearch: string): string {
 }
 
 function trimCanonicalHeaderValue(value: string): string {
-  return value.trim().replace(/[ \t]+/g, ' ')
+  return value.trim().replace(/[\r\n \t]+/g, ' ')
 }
 
 /**
@@ -260,14 +260,29 @@ export function signAwsSigV4(input: AwsSigV4Input): AwsSigV4Result {
     ? 'UNSIGNED-PAYLOAD'
     : sha256Hex(input.body ?? '')
 
-  // Clone input headers while stripping stale authorization / x-amz signing headers
+  // Clone input headers while stripping stale authorization / x-amz signing headers.
+  // Merge duplicate case-insensitive keys into a single header with comma-joined trimmed
+  // values so canonical signed headers match the exact wire bytes sent by Node http.request.
   const outputHeaders: Record<string, string> = {}
+  const canonicalKeyMap = new Map<string, string>()
   let explicitHost: string | undefined
   for (const [k, v] of Object.entries(input.headers || {})) {
-    const lower = k.trim().toLowerCase()
+    const trimmedKey = k.trim()
+    const lower = trimmedKey.toLowerCase()
     if (!lower || AWS_STRIP_HEADERS.has(lower)) continue
-    if (lower === 'host') explicitHost = v
-    outputHeaders[k] = v
+    if (lower === 'host') {
+      explicitHost =
+        explicitHost !== undefined
+          ? `${trimCanonicalHeaderValue(explicitHost)},${trimCanonicalHeaderValue(v)}`
+          : v
+    }
+    const existingKey = canonicalKeyMap.get(lower)
+    if (existingKey !== undefined) {
+      outputHeaders[existingKey] = `${trimCanonicalHeaderValue(outputHeaders[existingKey])},${trimCanonicalHeaderValue(v)}`
+    } else {
+      canonicalKeyMap.set(lower, trimmedKey)
+      outputHeaders[trimmedKey] = v
+    }
   }
 
   outputHeaders['X-Amz-Date'] = amzDate
@@ -514,6 +529,16 @@ function escapeDigestQuoted(value: string): string {
   return value.replace(/[\r\n]/g, '').replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 }
 
+/**
+ * RFC 5987 §3.2.1 percent-encoding for extended header parameter values (`username*=UTF-8''...`).
+ */
+function rfc5987Encode(value: string): string {
+  return encodeURIComponent(value).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  )
+}
+
 function resolveDigestAlgorithm(raw: string): {
   hashAlg: 'md5' | 'sha256'
   sess: boolean
@@ -541,7 +566,7 @@ function resolveDigestUri(uri: string): string {
     const u = new URL(trimmed)
     return `${u.pathname || '/'}${u.search}`
   }
-  return trimmed
+  return trimmed.split('#', 1)[0] || '/'
 }
 
 function formatNonceCount(nc: number | string | undefined): string {
@@ -616,8 +641,13 @@ export function buildDigestAuthHeader(input: DigestAuthInput): string {
     ? hash(`${input.username}:${challenge.realm}`)
     : input.username
 
+  const useExtendedUsername = !challenge.userhash && /[^\x20-\x7e]/.test(outUsername)
+  const usernamePart = useExtendedUsername
+    ? `username*=UTF-8''${rfc5987Encode(outUsername.replace(/[\r\n]/g, ''))}`
+    : `username="${escapeDigestQuoted(outUsername)}"`
+
   const parts: string[] = [
-    `username="${escapeDigestQuoted(outUsername)}"`,
+    usernamePart,
     `realm="${escapeDigestQuoted(challenge.realm)}"`,
     `nonce="${escapeDigestQuoted(challenge.nonce)}"`,
     `uri="${escapeDigestQuoted(digestUri)}"`,
@@ -708,7 +738,9 @@ export function signOAuth1Header(input: OAuth1Input): string {
     ? parsedUrl.search.slice(1)
     : parsedUrl.search
   if (queryStr) {
-    rawParams.push(...parseFormUrlEncodedPairs(queryStr))
+    for (const pair of parseFormUrlEncodedPairs(queryStr)) {
+      if (pair[0] !== 'oauth_signature') rawParams.push(pair)
+    }
   }
 
   const mediaType = (input.contentType || '').split(';')[0].trim().toLowerCase()
@@ -718,7 +750,9 @@ export function signOAuth1Header(input: OAuth1Input): string {
         ? input.body
         : Buffer.from(input.body).toString('utf8')
     if (bodyText) {
-      rawParams.push(...parseFormUrlEncodedPairs(bodyText))
+      for (const pair of parseFormUrlEncodedPairs(bodyText)) {
+        if (pair[0] !== 'oauth_signature') rawParams.push(pair)
+      }
     }
   }
 
@@ -747,7 +781,7 @@ export function signOAuth1Header(input: OAuth1Input): string {
   }
   const allHeaderOAuthParams: [string, string][] = [
     ...Object.entries(oauthParams),
-    ['oauth_signature', signature]
+    ['oauth_signature', signature] as [string, string]
   ].sort((a, b) => compareAscii(a[0], b[0]))
 
   for (const [k, v] of allHeaderOAuthParams) {
@@ -770,7 +804,7 @@ function sanitizeJsonRecord(obj: unknown, label: string): Record<string, unknown
 }
 
 function decodeBase64UrlSegment(segment: string, label: string): Record<string, unknown> {
-  if (!segment || !/^[A-Za-z0-9_-]+={0,2}$/.test(segment)) {
+  if (!segment || segment.length % 4 === 1 || !/^[A-Za-z0-9_-]+$/.test(segment)) {
     throw new Error(`Invalid JWT ${label} encoding.`)
   }
   let parsed: unknown
@@ -889,6 +923,9 @@ export function decodeJwtToken(token: string, nowMs = Date.now()): DecodedJwtTok
 
   const header = decodeBase64UrlSegment(parts[0], 'header')
   const payload = decodeBase64UrlSegment(parts[1], 'payload')
+  if (!/^[A-Za-z0-9_-]*$/.test(parts[2]) || parts[2].length % 4 === 1) {
+    throw new Error('Invalid JWT signature encoding.')
+  }
 
   let expiresAt: number | undefined
   let expired = false

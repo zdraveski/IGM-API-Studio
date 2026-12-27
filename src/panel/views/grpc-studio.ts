@@ -64,6 +64,7 @@ export interface GrpcStudioState {
   metadataRaw: string
   busy: boolean
   loadingSchema: boolean
+  schemaLoadGen: number
   activeAbort: AbortController | null
   unaryResult: GrpcCallResult | null
   responseTab: GrpcResponseTab
@@ -71,6 +72,7 @@ export interface GrpcStudioState {
   lastStreamId: string | null
   openingStream: boolean
   closingStream: boolean
+  halfClosing: boolean
   pendingStreamEvents: GrpcStreamEvent[]
   halfClosed: boolean
   sendingFrame: boolean
@@ -286,6 +288,7 @@ export function createGrpcStudioState(): GrpcStudioState {
     metadataRaw: '',
     busy: false,
     loadingSchema: false,
+    schemaLoadGen: 0,
     activeAbort: null,
     unaryResult: null,
     responseTab: 'json',
@@ -293,6 +296,7 @@ export function createGrpcStudioState(): GrpcStudioState {
     lastStreamId: null,
     openingStream: false,
     closingStream: false,
+    halfClosing: false,
     pendingStreamEvents: [],
     halfClosed: false,
     sendingFrame: false,
@@ -345,6 +349,7 @@ export function applyGrpcStreamEvent(state: GrpcStudioState, ev: GrpcStreamEvent
     if (state.activeStreamId === ev.streamId) {
       state.activeStreamId = null
       state.halfClosed = false
+      state.halfClosing = false
       state.closingStream = false
     }
   }
@@ -413,12 +418,14 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
       showToast('Select a workspace .proto file first.', 'warn')
       return
     }
+    const myGen = ++state.schemaLoadGen
     state.loadingSchema = true
     opts.onRequestRerender()
     try {
       const loaded = await orca.plugin.request('grpc.loadWorkspaceProto', {
         relativePath: rel
       })
+      if (myGen !== state.schemaLoadGen) return
       state.loadedProtoInfo = loaded
       state.protoText = loaded.protoText
       state.lastParsedProto = loaded.protoText
@@ -430,10 +437,13 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         loaded.missingImports.length > 0 ? 'warn' : 'ok'
       )
     } catch (err) {
+      if (myGen !== state.schemaLoadGen) return
       showToast(err instanceof Error ? err.message : 'Failed to load workspace .proto', 'err')
     } finally {
-      state.loadingSchema = false
-      opts.onRequestRerender()
+      if (myGen === state.schemaLoadGen) {
+        state.loadingSchema = false
+        opts.onRequestRerender()
+      }
     }
   }
 
@@ -443,15 +453,21 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
       showToast('Enter a gRPC server URL first (e.g. http://127.0.0.1:50051).', 'warn')
       return
     }
+    const myGen = ++state.schemaLoadGen
     state.loadingSchema = true
     opts.onRequestRerender()
     try {
       const env = activeEnv()
-      const res = await orca.plugin.request('grpc.reflect', {
-        targetUrl: url,
-        metadata: mergedMetadata(opts),
-        ...(env ? { envName: env } : {})
-      })
+      const res = await orca.plugin.request(
+        'grpc.reflect',
+        {
+          targetUrl: url,
+          metadata: mergedMetadata(opts),
+          ...(env ? { envName: env } : {})
+        },
+        { timeoutMs: 120_000 }
+      )
+      if (myGen !== state.schemaLoadGen) return
       state.reflectInfo = res
       applySchemaSelection(state, res.schema)
       showToast(
@@ -459,16 +475,21 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         'ok'
       )
     } catch (err) {
+      if (myGen !== state.schemaLoadGen) return
       showToast(err instanceof Error ? err.message : 'gRPC Server Reflection failed', 'err')
     } finally {
-      state.loadingSchema = false
-      opts.onRequestRerender()
+      if (myGen === state.schemaLoadGen) {
+        state.loadingSchema = false
+        opts.onRequestRerender()
+      }
     }
   }
 
   const handleParsePaste = () => {
     try {
       const parsed = parseProtoSchema(state.protoText)
+      state.schemaLoadGen += 1
+      state.loadingSchema = false
       state.lastParsedProto = state.protoText
       applySchemaSelection(state, parsed)
       const rpcCount = parsed.services.reduce((n, s) => n + s.methods.length, 0)
@@ -525,7 +546,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
           transport: state.transport,
           ...(env ? { envName: env } : {})
         },
-        { signal: state.activeAbort.signal }
+        { signal: state.activeAbort.signal, timeoutMs: 120_000 }
       )
       state.unaryResult = res
       showToast(
@@ -597,6 +618,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
       state.activeStreamId = res.streamId
       state.lastStreamId = res.streamId
       state.halfClosed = false
+      state.halfClosing = false
       const buffered = state.pendingStreamEvents
       state.pendingStreamEvents = []
       for (const ev of buffered) {
@@ -657,16 +679,20 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
   }
 
   const handleHalfClose = async () => {
-    if (!state.activeStreamId || state.halfClosed) return
+    if (!state.activeStreamId || state.halfClosed || state.halfClosing) return
+    state.halfClosing = true
+    opts.onRequestRerender()
     try {
       await orca.plugin.request('grpc.streamHalfClose', {
         streamId: state.activeStreamId
       })
       state.halfClosed = true
       showToast('Client write stream half-closed; waiting for server responses', 'info')
-      opts.onRequestRerender()
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Half-close failed', 'err')
+    } finally {
+      state.halfClosing = false
+      opts.onRequestRerender()
     }
   }
 
@@ -682,6 +708,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
     } finally {
       state.activeStreamId = null
       state.halfClosed = false
+      state.halfClosing = false
       state.closingStream = false
       opts.onRequestRerender()
     }
@@ -1200,8 +1227,12 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         const halfBtn = document.createElement('button')
         halfBtn.type = 'button'
         halfBtn.className = 'sm'
-        halfBtn.disabled = state.halfClosed
-        halfBtn.textContent = state.halfClosed ? 'Half-Closed' : 'Half-Close'
+        halfBtn.disabled = state.halfClosed || state.halfClosing
+        halfBtn.textContent = state.halfClosing
+          ? 'Half-Closing…'
+          : state.halfClosed
+            ? 'Half-Closed'
+            : 'Half-Close'
         halfBtn.title = 'Signal end of client request messages while keeping server stream open'
         halfBtn.addEventListener('click', () => void handleHalfClose())
 
@@ -1391,13 +1422,19 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
     feedHead.append(title, spacer, viewSeg, orderBtn, clearBtn)
     feedSection.append(feedHead)
 
-    if (state.lastStreamError) {
-      const errEl = document.createElement('div')
-      errEl.className = 'field-error'
-      errEl.setAttribute('role', 'alert')
-      errEl.textContent = state.lastStreamError
-      feedSection.append(errEl)
+    const errSlot = document.createElement('div')
+    const syncStreamErrSlot = () => {
+      errSlot.textContent = ''
+      if (state.lastStreamError) {
+        const errEl = document.createElement('div')
+        errEl.className = 'field-error'
+        errEl.setAttribute('role', 'alert')
+        errEl.textContent = state.lastStreamError
+        errSlot.append(errEl)
+      }
     }
+    syncStreamErrSlot()
+    feedSection.append(errSlot)
 
     const filterInp = document.createElement('input')
     filterInp.type = 'search'
@@ -1412,32 +1449,130 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
     feedList.setAttribute('aria-live', 'polite')
     feedList.setAttribute('aria-label', 'gRPC stream frames')
 
+    const feedTruncSlot = document.createElement('div')
+    let lastRenderedHeadId = ''
+
+    const matchesFrameFilter = (f: GrpcStreamFrameItem, q: string): boolean => {
+      if (!q) return true
+      const hay = [
+        f.kind,
+        f.grpcStatusName || '',
+        f.error || '',
+        f.rawHex || '',
+        f.payloadJson !== undefined ? JSON.stringify(f.payloadJson) : '',
+        f.headers ? JSON.stringify(f.headers) : '',
+        f.trailers ? JSON.stringify(f.trailers) : ''
+      ]
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(q)
+    }
+
+    const buildFrameNode = (frame: GrpcStreamFrameItem, deferred: boolean): HTMLDivElement => {
+      const row = document.createElement('div')
+      row.className = deferred ? 'inline-result cv-row' : 'inline-result'
+
+      const meta = document.createElement('div')
+      meta.className = 'row wrap'
+
+      const kindBadge = document.createElement('span')
+      if (frame.kind === 'sent') {
+        kindBadge.className = 'badge m-POST'
+        kindBadge.textContent = 'OUT'
+      } else if (frame.kind === 'message') {
+        kindBadge.className = 'badge m-GET'
+        kindBadge.textContent = 'MSG'
+      } else if (frame.kind === 'headers') {
+        kindBadge.className = 'badge m-PUT'
+        kindBadge.textContent = 'HDR'
+      } else if (frame.kind === 'trailers') {
+        kindBadge.className = 'badge m-PATCH'
+        kindBadge.textContent = 'TRL'
+      } else if (frame.kind === 'error') {
+        kindBadge.className = 'badge st-5xx'
+        kindBadge.textContent = 'ERR'
+      } else if (frame.kind === 'open') {
+        kindBadge.className = 'badge st-2xx'
+        kindBadge.textContent = 'OPEN'
+      } else {
+        kindBadge.className = 'badge m-HEAD'
+        kindBadge.textContent = 'CLOSE'
+      }
+
+      const timeEl = document.createElement('span')
+      timeEl.className = 'mono muted'
+      timeEl.style.fontSize = '0.75rem'
+      timeEl.textContent = formatFrameTime(frame.timestamp)
+
+      meta.append(kindBadge, timeEl)
+
+      if (frame.grpcStatus !== undefined) {
+        const stPill = document.createElement('span')
+        stPill.className = `badge ${frame.grpcStatus === 0 ? 'st-2xx' : 'st-5xx'}`
+        stPill.textContent = `${frame.grpcStatusName || 'STATUS'} (${frame.grpcStatus})`
+        meta.append(stPill)
+      }
+      if (frame.byteLength !== undefined) {
+        const sz = document.createElement('span')
+        sz.className = 'mono muted'
+        sz.style.fontSize = '0.75rem'
+        sz.textContent = formatBytes(frame.byteLength)
+        meta.append(sz)
+      }
+
+      row.append(meta)
+
+      if (frame.error) {
+        const errLine = document.createElement('div')
+        errLine.className = 'mono'
+        errLine.style.color = 'var(--as-err)'
+        errLine.style.fontSize = '0.75rem'
+        errLine.textContent = frame.error
+        row.append(errLine)
+      }
+
+      if (frame.headers && Object.keys(frame.headers).length > 0) {
+        row.append(renderKeyValueBlock(frame.headers, ''))
+      }
+
+      if (frame.trailers && Object.keys(frame.trailers).length > 0) {
+        row.append(renderKeyValueBlock(frame.trailers, ''))
+      }
+
+      if (state.streamViewMode === 'hex' && frame.rawHex) {
+        row.append(renderHexTable(frame.rawHex))
+      } else if (frame.payloadJson !== undefined) {
+        const pre = document.createElement('pre')
+        pre.className = 'code-view'
+        pre.style.maxBlockSize = '150px'
+        const txt =
+          typeof frame.payloadJson === 'string'
+            ? frame.payloadJson
+            : JSON.stringify(frame.payloadJson, null, 2)
+        renderHighlightedJson(pre, txt)
+        row.append(pre)
+      } else if (frame.rawHex) {
+        row.append(renderHexTable(frame.rawHex))
+      }
+
+      return row
+    }
+
     const renderFeedList = () => {
       feedList.textContent = ''
+      feedTruncSlot.textContent = ''
+      lastRenderedHeadId = state.streamFrames[0]?.id || ''
       const q = state.streamFilter.trim().toLowerCase()
       const ordered = state.streamNewestFirst
         ? state.streamFrames
         : [...state.streamFrames].reverse()
 
-      const filtered = ordered.filter((f) => {
-        if (!q) return true
-        const hay = [
-          f.kind,
-          f.grpcStatusName || '',
-          f.error || '',
-          f.rawHex || '',
-          f.payloadJson !== undefined ? JSON.stringify(f.payloadJson) : '',
-          f.headers ? JSON.stringify(f.headers) : '',
-          f.trailers ? JSON.stringify(f.trailers) : ''
-        ]
-          .join(' ')
-          .toLowerCase()
-        return hay.includes(q)
-      })
+      const filtered = ordered.filter((f) => matchesFrameFilter(f, q))
 
       if (filtered.length === 0) {
         const empty = document.createElement('div')
         empty.className = 'muted'
+        empty.dataset.emptyFeed = 'true'
         empty.style.fontSize = '0.76rem'
         empty.textContent =
           state.streamFrames.length === 0
@@ -1447,95 +1582,60 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         return
       }
 
-      filtered.forEach((frame, idx) => {
-        const row = document.createElement('div')
-        row.className = idx >= 40 ? 'inline-result cv-row' : 'inline-result'
-
-        const meta = document.createElement('div')
-        meta.className = 'row wrap'
-
-        const kindBadge = document.createElement('span')
-        if (frame.kind === 'sent') {
-          kindBadge.className = 'badge m-POST'
-          kindBadge.textContent = 'OUT'
-        } else if (frame.kind === 'message') {
-          kindBadge.className = 'badge m-GET'
-          kindBadge.textContent = 'MSG'
-        } else if (frame.kind === 'headers') {
-          kindBadge.className = 'badge m-PUT'
-          kindBadge.textContent = 'HDR'
-        } else if (frame.kind === 'trailers') {
-          kindBadge.className = 'badge m-PATCH'
-          kindBadge.textContent = 'TRL'
-        } else if (frame.kind === 'error') {
-          kindBadge.className = 'badge st-5xx'
-          kindBadge.textContent = 'ERR'
-        } else if (frame.kind === 'open') {
-          kindBadge.className = 'badge st-2xx'
-          kindBadge.textContent = 'OPEN'
-        } else {
-          kindBadge.className = 'badge m-HEAD'
-          kindBadge.textContent = 'CLOSE'
-        }
-
-        const timeEl = document.createElement('span')
-        timeEl.className = 'mono muted'
-        timeEl.style.fontSize = '0.75rem'
-        timeEl.textContent = formatFrameTime(frame.timestamp)
-
-        meta.append(kindBadge, timeEl)
-
-        if (frame.grpcStatus !== undefined) {
-          const stPill = document.createElement('span')
-          stPill.className = `badge ${frame.grpcStatus === 0 ? 'st-2xx' : 'st-5xx'}`
-          stPill.textContent = `${frame.grpcStatusName || 'STATUS'} (${frame.grpcStatus})`
-          meta.append(stPill)
-        }
-        if (frame.byteLength !== undefined) {
-          const sz = document.createElement('span')
-          sz.className = 'mono muted'
-          sz.style.fontSize = '0.75rem'
-          sz.textContent = formatBytes(frame.byteLength)
-          meta.append(sz)
-        }
-
-        row.append(meta)
-
-        if (frame.error) {
-          const errLine = document.createElement('div')
-          errLine.className = 'mono'
-          errLine.style.color = 'var(--as-err)'
-          errLine.style.fontSize = '0.75rem'
-          errLine.textContent = frame.error
-          row.append(errLine)
-        }
-
-        if (frame.headers && Object.keys(frame.headers).length > 0) {
-          row.append(renderKeyValueBlock(frame.headers, ''))
-        }
-
-        if (frame.trailers && Object.keys(frame.trailers).length > 0) {
-          row.append(renderKeyValueBlock(frame.trailers, ''))
-        }
-
-        if (state.streamViewMode === 'hex' && frame.rawHex) {
-          row.append(renderHexTable(frame.rawHex))
-        } else if (frame.payloadJson !== undefined) {
-          const pre = document.createElement('pre')
-          pre.className = 'code-view'
-          pre.style.maxBlockSize = '150px'
-          const txt =
-            typeof frame.payloadJson === 'string'
-              ? frame.payloadJson
-              : JSON.stringify(frame.payloadJson, null, 2)
-          renderHighlightedJson(pre, txt)
-          row.append(pre)
-        } else if (frame.rawHex) {
-          row.append(renderHexTable(frame.rawHex))
-        }
-
-        feedList.append(row)
+      const frag = document.createDocumentFragment()
+      filtered.slice(0, 150).forEach((frame, idx) => {
+        frag.append(buildFrameNode(frame, idx >= 40))
       })
+      feedList.append(frag)
+      if (filtered.length > 150) {
+        feedTruncSlot.append(renderTruncationNotice(150, filtered.length, 'frames'))
+      }
+    }
+
+    const refreshFeedIncremental = () => {
+      title.textContent = `Stream Feed (${state.streamFrames.length})`
+      clearBtn.disabled = state.streamFrames.length === 0
+      syncStreamErrSlot()
+
+      if (state.streamFrames.length === 0 || !lastRenderedHeadId) {
+        renderFeedList()
+        return
+      }
+      const headIdx = state.streamFrames.findIndex((f) => f.id === lastRenderedHeadId)
+      if (headIdx === 0) return
+      if (headIdx < 0 || headIdx > 50) {
+        renderFeedList()
+        return
+      }
+      const q = state.streamFilter.trim().toLowerCase()
+      const newFrames = state.streamFrames.slice(0, headIdx)
+      lastRenderedHeadId = state.streamFrames[0]?.id || ''
+      let inserted = false
+      for (let i = newFrames.length - 1; i >= 0; i--) {
+        const frame = newFrames[i]
+        if (!matchesFrameFilter(frame, q)) continue
+        if (!inserted) {
+          const empty = feedList.querySelector('[data-empty-feed="true"]')
+          if (empty) empty.remove()
+          inserted = true
+        }
+        const node = buildFrameNode(frame, feedList.children.length >= 40)
+        if (state.streamNewestFirst) {
+          feedList.prepend(node)
+          while (feedList.children.length > 150) {
+            feedList.lastElementChild?.remove()
+          }
+        } else {
+          feedList.append(node)
+          while (feedList.children.length > 150) {
+            feedList.firstElementChild?.remove()
+          }
+        }
+      }
+      feedTruncSlot.textContent = ''
+      if (state.streamFrames.length > 150 && !q) {
+        feedTruncSlot.append(renderTruncationNotice(150, state.streamFrames.length, 'frames'))
+      }
     }
 
     const debouncedFilter = debounce(() => {
@@ -1545,16 +1645,12 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
     filterInp.addEventListener('input', debouncedFilter)
     renderFeedList()
 
-    feedSection.append(feedList)
+    feedSection.append(feedList, feedTruncSlot)
     root.append(feedSection)
 
     liveGrpcFeedRef = {
       root: feedSection,
-      refresh: () => {
-        title.textContent = `Stream Feed (${state.streamFrames.length})`
-        clearBtn.disabled = state.streamFrames.length === 0
-        renderFeedList()
-      }
+      refresh: refreshFeedIncremental
     }
   } else {
     liveGrpcFeedRef = null

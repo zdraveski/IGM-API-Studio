@@ -58,6 +58,7 @@ const MAX_ARRAY_VALIDATE_ITEMS = 500
 const MAX_PATTERN_LENGTH = 200
 const MAX_PATTERN_INPUT_LENGTH = 4096
 const MAX_QUANTIFIER_BOUND = 1000
+const MAX_UNBOUNDED_QUANTIFIERS = 2
 
 const PARAM_SEG_RE =
   /^(?:\{\{[^}]+\}\}|\{[^}]+\}|:[A-Za-z_][A-Za-z0-9_-]*|\[\[\.\.\.[^\]]+\]\]|\[\.\.\.[^\]]+\]|\[[^\]]+\]|<[^>]+>)$/
@@ -72,8 +73,9 @@ const IPV4_RE =
 const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/
 
 function stripQueryAndHash(url: string): string {
-  const cut = url.search(/[?#]/)
-  return cut === -1 ? url.trim() : url.slice(0, cut).trim()
+  const safe = typeof url === 'string' ? url : String(url ?? '')
+  const cut = safe.search(/[?#]/)
+  return cut === -1 ? safe.trim() : safe.slice(0, cut).trim()
 }
 
 function extractUrlPrefixAndPathname(rawUrl: string): { prefix: string; pathname: string } {
@@ -443,6 +445,13 @@ export function syncOpenApiIntoHttpDoc(
   for (let inIdx = 0; inIdx < incomingDoc.requests.length; inIdx++) {
     if (matchedIncoming.has(inIdx)) continue
     const newReq = cloneRequest(incomingDoc.requests[inIdx])
+    if (
+      existingDoc.defaultAuth &&
+      existingDoc.defaultAuth.type !== 'none' &&
+      newReq.auth.type === 'none'
+    ) {
+      newReq.auth = { type: 'inherit' }
+    }
     while (usedIds.has(newReq.id)) {
       newReq.id = `${incomingDoc.requests[inIdx].id}-sync-${suffixCounter++}`
     }
@@ -748,13 +757,27 @@ function branchHasClassOrWildcard(branch: string): boolean {
   return false
 }
 
+function isWildcardAtom(token: string): boolean {
+  return (
+    token === '.' ||
+    token.startsWith('[^') ||
+    token === '\\S' ||
+    token === '\\W' ||
+    token === '\\D'
+  )
+}
+
 /**
  * Static ReDoS safety analyzer for JSON Schema / OpenAPI `pattern` regexes.
  * Rejects patterns longer than 200 chars, backreferences, nested quantifiers
  * (e.g. `(a+)+`, `([a-z]*)+`, `(a|b+)+`), overlapping repeated alternations
- * (e.g. `(a|aa)+`), adjacent unbounded wildcards (`.*.*`), and huge `{m,n}` bounds.
+ * (e.g. `(a|aa)+`, `((?:a)|a)+`), adjacent/excessive unbounded quantifiers or
+ * multi-wildcard patterns (`.*a.*b`), and huge `{m,n}` bounds.
  */
-function checkPatternSafety(pattern: string): string | null {
+export function checkPatternSafety(pattern: string): string | null {
+  if (typeof pattern !== 'string') {
+    return 'Regex pattern must be a string.'
+  }
   if (pattern.length > MAX_PATTERN_LENGTH) {
     return `Regex pattern length (${pattern.length}) exceeds safe limit of ${MAX_PATTERN_LENGTH}.`
   }
@@ -764,6 +787,7 @@ function checkPatternSafety(pattern: string): string | null {
     hasQuantifier: boolean
     optionalCount: number
     hasAlternation: boolean
+    hasNestedGroup: boolean
     branches: string[]
     currentBranchStart: number
   }
@@ -772,6 +796,8 @@ function checkPatternSafety(pattern: string): string | null {
   let inCharClass = false
   let charClassStart = -1
   let prevUnboundedToken: string | null = null
+  let totalUnboundedCount = 0
+  let totalUnboundedWildcards = 0
 
   const applyQuantifier = (q: QuantifierToken, atomToken: string): string | null => {
     if (q.tooLarge) return `Regex quantifier bound exceeds safe limit of ${MAX_QUANTIFIER_BOUND}.`
@@ -781,6 +807,16 @@ function checkPatternSafety(pattern: string): string | null {
       for (const frame of stack) frame.optionalCount += 1
     }
     if (q.isUnbounded) {
+      totalUnboundedCount += 1
+      if (totalUnboundedCount > MAX_UNBOUNDED_QUANTIFIERS) {
+        return `Pattern exceeds safe limit of ${MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers (ReDoS risk).`
+      }
+      if (isWildcardAtom(atomToken)) {
+        totalUnboundedWildcards += 1
+        if (totalUnboundedWildcards > 1) {
+          return 'Multiple unbounded wildcard quantifiers (ReDoS risk) are rejected.'
+        }
+      }
       if (prevUnboundedToken !== null && prevUnboundedToken === atomToken) {
         return 'Adjacent identical unbounded quantifiers are rejected for ReDoS safety.'
       }
@@ -837,6 +873,7 @@ function checkPatternSafety(pattern: string): string | null {
 
     if (ch === '(') {
       prevUnboundedToken = null
+      for (const ancestor of stack) ancestor.hasNestedGroup = true
       let bodyStart = i + 1
       let nextCursor = i
       if (pattern[i + 1] === '?') {
@@ -869,6 +906,7 @@ function checkPatternSafety(pattern: string): string | null {
         hasQuantifier: false,
         optionalCount: 0,
         hasAlternation: false,
+        hasNestedGroup: false,
         branches: [],
         currentBranchStart: bodyStart
       })
@@ -895,6 +933,9 @@ function checkPatternSafety(pattern: string): string | null {
             return 'Nested quantifiers (ReDoS risk) are rejected.'
           }
           if (frame.hasAlternation) {
+            if (frame.hasNestedGroup) {
+              return 'Quantified alternation with nested groups (ReDoS risk) is rejected.'
+            }
             frame.branches.push(pattern.slice(frame.currentBranchStart, i))
             const nonEmpty = frame.branches.map((b) => b.trim())
             if (nonEmpty.some((b) => b === '' || b === '.')) {
@@ -921,6 +962,10 @@ function checkPatternSafety(pattern: string): string | null {
         }
         const token = frame ? pattern.slice(frame.startIdx, i + 1) : '()'
         if (q.isUnbounded) {
+          totalUnboundedCount += 1
+          if (totalUnboundedCount > MAX_UNBOUNDED_QUANTIFIERS) {
+            return `Pattern exceeds safe limit of ${MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers (ReDoS risk).`
+          }
           if (prevUnboundedToken !== null && prevUnboundedToken === token) {
             return 'Adjacent identical unbounded quantifiers are rejected for ReDoS safety.'
           }
@@ -1490,9 +1535,15 @@ export function validateResponseAgainstOpenApi(
   bodyText: string,
   contentType?: string
 ): OpenApiValidationResult {
+  const safeSpecText = typeof specText === 'string' ? specText : ''
+  const safeMethod = typeof method === 'string' ? method : String(method ?? '')
+  const safeRequestUrl = typeof requestUrl === 'string' ? requestUrl : String(requestUrl ?? '')
+  const safeBodyText = typeof bodyText === 'string' ? bodyText : String(bodyText ?? '')
+  const safeContentType = typeof contentType === 'string' ? contentType : undefined
+
   let spec: Record<string, unknown>
   try {
-    const parsed = parseSimpleYaml(specText)
+    const parsed = parseSimpleYaml(safeSpecText)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new Error('Root must be an object')
     }
@@ -1528,7 +1579,7 @@ export function validateResponseAgainstOpenApi(
     }
   }
 
-  const methodLower = method.trim().toLowerCase()
+  const methodLower = safeMethod.trim().toLowerCase()
   const methodUpper = methodLower.toUpperCase()
   if (!VALID_HTTP_METHODS.has(methodLower)) {
     return {
@@ -1539,7 +1590,7 @@ export function validateResponseAgainstOpenApi(
     }
   }
 
-  const { pathname: rawPathname } = extractUrlPrefixAndPathname(requestUrl)
+  const { pathname: rawPathname } = extractUrlPrefixAndPathname(safeRequestUrl)
   const basePaths = collectSpecBasePaths(spec)
   const candidatePathnames: { pathname: string; bonus: number }[] = []
   for (const bp of basePaths) {
@@ -1653,21 +1704,21 @@ export function validateResponseAgainstOpenApi(
   const respRec = respObj as Record<string, unknown>
   const issues: SchemaValidationIssue[] = []
   let schema: unknown = undefined
-  let matchedMime = contentType || 'application/json'
+  let matchedMime = safeContentType || 'application/json'
 
   if (respRec.content && typeof respRec.content === 'object' && !Array.isArray(respRec.content)) {
     const contentMap = respRec.content as Record<string, unknown>
     const mediaKeys = Object.keys(contentMap)
     if (mediaKeys.length > 0) {
-      const picked = pickMediaTypeEntry(contentMap, contentType)
+      const picked = pickMediaTypeEntry(contentMap, safeContentType)
       if (!picked) {
         if (status !== 204 && status !== 304) {
           issues.push({
             path: '$contentType',
             keyword: 'contentType',
-            message: `Response Content-Type "${contentType || ''}" does not match declared media types [${mediaKeys.join(', ')}].`,
+            message: `Response Content-Type "${safeContentType || ''}" does not match declared media types [${mediaKeys.join(', ')}].`,
             expected: mediaKeys.join(' | '),
-            actual: contentType || '(none)'
+            actual: safeContentType || '(none)'
           })
         }
       } else {
@@ -1681,8 +1732,8 @@ export function validateResponseAgainstOpenApi(
   }
 
   if (schema !== undefined && issues.length === 0) {
-    if (isJsonContentType(matchedMime) && (!contentType || isJsonContentType(contentType))) {
-      const trimmedBody = bodyText.trim()
+    if (isJsonContentType(matchedMime) && (!safeContentType || isJsonContentType(safeContentType))) {
+      const trimmedBody = safeBodyText.trim()
       if (!trimmedBody) {
         if (status !== 204 && status !== 304) {
           issues.push({
@@ -1713,7 +1764,7 @@ export function validateResponseAgainstOpenApi(
         }
       }
     } else {
-      validateValueAgainstSchema(bodyText, schema, spec, '$', issues, 0, new Set())
+      validateValueAgainstSchema(safeBodyText, schema, spec, '$', issues, 0, new Set())
     }
   }
 
@@ -1806,15 +1857,17 @@ export function matchRouteSourceForRequest(
   url: string
 ): DiscoveredRoute | null {
   if (!Array.isArray(routes) || routes.length === 0) return null
-  const targetMethod = method.trim().toUpperCase() as HttpMethod
-  const { pathname } = extractUrlPrefixAndPathname(url)
+  const safeMethod = typeof method === 'string' ? method : String(method ?? '')
+  const safeUrl = typeof url === 'string' ? url : String(url ?? '')
+  const targetMethod = safeMethod.trim().toUpperCase() as HttpMethod
+  const { pathname } = extractUrlPrefixAndPathname(safeUrl)
   const reqSegs = splitPathSegments(pathname)
 
   let bestRoute: DiscoveredRoute | null = null
   let bestScore = -1
 
   for (const route of routes) {
-    if (!route || route.method.toUpperCase() !== targetMethod) continue
+    if (!route || typeof route.method !== 'string' || route.method.toUpperCase() !== targetMethod) continue
     const routePathClean = stripQueryAndHash(route.path || '/')
     const routeSegs = splitPathSegments(routePathClean)
     const segScore = matchRoutePatternSegments(routeSegs, reqSegs)

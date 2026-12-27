@@ -76,24 +76,44 @@ export class CookieJar {
       this.entries = []
       return
     }
-    this.entries = raw
-      .filter(
-        (x): x is CookieEntry =>
-          Boolean(x && typeof x === 'object' && 'name' in x && 'domain' in x)
-      )
-      .slice(-MAX_COOKIES)
-      .map((c) => ({
-        domain: String(c.domain).toLowerCase(),
-        path: String(c.path || '/'),
-        name: String(c.name),
-        value: String(c.value ?? ''),
+    const valid: CookieEntry[] = []
+    for (const x of raw) {
+      if (!x || typeof x !== 'object' || Array.isArray(x)) continue
+      const c = x as Record<string, unknown>
+      if (typeof c.domain !== 'string' || typeof c.name !== 'string') continue
+      const domain = stripControlChars(c.domain).trim().replace(/^\.+/, '').toLowerCase()
+      if (
+        !domain ||
+        domain.endsWith('.') ||
+        domain.includes('..') ||
+        /[\s/;?#@]/.test(domain)
+      ) {
+        continue
+      }
+      const name = stripControlChars(c.name).trim()
+      if (!name || /[=;\s]/.test(name)) continue
+      const rawPath = typeof c.path === 'string' ? c.path : '/'
+      const cookiePath = normalizeManualPath(rawPath)
+      const value =
+        typeof c.value === 'string'
+          ? stripControlChars(c.value)
+          : c.value === undefined || c.value === null
+            ? ''
+            : stripControlChars(String(c.value))
+      valid.push({
+        domain,
+        path: cookiePath,
+        name,
+        value,
         secure: Boolean(c.secure),
         httpOnly: Boolean(c.httpOnly),
         hostOnly: c.hostOnly === undefined ? false : Boolean(c.hostOnly),
         ...(typeof c.expiresAt === 'number' && Number.isFinite(c.expiresAt)
           ? { expiresAt: c.expiresAt }
           : {})
-      }))
+      })
+    }
+    this.entries = valid.slice(-MAX_COOKIES)
     this.pruneExpired()
   }
 
@@ -225,13 +245,17 @@ export class CookieJar {
     const defPath = defaultCookiePath(parsedUrl.pathname || '/')
 
     for (const rawHeader of setCookies) {
-      const parts = rawHeader.split(';').map((s) => s.trim()).filter(Boolean)
-      if (parts.length === 0) continue
-      const eq = parts[0].indexOf('=')
+      if (typeof rawHeader !== 'string') continue
+      const cleanedHeader = stripControlChars(rawHeader)
+      // RFC 6265 §5.2: split on first ';' BEFORE trimming/filtering empty parts so leading '; Path=/' is rejected
+      const semiIdx = cleanedHeader.indexOf(';')
+      const nameValuePart = (semiIdx >= 0 ? cleanedHeader.slice(0, semiIdx) : cleanedHeader).trim()
+      if (!nameValuePart) continue
+      const eq = nameValuePart.indexOf('=')
       if (eq <= 0) continue
-      const name = parts[0].slice(0, eq).trim()
-      const value = parts[0].slice(eq + 1).trim()
-      if (!name) continue
+      const name = nameValuePart.slice(0, eq).trim()
+      const value = nameValuePart.slice(eq + 1).trim()
+      if (!name || /[=;\s]/.test(name)) continue
 
       let domain = reqHost
       let hostOnly = true
@@ -240,35 +264,44 @@ export class CookieJar {
       let secure = false
       let httpOnly = false
       let expiresAt: number | undefined
+      let hasMaxAge = false
 
-      for (const attr of parts.slice(1)) {
+      const attrParts = semiIdx >= 0 ? cleanedHeader.slice(semiIdx + 1).split(';') : []
+      for (const rawAttr of attrParts) {
+        const attr = rawAttr.trim()
+        if (!attr) continue
         const aEq = attr.indexOf('=')
         const aKey = (aEq >= 0 ? attr.slice(0, aEq) : attr).trim().toLowerCase()
         const aVal = aEq >= 0 ? attr.slice(aEq + 1).trim() : ''
-        if (aKey === 'domain' && aVal) {
+        if (aKey === 'domain') {
+          if (!aVal) continue
           const valid = validateCookieDomain(reqHost, aVal)
           if (!valid) {
             domainInvalid = true
             break
           }
           domain = valid
-          hostOnly = false
-        } else if (aKey === 'path' && aVal) {
-          if (aVal.startsWith('/')) {
-            cookiePath = aVal
-          }
+          // RFC 6265 §5.1.3 / §5.3: IP literals always remain host-only
+          hostOnly = isIpLiteral(reqHost)
+        } else if (aKey === 'path') {
+          // RFC 6265 §5.2.4: empty or non-'/' Path resets to default-path
+          cookiePath = aVal.startsWith('/') ? aVal : defPath
         } else if (aKey === 'secure') {
           secure = true
         } else if (aKey === 'httponly') {
           httpOnly = true
         } else if (aKey === 'max-age' && aVal) {
           if (MAX_AGE_RE.test(aVal)) {
+            hasMaxAge = true
             const secs = Number(aVal)
             expiresAt = secs <= 0 ? 0 : Date.now() + secs * 1000
           }
-        } else if (aKey === 'expires' && aVal && expiresAt === undefined) {
-          const ts = Date.parse(aVal)
-          if (!Number.isNaN(ts)) expiresAt = ts
+        } else if (aKey === 'expires' && aVal && !hasMaxAge) {
+          // Guard against V8 Date.parse accepting bare numeric strings like "0" as year 2000
+          if (!/^[+-]?\d+(?:\.\d+)?$/.test(aVal)) {
+            const ts = Date.parse(aVal)
+            if (!Number.isNaN(ts)) expiresAt = ts
+          }
         }
       }
 

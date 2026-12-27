@@ -14,7 +14,7 @@ export interface WorkspaceTreeState {
   expandedIds: Set<string>
   focusedId: string
   activeId: string
-  sendingKey: string
+  sendingKeys: Set<string>
 }
 
 export interface WorkspaceTreeOptions {
@@ -33,7 +33,7 @@ export function createWorkspaceTreeState(): WorkspaceTreeState {
     expandedIds: new Set<string>(),
     focusedId: '',
     activeId: '',
-    sendingKey: ''
+    sendingKeys: new Set<string>()
   }
 }
 
@@ -128,7 +128,8 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       if (opts.onOpenHttpFile) {
         await opts.onOpenHttpFile(relativePath)
       } else {
-        await orca.plugin.request('workspace.openFile', { relativePath })
+        const res = await orca.plugin.request('workspace.openFile', { relativePath })
+        if (!res.opened) showToast('Could not open file in editor.', 'warn')
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to open file', 'err')
@@ -140,7 +141,8 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       if (opts.onOpenRequest) {
         await opts.onOpenRequest(relativePath, requestIndex)
       } else {
-        await orca.plugin.request('workspace.openRequest', { relativePath, requestIndex })
+        const res = await orca.plugin.request('workspace.openRequest', { relativePath, requestIndex })
+        if (!res.opened) showToast('Could not open request in editor.', 'warn')
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to open request', 'err')
@@ -149,18 +151,22 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
 
   const sendRequest = async (relativePath: string, requestIndex: number) => {
     const key = `${relativePath}#${requestIndex}`
-    if (state.sendingKey === key) return
-    state.sendingKey = key
+    if (state.sendingKeys.has(key)) return
+    state.sendingKeys.add(key)
     renderTreeContent()
     try {
       if (opts.onSendRequest) {
         await opts.onSendRequest(relativePath, requestIndex)
       } else {
-        const res = await orca.plugin.request('http.sendFromFile', {
-          relativePath,
-          requestIndex,
-          ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-        })
+        const res = await orca.plugin.request(
+          'http.sendFromFile',
+          {
+            relativePath,
+            requestIndex,
+            ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+          },
+          { timeoutMs: 120_000 }
+        )
         showToast(
           `${res.entry.method} ${res.entry.name}: ${res.response.status || 'ERR'} (${res.response.timing.totalMs} ms)`,
           res.response.ok ? 'ok' : 'err'
@@ -169,7 +175,7 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Request failed', 'err')
     } finally {
-      state.sendingKey = ''
+      state.sendingKeys.delete(key)
       renderTreeContent()
     }
   }
@@ -179,7 +185,8 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       if (opts.onOpenGraphqlFile) {
         await opts.onOpenGraphqlFile(relativePath, operationName)
       } else {
-        await orca.plugin.request('workspace.openFile', { relativePath })
+        const res = await orca.plugin.request('workspace.openFile', { relativePath })
+        if (!res.opened) showToast('Could not open GraphQL file in editor.', 'warn')
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to open GraphQL file', 'err')
@@ -191,7 +198,8 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       if (opts.onOpenProtoFile) {
         await opts.onOpenProtoFile(relativePath)
       } else {
-        await orca.plugin.request('workspace.openFile', { relativePath })
+        const res = await orca.plugin.request('workspace.openFile', { relativePath })
+        if (!res.opened) showToast('Could not open .proto file in editor.', 'warn')
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to open .proto file', 'err')
@@ -282,6 +290,34 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       renderTreeContent(nodeId)
     }
 
+    const baseCounts = new Map<string, number>()
+    for (const f of httpFiles) {
+      const b = splitPathParts(f.relativePath).base.toLowerCase()
+      baseCounts.set(b, (baseCounts.get(b) || 0) + 1)
+    }
+    for (const f of gqlFiles) {
+      const b = splitPathParts(f.relativePath).base.toLowerCase()
+      baseCounts.set(b, (baseCounts.get(b) || 0) + 1)
+    }
+    for (const f of protoFiles) {
+      const b = splitPathParts(f.relativePath).base.toLowerCase()
+      baseCounts.set(b, (baseCounts.get(b) || 0) + 1)
+    }
+
+    const appendFileLabel = (
+      lbl: HTMLSpanElement,
+      parts: { dir: string; base: string }
+    ) => {
+      lbl.textContent = parts.base
+      if ((baseCounts.get(parts.base.toLowerCase()) || 0) > 1) {
+        const dirHint = document.createElement('span')
+        dirHint.className = 'muted'
+        dirHint.style.cssText = 'margin-inline-start:6px;font-size:0.72rem;opacity:0.8;'
+        dirHint.textContent = parts.dir.replace(/\/+$/, '') || '.'
+        lbl.append(dirHint)
+      }
+    }
+
     // 1. HTTP Collections (.http / .rest)
     for (const { file, reqs } of matchingHttp) {
       const fileId = `http:${file.relativePath}`
@@ -314,7 +350,7 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
 
       const lbl = document.createElement('span')
       lbl.className = 'tree-label mono'
-      lbl.textContent = parts.base
+      appendFileLabel(lbl, parts)
       lbl.title = file.relativePath
 
       const meta = document.createElement('span')
@@ -357,7 +393,7 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
         for (const { req, idx } of reqs) {
           const reqId = `http:${file.relativePath}#${idx}`
           const sendKey = `${file.relativePath}#${idx}`
-          const isSending = state.sendingKey === sendKey
+          const isSending = state.sendingKeys.has(sendKey)
 
           const childLi = document.createElement('li')
           childLi.className = nextRowClass('')
@@ -437,7 +473,7 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
 
       const lbl = document.createElement('span')
       lbl.className = 'tree-label mono'
-      lbl.textContent = parts.base
+      appendFileLabel(lbl, parts)
       lbl.title = file.relativePath
 
       const meta = document.createElement('span')
@@ -537,7 +573,7 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
 
       const lbl = document.createElement('span')
       lbl.className = 'tree-label mono'
-      lbl.textContent = parts.base
+      appendFileLabel(lbl, parts)
       lbl.title = `Open ${proto.relativePath} in gRPC Studio`
 
       const actions = document.createElement('span')

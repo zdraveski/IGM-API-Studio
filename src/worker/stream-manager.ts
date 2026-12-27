@@ -1,5 +1,8 @@
+import * as crypto from 'node:crypto'
 import * as http from 'node:http'
 import * as https from 'node:https'
+import type * as net from 'node:net'
+import { SENSITIVE_HEADER_RE } from '../shared/redaction'
 import type {
   GraphqlSubEvent,
   StreamConnectOptions,
@@ -13,6 +16,10 @@ const MAX_SSE_REDIRECTS = 5
 const MAX_GQL_SUBSCRIPTIONS = 8
 const DEFAULT_GQL_ACK_TIMEOUT_MS = 10_000
 const MAX_GQL_EVENT_CHARS = 64 * 1024
+const MAX_LAST_KNOWN_META = 100
+const MAX_LOCAL_WS_FRAME_BYTES = 1024 * 1024
+const VALID_HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
 interface ActiveConnection {
   status: StreamStatus
@@ -33,6 +40,7 @@ export interface GraphqlSubscriptionOptions {
   headers?: Record<string, string>
   connectionParams?: Record<string, unknown>
   ackTimeoutMs?: number
+  allowInsecureLocalhost?: boolean
 }
 
 function stripError(status: StreamStatus): Omit<StreamStatus, 'error'> {
@@ -66,35 +74,378 @@ function sanitizeSubprotocols(protocols?: string[]): string[] {
   return out
 }
 
+function validateWsHeaders(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [rawKey, rawVal] of Object.entries(headers || {})) {
+    if (/[\x00-\x1f\x7f]/.test(rawKey)) {
+      throw new Error(
+        `Invalid WebSocket header name "${rawKey.replace(/[\x00-\x1f\x7f]/g, ' ')}".`
+      )
+    }
+    const key = rawKey.trim()
+    if (!key) continue
+    if (!VALID_HTTP_HEADER_NAME_RE.test(key)) {
+      throw new Error(
+        `Invalid WebSocket header name "${rawKey.replace(/[\x00-\x1f\x7f]/g, ' ')}".`
+      )
+    }
+    const val = String(rawVal ?? '')
+    if (/[\x00-\x08\x0a-\x1f\x7f]/.test(val)) {
+      throw new Error(`Invalid control characters in WebSocket header "${key}".`)
+    }
+    out[key] = val
+  }
+  return out
+}
+
+interface ManagedWebSocket {
+  readonly readyState: number
+  readonly protocol: string
+  send(data: string): void
+  close(code?: number, reason?: string): void
+  addEventListener(type: 'open', listener: () => void): void
+  addEventListener(type: 'message', listener: (ev: { data: unknown }) => void): void
+  addEventListener(type: 'error', listener: (ev: unknown) => void): void
+  addEventListener(type: 'close', listener: (ev: { code: number; reason: string }) => void): void
+}
+
+function encodeClientWsFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.byteLength
+  let headerLen = 2
+  if (len >= 126 && len <= 65535) headerLen = 4
+  else if (len > 65535) headerLen = 10
+  const frame = Buffer.allocUnsafe(headerLen + 4 + len)
+  frame[0] = 0x80 | (opcode & 0x0f)
+  if (len < 126) {
+    frame[1] = 0x80 | len
+  } else if (len <= 65535) {
+    frame[1] = 0x80 | 126
+    frame.writeUInt16BE(len, 2)
+  } else {
+    frame[1] = 0x80 | 127
+    frame.writeBigUInt64BE(BigInt(len), 2)
+  }
+  const mask = crypto.randomBytes(4)
+  mask.copy(frame, headerLen)
+  const dataOff = headerLen + 4
+  for (let i = 0; i < len; i++) {
+    frame[dataOff + i] = payload[i] ^ mask[i & 3]
+  }
+  return frame
+}
+
+/**
+ * Minimal pure-Node RFC 6455 client over `https.request({ rejectUnauthorized: false })`
+ * used ONLY when `allowInsecureLocalhost` is explicitly enabled for local `wss://` targets.
+ */
+function createInsecureLocalWssSocket(
+  parsedUrl: URL,
+  headers: Record<string, string>,
+  protocols: string[]
+): ManagedWebSocket {
+  const listeners: Record<string, ((ev: never) => void)[]> = {
+    open: [],
+    message: [],
+    error: [],
+    close: []
+  }
+  const dispatch = (type: string, ev?: unknown) => {
+    for (const fn of [...(listeners[type] || [])]) {
+      fn(ev as never)
+    }
+  }
+
+  let readyState = 0
+  let negotiatedProtocol = ''
+  let sock: net.Socket | null = null
+  let closedEmitted = false
+  let recvBuf: Buffer = Buffer.alloc(0)
+  let fragOpcode: number | null = null
+  let fragChunks: Buffer[] = []
+  let fragBytes = 0
+
+  const emitCloseOnce = (code: number, reason: string) => {
+    if (closedEmitted) return
+    closedEmitted = true
+    readyState = 3
+    dispatch('close', { code, reason })
+  }
+
+  const failProtocol = (code: number, msg: string) => {
+    dispatch('error', { message: msg })
+    if (sock && !sock.destroyed) {
+      try {
+        const closePayload = Buffer.alloc(2)
+        closePayload.writeUInt16BE(code, 0)
+        sock.end(encodeClientWsFrame(0x8, closePayload))
+      } catch {
+        // ignore
+      }
+      sock.destroy()
+    }
+    emitCloseOnce(code, msg)
+  }
+
+  const processFrames = () => {
+    while (recvBuf.byteLength >= 2) {
+      const b0 = recvBuf[0]
+      const b1 = recvBuf[1]
+      const fin = (b0 & 0x80) !== 0
+      const rsv = b0 & 0x70
+      const opcode = b0 & 0x0f
+      const masked = (b1 & 0x80) !== 0
+      let payloadLen = b1 & 0x7f
+      let off = 2
+
+      if (rsv !== 0) {
+        failProtocol(1002, 'WebSocket protocol error: non-zero RSV bits.')
+        return
+      }
+      if (payloadLen === 126) {
+        if (recvBuf.byteLength < 4) return
+        payloadLen = recvBuf.readUInt16BE(2)
+        off = 4
+      } else if (payloadLen === 127) {
+        if (recvBuf.byteLength < 10) return
+        const bigLen = recvBuf.readBigUInt64BE(2)
+        if (bigLen > BigInt(MAX_LOCAL_WS_FRAME_BYTES)) {
+          failProtocol(1009, 'WebSocket frame exceeded size limit.')
+          return
+        }
+        payloadLen = Number(bigLen)
+        off = 10
+      }
+      if (payloadLen > MAX_LOCAL_WS_FRAME_BYTES) {
+        failProtocol(1009, 'WebSocket frame exceeded size limit.')
+        return
+      }
+      const maskLen = masked ? 4 : 0
+      if (recvBuf.byteLength < off + maskLen + payloadLen) return
+
+      let payload = Buffer.from(recvBuf.subarray(off + maskLen, off + maskLen + payloadLen))
+      if (masked) {
+        const maskKey = recvBuf.subarray(off, off + 4)
+        for (let i = 0; i < payload.byteLength; i++) payload[i] ^= maskKey[i & 3]
+      }
+      recvBuf =
+        off + maskLen + payloadLen >= recvBuf.byteLength
+          ? Buffer.alloc(0)
+          : Buffer.from(recvBuf.subarray(off + maskLen + payloadLen))
+
+      if (opcode === 0x8) {
+        const closeCode = payload.byteLength >= 2 ? payload.readUInt16BE(0) : 1005
+        const closeReason = payload.byteLength > 2 ? payload.subarray(2).toString('utf8') : ''
+        if (readyState === 1 && sock && !sock.destroyed) {
+          readyState = 2
+          try {
+            sock.end(encodeClientWsFrame(0x8, payload.subarray(0, Math.min(2, payload.byteLength))))
+          } catch {
+            // ignore
+          }
+        }
+        sock?.destroy()
+        emitCloseOnce(closeCode, closeReason)
+        return
+      }
+      if (opcode === 0x9) {
+        if (readyState === 1 && sock && !sock.destroyed) {
+          try {
+            sock.write(encodeClientWsFrame(0xa, payload))
+          } catch {
+            // ignore
+          }
+        }
+        continue
+      }
+      if (opcode === 0xa) continue
+
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (fin) {
+          const data =
+            opcode === 0x1
+              ? payload.toString('utf8')
+              : payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
+          dispatch('message', { data })
+        } else {
+          fragOpcode = opcode
+          fragChunks = [payload]
+          fragBytes = payload.byteLength
+        }
+      } else if (opcode === 0x0 && fragOpcode !== null) {
+        fragBytes += payload.byteLength
+        if (fragBytes > MAX_LOCAL_WS_FRAME_BYTES) {
+          failProtocol(1009, 'Fragmented WebSocket message exceeded size limit.')
+          return
+        }
+        fragChunks.push(payload)
+        if (fin) {
+          const full = Buffer.concat(fragChunks)
+          const op = fragOpcode
+          fragOpcode = null
+          fragChunks = []
+          fragBytes = 0
+          const data =
+            op === 0x1
+              ? full.toString('utf8')
+              : full.buffer.slice(full.byteOffset, full.byteOffset + full.byteLength)
+          dispatch('message', { data })
+        }
+      } else {
+        failProtocol(1002, `Unsupported WebSocket opcode: ${opcode}`)
+        return
+      }
+    }
+  }
+
+  const wsKey = crypto.randomBytes(16).toString('base64')
+  const expectedAccept = crypto.createHash('sha1').update(`${wsKey}${WS_GUID}`).digest('base64')
+  const hostBare = parsedUrl.hostname.startsWith('[') && parsedUrl.hostname.endsWith(']')
+    ? parsedUrl.hostname.slice(1, -1)
+    : parsedUrl.hostname
+
+  const reqHeaders: http.OutgoingHttpHeaders = {
+    ...headers,
+    Upgrade: 'websocket',
+    Connection: 'Upgrade',
+    'Sec-WebSocket-Key': wsKey,
+    'Sec-WebSocket-Version': '13',
+    ...(protocols.length > 0 ? { 'Sec-WebSocket-Protocol': protocols.join(', ') } : {})
+  }
+
+  const req = https.request({
+    hostname: hostBare,
+    port: parsedUrl.port ? Number(parsedUrl.port) : 443,
+    path: `${parsedUrl.pathname || '/'}${parsedUrl.search}`,
+    method: 'GET',
+    headers: reqHeaders,
+    rejectUnauthorized: false
+  })
+
+  req.on('upgrade', (res, socket, head) => {
+    const accept = typeof res.headers['sec-websocket-accept'] === 'string'
+      ? res.headers['sec-websocket-accept'].trim()
+      : ''
+    if (accept !== expectedAccept) {
+      socket.destroy()
+      dispatch('error', { message: 'Invalid WebSocket Sec-WebSocket-Accept header.' })
+      emitCloseOnce(1002, 'Invalid Sec-WebSocket-Accept')
+      return
+    }
+    negotiatedProtocol =
+      typeof res.headers['sec-websocket-protocol'] === 'string'
+        ? res.headers['sec-websocket-protocol'].trim()
+        : ''
+    sock = socket
+    readyState = 1
+    dispatch('open')
+
+    socket.on('data', (chunk: Buffer) => {
+      recvBuf = recvBuf.byteLength === 0 ? chunk : Buffer.concat([recvBuf, chunk])
+      processFrames()
+    })
+    socket.on('error', (err) => {
+      dispatch('error', { message: formatNetError(err) })
+    })
+    socket.on('close', () => {
+      emitCloseOnce(1006, '')
+    })
+
+    if (head && head.byteLength > 0) {
+      recvBuf = Buffer.from(head)
+      processFrames()
+    }
+  })
+
+  req.on('response', (res) => {
+    res.resume()
+    dispatch('error', { message: `WebSocket handshake failed: HTTP ${res.statusCode ?? 0}` })
+    emitCloseOnce(1006, `HTTP ${res.statusCode ?? 0}`)
+  })
+
+  req.on('error', (err) => {
+    dispatch('error', { message: formatNetError(err) })
+    emitCloseOnce(1006, formatNetError(err))
+  })
+
+  req.end()
+
+  return {
+    get readyState() {
+      return readyState
+    },
+    get protocol() {
+      return negotiatedProtocol
+    },
+    send(data: string) {
+      if (readyState !== 1 || !sock || sock.destroyed) {
+        throw new Error('WebSocket is not open.')
+      }
+      sock.write(encodeClientWsFrame(0x1, Buffer.from(data, 'utf8')))
+    },
+    close(code = 1000, reason = '') {
+      if (readyState === 3) return
+      if (readyState === 0) {
+        readyState = 3
+        req.destroy()
+        emitCloseOnce(code, reason)
+        return
+      }
+      readyState = 2
+      if (sock && !sock.destroyed) {
+        const reasonBuf = Buffer.from(reason, 'utf8').subarray(0, 123)
+        const payload = Buffer.allocUnsafe(2 + reasonBuf.byteLength)
+        payload.writeUInt16BE(code, 0)
+        reasonBuf.copy(payload, 2)
+        try {
+          sock.end(encodeClientWsFrame(0x8, payload))
+        } catch {
+          sock.destroy()
+        }
+      }
+      emitCloseOnce(code, reason)
+    },
+    addEventListener(type: string, listener: (ev: never) => void) {
+      if (!listeners[type]) listeners[type] = []
+      listeners[type].push(listener)
+    }
+  }
+}
+
 type NodeWebSocketCtor = {
-  new (url: string, options?: unknown): WebSocket
+  new (url: string, options?: unknown): ManagedWebSocket
 }
 
 function createNodeWebSocket(
   wsUrl: string,
   headers: Record<string, string>,
-  protocols: string[]
-): WebSocket | null {
+  protocols: string[],
+  allowInsecureLocalhost = false
+): ManagedWebSocket | null {
+  const cleanHeaders = validateWsHeaders(headers)
+  const parsed = new URL(wsUrl)
+  if (allowInsecureLocalhost && parsed.protocol === 'wss:' && isLocalHostname(parsed.hostname)) {
+    return createInsecureLocalWssSocket(parsed, cleanHeaders, protocols)
+  }
+
   const WsCtor = globalThis.WebSocket as unknown as NodeWebSocketCtor
   if (typeof WsCtor !== 'function') return null
-  const hasHeaders = Object.keys(headers).length > 0
+  const hasHeaders = Object.keys(cleanHeaders).length > 0
   const hasProtocols = protocols.length > 0
-  if (hasHeaders || hasProtocols) {
+
+  if (hasHeaders) {
     try {
       return new WsCtor(wsUrl, {
         ...(hasProtocols ? { protocols } : {}),
-        ...(hasHeaders ? { headers } : {})
+        headers: cleanHeaders
       })
-    } catch {
-      if (hasProtocols) {
-        try {
-          return new WsCtor(wsUrl, protocols)
-        } catch {
-          return new WsCtor(wsUrl)
-        }
-      }
-      return new WsCtor(wsUrl)
+    } catch (err) {
+      throw new Error(
+        `Failed to initialize WebSocket with custom headers: ${err instanceof Error ? err.message : String(err)}`
+      )
     }
+  }
+  if (hasProtocols) {
+    return new WsCtor(wsUrl, protocols)
   }
   return new WsCtor(wsUrl)
 }
@@ -131,6 +482,16 @@ export class StreamManager {
     return `sm-${Date.now().toString(36)}-${this.seq}`
   }
 
+  private recordLastKnownMeta(connectionId: string, meta: { kind: 'ws' | 'sse'; url: string }): void {
+    this.lastKnownMeta.delete(connectionId)
+    this.lastKnownMeta.set(connectionId, meta)
+    while (this.lastKnownMeta.size > MAX_LAST_KNOWN_META) {
+      const oldest = this.lastKnownMeta.keys().next().value
+      if (oldest === undefined) break
+      this.lastKnownMeta.delete(oldest)
+    }
+  }
+
   list(): StreamStatus[] {
     return Array.from(this.connections.values()).map((c) => c.status)
   }
@@ -155,6 +516,7 @@ export class StreamManager {
         rawUrl,
         params.headers || {},
         sanitizeSubprotocols(params.protocols),
+        Boolean(params.allowInsecureLocalhost),
         status
       )
     }
@@ -173,6 +535,7 @@ export class StreamManager {
     url: string,
     headers: Record<string, string>,
     protocols: string[],
+    allowInsecureLocalhost: boolean,
     status: StreamStatus
   ): StreamStatus {
     let wsUrl: string
@@ -185,9 +548,9 @@ export class StreamManager {
     }
 
     status.url = wsUrl
-    this.lastKnownMeta.set(connectionId, { kind: 'ws', url: wsUrl })
+    const ws = createNodeWebSocket(wsUrl, headers, protocols, allowInsecureLocalhost)
+    this.recordLastKnownMeta(connectionId, { kind: 'ws', url: wsUrl })
 
-    const ws = createNodeWebSocket(wsUrl, headers, protocols)
     if (!ws) {
       const errStatus: StreamStatus = {
         ...status,
@@ -199,6 +562,9 @@ export class StreamManager {
     }
 
     let aborted = false
+    let hadError = false
+    let lastErrorDetail = ''
+
     const entry: ActiveConnection = {
       status,
       close: () => {
@@ -294,12 +660,22 @@ export class StreamManager {
       }
     })
 
-    ws.addEventListener('error', () => {
+    ws.addEventListener('error', (ev) => {
       if (aborted) return
+      hadError = true
+      const evMsg =
+        ev &&
+        typeof ev === 'object' &&
+        'message' in ev &&
+        typeof (ev as { message?: unknown }).message === 'string' &&
+        (ev as { message: string }).message
+          ? (ev as { message: string }).message
+          : 'WebSocket connection error'
+      lastErrorDetail = evMsg
       entry.status = {
         ...stripError(entry.status),
         state: 'error',
-        error: 'WebSocket connection error'
+        error: evMsg
       }
       this.emitStatus(entry.status)
     })
@@ -307,7 +683,19 @@ export class StreamManager {
     ws.addEventListener('close', (ev) => {
       this.connections.delete(connectionId)
       if (aborted) return
-      entry.status = { ...stripError(entry.status), state: 'closed' }
+      const isAbnormalAfterError =
+        hadError && (ev.code === 1006 || ev.code === 1002 || ev.code === 1011)
+      if (isAbnormalAfterError) {
+        const suffix = ev.reason ? ` (${ev.code}: ${ev.reason})` : ` (code ${ev.code})`
+        entry.status = {
+          ...stripError(entry.status),
+          state: 'error',
+          error: `${lastErrorDetail || 'WebSocket connection error'}${suffix}`
+        }
+      } else {
+        this.lastKnownMeta.delete(connectionId)
+        entry.status = { ...stripError(entry.status), state: 'closed' }
+      }
       this.emitStatus(entry.status)
       this.emitMessage({
         id: this.nextMsgId(),
@@ -346,7 +734,7 @@ export class StreamManager {
         : undefined
     status.url = httpUrl
     if (cleanLastEventId) status.lastEventId = cleanLastEventId
-    this.lastKnownMeta.set(connectionId, { kind: 'sse', url: httpUrl })
+    this.recordLastKnownMeta(connectionId, { kind: 'sse', url: httpUrl })
 
     const initialHeaders: Record<string, string> = { ...headers }
     const hasManualLastEventId = Object.keys(initialHeaders).some(
@@ -373,6 +761,7 @@ export class StreamManager {
           error: errMsg
         }
       } else {
+        this.lastKnownMeta.delete(connectionId)
         entry.status = {
           ...stripError(entry.status),
           state: 'closed',
@@ -415,10 +804,15 @@ export class StreamManager {
           return
         }
         const sc = res.statusCode ?? 0
-        if ([301, 302, 307, 308].includes(sc) && res.headers.location && hop < MAX_SSE_REDIRECTS) {
+        const isRedirect = [301, 302, 303, 307, 308].includes(sc) && Boolean(res.headers.location)
+        if (isRedirect) {
           res.resume()
+          if (hop >= MAX_SSE_REDIRECTS) {
+            finishClosed(`Exceeded maximum SSE redirects (${MAX_SSE_REDIRECTS})`)
+            return
+          }
           try {
-            const nextParsed = new URL(res.headers.location, targetParsed)
+            const nextParsed = new URL(res.headers.location!, targetParsed)
             if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
               finishClosed(`Blocked redirect to ${nextParsed.protocol}`)
               return
@@ -426,8 +820,14 @@ export class StreamManager {
             const nextHeaders = { ...reqHeaders }
             if (nextParsed.origin !== targetParsed.origin) {
               for (const k of Object.keys(nextHeaders)) {
-                const low = k.toLowerCase()
-                if (low === 'authorization' || low === 'cookie' || low === 'proxy-authorization') {
+                const trimmedKey = k.trim()
+                const low = trimmedKey.toLowerCase()
+                if (
+                  low === 'host' ||
+                  low === 'proxy-authorization' ||
+                  low.startsWith('x-amz-') ||
+                  SENSITIVE_HEADER_RE.test(trimmedKey)
+                ) {
                   delete nextHeaders[k]
                 }
               }
@@ -440,7 +840,7 @@ export class StreamManager {
           return
         }
 
-        if (sc >= 400 || sc < 200) {
+        if (sc >= 300 || sc < 200) {
           res.resume()
           finishClosed(`HTTP ${sc} ${res.statusMessage || ''}`.trim())
           return
@@ -461,6 +861,10 @@ export class StreamManager {
         })
 
         let buffer = ''
+        let oversizedLine = false
+        let isFirstChunk = true
+        let skipLeadingLf = false
+        let endFlushed = false
         let eventType = 'message'
         let dataLines: string[] = []
         let dataSize = 0
@@ -490,41 +894,131 @@ export class StreamManager {
           dataSize = 0
         }
 
-        res.setEncoding('utf8')
-        res.on('data', (chunk: string) => {
-          if (aborted) return
-          buffer += chunk
-          if (buffer.length > MAX_SSE_BUFFER_BYTES) {
-            buffer = buffer.slice(0, MAX_SSE_BUFFER_BYTES)
+        const processLine = (line: string) => {
+          if (line === '') {
+            flushEvent()
+            return
           }
-          let nl: number
-          while ((nl = buffer.indexOf('\n')) !== -1) {
-            const line = buffer.slice(0, nl).replace(/\r$/, '')
-            buffer = buffer.slice(nl + 1)
-            if (line === '') {
-              flushEvent()
-            } else if (line.startsWith(':')) {
+          if (line.startsWith(':')) return
+          const colonIdx = line.indexOf(':')
+          const field = colonIdx === -1 ? line : line.slice(0, colonIdx)
+          const rawVal =
+            colonIdx === -1 ? '' : line.slice(colonIdx + 1).replace(/^ /, '')
+          if (field === 'event') {
+            eventType = rawVal.trim() || 'message'
+          } else if (field === 'id') {
+            if (!rawVal.includes('\0')) {
+              trackedLastEventId = rawVal
+              eventIdUpdated = true
+            }
+          } else if (field === 'data') {
+            if (dataSize < MAX_SSE_BUFFER_BYTES) {
+              dataLines.push(rawVal)
+              dataSize += rawVal.length
+            }
+          }
+        }
+
+        const findNextEol = (str: string, start: number): number => {
+          for (let idx = start; idx < str.length; idx++) {
+            const c = str[idx]
+            if (c === '\n' || c === '\r') return idx
+          }
+          return -1
+        }
+
+        res.setEncoding('utf8')
+        res.on('data', (rawChunk: string) => {
+          if (aborted || !rawChunk) return
+          let chunk = rawChunk
+          if (isFirstChunk) {
+            isFirstChunk = false
+            if (chunk.startsWith('\uFEFF')) {
+              chunk = chunk.slice(1)
+            }
+          }
+          if (!chunk) return
+          if (skipLeadingLf) {
+            skipLeadingLf = false
+            if (chunk[0] === '\n') {
+              chunk = chunk.slice(1)
+              if (!chunk) return
+            }
+          }
+
+          let pos = 0
+          while (pos < chunk.length) {
+            const eolIdx = findNextEol(chunk, pos)
+            if (oversizedLine) {
+              if (eolIdx === -1) {
+                // Still inside oversized line with no EOL: discard chunk
+                return
+              }
+              if (chunk[eolIdx] === '\r') {
+                if (eolIdx + 1 === chunk.length) {
+                  skipLeadingLf = true
+                  pos = eolIdx + 1
+                } else if (chunk[eolIdx + 1] === '\n') {
+                  pos = eolIdx + 2
+                } else {
+                  pos = eolIdx + 1
+                }
+              } else {
+                pos = eolIdx + 1
+              }
+              oversizedLine = false
               continue
-            } else if (line.startsWith('event:')) {
-              eventType = line.slice(6).trim() || 'message'
-            } else if (line.startsWith('id:')) {
-              const rawId = line.slice(3).replace(/^ /, '')
-              if (!rawId.includes('\0')) {
-                trackedLastEventId = rawId
-                eventIdUpdated = true
+            }
+
+            if (eolIdx === -1) {
+              const rest = chunk.slice(pos)
+              if (buffer.length + rest.length > MAX_SSE_BUFFER_BYTES) {
+                buffer = ''
+                oversizedLine = true
+              } else {
+                buffer += rest
               }
-            } else if (line.startsWith('data:')) {
-              const part = line.slice(5).replace(/^ /, '')
-              if (dataSize < MAX_SSE_BUFFER_BYTES) {
-                dataLines.push(part)
-                dataSize += part.length
+              return
+            }
+
+            const piece = chunk.slice(pos, eolIdx)
+            if (buffer.length + piece.length > MAX_SSE_BUFFER_BYTES) {
+              // Drop oversized line without wedging parser
+              buffer = ''
+            } else {
+              const line = buffer.length > 0 ? buffer + piece : piece
+              buffer = ''
+              processLine(line)
+            }
+
+            if (chunk[eolIdx] === '\r') {
+              if (eolIdx + 1 === chunk.length) {
+                skipLeadingLf = true
+                pos = eolIdx + 1
+              } else if (chunk[eolIdx + 1] === '\n') {
+                pos = eolIdx + 2
+              } else {
+                pos = eolIdx + 1
               }
+            } else {
+              pos = eolIdx + 1
             }
           }
         })
 
-        res.on('end', () => {
+        const flushOnEnd = () => {
+          if (endFlushed) return
+          endFlushed = true
+          if (!oversizedLine && buffer.length > 0) {
+            const leftover = buffer
+            buffer = ''
+            processLine(leftover)
+          }
           flushEvent()
+        }
+
+        res.on('end', () => {
+          flushOnEnd()
           finishClosed()
         })
 
@@ -533,7 +1027,7 @@ export class StreamManager {
         })
 
         res.on('close', () => {
-          flushEvent()
+          flushOnEnd()
           finishClosed()
         })
       })
@@ -561,6 +1055,7 @@ export class StreamManager {
     const conn = this.connections.get(connectionId)
     if (conn) {
       this.connections.delete(connectionId)
+      this.lastKnownMeta.delete(connectionId)
       conn.close()
       this.emitStatus({ ...stripError(conn.status), state: 'closed' })
       return
@@ -611,7 +1106,12 @@ export class StreamManager {
       onEvent(ev)
     }
 
-    const ws = createNodeWebSocket(wsUrl, options.headers || {}, ['graphql-transport-ws'])
+    const ws = createNodeWebSocket(
+      wsUrl,
+      options.headers || {},
+      ['graphql-transport-ws'],
+      Boolean(options.allowInsecureLocalhost)
+    )
     if (!ws) {
       throw new Error('Native WebSocket is not available in this Node runtime.')
     }

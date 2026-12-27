@@ -86,6 +86,8 @@ let activeTab: PanelTab = 'files'
 let serverSubTab: ServerSubTab = 'mocks'
 let workspace: WorkspaceSnapshot | null = null
 let refreshingWorkspace = false
+let pendingForceRefresh = false
+let pendingRefreshFeedback = false
 let discoveredRoutes: DiscoveredRoute[] = []
 let scanningRoutes = false
 let quickMethod: HttpMethod = 'GET'
@@ -105,19 +107,25 @@ let replyDraftDirty = false
 let ignoreNextWebhookStatusRender = false
 let cookies: CookieEntry[] = []
 let history: HistoryEntry[] = []
+const MAX_STREAM_CONNECTIONS = 20
 let streamKind: 'ws' | 'sse' | 'mcp' | 'grpc' = 'ws'
 let streamUrl = 'ws://localhost:3000'
 let streamHeadersRaw = ''
 let streamConnections: StreamStatus[] = []
 let activeStreamId = ''
 let streamConnecting = false
+let streamConnectGen = 0
 let pendingStreamMsgs: StreamMessage[] = []
 let streamMessages: StreamMessage[] = []
 let streamNewestFirst = true
 let streamDraft = '{"type":"ping"}'
 let wsSendBtnEl: HTMLButtonElement | null = null
 let streamConnBtnEl: HTMLButtonElement | null = null
+let streamKindSelEl: HTMLSelectElement | null = null
 let pendingBodyRerender = false
+let grpcFeedRafId: number | null = null
+let grpcNeedsFullRender = false
+const mockRouteDebounceTimers = new Map<string, number>()
 
 // WebSocket polish state: Subprotocols, Saved Message Presets, Auto-Reconnect
 interface WsMessagePreset {
@@ -208,7 +216,7 @@ const DEMO_MOCK_ROUTES: MockRouteRule[] = [
       {
         status: 'healthy',
         service: 'api-studio-demo',
-        version: '1.1.0',
+        version: '2.0.0',
         checks: { database: 'ok', cache: 'ok' }
       },
       null,
@@ -323,6 +331,7 @@ shell.append(head, tabBar, mainEl)
 
 async function openProtoInGrpcStudio(relativePath: string): Promise<void> {
   cancelWsReconnect()
+  streamConnectGen += 1
   activeTab = 'streams'
   streamKind = 'grpc'
   if (grpcState.activeStreamId || grpcState.openingStream) {
@@ -331,6 +340,7 @@ async function openProtoInGrpcStudio(relativePath: string): Promise<void> {
     showToast('Close the active gRPC stream before loading a different .proto schema.', 'warn')
     return
   }
+  const myGen = ++grpcState.schemaLoadGen
   grpcState.schemaSource = 'workspace'
   grpcState.selectedWorkspaceProto = relativePath
   grpcState.loadingSchema = true
@@ -338,6 +348,7 @@ async function openProtoInGrpcStudio(relativePath: string): Promise<void> {
   renderBody()
   try {
     const loaded = await orca.plugin.request('grpc.loadWorkspaceProto', { relativePath })
+    if (myGen !== grpcState.schemaLoadGen) return
     grpcState.loadedProtoInfo = loaded
     grpcState.protoText = loaded.protoText
     grpcState.lastParsedProto = loaded.protoText
@@ -351,21 +362,28 @@ async function openProtoInGrpcStudio(relativePath: string): Promise<void> {
       : '{}'
     showToast(`Loaded ${loaded.relativePath} in gRPC Studio`, 'ok')
   } catch (err) {
+    if (myGen !== grpcState.schemaLoadGen) return
     showToast(err instanceof Error ? err.message : 'Failed to load .proto in gRPC Studio', 'err')
   } finally {
-    grpcState.loadingSchema = false
-    if (activeTab === 'streams' && streamKind === 'grpc') renderBody()
+    if (myGen === grpcState.schemaLoadGen) {
+      grpcState.loadingSchema = false
+      if (activeTab === 'streams' && streamKind === 'grpc') renderBody()
+    }
   }
 }
 
 async function replayHistoryEntry(cur: HistoryEntry): Promise<void> {
   if (cur.sourceFile !== undefined && cur.requestIndex !== undefined) {
     try {
-      const res = await orca.plugin.request('http.sendFromFile', {
-        relativePath: cur.sourceFile,
-        requestIndex: cur.requestIndex,
-        ...(cur.envName ? { envName: cur.envName } : {})
-      })
+      const res = await orca.plugin.request(
+        'http.sendFromFile',
+        {
+          relativePath: cur.sourceFile,
+          requestIndex: cur.requestIndex,
+          ...(cur.envName ? { envName: cur.envName } : {})
+        },
+        { timeoutMs: 120_000 }
+      )
       historyState.selectedId = res.entry.id
       await refreshHistory()
       renderTabs()
@@ -558,10 +576,11 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
         badgeClass: `m-${req.method}`,
         keywords: [file.relativePath, req.url, req.method],
         run: async () => {
-          await orca.plugin.request('workspace.openRequest', {
+          const res = await orca.plugin.request('workspace.openRequest', {
             relativePath: file.relativePath,
             requestIndex: idx
           })
+          if (!res.opened) showToast('Could not open request in editor.', 'warn')
         }
       })
     })
@@ -576,7 +595,10 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       badgeClass: 'm-PATCH',
       keywords: (gFile.operations || []).map((o) => o.name),
       run: async () => {
-        await orca.plugin.request('workspace.openFile', { relativePath: gFile.relativePath })
+        const res = await orca.plugin.request('workspace.openFile', {
+          relativePath: gFile.relativePath
+        })
+        if (!res.opened) showToast('Could not open GraphQL file in editor.', 'warn')
       }
     })
   }
@@ -610,7 +632,11 @@ window.addEventListener('keydown', (e) => {
 })
 
 async function refreshWorkspace(force = false, showFeedback = false): Promise<void> {
-  if (refreshingWorkspace) return
+  if (refreshingWorkspace) {
+    if (force) pendingForceRefresh = true
+    if (showFeedback) pendingRefreshFeedback = true
+    return
+  }
   refreshingWorkspace = true
   renderHeader()
   try {
@@ -628,6 +654,12 @@ async function refreshWorkspace(force = false, showFeedback = false): Promise<vo
     renderHeader()
     renderTabs()
     if (activeTab === 'files' || activeTab === 'import') renderBody()
+    if (pendingForceRefresh) {
+      const nextFeedback = pendingRefreshFeedback
+      pendingForceRefresh = false
+      pendingRefreshFeedback = false
+      void refreshWorkspace(true, nextFeedback)
+    }
   }
 }
 
@@ -644,8 +676,8 @@ async function refreshHistory(): Promise<void> {
         renderBody()
       }
     }
-  } catch {
-    // ignore
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to refresh history', 'warn')
   }
 }
 
@@ -788,11 +820,13 @@ function renderHeader(): void {
     envSel.append(opt)
   }
   envSel.addEventListener('change', async () => {
+    const targetEnv = envSel.value
     try {
-      await orca.plugin.request('env.select', { name: envSel.value })
+      await orca.plugin.request('env.select', { name: targetEnv })
       await refreshWorkspace(true)
-      showToast(`Switched environment to ${envSel.value}`, 'ok')
+      showToast(`Switched environment to ${targetEnv}`, 'ok')
     } catch (err) {
+      envSel.value = workspace?.activeEnv || 'default'
       showToast(err instanceof Error ? err.message : 'Failed to select environment', 'err')
     }
   })
@@ -948,7 +982,7 @@ async function runQuickRequest(
         ...(opts?.fileVariables ? { fileVariables: opts.fileVariables } : {}),
         ...(effectiveEnv ? { envName: effectiveEnv } : {})
       },
-      { signal: myAbort.signal }
+      { signal: myAbort.signal, timeoutMs: 120_000 }
     )
     historyState.selectedId = res.entry.id
     lastQuickResult = res.entry
@@ -1219,11 +1253,15 @@ function renderFilesTab(): void {
         if (!res.opened) showToast('Could not open request in editor.', 'warn')
       },
       onSendRequest: async (relativePath, requestIndex) => {
-        const res = await orca.plugin.request('http.sendFromFile', {
-          relativePath,
-          requestIndex,
-          ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-        })
+        const res = await orca.plugin.request(
+          'http.sendFromFile',
+          {
+            relativePath,
+            requestIndex,
+            ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+          },
+          { timeoutMs: 120_000 }
+        )
         historyState.selectedId = res.entry.id
         await refreshHistory()
         const stInfo = formatStatusBadge(res.response)
@@ -1435,9 +1473,14 @@ function syncLiveStreamControls(): void {
     wsSendBtnEl.className = isWsOpenNow ? 'sm primary' : 'sm'
   }
   if (streamConnBtnEl && streamConnBtnEl.isConnected) {
-    streamConnBtnEl.disabled = false
+    streamConnBtnEl.disabled = streamConnecting
     streamConnBtnEl.className = liveConn ? 'sm danger' : 'sm primary'
     streamConnBtnEl.textContent = liveConn ? 'Disconnect' : 'Connect'
+  }
+  if (streamKindSelEl && streamKindSelEl.isConnected) {
+    streamKindSelEl.disabled = Boolean(
+      liveConn || streamConnecting || grpcState.busy || grpcState.activeStreamId || mcpState.busy
+    )
   }
   updateStreamStatusText()
 }
@@ -1523,24 +1566,33 @@ async function connectActiveStream(isReconnect = false): Promise<void> {
       : []
   const lastEventId = streamKind === 'sse' ? sseLastEventId.trim() : ''
 
+  const myGen = ++streamConnectGen
+  const requestedKind = streamKind
   activeStreamId = ''
   streamConnecting = true
   pendingStreamMsgs = []
   resetLlmMetrics(true)
+  syncLiveStreamControls()
   try {
     const status = await orca.plugin.request('stream.connect', {
-      kind: streamKind === 'sse' ? 'sse' : 'ws',
+      kind: requestedKind === 'sse' ? 'sse' : 'ws',
       url: targetUrl,
       headers,
       ...(protocols.length > 0 ? { protocols } : {}),
       ...(lastEventId ? { lastEventId } : {}),
       ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
     })
+    if (myGen !== streamConnectGen || streamKind !== requestedKind) {
+      void orca.plugin
+        .request('stream.disconnect', { connectionId: status.connectionId })
+        .catch(() => {})
+      return
+    }
     streamConnecting = false
     activeStreamId = status.connectionId
     // Only insert initial 'connecting' status if no newer stream.status event already arrived for this connectionId
     if (!streamConnections.some((c) => c.connectionId === status.connectionId)) {
-      streamConnections = [status, ...streamConnections]
+      streamConnections = [status, ...streamConnections].slice(0, MAX_STREAM_CONNECTIONS)
     }
     const buffered = pendingStreamMsgs
     pendingStreamMsgs = []
@@ -1558,9 +1610,17 @@ async function connectActiveStream(isReconnect = false): Promise<void> {
       }
     }
   } catch (err) {
-    streamConnecting = false
-    pendingStreamMsgs = []
+    if (myGen === streamConnectGen) {
+      streamConnecting = false
+      pendingStreamMsgs = []
+      syncLiveStreamControls()
+    }
     throw err
+  } finally {
+    if (myGen === streamConnectGen) {
+      streamConnecting = false
+      syncLiveStreamControls()
+    }
   }
 }
 
@@ -1597,8 +1657,12 @@ function scheduleWsReconnect(): void {
           void orca.plugin.request('stream.disconnect', { connectionId: orphanId }).catch(() => {})
         }
       }
-    } catch {
+    } catch (err) {
       if (wsAutoReconnect && !wsManualDisconnect && streamKind === 'ws') {
+        showToast(
+          `WebSocket reconnect failed (${wsReconnectAttempt}/${WS_MAX_RECONNECT_ATTEMPTS}): ${err instanceof Error ? err.message : 'connection error'}`,
+          'warn'
+        )
         scheduleWsReconnect()
       }
     }
@@ -1698,8 +1762,9 @@ function renderStreamsTab(): void {
   const kindSel = document.createElement('select')
   kindSel.setAttribute('aria-label', 'Stream, MCP, or gRPC protocol')
   kindSel.disabled = Boolean(
-    activeConn || grpcState.busy || grpcState.activeStreamId || mcpState.busy
+    activeConn || streamConnecting || grpcState.busy || grpcState.activeStreamId || mcpState.busy
   )
+  streamKindSelEl = kindSel
   for (const [val, txt] of [
     ['ws', 'WebSocket'],
     ['sse', 'SSE / AI Stream'],
@@ -1714,6 +1779,8 @@ function renderStreamsTab(): void {
   }
   kindSel.addEventListener('change', () => {
     cancelWsReconnect()
+    streamConnectGen += 1
+    streamConnecting = false
     const next = kindSel.value
     streamKind =
       next === 'sse' ? 'sse' : next === 'mcp' ? 'mcp' : next === 'grpc' ? 'grpc' : 'ws'
@@ -1833,18 +1900,33 @@ function renderStreamsTab(): void {
 
   const triggerConnect = async () => {
     const liveConn = getActiveStreamConn()
+    if (!liveConn && !streamUrl.trim()) {
+      showToast('Enter a WebSocket or SSE endpoint URL first.', 'warn')
+      urlInp.focus()
+      return
+    }
     connBtn.disabled = true
     try {
       if (liveConn) {
         wsManualDisconnect = true
         cancelWsReconnect()
         await orca.plugin.request('stream.disconnect', { connectionId: liveConn.connectionId })
+        streamConnections = streamConnections.map((c) =>
+          c.connectionId === liveConn.connectionId ? { ...c, state: 'closed' as const } : c
+        )
+        if (activeStreamId === liveConn.connectionId) {
+          activeStreamId = ''
+        }
+        if (activeTab === 'streams' && !isEditingPanelInput()) {
+          renderBody()
+        }
         return
       }
       await connectActiveStream(false)
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Connection failed', 'err')
-      if (connBtn.isConnected) connBtn.disabled = false
+    } finally {
+      syncLiveStreamControls()
     }
   }
 
@@ -2484,13 +2566,23 @@ function renderWebhooksTab(): void {
       pInp.placeholder = '/api/users/:id'
       pInp.setAttribute('aria-label', `Mock route ${idx + 1} path pattern`)
 
+      const ruleId = rule.id
+      const cancelRuleDebounce = () => {
+        const prevTimer = mockRouteDebounceTimers.get(ruleId)
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer)
+          mockRouteDebounceTimers.delete(ruleId)
+        }
+      }
+
       const del = createIconButton({
         icon: 'close',
         label: `Remove mock route ${rule.method} ${rule.pathPattern}`,
         onClick: async () => {
+          cancelRuleDebounce()
           del.disabled = true
           await saveRoutes(
-            webhookStatus.mockRoutes.filter((_, j) => j !== idx),
+            webhookStatus.mockRoutes.filter((x) => x.id !== ruleId),
             false
           )
           renderBody()
@@ -2568,8 +2660,10 @@ function renderWebhooksTab(): void {
         }
       }
       const updateRule = () => {
-        const next = webhookStatus.mockRoutes.map((x, j) =>
-          j === idx
+        if (!item.isConnected) return
+        if (!webhookStatus.mockRoutes.some((x) => x.id === ruleId)) return
+        const next = webhookStatus.mockRoutes.map((x) =>
+          x.id === ruleId
             ? {
                 ...x,
                 enabled: cb.checked,
@@ -2583,9 +2677,22 @@ function renderWebhooksTab(): void {
         )
         void saveRoutes(next, true)
       }
-      const debouncedUpdate = debounce(updateRule, 450)
-      cb.addEventListener('change', updateRule)
-      mSel.addEventListener('change', updateRule)
+      const debouncedUpdate = () => {
+        cancelRuleDebounce()
+        const timer = window.setTimeout(() => {
+          mockRouteDebounceTimers.delete(ruleId)
+          updateRule()
+        }, 450)
+        mockRouteDebounceTimers.set(ruleId, timer)
+      }
+      cb.addEventListener('change', () => {
+        cancelRuleDebounce()
+        updateRule()
+      })
+      mSel.addEventListener('change', () => {
+        cancelRuleDebounce()
+        updateRule()
+      })
       pInp.addEventListener('input', debouncedUpdate)
       stInpRule.addEventListener('input', debouncedUpdate)
       dlInp.addEventListener('input', debouncedUpdate)
@@ -2954,10 +3061,14 @@ function renderImportAndEnvTab(): void {
     openApiFetching = true
     renderBody()
     try {
-      const res = await orca.plugin.request('openapi.fetchUrl', {
-        url: targetUrl,
-        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-      })
+      const res = await orca.plugin.request(
+        'openapi.fetchUrl',
+        {
+          url: targetUrl,
+          ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+        },
+        { timeoutMs: 120_000 }
+      )
       openApiFetched = res
       showToast(
         `Fetched ${res.title}${res.version ? ` v${res.version}` : ''}: ${plural(res.endpointCount, 'endpoint')}`,
@@ -3651,6 +3762,7 @@ function renderBody(): void {
   streamClearBtnEl = null
   wsSendBtnEl = null
   streamConnBtnEl = null
+  streamKindSelEl = null
   sseLastEventIdInputEl = null
   sseEventPillsEl = null
   llmBoxEl = null
@@ -3710,9 +3822,27 @@ async function boot(): Promise<void> {
       }
     })
 
-    orca.plugin.on('history.updated', ({ latest }) => {
-      history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 200)
-      if (!historyState.selectedId) historyState.selectedId = latest.id
+    orca.plugin.on('history.updated', (payload) => {
+      if (Array.isArray(payload.entries)) {
+        history = payload.entries.slice(0, 200)
+        if (historyState.selectedId && !history.some((h) => h.id === historyState.selectedId)) {
+          historyState.selectedId = history[0]?.id || ''
+        }
+        historyState.compareIds = historyState.compareIds.filter((id) =>
+          history.some((h) => h.id === id)
+        )
+      } else if (payload.removedId) {
+        const removedId = payload.removedId
+        history = history.filter((h) => h.id !== removedId)
+        if (historyState.selectedId === removedId) {
+          historyState.selectedId = history[0]?.id || ''
+        }
+        historyState.compareIds = historyState.compareIds.filter((id) => id !== removedId)
+      } else if (payload.latest) {
+        const latest = payload.latest
+        history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 200)
+        if (!historyState.selectedId) historyState.selectedId = latest.id
+      }
       renderTabs()
       if (activeTab === 'history') {
         if (isEditingPanelInput()) {
@@ -3742,7 +3872,7 @@ async function boot(): Promise<void> {
       streamConnections = [
         status,
         ...streamConnections.filter((c) => c.connectionId !== status.connectionId)
-      ]
+      ].slice(0, MAX_STREAM_CONNECTIONS)
       if (status.lastEventId) {
         sseLastEventId = status.lastEventId
         if (sseLastEventIdInputEl) sseLastEventIdInputEl.value = sseLastEventId
@@ -3784,11 +3914,27 @@ async function boot(): Promise<void> {
     orca.plugin.on('grpc.event', (ev) => {
       if (applyGrpcStreamEvent(grpcState, ev)) {
         if (activeTab === 'streams' && streamKind === 'grpc') {
-          if (isEditingPanelInput()) {
-            refreshGrpcFeedInPlace()
-            pendingBodyRerender = true
-          } else {
-            renderBody()
+          if (ev.kind === 'open' || ev.kind === 'close' || ev.kind === 'error') {
+            grpcNeedsFullRender = true
+          }
+          if (grpcFeedRafId === null) {
+            grpcFeedRafId = window.requestAnimationFrame(() => {
+              grpcFeedRafId = null
+              const needsFull = grpcNeedsFullRender
+              grpcNeedsFullRender = false
+              if (activeTab !== 'streams' || streamKind !== 'grpc') return
+              if (needsFull) {
+                if (isEditingPanelInput()) {
+                  refreshGrpcFeedInPlace()
+                  pendingBodyRerender = true
+                } else {
+                  renderBody()
+                }
+              } else if (!refreshGrpcFeedInPlace()) {
+                if (isEditingPanelInput()) pendingBodyRerender = true
+                else renderBody()
+              }
+            })
           }
         }
       }
@@ -3877,7 +4023,7 @@ async function boot(): Promise<void> {
       }
     }
     if (stRes.status === 'fulfilled') {
-      streamConnections = stRes.value.connections
+      streamConnections = stRes.value.connections.slice(0, MAX_STREAM_CONNECTIONS)
       if (!activeStreamId && streamConnections[0]) {
         activeStreamId = streamConnections[0].connectionId
       }
@@ -3903,5 +4049,37 @@ async function boot(): Promise<void> {
     )
   }
 }
+
+window.addEventListener('pagehide', () => {
+  quickAbort?.abort()
+  cancelWsReconnect()
+  streamConnectGen += 1
+  if (llmRafId !== null) {
+    window.cancelAnimationFrame(llmRafId)
+    llmRafId = null
+  }
+  if (grpcFeedRafId !== null) {
+    window.cancelAnimationFrame(grpcFeedRafId)
+    grpcFeedRafId = null
+  }
+  for (const timer of mockRouteDebounceTimers.values()) {
+    window.clearTimeout(timer)
+  }
+  mockRouteDebounceTimers.clear()
+  const activeConn = getActiveStreamConn()
+  if (activeConn) {
+    wsManualDisconnect = true
+    activeStreamId = ''
+    void orca.plugin
+      .request('stream.disconnect', { connectionId: activeConn.connectionId })
+      .catch(() => {})
+  }
+  grpcState.activeAbort?.abort()
+  if (grpcState.activeStreamId) {
+    const sid = grpcState.activeStreamId
+    grpcState.activeStreamId = null
+    void orca.plugin.request('grpc.streamClose', { streamId: sid }).catch(() => {})
+  }
+})
 
 void boot()

@@ -4,6 +4,16 @@ import type { MockRouteRule, WebhookHit, WebhookServerStatus } from '../shared/t
 const MAX_HITS = 50
 const MAX_BODY_BYTES = 256 * 1024
 const MAX_HIT_STORED_BODY = 16 * 1024
+const VALID_MOCK_METHODS = new Set<string>([
+  'ANY',
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS'
+])
 
 function sanitizeStatus(status: unknown, fallback = 200): number {
   const n = Number(status)
@@ -30,10 +40,13 @@ function matchMockRoute(
   pathname: string
 ): Record<string, string> | null {
   if (!rule.enabled) return null
-  if (rule.method !== 'ANY' && rule.method.toUpperCase() !== method.toUpperCase()) {
+  const ruleMethod = typeof rule.method === 'string' && rule.method.trim()
+    ? rule.method.trim().toUpperCase()
+    : 'ANY'
+  if (ruleMethod !== 'ANY' && ruleMethod !== method.toUpperCase()) {
     return null
   }
-  const rawPat = (rule.pathPattern || '/').trim() || '/'
+  const rawPat = (typeof rule.pathPattern === 'string' ? rule.pathPattern : '/').trim() || '/'
   if (rawPat === '*' || rawPat === '/*') return {}
   const pat = rawPat.startsWith('/') ? rawPat : `/${rawPat}`
   if (pat.endsWith('/*')) {
@@ -73,7 +86,7 @@ function interpolateMockBody(
 
 export class WebhookCatcherServer {
   private server: http.Server | null = null
-  private startPromise: Promise<WebhookServerStatus> | null = null
+  private lifecycleChain: Promise<unknown> = Promise.resolve()
   private pendingTimers = new Set<ReturnType<typeof setTimeout>>()
   private port: number | null = null
   private replyStatus = 200
@@ -118,20 +131,30 @@ export class WebhookCatcherServer {
   setMockRoutes(routes: MockRouteRule[]): WebhookServerStatus {
     const safeList = Array.isArray(routes) ? routes : []
     this.mockRoutes = safeList
-      .filter((r): r is MockRouteRule => Boolean(r && typeof r === 'object'))
-      .map((r) => ({
-        id: (typeof r.id === 'string' && r.id) || `mock-${Date.now().toString(36)}`,
-        enabled: Boolean(r.enabled),
-        method: r.method || 'ANY',
-        pathPattern: (typeof r.pathPattern === 'string' ? r.pathPattern.trim() : '') || '/',
-        status: sanitizeStatus(r.status, 200),
-        delayMs: Math.min(
-          10000,
-          Math.max(0, Number.isFinite(Number(r.delayMs)) ? Math.round(Number(r.delayMs)) : 0)
-        ),
-        contentType: sanitizeHeaderValue(r.contentType, 'application/json'),
-        body: typeof r.body === 'string' ? r.body : ''
-      }))
+      .filter((r): r is MockRouteRule => Boolean(r && typeof r === 'object' && !Array.isArray(r)))
+      .map((r) => {
+        const rawMethod =
+          typeof r.method === 'string' && r.method.trim()
+            ? r.method.trim().toUpperCase()
+            : 'ANY'
+        const method: MockRouteRule['method'] = VALID_MOCK_METHODS.has(rawMethod)
+          ? (rawMethod as MockRouteRule['method'])
+          : 'ANY'
+        const rawDelay = Number(r.delayMs)
+        return {
+          id: (typeof r.id === 'string' && r.id) || `mock-${Date.now().toString(36)}`,
+          enabled: Boolean(r.enabled),
+          method,
+          pathPattern: (typeof r.pathPattern === 'string' ? r.pathPattern.trim() : '') || '/',
+          status: sanitizeStatus(r.status, 200),
+          delayMs: Math.min(
+            10000,
+            Math.max(0, Number.isFinite(rawDelay) ? Math.round(rawDelay) : 0)
+          ),
+          contentType: sanitizeHeaderValue(r.contentType, 'application/json'),
+          body: typeof r.body === 'string' ? r.body : ''
+        }
+      })
     const status = this.getStatus()
     this.onStatus(status)
     return status
@@ -157,6 +180,12 @@ export class WebhookCatcherServer {
     return status
   }
 
+  private enqueueLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.lifecycleChain.then(fn, fn)
+    this.lifecycleChain = next.catch(() => undefined)
+    return next
+  }
+
   async start(options?: {
     port?: number
     replyStatus?: number
@@ -168,20 +197,19 @@ export class WebhookCatcherServer {
       throw new Error(`Invalid port: ${desiredPort} (expected integer 0..65535).`)
     }
 
-    if (options?.replyStatus !== undefined) {
-      this.replyStatus = sanitizeStatus(options.replyStatus, 200)
-    }
-    if (options?.replyContentType !== undefined) {
-      this.replyContentType = sanitizeHeaderValue(options.replyContentType, 'application/json')
-    }
-    if (options?.replyBody !== undefined) {
-      this.replyBody = typeof options.replyBody === 'string' ? options.replyBody : ''
-    }
+    return await this.enqueueLifecycle(async () => {
+      if (options?.replyStatus !== undefined) {
+        this.replyStatus = sanitizeStatus(options.replyStatus, 200)
+      }
+      if (options?.replyContentType !== undefined) {
+        this.replyContentType = sanitizeHeaderValue(options.replyContentType, 'application/json')
+      }
+      if (options?.replyBody !== undefined) {
+        this.replyBody = typeof options.replyBody === 'string' ? options.replyBody : ''
+      }
 
-    if (this.server) return this.getStatus()
-    if (this.startPromise) return await this.startPromise
+      if (this.server) return this.getStatus()
 
-    this.startPromise = (async () => {
       const server = http.createServer((req, res) => {
         req.on('error', () => {
           // ignore client reset
@@ -331,37 +359,27 @@ export class WebhookCatcherServer {
       const status = this.getStatus()
       this.onStatus(status)
       return status
-    })()
-
-    try {
-      return await this.startPromise
-    } finally {
-      this.startPromise = null
-    }
+    })
   }
 
   async stop(): Promise<WebhookServerStatus> {
-    for (const t of this.pendingTimers) clearTimeout(t)
-    this.pendingTimers.clear()
+    return await this.enqueueLifecycle(async () => {
+      for (const t of this.pendingTimers) clearTimeout(t)
+      this.pendingTimers.clear()
 
-    if (this.startPromise) {
-      try {
-        await this.startPromise
-      } catch {
-        // ignore failed start
-      }
-    }
-
-    if (!this.server) return this.getStatus()
-    const srv = this.server
-    this.server = null
-    this.port = null
-    await new Promise<void>((resolve) => {
-      srv.close(() => resolve())
-      srv.closeAllConnections?.()
+      if (!this.server) return this.getStatus()
+      const srv = this.server
+      this.server = null
+      this.port = null
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve())
+        srv.closeAllConnections?.()
+      })
+      for (const t of this.pendingTimers) clearTimeout(t)
+      this.pendingTimers.clear()
+      const status = this.getStatus()
+      this.onStatus(status)
+      return status
     })
-    const status = this.getStatus()
-    this.onStatus(status)
-    return status
   }
 }

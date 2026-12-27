@@ -78,8 +78,12 @@ const VALID_METHODS = new Set<string>([
 ])
 const VALID_VAR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/
 const VALID_HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
+const VALID_HEADER_VALUE_RE = /^[\t\x20-\x7e]*$/
+const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/
+const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype'])
 const VALID_HMAC_ALGS = new Set<string>(['sha256', 'sha384', 'sha512', 'sha1', 'md5'])
-const URL_IN_TEXT_RE = /https?:\/\/[^\s`"')>]+/gi
+const URL_IN_TEXT_RE = /(?:https?|wss?):\/\/[^\s`"')>]+/gi
+const HEX_RE = /^[0-9a-fA-F]+$/
 const ASYNC_DISABLED_MSG =
   'Async/Promise APIs are disabled in synchronous API Studio scripts.'
 
@@ -93,9 +97,7 @@ const REGEX_PREV_KEYWORDS = new Set<string>([
   'in',
   'instanceof',
   'new',
-  'of',
   'yield',
-  'await',
   'do',
   'else',
   'export',
@@ -114,9 +116,7 @@ const EXPR_PREFIX_KEYWORDS = new Set<string>([
   'in',
   'instanceof',
   'new',
-  'of',
-  'yield',
-  'await'
+  'yield'
 ])
 
 const STMT_PREFIX_KEYWORDS = new Set<string>([
@@ -187,7 +187,16 @@ interface AsyncLexResult {
   unterminated: boolean
 }
 
+function isLineTerminator(ch: string): boolean {
+  return ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029'
+}
+
+function isJsWhitespace(ch: string): boolean {
+  return !isLineTerminator(ch) && (ch === '\uFEFF' || /\s/.test(ch))
+}
+
 function isIdentStart(ch: string): boolean {
+  if (isLineTerminator(ch) || isJsWhitespace(ch)) return false
   const c = ch.charCodeAt(0)
   return (
     (c >= 65 && c <= 90) ||
@@ -202,6 +211,23 @@ function isIdentStart(ch: string): boolean {
 function isIdentPart(ch: string): boolean {
   const c = ch.charCodeAt(0)
   return isIdentStart(ch) || (c >= 48 && c <= 57)
+}
+
+function readUnicodeEscape(src: string, pos: number): { char: string; nextPos: number } | null {
+  if (src[pos] !== '\\' || src[pos + 1] !== 'u') return null
+  if (src[pos + 2] === '{') {
+    const closeIdx = src.indexOf('}', pos + 3)
+    if (closeIdx === -1 || closeIdx === pos + 3) return null
+    const hex = src.slice(pos + 3, closeIdx)
+    if (hex.length > 8 || !HEX_RE.test(hex)) return null
+    const cp = parseInt(hex, 16)
+    if (!Number.isFinite(cp) || cp > 0x10ffff) return null
+    return { char: String.fromCodePoint(cp), nextPos: closeIdx + 1 }
+  }
+  const hex = src.slice(pos + 2, pos + 6)
+  if (hex.length !== 4 || !HEX_RE.test(hex)) return null
+  const cp = parseInt(hex, 16)
+  return { char: String.fromCodePoint(cp), nextPos: pos + 6 }
 }
 
 /**
@@ -231,7 +257,7 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
   const isMemberAccessAt = (idx: number): boolean => {
     if (idx < 0 || idx >= tokens.length) return false
     const tok = tokens[idx]
-    return tok.kind === 'punct' && (tok.value === '.' || tok.value === '?.')
+    return tok.kind === 'punct' && (tok.value === '.' || tok.value === '?.' || tok.value === '#')
   }
 
   const isStatementPosition = (lineBefore: boolean): boolean => {
@@ -314,13 +340,15 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
   while (i < src.length) {
     const ch = src[i]
 
-    // Whitespace
-    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v' || ch === '\uFEFF') {
+    // Line terminators (\n, \r, \u2028, \u2029)
+    if (isLineTerminator(ch)) {
+      sawNewline = true
       i += 1
       continue
     }
-    if (ch === '\n' || ch === '\r') {
-      sawNewline = true
+
+    // All Unicode whitespace (including \u00A0, \u3000, \uFEFF) classified BEFORE isIdentStart
+    if (isJsWhitespace(ch)) {
       i += 1
       continue
     }
@@ -328,7 +356,21 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
     // Line comment
     if (ch === '/' && src[i + 1] === '/') {
       i += 2
-      while (i < src.length && src[i] !== '\n' && src[i] !== '\r') i += 1
+      while (i < src.length && !isLineTerminator(src[i])) i += 1
+      continue
+    }
+
+    // Annex B HTML-open comment (`<!--`) anywhere in Script mode
+    if (ch === '<' && src.startsWith('<!--', i)) {
+      i += 4
+      while (i < src.length && !isLineTerminator(src[i])) i += 1
+      continue
+    }
+
+    // Annex B HTML-close comment (`-->`) at start of line
+    if (ch === '-' && src.startsWith('-->', i) && (tokens.length === 0 || sawNewline)) {
+      i += 3
+      while (i < src.length && !isLineTerminator(src[i])) i += 1
       continue
     }
 
@@ -342,7 +384,7 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
           closed = true
           break
         }
-        if (src[i] === '\n' || src[i] === '\r') sawNewline = true
+        if (isLineTerminator(src[i])) sawNewline = true
         i += 1
       }
       if (!closed) unterminated = true
@@ -365,7 +407,7 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
           closed = true
           break
         }
-        if (src[i] === '\n' || src[i] === '\r') {
+        if (isLineTerminator(src[i])) {
           break
         }
         i += 1
@@ -391,11 +433,11 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
       while (i < src.length) {
         const c = src[i]
         if (c === '\\') {
-          if (i + 1 >= src.length || src[i + 1] === '\n' || src[i + 1] === '\r') break
+          if (i + 1 >= src.length || isLineTerminator(src[i + 1])) break
           i += 2
           continue
         }
-        if (c === '\n' || c === '\r') break
+        if (isLineTerminator(c)) break
         if (c === '[') inClass = true
         else if (c === ']') inClass = false
         else if (c === '/' && !inClass) {
@@ -412,12 +454,26 @@ function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
       continue
     }
 
-    // Identifier / keyword
+    // Identifier / keyword (scans and decodes \uXXXX and \u{HEX} escapes)
     if (isIdentStart(ch)) {
-      const start = i
-      i += 1
-      while (i < src.length && isIdentPart(src[i])) i += 1
-      const ident = src.slice(start, i)
+      let decoded = ''
+      while (i < src.length) {
+        if (src[i] === '\\') {
+          const esc = readUnicodeEscape(src, i)
+          if (esc) {
+            decoded += esc.char
+            i = esc.nextPos
+            continue
+          }
+          decoded += src[i]
+          i += 1
+          break
+        }
+        if (!isIdentPart(src[i])) break
+        decoded += src[i]
+        i += 1
+      }
+      const ident = decoded
       const isMember = isMemberAccessAt(tokens.length - 1)
       if (!isMember) {
         if (ident === 'class') {
@@ -711,18 +767,18 @@ function checkDisallowedScriptSyntax(src: string): string | null {
 
     // Reject `async` function / arrow / method / private method / generator (not member access `obj.async`)
     if (cur.kind === 'ident' && cur.value === 'async') {
-      if (prev && prev.kind === 'punct' && (prev.value === '.' || prev.value === '?.')) {
+      if (prev && prev.kind === 'punct' && (prev.value === '.' || prev.value === '?.' || prev.value === '#')) {
         continue
       }
-      if (!next) continue
-      // `async function ...`
+      if (!next || next.lineBefore) continue
+      // `async function ...` (ECMAScript requires [no LineTerminator here] after `async`)
       if (next.kind === 'ident' && next.value === 'function') return ASYNC_DISABLED_MSG
       // `async *gen() {}`
       if (next.kind === 'punct' && next.value === '*') return ASYNC_DISABLED_MSG
       // `class C { async #m() {} }`
       if (next.kind === 'punct' && next.value === '#') return ASYNC_DISABLED_MSG
       // `async () =>` or `async (a) =>` (scan matching `)` to confirm arrow or reject `async (...) =>`)
-      if (next.kind === 'punct' && next.value === '(' && !next.lineBefore) {
+      if (next.kind === 'punct' && next.value === '(') {
         let parenDepth = 1
         let j = i + 2
         while (j < tokens.length && parenDepth > 0) {
@@ -735,13 +791,13 @@ function checkDisallowedScriptSyntax(src: string): string | null {
         }
       }
       // `async x => ...`, `{ async foo() {} }`, `{ async "foo"() {} }`, `{ async 1e+2() {} }`, `class C { async foo() {} }`
-      if ((next.kind === 'ident' || next.kind === 'literal') && !next.lineBefore) {
+      if (next.kind === 'ident' || next.kind === 'literal') {
         if (next2?.kind === 'punct' && (next2.value === '=>' || next2.value === '(')) {
           return ASYNC_DISABLED_MSG
         }
       }
       // `{ async [expr]() {} }` or `class C { async [expr]() {} }`
-      if (next.kind === 'punct' && next.value === '[' && !next.lineBefore) {
+      if (next.kind === 'punct' && next.value === '[') {
         let brDepth = 1
         let j = i + 2
         while (j < tokens.length && brDepth > 0) {
@@ -767,7 +823,10 @@ function roundMs(ms: number): number {
 
 function scrubMessage(text: string, secrets: string[]): string {
   if (!text) return text
-  let out = redactTextSecrets(text.replace(URL_IN_TEXT_RE, (u) => redactUrl(u)))
+  let out = redactTextSecrets(
+    text.replace(URL_IN_TEXT_RE, (u) => redactUrl(u, secrets)),
+    secrets
+  )
   for (const secret of secrets) {
     if (secret.length >= 6 && out.includes(secret)) {
       out = out.split(secret).join('[REDACTED]')
@@ -780,7 +839,18 @@ function prepareSecrets(raw: string[] | undefined): string[] {
   if (!raw || raw.length === 0) return []
   const unique = new Set<string>()
   for (const s of raw) {
-    if (typeof s === 'string' && s.length >= 6) unique.add(s)
+    if (typeof s !== 'string' || s.length < 6) continue
+    unique.add(s)
+    try {
+      const enc = encodeURIComponent(s)
+      if (enc.length >= 6) unique.add(enc)
+    } catch {
+      // ignore invalid surrogate sequences
+    }
+    const b64 = Buffer.from(s, 'utf8').toString('base64')
+    if (b64.length >= 6) unique.add(b64)
+    const b64url = Buffer.from(s, 'utf8').toString('base64url')
+    if (b64url.length >= 6) unique.add(b64url)
   }
   // Mask longer secrets first to avoid partial-substring leakage
   return Array.from(unique).sort((a, b) => b.length - a.length)
@@ -927,9 +997,18 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
   // Harden synchronous-only VM realm against runaway Promise / microtask loops
   // (prevents Node async_hooks stack corruption when AsyncLocalStorage is active).
   const ASYNC_DISABLED_ERROR = 'Async/Promise APIs are disabled in synchronous API Studio scripts.';
+  function freezeWithMethods(obj) {
+    const keys = VmKeys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const val = obj[keys[i]];
+      if (typeof val === 'function') VmFreeze(val);
+    }
+    return VmFreeze(obj);
+  }
   function denyAsyncApi() {
     throw new VmTypeError(ASYNC_DISABLED_ERROR);
   }
+  VmFreeze(denyAsyncApi);
   const DisabledPromise = function Promise() {
     throw new VmTypeError(ASYNC_DISABLED_ERROR);
   };
@@ -1070,7 +1149,7 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
   envApi.resolve = function resolve(template) {
     return callHost('env.resolve', template);
   };
-  VmFreeze(envApi);
+  freezeWithMethods(envApi);
 
   const assertFn = function assert(condition, message) {
     const passed = VmBoolean(condition);
@@ -1089,7 +1168,7 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
     callHost('assert', rule, passed ? '1' : '0', formatShortValue(actualVal));
     return passed;
   };
-  VmFreeze(assertFn);
+  freezeWithMethods(assertFn);
 
   const cryptoApi = VmCreate(null);
   cryptoApi.sha256 = function sha256(data) {
@@ -1123,7 +1202,7 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
     const n = bytes === undefined ? 16 : VmNumber(bytes);
     return callHost('crypto.randomHex', VmString(n));
   };
-  VmFreeze(cryptoApi);
+  freezeWithMethods(cryptoApi);
 
   const consoleApi = VmCreate(null);
   consoleApi.log = function log() {
@@ -1138,7 +1217,7 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
   consoleApi.error = function error() {
     callHost('console', 'error', formatLogArgs(arguments));
   };
-  VmFreeze(consoleApi);
+  freezeWithMethods(consoleApi);
 
   const reqObj = VmCreate(null);
   reqObj.method = VmString(init.req.method);
@@ -1182,7 +1261,7 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
     resObj.json = function json() {
       return VmJsonParse(rawBody);
     };
-    VmFreeze(resObj);
+    freezeWithMethods(resObj);
     VmDefineProperty(globalThis, 'res', { value: resObj, writable: false, enumerable: true, configurable: false });
   }
 
@@ -1351,7 +1430,7 @@ function executeSandboxedScript(
           return currentVars.has(s0) ? 'T' : 'F'
         }
         case 'env.set': {
-          if (!VALID_VAR_KEY_RE.test(s0)) {
+          if (FORBIDDEN_KEYS.has(s0) || !VALID_VAR_KEY_RE.test(s0)) {
             return `EInvalid environment variable key: ${s0}`
           }
           if (Buffer.byteLength(s1, 'utf8') > MAX_VAR_VALUE_BYTES) {
@@ -1366,7 +1445,7 @@ function executeSandboxedScript(
           return 'U'
         }
         case 'env.unset': {
-          if (!VALID_VAR_KEY_RE.test(s0)) {
+          if (FORBIDDEN_KEYS.has(s0) || !VALID_VAR_KEY_RE.test(s0)) {
             return `EInvalid environment variable key: ${s0}`
           }
           currentVars.delete(s0)
@@ -1471,12 +1550,22 @@ function executeSandboxedScript(
         }
         case '__reqBegin': {
           if (phase !== 'pre') return 'Ereq mutation is only allowed in pre-script.'
+          if (CTRL_CHAR_RE.test(s0)) {
+            return 'EInvalid control characters in HTTP method.'
+          }
           const method = s0.trim().toUpperCase()
           if (!VALID_METHODS.has(method)) {
             return `EInvalid HTTP method in pre-script: ${s0}`
           }
-          if (/[\r\n\0]/.test(s1)) {
+          if (CTRL_CHAR_RE.test(s1)) {
             return 'EInvalid control characters in req.url.'
+          }
+          const trimmedUrl = s1.trim()
+          if (
+            !trimmedUrl ||
+            (!/^https?:\/\//i.test(trimmedUrl) && !/^\{\{[^{}]+\}\}/.test(trimmedUrl))
+          ) {
+            return 'Ereq.url must start with http://, https://, or a {{variable}} template.'
           }
           if (s1.length > MAX_REQ_URL_CHARS) {
             return `Ereq.url exceeds maximum length of ${MAX_REQ_URL_CHARS} characters.`
@@ -1487,7 +1576,7 @@ function executeSandboxedScript(
           stagedReq = {
             method,
             url: s1,
-            headers: {},
+            headers: Object.create(null) as Record<string, string>,
             body: s2
           }
           stagedHeaderCount = 0
@@ -1497,12 +1586,20 @@ function executeSandboxedScript(
           if (phase !== 'pre' || !stagedReq) {
             return 'Ereq mutation is only allowed in pre-script.'
           }
+          if (CTRL_CHAR_RE.test(s0)) {
+            return 'EInvalid control characters in HTTP header name.'
+          }
           const name = s0.trim()
-          if (!name || !VALID_HEADER_NAME_RE.test(name)) {
+          if (
+            !name ||
+            FORBIDDEN_KEYS.has(name) ||
+            FORBIDDEN_KEYS.has(name.toLowerCase()) ||
+            !VALID_HEADER_NAME_RE.test(name)
+          ) {
             return `EInvalid HTTP header name in pre-script: ${s0}`
           }
-          if (/[\r\n\0]/.test(s1)) {
-            return `EInvalid control characters in header value for "${name}".`
+          if (!VALID_HEADER_VALUE_RE.test(s1)) {
+            return `EInvalid characters in header value for "${name}".`
           }
           stagedHeaderCount += 1
           if (stagedHeaderCount > MAX_REQ_HEADERS) {
@@ -1575,19 +1672,25 @@ function executeSandboxedScript(
   const filename = phase === 'pre' ? 'api-studio-pre-script.js' : 'api-studio-post-script.js'
 
   const snapshotMutatedVars = (): Record<string, string> => {
-    const out: Record<string, string> = {}
+    const out: Record<string, string> = Object.create(null) as Record<string, string>
     for (const [k, v] of mutatedVars.entries()) {
+      if (FORBIDDEN_KEYS.has(k)) continue
       out[k] = v
     }
     return out
+  }
+
+  const denyDynamicImport = () => {
+    throw new TypeError(ASYNC_DISABLED_MSG)
   }
 
   try {
     // Compile user script strictly as a FunctionBody inside ctx (prevents wrapper breakout)
     const userFn = vm.compileFunction(`'use strict';\n${scriptText}\n`, [], {
       parsingContext: ctx,
-      filename
-    })
+      filename,
+      importModuleDynamically: denyDynamicImport
+    } as unknown as vm.CompileFunctionOptions)
     Object.defineProperty(sandbox, '__apiStudioUserFn', {
       value: userFn,
       writable: false,
@@ -1595,8 +1698,9 @@ function executeSandboxedScript(
       configurable: true
     })
     const runner = new vm.Script(`'use strict'; globalThis.__apiStudioExec();`, {
-      filename: 'api-studio-exec.js'
-    })
+      filename: 'api-studio-exec.js',
+      importModuleDynamically: denyDynamicImport
+    } as unknown as vm.ScriptOptions)
     runner.runInContext(ctx, {
       timeout: timeoutMs,
       breakOnSigint: true,

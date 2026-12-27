@@ -249,6 +249,17 @@ function badgeForSubKind(kind: GraphqlSubEvent['kind']): { className: string; la
   }
 }
 
+let liveSubViewRef: { root: HTMLElement; refresh: () => void } | null = null
+
+export function refreshGraphqlSubFeedInPlace(): boolean {
+  if (!liveSubViewRef || !liveSubViewRef.root.isConnected) {
+    liveSubViewRef = null
+    return false
+  }
+  liveSubViewRef.refresh()
+  return true
+}
+
 /**
  * Renders the live `graphql-transport-ws` Subscriptions feed with status header,
  * search filter, pause/resume, order toggle, JSON highlighting, and `.cv-row` deferral.
@@ -260,8 +271,9 @@ export function renderGraphqlSubscriptionsView(
   const root = document.createElement('div')
   root.className = 'stack'
 
-  const isStarting = Boolean(state.starting)
-  const isLive = Boolean(state.activeSubId && (state.status === 'connecting' || state.status === 'connected'))
+  const getIsStarting = () => Boolean(state.starting)
+  const getIsLive = () =>
+    Boolean(state.activeSubId && (state.status === 'connecting' || state.status === 'connected'))
 
   // Status & control header
   const headCard = document.createElement('div')
@@ -272,69 +284,25 @@ export function renderGraphqlSubscriptionsView(
   statusRow.setAttribute('aria-live', 'polite')
 
   const stBadge = document.createElement('span')
-  if (state.status === 'connected') {
-    stBadge.className = 'badge st-2xx'
-    stBadge.append(createIcon('radio', 12))
-    const t = document.createElement('span')
-    t.textContent = 'Connected (graphql-transport-ws)'
-    stBadge.append(t)
-  } else if (state.status === 'connecting') {
-    stBadge.className = 'badge st-3xx'
-    stBadge.append(createIcon('spinner', 12))
-    const t = document.createElement('span')
-    t.textContent = 'Connecting…'
-    stBadge.append(t)
-  } else if (state.status === 'error') {
-    stBadge.className = 'badge st-5xx'
-    stBadge.append(createIcon('xCircle', 12))
-    const t = document.createElement('span')
-    t.textContent = 'Error'
-    stBadge.append(t)
-  } else if (state.status === 'complete') {
-    stBadge.className = 'badge m-PUT'
-    stBadge.append(createIcon('checkCircle', 12))
-    const t = document.createElement('span')
-    t.textContent = 'Completed'
-    stBadge.append(t)
-  } else {
-    stBadge.className = 'badge m-HEAD'
-    stBadge.append(createIcon('radio', 12))
-    const t = document.createElement('span')
-    t.textContent = state.status === 'closed' ? 'Disconnected' : 'Idle'
-    stBadge.append(t)
-  }
-
   const countSpan = document.createElement('span')
   countSpan.className = 'mono muted grow'
-  countSpan.textContent = plural(state.events.length, 'event')
 
-  statusRow.append(stBadge, countSpan)
-
+  let toggleBtn: HTMLButtonElement | null = null
   if (opts.onStart || opts.onStop) {
-    const toggleBtn = document.createElement('button')
+    toggleBtn = document.createElement('button')
     toggleBtn.type = 'button'
-    toggleBtn.className = isLive ? 'sm danger' : 'sm primary'
-    toggleBtn.textContent = isStarting ? 'Connecting…' : isLive ? 'Unsubscribe' : 'Subscribe'
-    toggleBtn.disabled = isStarting
     toggleBtn.addEventListener('click', () => {
-      if (isStarting) return
-      if (isLive) opts.onStop?.()
+      if (getIsLive() || getIsStarting()) opts.onStop?.()
       else opts.onStart?.()
     })
-    statusRow.append(toggleBtn)
   }
+
+  statusRow.append(stBadge, countSpan)
+  if (toggleBtn) statusRow.append(toggleBtn)
   headCard.append(statusRow)
 
-  if (state.lastError) {
-    const errEl = document.createElement('div')
-    errEl.className = 'field-error'
-    errEl.setAttribute('role', 'alert')
-    errEl.append(createIcon('alertTriangle', 14))
-    const errTxt = document.createElement('span')
-    errTxt.textContent = state.lastError
-    errEl.append(errTxt)
-    headCard.append(errEl)
-  }
+  const errSlot = document.createElement('div')
+  headCard.append(errSlot)
 
   // Filter & stream tools
   const tools = document.createElement('div')
@@ -351,11 +319,6 @@ export function renderGraphqlSubscriptionsView(
   const pauseBtn = document.createElement('button')
   pauseBtn.type = 'button'
   pauseBtn.className = 'sm ghost'
-  pauseBtn.setAttribute('aria-pressed', String(state.paused))
-  pauseBtn.textContent = state.paused
-    ? `Resume${state.bufferedWhilePaused.length ? ` (+${state.bufferedWhilePaused.length})` : ''}`
-    : 'Pause'
-  pauseBtn.disabled = !isLive && !state.paused
   pauseBtn.addEventListener('click', () => {
     state.paused = !state.paused
     if (!state.paused && state.bufferedWhilePaused.length > 0) {
@@ -379,7 +342,6 @@ export function renderGraphqlSubscriptionsView(
   const copyAllBtn = document.createElement('button')
   copyAllBtn.type = 'button'
   copyAllBtn.className = 'sm ghost'
-  copyAllBtn.disabled = state.events.length === 0
   copyAllBtn.append(createIcon('copy', 12))
   const cpTxt = document.createElement('span')
   cpTxt.textContent = 'Copy All'
@@ -396,12 +358,78 @@ export function renderGraphqlSubscriptionsView(
   clearBtn.type = 'button'
   clearBtn.className = 'sm ghost'
   clearBtn.textContent = 'Clear'
-  clearBtn.disabled = state.events.length === 0 && state.bufferedWhilePaused.length === 0
   clearBtn.addEventListener('click', () => {
     state.events = []
     state.bufferedWhilePaused = []
     opts.onUpdate()
   })
+
+  const syncHeaderControls = () => {
+    const isStarting = getIsStarting()
+    const isLive = getIsLive()
+
+    stBadge.textContent = ''
+    if (state.status === 'connected') {
+      stBadge.className = 'badge st-2xx'
+      stBadge.append(createIcon('radio', 12))
+      const t = document.createElement('span')
+      t.textContent = 'Connected (graphql-transport-ws)'
+      stBadge.append(t)
+    } else if (state.status === 'connecting') {
+      stBadge.className = 'badge st-3xx'
+      stBadge.append(createIcon('spinner', 12))
+      const t = document.createElement('span')
+      t.textContent = 'Connecting…'
+      stBadge.append(t)
+    } else if (state.status === 'error') {
+      stBadge.className = 'badge st-5xx'
+      stBadge.append(createIcon('xCircle', 12))
+      const t = document.createElement('span')
+      t.textContent = 'Error'
+      stBadge.append(t)
+    } else if (state.status === 'complete') {
+      stBadge.className = 'badge m-PUT'
+      stBadge.append(createIcon('checkCircle', 12))
+      const t = document.createElement('span')
+      t.textContent = 'Completed'
+      stBadge.append(t)
+    } else {
+      stBadge.className = 'badge m-HEAD'
+      stBadge.append(createIcon('radio', 12))
+      const t = document.createElement('span')
+      t.textContent = state.status === 'closed' ? 'Disconnected' : 'Idle'
+      stBadge.append(t)
+    }
+
+    countSpan.textContent = plural(state.events.length, 'event')
+
+    if (toggleBtn) {
+      toggleBtn.className = isLive || isStarting ? 'sm danger' : 'sm primary'
+      toggleBtn.textContent = isStarting ? 'Cancel' : isLive ? 'Unsubscribe' : 'Subscribe'
+      toggleBtn.disabled = false
+    }
+
+    errSlot.textContent = ''
+    if (state.lastError) {
+      const errEl = document.createElement('div')
+      errEl.className = 'field-error'
+      errEl.setAttribute('role', 'alert')
+      errEl.append(createIcon('alertTriangle', 14))
+      const errTxt = document.createElement('span')
+      errTxt.textContent = state.lastError
+      errEl.append(errTxt)
+      errSlot.append(errEl)
+    }
+
+    pauseBtn.setAttribute('aria-pressed', String(state.paused))
+    pauseBtn.textContent = state.paused
+      ? `Resume${state.bufferedWhilePaused.length ? ` (+${state.bufferedWhilePaused.length})` : ''}`
+      : 'Pause'
+    pauseBtn.disabled = !isLive && !state.paused
+    copyAllBtn.disabled = state.events.length === 0
+    clearBtn.disabled = state.events.length === 0 && state.bufferedWhilePaused.length === 0
+  }
+  syncHeaderControls()
 
   tools.append(filterInp, pauseBtn, orderBtn, copyAllBtn, clearBtn)
   headCard.append(tools)
@@ -409,22 +437,79 @@ export function renderGraphqlSubscriptionsView(
 
   const feedEl = document.createElement('div')
   feedEl.className = 'stack-sm'
+  const feedTruncSlot = document.createElement('div')
+  let lastRenderedHeadEvent: GraphqlSubEvent | null = null
+
+  const matchesSubEventFilter = (ev: GraphqlSubEvent, q: string): boolean =>
+    !q ||
+    ev.kind.toLowerCase().includes(q) ||
+    (ev.data || '').toLowerCase().includes(q) ||
+    (ev.error || '').toLowerCase().includes(q)
+
+  const buildSubEventNode = (ev: GraphqlSubEvent, deferred: boolean): HTMLDivElement => {
+    const item = document.createElement('div')
+    item.className = `card stack-sm${deferred ? ' cv-row' : ''}`
+
+    const rowHead = document.createElement('div')
+    rowHead.className = 'row wrap'
+    const bInfo = badgeForSubKind(ev.kind)
+    const b = document.createElement('span')
+    b.className = `badge ${bInfo.className}`
+    b.textContent = bInfo.label
+
+    const timeEl = document.createElement('span')
+    timeEl.className = 'mono muted grow'
+    timeEl.style.fontSize = '0.75rem'
+    timeEl.textContent = new Date(ev.timestamp).toLocaleTimeString()
+
+    rowHead.append(b, timeEl)
+
+    const payloadStr = ev.data || ev.error || ''
+    if (payloadStr) {
+      const cpBtn = document.createElement('button')
+      cpBtn.type = 'button'
+      cpBtn.className = 'sm ghost'
+      cpBtn.setAttribute('aria-label', 'Copy event payload')
+      cpBtn.append(createIcon('copy', 12))
+      cpBtn.addEventListener('click', async () => {
+        await copyText(payloadStr)
+        showToast('Event payload copied', 'ok')
+      })
+      rowHead.append(cpBtn)
+    }
+    item.append(rowHead)
+
+    if (ev.error) {
+      const errLine = document.createElement('div')
+      errLine.className = 'field-error mono'
+      errLine.textContent = ev.error
+      item.append(errLine)
+    }
+    if (ev.data) {
+      const pre = document.createElement('pre')
+      pre.className = 'code-view'
+      pre.style.maxBlockSize = '220px'
+      const fmt = tryFormatJson(ev.data)
+      if (fmt.isJson) renderHighlightedJson(pre, fmt.formatted)
+      else pre.textContent = ev.data
+      item.append(pre)
+    }
+    return item
+  }
 
   const renderEventsList = () => {
     feedEl.textContent = ''
+    feedTruncSlot.textContent = ''
+    lastRenderedHeadEvent = state.events[0] ?? null
+    const isLive = getIsLive()
     const q = state.filterText.trim().toLowerCase()
     const baseList = state.newestFirst ? state.events : [...state.events].reverse()
-    const filtered = baseList.filter(
-      (ev) =>
-        !q ||
-        ev.kind.toLowerCase().includes(q) ||
-        (ev.data || '').toLowerCase().includes(q) ||
-        (ev.error || '').toLowerCase().includes(q)
-    )
+    const filtered = baseList.filter((ev) => matchesSubEventFilter(ev, q))
 
     if (filtered.length === 0) {
       const empty = document.createElement('div')
       empty.className = 'empty-state card'
+      empty.dataset.emptySubFeed = 'true'
       if (state.events.length === 0) {
         const strong = document.createElement('strong')
         strong.textContent = isLive ? 'Listening for subscription events…' : 'No subscription events yet'
@@ -442,59 +527,55 @@ export function renderGraphqlSubscriptionsView(
 
     const frag = document.createDocumentFragment()
     filtered.slice(0, 150).forEach((ev, idx) => {
-      const item = document.createElement('div')
-      item.className = `card stack-sm${idx >= 40 ? ' cv-row' : ''}`
-
-      const rowHead = document.createElement('div')
-      rowHead.className = 'row wrap'
-      const bInfo = badgeForSubKind(ev.kind)
-      const b = document.createElement('span')
-      b.className = `badge ${bInfo.className}`
-      b.textContent = bInfo.label
-
-      const timeEl = document.createElement('span')
-      timeEl.className = 'mono muted grow'
-      timeEl.style.fontSize = '0.75rem'
-      timeEl.textContent = new Date(ev.timestamp).toLocaleTimeString()
-
-      rowHead.append(b, timeEl)
-
-      const payloadStr = ev.data || ev.error || ''
-      if (payloadStr) {
-        const cpBtn = document.createElement('button')
-        cpBtn.type = 'button'
-        cpBtn.className = 'sm ghost'
-        cpBtn.setAttribute('aria-label', 'Copy event payload')
-        cpBtn.append(createIcon('copy', 12))
-        cpBtn.addEventListener('click', async () => {
-          await copyText(payloadStr)
-          showToast('Event payload copied', 'ok')
-        })
-        rowHead.append(cpBtn)
-      }
-      item.append(rowHead)
-
-      if (ev.error) {
-        const errLine = document.createElement('div')
-        errLine.className = 'field-error mono'
-        errLine.textContent = ev.error
-        item.append(errLine)
-      }
-      if (ev.data) {
-        const pre = document.createElement('pre')
-        pre.className = 'code-view'
-        pre.style.maxBlockSize = '220px'
-        const fmt = tryFormatJson(ev.data)
-        if (fmt.isJson) renderHighlightedJson(pre, fmt.formatted)
-        else pre.textContent = ev.data
-        item.append(pre)
-      }
-      frag.append(item)
+      frag.append(buildSubEventNode(ev, idx >= 40))
     })
     feedEl.append(frag)
 
     if (filtered.length > 150) {
-      feedEl.append(renderTruncationNotice(150, filtered.length, 'events'))
+      feedTruncSlot.append(renderTruncationNotice(150, filtered.length, 'events'))
+    }
+  }
+
+  const refreshIncremental = () => {
+    syncHeaderControls()
+    if (state.events.length === 0 || !lastRenderedHeadEvent) {
+      renderEventsList()
+      return
+    }
+    const headIdx = state.events.indexOf(lastRenderedHeadEvent)
+    if (headIdx === 0) return
+    if (headIdx < 0 || headIdx > 50) {
+      renderEventsList()
+      return
+    }
+    const q = state.filterText.trim().toLowerCase()
+    const newEvents = state.events.slice(0, headIdx)
+    lastRenderedHeadEvent = state.events[0] ?? null
+    let inserted = false
+    for (let i = newEvents.length - 1; i >= 0; i--) {
+      const ev = newEvents[i]
+      if (!matchesSubEventFilter(ev, q)) continue
+      if (!inserted) {
+        const empty = feedEl.querySelector('[data-empty-sub-feed="true"]')
+        if (empty) empty.remove()
+        inserted = true
+      }
+      const node = buildSubEventNode(ev, feedEl.children.length >= 40)
+      if (state.newestFirst) {
+        feedEl.prepend(node)
+        while (feedEl.children.length > 150) {
+          feedEl.lastElementChild?.remove()
+        }
+      } else {
+        feedEl.append(node)
+        while (feedEl.children.length > 150) {
+          feedEl.firstElementChild?.remove()
+        }
+      }
+    }
+    feedTruncSlot.textContent = ''
+    if (state.events.length > 150 && !q) {
+      feedTruncSlot.append(renderTruncationNotice(150, state.events.length, 'events'))
     }
   }
 
@@ -505,6 +586,12 @@ export function renderGraphqlSubscriptionsView(
   filterInp.addEventListener('input', debouncedFilter)
 
   renderEventsList()
-  root.append(feedEl)
+  root.append(feedEl, feedTruncSlot)
+
+  liveSubViewRef = {
+    root,
+    refresh: refreshIncremental
+  }
+
   return root
 }

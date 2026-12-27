@@ -57,6 +57,24 @@ export interface RunSummaryStats {
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message
+  if (typeof err === 'string' && err.trim()) return err
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>
+    if (typeof rec.message === 'string' && rec.message.trim()) return rec.message
+    if (typeof rec.error === 'string' && rec.error.trim()) return rec.error
+    if (typeof rec.code === 'string' && rec.code.trim()) return rec.code
+    try {
+      const serialized = JSON.stringify(err)
+      if (serialized && serialized !== '{}') return serialized
+    } catch {
+      // fall through
+    }
+  }
+  return String(err || 'Request failed')
+}
+
 function percentile(sorted: number[], p: number): number {
   if (sorted.length === 0) return 0
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
@@ -241,126 +259,182 @@ function renderSummaryAndExportBar(opts: {
   return wrap
 }
 
-function renderRunResultsTable(items: RunReportItem[], caption: string): HTMLDivElement {
-  const wrapper = document.createElement('div')
-  wrapper.className = 'table-wrapper'
-  wrapper.tabIndex = 0
-  wrapper.setAttribute('role', 'region')
-  wrapper.setAttribute('aria-label', caption)
+function buildRunResultRow(
+  item: RunReportItem,
+  idx: number,
+  hasRows: boolean
+): HTMLTableRowElement {
+  const tr = document.createElement('tr')
+  if (idx >= 40) tr.className = 'cv-row'
 
-  const table = document.createElement('table')
-  table.className = 'data-table'
+  const tdIdx = document.createElement('td')
+  tdIdx.className = 'mono muted'
+  tdIdx.textContent = String(idx + 1)
+  tr.append(tdIdx)
 
-  const cap = document.createElement('caption')
-  cap.textContent = `${caption} (${plural(items.length, 'result')})`
-  table.append(cap)
-
-  const hasRows = items.some((it) => it.rowIndex !== undefined)
-  const thead = document.createElement('thead')
-  const headTr = document.createElement('tr')
-  const headers = hasRows
-    ? ['#', 'Row', 'Result', 'Method', 'Request', 'HTTP', 'Latency', 'Details']
-    : ['#', 'Result', 'Method', 'Request', 'HTTP', 'Latency', 'Details']
-  for (const h of headers) {
-    const th = document.createElement('th')
-    th.scope = 'col'
-    th.textContent = h
-    headTr.append(th)
+  if (hasRows) {
+    const tdRow = document.createElement('td')
+    tdRow.className = 'mono'
+    const rowTxt =
+      item.rowIndex !== undefined
+        ? item.rowLabel
+          ? `#${item.rowIndex + 1} ${truncateCodePoints(item.rowLabel, 24)}`
+          : `#${item.rowIndex + 1}`
+        : '—'
+    tdRow.textContent = rowTxt
+    if (item.rowLabel) tdRow.title = item.rowLabel
+    tr.append(tdRow)
   }
-  thead.append(headTr)
-  table.append(thead)
 
-  const tbody = document.createElement('tbody')
-  const frag = document.createDocumentFragment()
+  const tdRes = document.createElement('td')
+  const badge = document.createElement('span')
+  badge.className = `badge ${item.passed ? 'st-2xx' : 'st-5xx'}`
+  badge.append(createIcon(item.passed ? 'checkCircle' : 'xCircle', 11))
+  const bTxt = document.createElement('span')
+  bTxt.textContent = item.passed ? 'PASS' : 'FAIL'
+  badge.append(bTxt)
+  tdRes.append(badge)
+  tr.append(tdRes)
 
-  items.forEach((item, idx) => {
-    const tr = document.createElement('tr')
-    if (idx >= 40) tr.className = 'cv-row'
+  const tdMethod = document.createElement('td')
+  const mBadge = document.createElement('span')
+  mBadge.className = `badge m-${item.method}`
+  mBadge.textContent = item.method
+  tdMethod.append(mBadge)
+  tr.append(tdMethod)
 
-    const tdIdx = document.createElement('td')
-    tdIdx.className = 'mono muted'
-    tdIdx.textContent = String(idx + 1)
-    tr.append(tdIdx)
+  const tdName = document.createElement('td')
+  tdName.textContent = truncateCodePoints(item.requestName || 'Request', 42)
+  tdName.title = `${item.requestName} (${item.url})`
+  tr.append(tdName)
 
-    if (hasRows) {
-      const tdRow = document.createElement('td')
-      tdRow.className = 'mono'
-      const rowTxt =
-        item.rowIndex !== undefined
-          ? item.rowLabel
-            ? `#${item.rowIndex + 1} ${truncateCodePoints(item.rowLabel, 24)}`
-            : `#${item.rowIndex + 1}`
-          : '—'
-      tdRow.textContent = rowTxt
-      if (item.rowLabel) tdRow.title = item.rowLabel
-      tr.append(tdRow)
-    }
+  const tdHttp = document.createElement('td')
+  const hBadge = document.createElement('span')
+  hBadge.className = `badge ${item.status > 0 ? statusClass(item.status) : 'st-err'}`
+  hBadge.textContent = item.status > 0 ? String(item.status) : 'ERR'
+  tdHttp.append(hBadge)
+  tr.append(tdHttp)
 
-    const tdRes = document.createElement('td')
-    const badge = document.createElement('span')
-    badge.className = `badge ${item.passed ? 'st-2xx' : 'st-5xx'}`
-    badge.append(createIcon(item.passed ? 'checkCircle' : 'xCircle', 11))
-    const bTxt = document.createElement('span')
-    bTxt.textContent = item.passed ? 'PASS' : 'FAIL'
-    badge.append(bTxt)
-    tdRes.append(badge)
-    tr.append(tdRes)
+  const tdLat = document.createElement('td')
+  tdLat.className = 'mono muted'
+  tdLat.textContent = `${Math.round(item.latencyMs)} ms`
+  tr.append(tdLat)
 
-    const tdMethod = document.createElement('td')
-    const mBadge = document.createElement('span')
-    mBadge.className = `badge m-${item.method}`
-    mBadge.textContent = item.method
-    tdMethod.append(mBadge)
-    tr.append(tdMethod)
-
-    const tdName = document.createElement('td')
-    tdName.textContent = truncateCodePoints(item.requestName || 'Request', 42)
-    tdName.title = `${item.requestName} (${item.url})`
-    tr.append(tdName)
-
-    const tdHttp = document.createElement('td')
-    const hBadge = document.createElement('span')
-    hBadge.className = `badge ${item.status > 0 ? statusClass(item.status) : 'st-err'}`
-    hBadge.textContent = item.status > 0 ? String(item.status) : 'ERR'
-    tdHttp.append(hBadge)
-    tr.append(tdHttp)
-
-    const tdLat = document.createElement('td')
-    tdLat.className = 'mono muted'
-    tdLat.textContent = `${Math.round(item.latencyMs)} ms`
-    tr.append(tdLat)
-
-    const tdDet = document.createElement('td')
-    const asserts = item.assertions || []
-    if (item.error) {
+  const tdDet = document.createElement('td')
+  const asserts = item.assertions || []
+  if (item.error) {
+    tdDet.style.color = 'var(--as-err)'
+    tdDet.textContent = truncateCodePoints(item.error, 60)
+    tdDet.title = item.error
+  } else if (asserts.length > 0) {
+    const okCount = asserts.filter((a) => a.passed).length
+    const firstFail = asserts.find((a) => !a.passed)
+    tdDet.textContent = firstFail
+      ? `${okCount}/${asserts.length} · Failed: ${truncateCodePoints(firstFail.raw, 40)}`
+      : `${okCount}/${asserts.length} assertions passed`
+    if (firstFail) {
       tdDet.style.color = 'var(--as-err)'
-      tdDet.textContent = truncateCodePoints(item.error, 60)
-      tdDet.title = item.error
-    } else if (asserts.length > 0) {
-      const okCount = asserts.filter((a) => a.passed).length
-      const firstFail = asserts.find((a) => !a.passed)
-      tdDet.textContent = firstFail
-        ? `${okCount}/${asserts.length} · Failed: ${truncateCodePoints(firstFail.raw, 40)}`
-        : `${okCount}/${asserts.length} assertions passed`
-      if (firstFail) {
-        tdDet.style.color = 'var(--as-err)'
-        tdDet.title = `${firstFail.raw}${firstFail.message ? ` (${firstFail.message})` : ''}`
-      } else {
-        tdDet.className = 'muted'
-      }
+      tdDet.title = `${firstFail.raw}${firstFail.message ? ` (${firstFail.message})` : ''}`
     } else {
       tdDet.className = 'muted'
-      tdDet.textContent = item.passed ? 'OK' : `HTTP ${item.status}`
     }
-    tr.append(tdDet)
+  } else {
+    tdDet.className = 'muted'
+    tdDet.textContent = item.passed ? 'OK' : `HTTP ${item.status}`
+  }
+  tr.append(tdDet)
+  return tr
+}
 
-    frag.append(tr)
-  })
+interface IncrementalResultsController {
+  renderFull: (report: SuiteRunReport | null, running: boolean) => void
+  appendRow: (item: RunReportItem, report: SuiteRunReport, running: boolean) => void
+}
 
-  tbody.append(frag)
-  table.append(tbody)
-  wrapper.append(table)
-  return wrapper
+function createIncrementalResultsController(
+  host: HTMLDivElement,
+  caption: string,
+  prefix: string
+): IncrementalResultsController {
+  let summarySlot: HTMLDivElement | null = null
+  let capEl: HTMLTableCaptionElement | null = null
+  let tbodyEl: HTMLTableSectionElement | null = null
+  let mountedHasRows = false
+  let renderedCount = 0
+
+  const renderFull = (report: SuiteRunReport | null, running: boolean) => {
+    host.textContent = ''
+    summarySlot = null
+    capEl = null
+    tbodyEl = null
+    renderedCount = 0
+    if (!report || report.items.length === 0) return
+
+    summarySlot = document.createElement('div')
+    summarySlot.append(renderSummaryAndExportBar({ report, prefix, running }))
+
+    const wrapper = document.createElement('div')
+    wrapper.className = 'table-wrapper'
+    wrapper.tabIndex = 0
+    wrapper.setAttribute('role', 'region')
+    wrapper.setAttribute('aria-label', caption)
+
+    const table = document.createElement('table')
+    table.className = 'data-table'
+
+    capEl = document.createElement('caption')
+    capEl.textContent = `${caption} (${plural(report.items.length, 'result')})`
+    table.append(capEl)
+
+    mountedHasRows = report.items.some((it) => it.rowIndex !== undefined)
+    const thead = document.createElement('thead')
+    const headTr = document.createElement('tr')
+    const headers = mountedHasRows
+      ? ['#', 'Row', 'Result', 'Method', 'Request', 'HTTP', 'Latency', 'Details']
+      : ['#', 'Result', 'Method', 'Request', 'HTTP', 'Latency', 'Details']
+    for (const h of headers) {
+      const th = document.createElement('th')
+      th.scope = 'col'
+      th.textContent = h
+      headTr.append(th)
+    }
+    thead.append(headTr)
+    table.append(thead)
+
+    tbodyEl = document.createElement('tbody')
+    const frag = document.createDocumentFragment()
+    report.items.forEach((item, idx) => {
+      frag.append(buildRunResultRow(item, idx, mountedHasRows))
+    })
+    tbodyEl.append(frag)
+    renderedCount = report.items.length
+
+    table.append(tbodyEl)
+    wrapper.append(table)
+    host.append(summarySlot, wrapper)
+  }
+
+  const appendRow = (item: RunReportItem, report: SuiteRunReport, running: boolean) => {
+    const itemHasRow = item.rowIndex !== undefined
+    if (
+      !summarySlot ||
+      !tbodyEl ||
+      !capEl ||
+      !tbodyEl.isConnected ||
+      (itemHasRow && !mountedHasRows) ||
+      renderedCount !== report.items.length - 1
+    ) {
+      renderFull(report, running)
+      return
+    }
+    summarySlot.textContent = ''
+    summarySlot.append(renderSummaryAndExportBar({ report, prefix, running }))
+    capEl.textContent = `${caption} (${plural(report.items.length, 'result')})`
+    tbodyEl.append(buildRunResultRow(item, renderedCount, mountedHasRows))
+    renderedCount += 1
+  }
+
+  return { renderFull, appendRow }
 }
 
 /**
@@ -552,6 +626,10 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       datasetParseError = err instanceof Error ? err.message : 'Failed to parse dataset.'
     }
   }
+
+  let datasetResultsCtrl: IncrementalResultsController | null = null
+  let chainResultsCtrl: IncrementalResultsController | null = null
+  let workspaceResultsCtrl: IncrementalResultsController | null = null
 
   // =========================================================================
   // Tab 1: Data-Driven (CSV/JSON)
@@ -818,6 +896,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       void (async () => {
         const signal = activeAbort!.signal
         let stoppedEarly = false
+        let passedCnt = 0
         try {
           for (let rIdx = 0; rIdx < rows.length; rIdx++) {
             if (signal.aborted || closed) break
@@ -843,7 +922,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
                   rowLabel
                 })
               } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err)
+                const msg = formatErrorMessage(err)
                 item = {
                   rowIndex: rIdx,
                   rowLabel,
@@ -858,18 +937,13 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
                 }
               }
               items.push(item)
-              const passedCnt = items.filter((it) => it.passed).length
-              datasetReport = {
-                title,
-                startedAt: startedIso,
-                durationMs: Math.round(performance.now() - t0),
-                total: items.length,
-                passed: passedCnt,
-                failed: items.length - passedCnt,
-                items: [...items]
-              }
+              if (item.passed) passedCnt += 1
+              datasetReport!.durationMs = Math.round(performance.now() - t0)
+              datasetReport!.total = items.length
+              datasetReport!.passed = passedCnt
+              datasetReport!.failed = items.length - passedCnt
               if (!closed && activeTab === 'dataset') {
-                renderDatasetResultsOnly()
+                datasetResultsCtrl?.appendRow(item, datasetReport!, true)
               }
               if (datasetStopOnFail && !item.passed) {
                 stoppedEarly = true
@@ -905,19 +979,12 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
     resultsHost.className = 'stack-sm'
     panelHost.append(resultsHost)
 
-    const renderDatasetResultsOnly = () => {
-      resultsHost.textContent = ''
-      if (!datasetReport || datasetReport.items.length === 0) return
-      resultsHost.append(
-        renderSummaryAndExportBar({
-          report: datasetReport,
-          prefix: 'dataset-run',
-          running: runningMode === 'dataset'
-        }),
-        renderRunResultsTable(datasetReport.items, 'Data-Driven Run Results')
-      )
-    }
-    renderDatasetResultsOnly()
+    datasetResultsCtrl = createIncrementalResultsController(
+      resultsHost,
+      'Data-Driven Run Results',
+      'dataset-run'
+    )
+    datasetResultsCtrl.renderFull(datasetReport, runningMode === 'dataset')
   }
 
   // =========================================================================
@@ -975,6 +1042,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       void (async () => {
         const signal = activeAbort!.signal
         const accumulatedVars: Record<string, string> = {}
+        let passedCnt = 0
         try {
           for (let step = 0; step < chainIndices.length; step++) {
             if (signal.aborted || closed) break
@@ -993,7 +1061,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
               }
               item = responseToReportItem(req.name, req.method, req.url, res)
             } catch (err) {
-              const msg = err instanceof Error ? err.message : String(err)
+              const msg = formatErrorMessage(err)
               item = {
                 requestName: req.name,
                 method: req.method,
@@ -1006,18 +1074,13 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
               }
             }
             items.push(item)
-            const passedCnt = items.filter((it) => it.passed).length
-            chainReport = {
-              title,
-              startedAt: startedIso,
-              durationMs: Math.round(performance.now() - t0),
-              total: items.length,
-              passed: passedCnt,
-              failed: items.length - passedCnt,
-              items: [...items]
-            }
+            if (item.passed) passedCnt += 1
+            chainReport!.durationMs = Math.round(performance.now() - t0)
+            chainReport!.total = items.length
+            chainReport!.passed = passedCnt
+            chainReport!.failed = items.length - passedCnt
             if (!closed && activeTab === 'chain') {
-              renderChainResultsOnly()
+              chainResultsCtrl?.appendRow(item, chainReport!, true)
             }
             if (!item.passed && step < chainIndices.length - 1) {
               // Stop chain if an upstream prerequisite fails
@@ -1180,19 +1243,12 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
     resultsHost.className = 'stack-sm'
     panelHost.append(resultsHost)
 
-    const renderChainResultsOnly = () => {
-      resultsHost.textContent = ''
-      if (!chainReport || chainReport.items.length === 0) return
-      resultsHost.append(
-        renderSummaryAndExportBar({
-          report: chainReport,
-          prefix: 'upstream-chain',
-          running: runningMode === 'chain'
-        }),
-        renderRunResultsTable(chainReport.items, 'Upstream Chain Run Results')
-      )
-    }
-    renderChainResultsOnly()
+    chainResultsCtrl = createIncrementalResultsController(
+      resultsHost,
+      'Upstream Chain Run Results',
+      'upstream-chain'
+    )
+    chainResultsCtrl.renderFull(chainReport, runningMode === 'chain')
   }
 
   // =========================================================================
@@ -1216,12 +1272,24 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       return
     }
 
-    const totalSelectedReqs = files
-      .filter((f) => selectedFilePaths.has(f.relativePath))
-      .reduce((acc, f) => acc + Math.max(0, f.requestCount), 0)
+    const computeSelectedReqs = () =>
+      files
+        .filter((f) => selectedFilePaths.has(f.relativePath))
+        .reduce((acc, f) => acc + Math.max(0, f.requestCount), 0)
+
+    const syncWorkspaceRunButton = () => {
+      const count = computeSelectedReqs()
+      runWsBtn.disabled = runningMode !== null || count === 0
+      runWsTxt.textContent =
+        runningMode === 'workspace' ? 'Running Suite…' : `Run Workspace Suite (${count})`
+    }
+
+    const totalSelectedReqs = computeSelectedReqs()
 
     const controls = document.createElement('div')
     controls.className = 'row wrap'
+
+    const fileCheckboxes: HTMLInputElement[] = []
 
     const selectAllBtn = document.createElement('button')
     selectAllBtn.type = 'button'
@@ -1230,7 +1298,8 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
     selectAllBtn.textContent = 'Select All'
     selectAllBtn.addEventListener('click', () => {
       for (const f of files) selectedFilePaths.add(f.relativePath)
-      renderActivePanel()
+      for (const box of fileCheckboxes) box.checked = true
+      syncWorkspaceRunButton()
     })
 
     const selectNoneBtn = document.createElement('button')
@@ -1240,7 +1309,8 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
     selectNoneBtn.textContent = 'Select None'
     selectNoneBtn.addEventListener('click', () => {
       selectedFilePaths.clear()
-      renderActivePanel()
+      for (const box of fileCheckboxes) box.checked = false
+      syncWorkspaceRunButton()
     })
 
     const stopLbl = document.createElement('label')
@@ -1305,8 +1375,9 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       cb.addEventListener('change', () => {
         if (cb.checked) selectedFilePaths.add(f.relativePath)
         else selectedFilePaths.delete(f.relativePath)
-        renderActivePanel()
+        syncWorkspaceRunButton()
       })
+      fileCheckboxes.push(cb)
 
       const hit = createCheckboxHitbox(cb, `Include ${f.relativePath}`)
       const icon = createIcon('file', 13)
@@ -1329,19 +1400,12 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
     resultsHost.className = 'stack-sm'
     panelHost.append(resultsHost)
 
-    const renderWorkspaceResultsOnly = () => {
-      resultsHost.textContent = ''
-      if (!workspaceReport || workspaceReport.items.length === 0) return
-      resultsHost.append(
-        renderSummaryAndExportBar({
-          report: workspaceReport,
-          prefix: 'workspace-suite',
-          running: runningMode === 'workspace'
-        }),
-        renderRunResultsTable(workspaceReport.items, 'Workspace Suite Results')
-      )
-    }
-    renderWorkspaceResultsOnly()
+    workspaceResultsCtrl = createIncrementalResultsController(
+      resultsHost,
+      'Workspace Suite Results',
+      'workspace-suite'
+    )
+    workspaceResultsCtrl.renderFull(workspaceReport, runningMode === 'workspace')
 
     runWsBtn.addEventListener('click', () => {
       if (runningMode !== null) return
@@ -1373,6 +1437,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       void (async () => {
         const signal = activeAbort!.signal
         let stoppedEarly = false
+        let passedCnt = 0
         try {
           for (let fIdx = 0; fIdx < chosenFiles.length; fIdx++) {
             if (signal.aborted || closed) break
@@ -1399,7 +1464,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
                       ? { runtimeVars: { ...runtimeVars } }
                       : {})
                   },
-                  { signal }
+                  { signal, timeoutMs: 120_000 }
                 )
                 if (signal.aborted || closed) break
                 const res = payload.response
@@ -1413,7 +1478,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
                   res
                 )
               } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err)
+                const msg = formatErrorMessage(err)
                 item = {
                   requestName: reqLabel,
                   method: (meta?.method || 'GET').toUpperCase(),
@@ -1427,18 +1492,13 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
               }
 
               items.push(item)
-              const passedCnt = items.filter((it) => it.passed).length
-              workspaceReport = {
-                title,
-                startedAt: startedIso,
-                durationMs: Math.round(performance.now() - t0),
-                total: items.length,
-                passed: passedCnt,
-                failed: items.length - passedCnt,
-                items: [...items]
-              }
+              if (item.passed) passedCnt += 1
+              workspaceReport!.durationMs = Math.round(performance.now() - t0)
+              workspaceReport!.total = items.length
+              workspaceReport!.passed = passedCnt
+              workspaceReport!.failed = items.length - passedCnt
               if (!closed && activeTab === 'workspace') {
-                renderWorkspaceResultsOnly()
+                workspaceResultsCtrl?.appendRow(item, workspaceReport!, true)
               }
               if (workspaceStopOnFail && !item.passed) {
                 stoppedEarly = true

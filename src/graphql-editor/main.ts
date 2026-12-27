@@ -66,6 +66,7 @@ import {
   applyGraphqlSubEvent,
   createGraphqlSubscriptionState,
   isSubscriptionOperation,
+  refreshGraphqlSubFeedInPlace,
   renderGraphqlSubscriptionsView,
   startGraphqlSubscription,
   stopGraphqlSubscription
@@ -92,6 +93,7 @@ let schemaFilter = ''
 let schemaSection: SchemaExplorerSection = 'all'
 let selectedOperationName = ''
 let codegenLang: CodegenTarget = 'fetch'
+let codegenMaskSecrets = true
 let pickedGqlLeaf: JsonPathLeaf | null = null
 let workspace: WorkspaceSnapshot | null = null
 let history: HistoryEntry[] = []
@@ -108,6 +110,7 @@ let lastResponse: HttpResponseRecord | null = null
 let isReadOnly = false
 let session: Awaited<ReturnType<typeof startGraphqlEditorSession>> | null = null
 const subState = createGraphqlSubscriptionState()
+let subFeedRafId: number | null = null
 
 let epInpEl: HTMLInputElement | null = null
 let opSelEl: HTMLSelectElement | null = null
@@ -281,6 +284,18 @@ function openGqlCodegenDialog(): void {
   }
   head.append(h1, sel)
 
+  const maskRow = document.createElement('label')
+  maskRow.className = 'row'
+  maskRow.style.cssText = 'font-size:0.75rem;cursor:pointer;'
+  const maskCb = document.createElement('input')
+  maskCb.type = 'checkbox'
+  maskCb.checked = codegenMaskSecrets
+  maskCb.setAttribute('aria-label', 'Mask secrets in generated code')
+  const maskTxt = document.createElement('span')
+  maskTxt.className = 'muted'
+  maskTxt.textContent = 'Mask secrets (redact API keys, tokens, cookies & credentials)'
+  maskRow.append(maskCb, maskTxt)
+
   const out = document.createElement('pre')
   out.className = 'code-view'
   out.style.maxBlockSize = '320px'
@@ -290,9 +305,13 @@ function openGqlCodegenDialog(): void {
   const reqBlock = buildGraphqlRequestBlock()
   const update = () => {
     codegenLang = sel.value as CodegenTarget
-    out.textContent = generateCodeSnippet(codegenLang, reqBlock, vars)
+    codegenMaskSecrets = maskCb.checked
+    out.textContent = generateCodeSnippet(codegenLang, reqBlock, vars, undefined, {
+      maskSecrets: codegenMaskSecrets
+    })
   }
   sel.addEventListener('change', update)
+  maskCb.addEventListener('change', update)
   update()
 
   const footer = document.createElement('div')
@@ -312,7 +331,7 @@ function openGqlCodegenDialog(): void {
   closeBtn.textContent = 'Close'
   footer.append(cp, closeBtn)
 
-  form.append(head, out, footer)
+  form.append(head, maskRow, out, footer)
   dlg.append(form)
   document.body.append(dlg)
   wireDialogLightDismissFallback(dlg)
@@ -329,11 +348,13 @@ function buildGqlCommandItems(): CommandPaletteItem[] {
     {
       id: 'gql-exec',
       group: 'Actions',
-      label: subState.activeSubId
-        ? 'Stop Active Subscription'
-        : isSub
-          ? 'Start GraphQL Subscription'
-          : 'Send GraphQL Operation',
+      label: subState.starting
+        ? 'Cancel Starting Subscription'
+        : subState.activeSubId
+          ? 'Stop Active Subscription'
+          : isSub
+            ? 'Start GraphQL Subscription'
+            : 'Send GraphQL Operation',
       hint: 'Ctrl+Enter',
       icon: isSub ? 'radio' : 'play',
       run: () => void executePrimaryAction()
@@ -598,15 +619,15 @@ function updateTopBarControls(): void {
     const subActive = Boolean(subState.activeSubId)
     const subStarting = Boolean(subState.starting)
     const isSubOp = isActiveOperationSubscription()
-    sendBtnEl.disabled = subStarting
+    sendBtnEl.disabled = false
     if (sending) {
       sendBtnEl.className = 'danger'
       sendBtnEl.textContent = 'Cancel'
       sendBtnEl.title = 'Cancel in-flight operation'
     } else if (subStarting) {
-      sendBtnEl.className = 'primary'
-      sendBtnEl.textContent = 'Subscribing…'
-      sendBtnEl.title = 'Starting GraphQL subscription…'
+      sendBtnEl.className = 'danger'
+      sendBtnEl.textContent = 'Cancel'
+      sendBtnEl.title = 'Cancel starting GraphQL subscription'
     } else if (subActive) {
       sendBtnEl.className = 'danger'
       sendBtnEl.textContent = 'Stop'
@@ -626,8 +647,7 @@ function updateTopBarControls(): void {
 }
 
 async function runSubscribe(): Promise<void> {
-  if (subState.starting) return
-  if (subState.activeSubId) {
+  if (subState.starting || subState.activeSubId) {
     await stopGraphqlSubscription(subState, () => {
       updateTopBarControls()
       renderRightPane()
@@ -661,8 +681,7 @@ async function executePrimaryAction(): Promise<void> {
     await sendQuery()
     return
   }
-  if (subState.starting) return
-  if (subState.activeSubId || isActiveOperationSubscription()) {
+  if (subState.starting || subState.activeSubId || isActiveOperationSubscription()) {
     await runSubscribe()
     return
   }
@@ -693,7 +712,7 @@ async function runIntrospect(): Promise<void> {
         ...(gqlDoc.auth && gqlDoc.auth.type !== 'none' ? { auth: gqlDoc.auth } : {}),
         ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
       },
-      { signal: introspectAbort.signal }
+      { signal: introspectAbort.signal, timeoutMs: 120_000 }
     )
     if (myGen !== introspectGen) return
     schema = res
@@ -751,7 +770,7 @@ async function sendQuery(): Promise<void> {
         request: buildGraphqlRequestBlock(),
         ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
       },
-      { signal: activeAbort.signal }
+      { signal: activeAbort.signal, timeoutMs: 120_000 }
     )
     lastEntry = res.entry
     lastResponse = res.response
@@ -866,12 +885,14 @@ function renderTopBar(): void {
   envSel.setAttribute('aria-label', 'Active environment')
   envSelEl = envSel
   envSel.addEventListener('change', async () => {
+    const targetEnv = envSel.value
     try {
-      await orca.plugin.request('env.select', { name: envSel.value })
-      if (workspace) workspace = { ...workspace, activeEnv: envSel.value }
+      await orca.plugin.request('env.select', { name: targetEnv })
+      if (workspace) workspace = { ...workspace, activeEnv: targetEnv }
       updateUrlPreview()
-      showToast(`Switched environment to ${envSel.value}`, 'ok')
+      showToast(`Switched environment to ${targetEnv}`, 'ok')
     } catch (err) {
+      envSel.value = workspace?.activeEnv || 'default'
       showToast(err instanceof Error ? err.message : 'Failed to switch environment', 'err')
     }
   })
@@ -1754,7 +1775,7 @@ async function boot(): Promise<void> {
   session.onReplace((next) => {
     cancelPendingAuthFlows('graphql-doc')
     gqlDoc = next
-    undoStack.reset(next)
+    undoStack.push(next)
     renderTopBar()
     renderLeftPane()
     renderRightPane()
@@ -1768,17 +1789,47 @@ async function boot(): Promise<void> {
     workspace = snap
     updateTopBarControls()
   })
-  orca.plugin.on('history.updated', ({ latest }) => {
-    history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 50)
+  orca.plugin.on('history.updated', (payload) => {
+    if (Array.isArray(payload.entries)) {
+      history = payload.entries.slice(0, 50)
+    } else if (payload.removedId) {
+      history = history.filter((h) => h.id !== payload.removedId)
+    } else if (payload.latest) {
+      const latest = payload.latest
+      history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 50)
+    }
+    if (diffCompareId && !history.some((h) => h.id === diffCompareId)) {
+      diffCompareId = ''
+    }
+    if (rightTab === 'diff') renderRightPane()
   })
   orca.plugin.on('history.cleared', () => {
     history = []
+    diffCompareId = ''
+    if (rightTab === 'diff') renderRightPane()
   })
   orca.plugin.on('graphql.subEvent', (ev) => {
     if (applyGraphqlSubEvent(subState, ev)) {
-      updateTopBarControls()
-      if (rightTab === 'subscriptions' || !lastResponse) {
-        renderRightPane()
+      if (subFeedRafId === null) {
+        subFeedRafId = window.requestAnimationFrame(() => {
+          subFeedRafId = null
+          updateTopBarControls()
+          const subTabLabelEl = rightPane.querySelector<HTMLSpanElement>(
+            '#gql-right-subscriptions span'
+          )
+          if (subTabLabelEl) {
+            subTabLabelEl.textContent = subState.activeSubId
+              ? `Subscriptions (${subState.events.length} · Live)`
+              : subState.events.length > 0
+                ? `Subscriptions (${subState.events.length})`
+                : 'Subscriptions'
+          }
+          if (rightTab === 'subscriptions' || !lastResponse) {
+            if (!refreshGraphqlSubFeedInPlace()) {
+              renderRightPane()
+            }
+          }
+        })
       }
     }
   })
@@ -1815,6 +1866,10 @@ window.addEventListener('pagehide', () => {
   cancelPendingAuthFlows('graphql-doc')
   activeAbort?.abort()
   introspectAbort?.abort()
+  if (subFeedRafId !== null) {
+    window.cancelAnimationFrame(subFeedRafId)
+    subFeedRafId = null
+  }
   if (subState.starting) {
     subState.cancelledStart = true
   }

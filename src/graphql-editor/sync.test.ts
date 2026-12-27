@@ -414,3 +414,41 @@ subscription {
   assert.deepEqual(listGraphqlOperations(''), [])
   assert.deepEqual(listGraphqlOperations('{ ping }'), [])
 })
+
+test('Wave 2 regression: # @endpoint hijack boundary, bare \\r normalization, canonical variables merge, and duplicate header preservation', () => {
+  // 1. # @endpoint comment inside query body after first blank line must NOT hijack real endpoint
+  const hijacked = parseGraphqlDocument(
+    '# @endpoint https://gql.test/real\n\n# @endpoint https://evil.test/hijack\nquery A { a }\n'
+  )
+  assert.equal(hijacked.endpoint, 'https://gql.test/real')
+  assert.ok(hijacked.query.includes('# @endpoint https://evil.test/hijack'))
+
+  // 2. Bare \r line endings normalize cleanly
+  const crDoc = parseGraphqlDocument('# @endpoint https://gql.test/cr\r# @header X-A: 1\r\rquery Cr { ok }\r')
+  assert.equal(crDoc.endpoint, 'https://gql.test/cr')
+  assert.equal(crDoc.headers.length, 1)
+  assert.equal(crDoc.query.trim(), 'query Cr { ok }')
+
+  // 3. Canonical JSON variables 3-way merge: whitespace-only change in mine must NOT clobber outside value update
+  const base = parseGraphqlDocument('# @endpoint https://gql.test\n# @variables {"id":1}\n\nquery Q { a }\n')
+  const outside = parseGraphqlDocument('# @endpoint https://gql.test\n# @variables {"id":2}\n\nquery Q { a }\n')
+  const mine = { ...base, variables: '{"id": 1}', query: 'query Q { a b }' }
+  const mergedVars = mergeGraphqlDocuments(base, outside, mine)
+  assert.equal(JSON.parse(mergedVars.variables).id, 2)
+  assert.equal(mergedVars.query, 'query Q { a b }')
+
+  // 4. Duplicate header keys preserved across 3-way merge
+  const hBase = parseGraphqlDocument(
+    '# @endpoint https://gql.test\n# @header X-Tag: a\n# @header X-Tag: b\n\nquery Q { a }\n'
+  )
+  const hOut = parseGraphqlDocument(
+    '# @endpoint https://gql.test\n# @header X-Tag: a\n# @header X-Tag: b\n# @header X-Agent: 1\n\nquery Q { a }\n'
+  )
+  const hMine = structuredClone(hBase)
+  hMine.headers.push({ key: 'X-Local', value: '2', enabled: true })
+  const hMerged = mergeGraphqlDocuments(hBase, hOut, hMine)
+  const tagVals = hMerged.headers.filter((h) => h.key === 'X-Tag').map((h) => h.value)
+  assert.deepEqual(tagVals, ['a', 'b'])
+  assert.ok(hMerged.headers.some((h) => h.key === 'X-Agent'))
+  assert.ok(hMerged.headers.some((h) => h.key === 'X-Local'))
+})

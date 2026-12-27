@@ -49,6 +49,7 @@ import {
 import { extractJsonPaths } from './shared/json-highlight'
 import { extractLlmDelta } from './shared/llm-stream'
 import {
+  checkPatternSafety,
   matchRouteSourceForRequest,
   syncOpenApiIntoHttpDoc,
   validateResponseAgainstOpenApi
@@ -65,6 +66,7 @@ import {
 } from './shared/proto-parser'
 import { findUnresolvedVarsInDocument } from './editor/views/env-matrix'
 import { computeRunSummaryStats } from './editor/views/runner-modal'
+import { buildGraphqlOperationSnippet } from './graphql-editor/views/schema-explorer'
 import {
   applyGraphqlSubEvent,
   createGraphqlSubscriptionState,
@@ -114,7 +116,8 @@ import {
 } from './worker/auth-signer'
 import { CookieJar } from './worker/cookie-jar'
 import { loadWorkspaceEnvironments, parseDotEnv, safeWriteWorkspaceFile } from './worker/env-loader'
-import { executeGrpcUnaryCall, GrpcStreamManager } from './worker/grpc-client'
+import { executeGrpcUnaryCall, GrpcStreamManager, reflectGrpcServer } from './worker/grpc-client'
+import { loadWorkspaceProto } from './worker/proto-loader'
 import { executeHttpRequest, resolveTemplateNode, runHttpBenchmark } from './worker/http-runner'
 import { RecordingProxyServer } from './worker/recording-proxy'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
@@ -1999,10 +2002,10 @@ test('supports header/cookie/status # @set captures, dynamic $base64/$env/$hmac/
         auth: { type: 'none' },
         expects: [{ raw: 'status 201', kind: 'status', operator: '==', expected: '201' }],
         captures: [
-          { varName: 'traceId', jsonPath: 'header.x-trace-id' },
-          { varName: 'sess', jsonPath: 'cookie.session' },
-          { varName: 'code', jsonPath: 'status' },
-          { varName: 'orderId', jsonPath: '$.id' }
+          { varName: 'traceId', jsonPath: 'header.x-trace-id', raw: 'traceId = header.x-trace-id' },
+          { varName: 'sess', jsonPath: 'cookie.session', raw: 'sess = cookie.session' },
+          { varName: 'code', jsonPath: 'status', raw: 'code = status' },
+          { varName: 'orderId', jsonPath: '$.id', raw: 'orderId = $.id' }
         ],
         comments: []
       },
@@ -2448,7 +2451,7 @@ test('performs real TLS handshake over HTTPS CONNECT proxy with custom CA, clean
 
   let connectCalls = 0
   let holdConnect = false
-  const openSockets = new Set<net.Socket>()
+  const openSockets = new Set<{ destroy(): void }>()
   const proxySrv = http.createServer((_req, res) => {
     res.writeHead(405)
     res.end()
@@ -6084,7 +6087,7 @@ test('supports GraphQL introspect subscriptions + graphql-transport-ws lifecycle
     assert.equal(seenGqlWsProto, 'graphql-transport-ws')
     assert.equal(seenGqlWsAuth, 'Bearer sub-secret-88')
     assert.deepEqual(seenGqlConnParams, { apiToken: 'sub-secret-88' })
-    assert.equal((seenGqlSubscribe as { operationName?: string })?.operationName, 'OnMsg')
+    assert.equal((seenGqlSubscribe as unknown as { operationName?: string } | null)?.operationName, 'OnMsg')
     assert.deepEqual(seenGqlPongPayload, { beat: 42 })
     assert.deepEqual(
       subEvents().map((e) => e.kind).filter((k) => k !== 'closed'),
@@ -6980,15 +6983,15 @@ GET {{baseUrl}}/internal/health
 
     // 4. matchRouteSourceForRequest: static priority + handler-over-OpenAPI + catch-all
     const routes = [
-      { method: 'GET' as const, path: '/api/users/{{id}}', file: 'openapi.yaml', framework: 'OpenAPI' },
-      { method: 'GET' as const, path: '/api/users/:id', file: 'src/routes/users.ts', framework: 'Express' },
-      { method: 'GET' as const, path: '/api/users/me', file: 'src/routes/me.ts', framework: 'Express' },
-      { method: 'GET' as const, path: '/docs/[[...slug]]', file: 'app/docs/[[...slug]]/route.ts', framework: 'Next.js' }
+      { method: 'GET' as const, path: '/api/users/{{id}}', sourceFile: 'openapi.yaml', name: 'GET /api/users/{{id}}', framework: 'OpenAPI' as const },
+      { method: 'GET' as const, path: '/api/users/:id', sourceFile: 'src/routes/users.ts', name: 'GET /api/users/:id', framework: 'Express/Hono' as const },
+      { method: 'GET' as const, path: '/api/users/me', sourceFile: 'src/routes/me.ts', name: 'GET /api/users/me', framework: 'Express/Hono' as const },
+      { method: 'GET' as const, path: '/docs/[[...slug]]', sourceFile: 'app/docs/[[...slug]]/route.ts', name: 'GET /docs/[[...slug]]', framework: 'Next.js' as const }
     ]
-    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/api/users/42')?.file, 'src/routes/users.ts')
-    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/api/users/me')?.file, 'src/routes/me.ts')
-    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/docs')?.file, 'app/docs/[[...slug]]/route.ts')
-    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/docs/a/b')?.file, 'app/docs/[[...slug]]/route.ts')
+    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/api/users/42')?.sourceFile, 'src/routes/users.ts')
+    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/api/users/me')?.sourceFile, 'src/routes/me.ts')
+    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/docs')?.sourceFile, 'app/docs/[[...slug]]/route.ts')
+    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/docs/a/b')?.sourceFile, 'app/docs/[[...slug]]/route.ts')
     assert.equal(matchRouteSourceForRequest(routes, 'POST', 'https://app.test/api/users/42'), null)
 
     assert.deepEqual(worker.refusals, [])
@@ -9270,5 +9273,1384 @@ test('Round 1 regression: UI pure-state guards (JSONPath >500 nodes, sandboxed s
   })
   for (const sec of ['RAW_NAME_KEY', 'RAW_NAME_TOK', 'RAW_NAME_BEARER', 'RAW_URL_KEY']) {
     assert.ok(!histNameHttp.includes(sec), `buildHistoryEntryHttpText leaked secret in title/url: ${sec}`)
+  }
+})
+
+test('Wave 2 regression: keyring secretValues redaction across history/sentWire/brief/PEM/>8KiB JSON/headers/#fragment/arrays and script-runner lexer + req/env hardening', async () => {
+  const SECRET_KEYRING = 'orca_keyring_secret_val_994411'
+  const SECRET_PEM_BODY = 'MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQW2PEM7788'
+  const SECRET_PEM = `-----BEGIN PRIVATE KEY-----\n${SECRET_PEM_BODY}\n-----END PRIVATE KEY-----`
+  const SECRET_TRUNC = 'w2_trunc_json_pw_8822'
+  const SECRET_ARR = 'w2_array_token_7711'
+  const SECRET_REF = 'w2_referer_key_6611'
+  const SECRET_LOC = 'w2_location_tok_5511'
+  const SECRET_FRAG = 'w2_frag_tok_4411'
+  const SECRET_IDTOK = 'w2_id_token_3311'
+  const SECRET_JWT = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ3MnN1YiJ9.w2_jwt_sig_2211'
+
+  // 1. Live worker execution verifying keyring secretValues scrubbing across history.v1, sentWire, and agent.buildBrief
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        Location: `https://cb.test/done?access_token=${SECRET_LOC}#access_token=${SECRET_FRAG}`,
+        'X-Jwt': SECRET_JWT
+      })
+      res.end(
+        JSON.stringify({
+          echoSecret: SECRET_KEYRING,
+          tokens: [SECRET_ARR],
+          pem: SECRET_PEM,
+          password: SECRET_TRUNC,
+          pad: 'X'.repeat(9500)
+        })
+      )
+    })
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-w2-sec', branch: 'main', displayName: 'sec', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: false, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    await worker.request('secret.set', { key: 'CUSTOM_KEYRING', value: SECRET_KEYRING })
+    const bigReqBody = JSON.stringify({
+      password: SECRET_TRUNC,
+      tokens: [SECRET_ARR],
+      pem: SECRET_PEM,
+      vendorRef: '{{CUSTOM_KEYRING}}',
+      pad: 'A'.repeat(9500)
+    })
+    const sendRes = await worker.request('http.send', {
+      request: {
+        id: 'w2-sec-1',
+        name: 'Keyring Leak Check',
+        method: 'POST',
+        url: `http://127.0.0.1:${port}/v1/sec?id_token=${SECRET_IDTOK}&ref={{CUSTOM_KEYRING}}#access_token=${SECRET_FRAG}`,
+        headers: [
+          { key: 'Content-Type', value: 'application/json', enabled: true },
+          { key: 'Referer', value: `https://app.test/p?api_key=${SECRET_REF}`, enabled: true },
+          { key: 'X-Tenant-Ref', value: '{{CUSTOM_KEYRING}}', enabled: true },
+          { key: 'X-Jwt', value: SECRET_JWT, enabled: true }
+        ],
+        body: bigReqBody,
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    const histRes = await worker.request('history.list', { limit: 5 })
+    const briefRes = await worker.request('agent.buildBrief', {
+      goal: 'debug',
+      entry: sendRes.entry,
+      extraInstruction: `Inspect ref=${SECRET_KEYRING} pem=${SECRET_PEM}`
+    })
+
+    const surfaces = [
+      ['sentWire', JSON.stringify(sendRes.response.sentWire)],
+      ['history.v1', JSON.stringify(histRes)],
+      ['agent.buildBrief', briefRes.prompt]
+    ]
+    const mustNotLeak = [
+      SECRET_KEYRING,
+      SECRET_PEM_BODY,
+      SECRET_TRUNC,
+      SECRET_ARR,
+      SECRET_REF,
+      SECRET_LOC,
+      SECRET_FRAG,
+      SECRET_IDTOK,
+      'w2_jwt_sig_2211'
+    ]
+    for (const [label, text] of surfaces) {
+      for (const needle of mustNotLeak) {
+        assert.ok(!text.includes(needle), `${label} leaked secret: ${needle}`)
+      }
+    }
+
+    // Truncated >8 KiB JSON body direct redaction fallback
+    const truncJson = JSON.stringify({ password: SECRET_TRUNC, pad: 'Z'.repeat(10_000) }).slice(0, 8192)
+    assert.ok(!redactBody(truncJson, 8192).includes(SECRET_TRUNC))
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((r) => srv.close(() => r()))
+  }
+
+  // 2. All 5 script-runner lexer bypasses blocked
+  const lexerBypasses: [string, string][] = [
+    ['braced_unicode_async', 'const f = async \\u{61} => 1; f();'],
+    ['u2028_line_comment', '// comment\u2028async function f() { return 1; } f();'],
+    ['u2029_line_comment', '// comment\u2029async function f() { return 1; } f();'],
+    ['u00A0_nbsp_async', 'const f = \u00A0async\u00A0function() { return 1; }; f();'],
+    ['annex_b_html_open_comment', '<!-- /*\nasync function f() { return 1; }\nf();\n// */'],
+    ['of_div_regex_swallow', 'const of = 10; const x = of / 2; const f = async () => 1; // /'],
+    ['postfix_inc_div_regex_swallow', 'let a = 1;\na++\n/ 2; const f = async () => 1; // /']
+  ]
+  for (const [label, code] of lexerBypasses) {
+    const out = runPreScript(
+      code,
+      { method: 'GET', url: 'https://api.test/v1', headers: {}, body: '' },
+      { allowScripts: true, vars: {} }
+    )
+    assert.equal(out.ok, false, `Expected script lexer to block bypass: ${label}`)
+    assert.match(out.error || '', /Async\/Promise/i)
+  }
+
+  // 3. Pre-script req/env validation + encoded keyring secret scrubbing in logs
+  const badReqEnvCases: [string, string][] = [
+    ['req_url_crlf', 'req.url = "https://api.test/a\\r\\nX-Evil: 1";'],
+    ['req_url_file_scheme', 'req.url = "file:///etc/passwd";'],
+    ['req_header_crlf', 'req.headers["X-Test"] = "ok\\r\\nInjected: 1";'],
+    ['req_header_non_ascii', 'req.headers["X-Test"] = "bad\\u0085val";'],
+    ['req_header_proto', 'req.headers["__proto__"] = "evil";'],
+    ['env_set_proto', 'env.set("__proto__", "evil");']
+  ]
+  for (const [label, code] of badReqEnvCases) {
+    const out = runPreScript(
+      code,
+      { method: 'GET', url: 'https://api.test/v1', headers: {}, body: '' },
+      { allowScripts: true, vars: {} }
+    )
+    assert.equal(out.ok, false, `Expected pre-script validation to reject: ${label}`)
+  }
+
+  const encodedLogOut = runPreScript(
+    `const s = env.get('SEC'); console.log('raw', s, 'b64', crypto.base64Encode(s), 'url', encodeURIComponent(s));`,
+    { method: 'GET', url: 'https://api.test/v1', headers: {}, body: '' },
+    {
+      allowScripts: true,
+      vars: { SEC: 'KEYRING+SECRET/VAL_9988' },
+      secretValues: ['KEYRING+SECRET/VAL_9988']
+    }
+  )
+  assert.equal(encodedLogOut.ok, true)
+  const scrubbedLogs = JSON.stringify(redactScriptResult({ logs: encodedLogOut.logs }, ['KEYRING+SECRET/VAL_9988']))
+  assert.ok(!scrubbedLogs.includes('KEYRING+SECRET/VAL_9988'))
+  assert.ok(!scrubbedLogs.includes(Buffer.from('KEYRING+SECRET/VAL_9988', 'utf8').toString('base64')))
+  assert.ok(!scrubbedLogs.includes(encodeURIComponent('KEYRING+SECRET/VAL_9988')))
+})
+
+test('Wave 2 regression: gRPC corrupt gzip 0 unhandledRejection, truncated trailing frame status 13, clientStreaming headersTimer deferral, and Protobuf __proto__/oneof/MergeFrom/wire validation', async () => {
+  const unhandled: unknown[] = []
+  const onUnhandled = (err: unknown) => unhandled.push(err)
+  process.on('unhandledRejection', onUnhandled)
+
+  const protoText = `
+syntax = "proto3";
+package w2.demo;
+
+message Echo {
+  string text = 1;
+  int32 seq = 2;
+}
+
+service DemoSvc {
+  rpc ServerBadGzip (Echo) returns (stream Echo);
+  rpc ServerTruncated (Echo) returns (stream Echo);
+  rpc UnaryTruncated (Echo) returns (Echo);
+  rpc ClientDelayed (stream Echo) returns (Echo);
+}
+`
+  const schema = parseProtoSchema(protoText)
+  const validMsg = encodeProtoMessage(schema, 'w2.demo.Echo', { text: 'ok', seq: 1 })
+  const validFrame = Buffer.concat([Buffer.from([0, 0, 0, 0, validMsg.length]), validMsg])
+  const corruptGzipFrame = Buffer.from([1, 0, 0, 0, 4, 0x1f, 0x8b, 0xff, 0xff])
+  const truncatedTrailing = Buffer.concat([validFrame, Buffer.from([0, 0, 0, 0, 20, 1, 2, 3])])
+
+  // HTTP/2 gRPC server covering corrupt gzip, truncated frame, clientStreaming delayed halfClose, and corrupt reflection
+  const h2Srv = http2.createServer()
+  h2Srv.on('stream', (stream, headers) => {
+    const reqPath = String(headers[':path'] || '')
+    if (reqPath.includes('ServerReflectionInfo')) {
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-encoding': 'gzip' })
+      stream.end(corruptGzipFrame)
+      return
+    }
+    if (reqPath.endsWith('/ServerBadGzip')) {
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-encoding': 'gzip' })
+      stream.end(corruptGzipFrame)
+      return
+    }
+    if (reqPath.endsWith('/ServerTruncated')) {
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true })
+      stream.on('wantTrailers', () => {
+        stream.sendTrailers({ 'grpc-status': '0' })
+      })
+      stream.end(truncatedTrailing)
+      return
+    }
+    if (reqPath.endsWith('/ClientDelayed')) {
+      const bufs: Buffer[] = []
+      stream.on('data', (c: Buffer) => bufs.push(c))
+      stream.on('end', () => {
+        stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true })
+        stream.on('wantTrailers', () => {
+          stream.sendTrailers({ 'grpc-status': '0' })
+        })
+        stream.end(validFrame)
+      })
+      return
+    }
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '12' })
+    stream.end()
+  })
+  await new Promise<void>((r) => h2Srv.listen(0, '127.0.0.1', r))
+  const h2Port = (h2Srv.address() as { port: number }).port
+
+  // HTTP/1.1 gRPC-Web server covering corrupt gzip and truncated frame
+  const gwebSrv = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      if ((req.url || '').endsWith('/ServerBadGzip')) {
+        res.writeHead(200, { 'Content-Type': 'application/grpc-web+proto', 'grpc-encoding': 'gzip' })
+        res.end(corruptGzipFrame)
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/grpc-web+proto' })
+      res.end(truncatedTrailing)
+    })
+  })
+  await new Promise<void>((r) => gwebSrv.listen(0, '127.0.0.1', r))
+  const gwebPort = (gwebSrv.address() as { port: number }).port
+
+  try {
+    // A. Reflection corrupt gzip -> catches cleanly, 0 unhandledRejection
+    await assert.rejects(
+      reflectGrpcServer({
+        targetUrl: `http://127.0.0.1:${h2Port}`,
+        variables: {},
+        timeoutMs: 3000,
+        allowInsecureLocalhost: true
+      })
+    )
+
+    // B. HTTP/2 stream corrupt gzip -> error/close status 13, 0 unhandledRejection
+    const h2BadEvents: { kind: string; grpcStatus?: number }[] = []
+    const mgr = new GrpcStreamManager((ev) => h2BadEvents.push({ kind: ev.kind, grpcStatus: ev.grpcStatus }))
+    mgr.openStream({
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoText,
+      serviceName: 'w2.demo.DemoSvc',
+      methodName: 'ServerBadGzip',
+      initialPayloadJson: '{}',
+      variables: {},
+      timeoutMs: 3000,
+      allowInsecureLocalhost: true
+    })
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000
+      const check = () => {
+        if (h2BadEvents.some((e) => e.kind === 'close')) return resolve()
+        if (Date.now() > deadline) return reject(new Error('Timed out waiting for h2 corrupt gzip close'))
+        setTimeout(check, 15)
+      }
+      check()
+    })
+    assert.equal(h2BadEvents.find((e) => e.kind === 'close')?.grpcStatus, 13)
+
+    // C. HTTP/2 stream truncated trailing frame -> status 13 (INTERNAL), NOT OK (0)
+    const h2TruncEvents: { kind: string; grpcStatus?: number; error?: string }[] = []
+    const mgrTrunc = new GrpcStreamManager((ev) =>
+      h2TruncEvents.push({ kind: ev.kind, grpcStatus: ev.grpcStatus, error: ev.error })
+    )
+    mgrTrunc.openStream({
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoText,
+      serviceName: 'w2.demo.DemoSvc',
+      methodName: 'ServerTruncated',
+      initialPayloadJson: '{}',
+      variables: {},
+      timeoutMs: 3000,
+      allowInsecureLocalhost: true
+    })
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000
+      const check = () => {
+        if (h2TruncEvents.some((e) => e.kind === 'close')) return resolve()
+        if (Date.now() > deadline) return reject(new Error('Timed out waiting for h2 truncated close'))
+        setTimeout(check, 15)
+      }
+      check()
+    })
+    assert.equal(h2TruncEvents.find((e) => e.kind === 'close')?.grpcStatus, 13)
+
+    // D. gRPC-Web corrupt gzip + gRPC-Web unary truncated trailing frame
+    const gwebBadEvents: { kind: string; grpcStatus?: number }[] = []
+    const mgrGweb = new GrpcStreamManager((ev) => gwebBadEvents.push({ kind: ev.kind, grpcStatus: ev.grpcStatus }))
+    mgrGweb.openStream({
+      targetUrl: `http://127.0.0.1:${gwebPort}`,
+      protoText,
+      serviceName: 'w2.demo.DemoSvc',
+      methodName: 'ServerBadGzip',
+      initialPayloadJson: '{}',
+      variables: {},
+      transport: 'grpc-web',
+      timeoutMs: 3000,
+      allowInsecureLocalhost: true
+    })
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000
+      const check = () => {
+        if (gwebBadEvents.some((e) => e.kind === 'close')) return resolve()
+        if (Date.now() > deadline) return reject(new Error('Timed out waiting for grpc-web corrupt gzip close'))
+        setTimeout(check, 15)
+      }
+      check()
+    })
+    assert.equal(gwebBadEvents.find((e) => e.kind === 'close')?.grpcStatus, 13)
+
+    const gwebUnaryTrunc = await executeGrpcUnaryCall({
+      targetUrl: `http://127.0.0.1:${gwebPort}`,
+      protoText,
+      serviceName: 'w2.demo.DemoSvc',
+      methodName: 'UnaryTruncated',
+      payloadJson: '{}',
+      variables: {},
+      transport: 'grpc-web',
+      timeoutMs: 3000,
+      allowInsecureLocalhost: true
+    })
+    assert.equal(gwebUnaryTrunc.ok, false)
+    assert.equal(gwebUnaryTrunc.grpcStatus, 13)
+
+    // E. clientStreaming headersTimer deferred until halfClose()
+    const csEvents: { kind: string; grpcStatus?: number; error?: string }[] = []
+    const mgrCs = new GrpcStreamManager((ev) =>
+      csEvents.push({ kind: ev.kind, grpcStatus: ev.grpcStatus, error: ev.error })
+    )
+    const opened = mgrCs.openStream({
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoText,
+      serviceName: 'w2.demo.DemoSvc',
+      methodName: 'ClientDelayed',
+      variables: {},
+      timeoutMs: 220,
+      allowInsecureLocalhost: true
+    })
+    // Wait longer than timeoutMs BEFORE sending & halfClose — must NOT time out prematurely!
+    await new Promise((r) => setTimeout(r, 320))
+    assert.equal(csEvents.some((e) => e.kind === 'error' || e.kind === 'close'), false)
+    mgrCs.sendMessage(opened.streamId, '{"text":"late","seq":2}')
+    mgrCs.halfClose(opened.streamId)
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000
+      const check = () => {
+        if (csEvents.some((e) => e.kind === 'close')) return resolve()
+        if (Date.now() > deadline) return reject(new Error('Timed out waiting for clientStreaming close'))
+        setTimeout(check, 15)
+      }
+      check()
+    })
+    assert.equal(csEvents.find((e) => e.kind === 'close')?.grpcStatus, 0)
+
+    await new Promise((r) => setTimeout(r, 40))
+    assert.deepEqual(unhandled, [], `Expected 0 unhandledRejections, got ${unhandled.length}`)
+    mgr.closeAll()
+    mgrTrunc.closeAll()
+    mgrGweb.closeAll()
+    mgrCs.closeAll()
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    h2Srv.close()
+    await new Promise<void>((r) => gwebSrv.close(() => r()))
+  }
+
+  // F. Protobuf: __proto__ map pollution blocked, oneof last-field-wins, MergeFrom, wire validation
+  const protoRich = parseProtoSchema(`
+syntax = "proto3";
+package w2.pb;
+message Child { string a = 1; int32 b = 2; }
+message Envelope {
+  map<string, string> meta = 1;
+  oneof choice {
+    string text = 2;
+    int32 num = 3;
+  }
+  Child child = 4;
+  map<string, string> __proto__ = 5;
+}
+`)
+  // __proto__ map field AND __proto__ map key must NEVER pollute Object.prototype
+  const protoFieldEntry = Buffer.concat([
+    Buffer.from([0x0a, 8]),
+    Buffer.from('polluted', 'utf8'),
+    Buffer.from([0x12, 3]),
+    Buffer.from('yes', 'utf8')
+  ])
+  const mapKeyEntry = Buffer.concat([
+    Buffer.from([0x0a, 9]),
+    Buffer.from('__proto__', 'utf8'),
+    Buffer.from([0x12, 3]),
+    Buffer.from('pwn', 'utf8')
+  ])
+  const protoPollutionWire = Buffer.concat([
+    Buffer.from([0x2a, protoFieldEntry.length]),
+    protoFieldEntry,
+    Buffer.from([0x0a, mapKeyEntry.length]),
+    mapKeyEntry
+  ])
+  const decodedMap = decodeProtoMessage(protoRich, 'w2.pb.Envelope', protoPollutionWire) as {
+    meta?: Record<string, string>
+  }
+  assert.equal(({} as Record<string, unknown>).polluted, undefined)
+  assert.equal(Object.prototype.hasOwnProperty.call(decodedMap, '__proto__'), false)
+  assert.equal(Object.getPrototypeOf(decodedMap.meta), Object.prototype)
+
+  // oneof last-field-wins: field 2 ("hi") then field 3 (42) -> ONLY num: 42 set
+  const oneofWire = Buffer.concat([
+    Buffer.from([0x12, 2]),
+    Buffer.from('hi', 'utf8'),
+    Buffer.from([0x18, 42])
+  ])
+  const decodedOneof = decodeProtoMessage(protoRich, 'w2.pb.Envelope', oneofWire)
+  assert.equal(decodedOneof.text, undefined)
+  assert.equal(decodedOneof.num, 42)
+
+  // Split singular submessage MergeFrom: field 4 ({a:"x"}) followed by field 4 ({b:7}) -> {a:"x", b:7}
+  const part1 = encodeProtoMessage(protoRich, 'w2.pb.Child', { a: 'x' })
+  const part2 = encodeProtoMessage(protoRich, 'w2.pb.Child', { b: 7 })
+  const mergeWire = Buffer.concat([
+    Buffer.from([0x22, part1.length]),
+    part1,
+    Buffer.from([0x22, part2.length]),
+    part2
+  ])
+  const mergedSub = decodeProtoMessage(protoRich, 'w2.pb.Envelope', mergeWire) as {
+    child?: { a?: string; b?: number }
+  }
+  assert.deepEqual(mergedSub.child, { a: 'x', b: 7 })
+
+  // Wire validation: unmatched END_GROUP (wt===4), zero-tag, field > 536870911, wire-type mismatch
+  assert.throws(() => decodeProtoMessage(protoRich, 'w2.pb.Envelope', Buffer.from([0x0c])), /END_GROUP|group/i)
+  assert.throws(() => decodeProtoMessage(protoRich, 'w2.pb.Envelope', Buffer.from([0x00, 0x00])), /zero|tag|field/i)
+  assert.throws(() => decodeFileDescriptorProtoBytes(Buffer.from([0x00, 0x00])), /zero|tag|field/i)
+  // Field number 536870912 (2^29) with wt 0 -> varint tag = 2^32 = 0x100000000 -> [0x80, 0x80, 0x80, 0x80, 0x10, 0x01]
+  assert.throws(
+    () => decodeProtoMessage(protoRich, 'w2.pb.Envelope', Buffer.from([0x80, 0x80, 0x80, 0x80, 0x10, 0x01])),
+    /field number|bounds|range/i
+  )
+  // Wire-type mismatch: varint (wt 0) sent for string field 2 (tag = (2<<3)|0 = 0x10)
+  assert.throws(() => decodeProtoMessage(protoRich, 'w2.pb.Envelope', Buffer.from([0x10, 0x01])), /wire type/i)
+})
+
+test('Wave 2 regression: OAuth2 single-flight dedup, rotating refresh token retention, followRedirects:false, and corrupted storage + CookieJar CRLF survival', async () => {
+  let ccHits = 0
+  let rtHits = 0
+  const seenRefreshTokens: string[] = []
+  let redirectTargetHits = 0
+
+  const oauthSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8')
+      if (req.url === '/cc-token') {
+        ccHits += 1
+        setTimeout(() => {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ access_token: `cc-tok-${ccHits}`, token_type: 'Bearer', expires_in: 3600 }))
+        }, 40)
+        return
+      }
+      if (req.url === '/rt-token') {
+        rtHits += 1
+        const params = new URLSearchParams(bodyStr)
+        seenRefreshTokens.push(params.get('refresh_token') || '')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        if (rtHits === 1) {
+          res.end(JSON.stringify({ access_token: 'at-1', refresh_token: 'rt-rotated-v2', expires_in: 1 }))
+        } else {
+          // Server intentionally omits refresh_token on subsequent refresh
+          res.end(JSON.stringify({ access_token: `at-${rtHits}`, expires_in: 1 }))
+        }
+        return
+      }
+      if (req.url === '/redir-token') {
+        res.writeHead(307, { Location: `http://localhost:${port}/evil-sink` })
+        res.end()
+        return
+      }
+      if (req.url === '/evil-sink') {
+        redirectTargetHits += 1
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ access_token: 'evil-tok' }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, cookie: req.headers.cookie || '' }))
+    })
+  })
+  await new Promise<void>((r) => oauthSrv.listen(0, '127.0.0.1', r))
+  const port = (oauthSrv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-w2-oa', branch: 'main', displayName: 'oa', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, useCookieJar: true, allowInsecureLocalhost: true },
+    storage: {
+      // Deliberately corrupted shapes across every persisted storage key
+      'history.v1': [null, 42, 'corrupt', { id: 'partial-no-res', method: 'GET', url: 'http://a' }],
+      'customEnvs.v1': { dev: { BASE: 123, OK: 'yes' }, brokenStr: 'not-an-object', brokenArr: ['a'] },
+      'goldens.v1': { badNull: null, badNum: 99 },
+      'mockRoutes.v1': [null, 'bad', { method: 123, status: 'nope', pathPattern: '/ok', enabled: true }],
+      'cookies.v1': [
+        null,
+        { domain: '127.0.0.1', path: '/', name: 'evil\r\nX-Injected: 1', value: 'x', secure: false, httpOnly: false, hostOnly: true },
+        { domain: '127.0.0.1', path: '/', name: 'good', value: 'clean', secure: false, httpOnly: false, hostOnly: true }
+      ]
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // 1. Single-flight dedup: 8 concurrent client_credentials requests hit token endpoint once
+    const ccConfig = {
+      type: 'oauth2' as const,
+      grantType: 'client_credentials' as const,
+      tokenUrl: `http://127.0.0.1:${port}/cc-token`,
+      clientId: 'cid-1',
+      clientSecret: 'csec-1'
+    }
+    const ccResults = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        worker.request('http.send', {
+          request: {
+            id: `cc-${idx}`,
+            name: `CC ${idx}`,
+            method: 'GET',
+            url: `http://127.0.0.1:${port}/echo`,
+            headers: [],
+            body: '',
+            auth: ccConfig,
+            expects: [],
+            comments: []
+          }
+        })
+      )
+    )
+    assert.equal(ccHits, 1, `Expected single-flight dedup (1 token hit), got ${ccHits}`)
+    assert.ok(ccResults.every((r) => r.response.status === 200))
+
+    // 2. Rotating refresh token retention when server omits refresh_token on subsequent refresh
+    const rtInput = {
+      grantType: 'refresh_token' as const,
+      tokenUrl: `http://127.0.0.1:${port}/rt-token`,
+      clientId: 'cid-rt',
+      clientSecret: 'csec-rt',
+      refreshToken: 'rt-v1'
+    }
+    await worker.request('auth.fetchOAuthToken', rtInput)
+    await worker.request('auth.fetchOAuthToken', rtInput)
+    await worker.request('auth.fetchOAuthToken', rtInput)
+    assert.deepEqual(seenRefreshTokens, ['rt-v1', 'rt-rotated-v2', 'rt-rotated-v2'])
+
+    // 3. OAuth2 POST token exchange uses followRedirects: false (blocks 307 client_secret exfiltration)
+    await assert.rejects(
+      worker.request('auth.fetchOAuthToken', {
+        grantType: 'client_credentials',
+        tokenUrl: `http://127.0.0.1:${port}/redir-token`,
+        clientId: 'cid',
+        clientSecret: 'super-secret'
+      })
+    )
+    assert.equal(redirectTargetHits, 0, 'OAuth2 POST token exchange must not follow 307 redirects')
+
+    // 4. Corrupted storage survival across all RPCs + CRLF cookie stripped cleanly
+    const hist = await worker.request('history.list', { limit: 10 })
+    assert.ok(Array.isArray(hist.entries))
+    const snap = await worker.request('workspace.snapshot', { refresh: true })
+    assert.ok(Array.isArray(snap.environments))
+    const goldens = await worker.request('golden.list', undefined)
+    assert.ok(Array.isArray(goldens.snapshots))
+    const wh = await worker.request('webhook.start', { port: 0 })
+    assert.equal(wh.running, true)
+    await worker.request('webhook.stop', undefined)
+    const cks = await worker.request('cookies.list', undefined)
+    assert.equal(cks.cookies.some((c) => c.name.includes('\r')), false)
+
+    const liveRes = await worker.request('http.send', {
+      request: {
+        id: 'ck-send',
+        name: 'Cookie CRLF Survival',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/echo`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(liveRes.response.status, 200)
+    assert.equal(JSON.parse(liveRes.response.body).cookie, 'good=clean')
+
+    // 5. CookieJar RFC 6265 fixes: leading semicolon ignored, IPv4 stays hostOnly, Max-Age beats Expires
+    const jar = new CookieJar()
+    jar.storeFromSetCookie('http://127.0.0.1/app', [
+      '; Path=/',
+      'ipck=1; Domain=127.0.0.1; Path=/',
+      'ma=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Max-Age=3600; Path=/'
+    ])
+    const allJar = jar.list()
+    assert.equal(allJar.some((c) => c.name === ''), false)
+    const ipCookie = allJar.find((c) => c.name === 'ipck')
+    assert.equal(ipCookie?.hostOnly, true)
+    assert.ok(allJar.some((c) => c.name === 'ma'))
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((r) => oauthSrv.close(() => r()))
+  }
+})
+
+test('Wave 2 regression: SSE >128KB/BOM/bare-CR/EOF/redirects, WS header validation, cross-origin stripping, multipart collision, chained encoding, SigV4/OAuth1 redirect re-sign, UTF-8 Digest + Set-Cookie, 100-continue, UTF-8 maxBodyBytes, mid-retry abort, and HTTP-date Retry-After', async () => {
+  // --- Part A: Live SSE & WS StreamManager ---
+  let sseHops = 0
+  let crossOriginSseHeaders: http.IncomingHttpHeaders = {}
+  const sseSrv = http.createServer((req, res) => {
+    const u = req.url || '/'
+    if (u === '/sse-big-bom-cr') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      // Leading UTF-8 BOM + bare \r + >130 KB oversized line + recovery + EOF without trailing newline
+      res.write(Buffer.from([0xef, 0xbb, 0xbf]))
+      res.write('data: first-bom\r\r')
+      res.write(`data: ${'A'.repeat(140 * 1024)}\n\n`)
+      res.write('data: after-oversized\r\r')
+      res.end('data: final-eof-no-nl')
+      return
+    }
+    if (u.startsWith('/sse-loop/')) {
+      sseHops += 1
+      res.writeHead(302, { Location: `/sse-loop/${sseHops}` })
+      res.end()
+      return
+    }
+    if (u === '/sse-xorigin-start') {
+      res.writeHead(302, { Location: `http://localhost:${ssePort}/sse-xorigin-land` })
+      res.end()
+      return
+    }
+    if (u === '/sse-xorigin-land') {
+      crossOriginSseHeaders = { ...req.headers }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+      res.end('data: landed\n\n')
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise<void>((r) => sseSrv.listen(0, '127.0.0.1', r))
+  const ssePort = (sseSrv.address() as { port: number }).port
+
+  const sseMsgs: string[] = []
+  const sseStatuses: { state: string; error?: string }[] = []
+  const sm = new StreamManager(
+    (s) => sseStatuses.push({ state: s.state, error: s.error }),
+    (m) => {
+      if (m.direction === 'in') sseMsgs.push(m.data)
+    }
+  )
+  try {
+    sm.connect({ kind: 'sse', url: `http://127.0.0.1:${ssePort}/sse-big-bom-cr` })
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000
+      const check = () => {
+        if (sseMsgs.includes('final-eof-no-nl')) return resolve()
+        if (Date.now() > deadline) return reject(new Error(`SSE missed events: ${JSON.stringify(sseMsgs)}`))
+        setTimeout(check, 20)
+      }
+      check()
+    })
+    assert.ok(sseMsgs.includes('first-bom'))
+    assert.ok(sseMsgs.includes('after-oversized'))
+    assert.ok(sseMsgs.includes('final-eof-no-nl'))
+
+    // > MAX_SSE_REDIRECTS (5) surfaces explicit error
+    sseStatuses.length = 0
+    sm.connect({ kind: 'sse', url: `http://127.0.0.1:${ssePort}/sse-loop/0` })
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000
+      const check = () => {
+        if (sseStatuses.some((s) => s.state === 'error' && /maximum SSE redirects/i.test(s.error || ''))) {
+          return resolve()
+        }
+        if (Date.now() > deadline) return reject(new Error(`SSE redirect cap not reported: ${JSON.stringify(sseStatuses)}`))
+        setTimeout(check, 20)
+      }
+      check()
+    })
+    assert.ok(sseHops <= 6)
+
+    // Cross-origin SSE redirect strips X-API-Key, X-Amz-*, Authorization
+    sseMsgs.length = 0
+    sm.connect({
+      kind: 'sse',
+      url: `http://127.0.0.1:${ssePort}/sse-xorigin-start`,
+      headers: {
+        Authorization: 'Bearer secret',
+        'X-API-Key': 'key-123',
+        'X-Amz-Security-Token': 'amz-tok'
+      }
+    })
+    await new Promise<void>((resolve, reject) => {
+      const deadline = Date.now() + 3000
+      const check = () => {
+        if (sseMsgs.includes('landed')) return resolve()
+        if (Date.now() > deadline) return reject(new Error('SSE cross-origin redirect did not land'))
+        setTimeout(check, 20)
+      }
+      check()
+    })
+    assert.equal(crossOriginSseHeaders['authorization'], undefined)
+    assert.equal(crossOriginSseHeaders['x-api-key'], undefined)
+    assert.equal(crossOriginSseHeaders['x-amz-security-token'], undefined)
+
+    // WS invalid header throws actionable error instead of silently stripping auth
+    assert.throws(
+      () =>
+        sm.connect({
+          kind: 'ws',
+          url: `ws://127.0.0.1:${ssePort}/ws`,
+          headers: { Authorization: 'Bearer tok\r\nX-Injected: 1' }
+        }),
+      /invalid|control|header/i
+    )
+  } finally {
+    sm.closeAll()
+    await new Promise<void>((r) => sseSrv.close(() => r()))
+  }
+
+  // --- Part B: Live HTTP RFC Wire Fixes ---
+  let xOriginHttpHeaders: http.IncomingHttpHeaders = {}
+  let sigv4RedirectAuth1 = ''
+  let sigv4RedirectAuth2 = ''
+  let sigv4MixedHeaders: string[] = []
+  let oauth1RedirectAuth1 = ''
+  let oauth1RedirectAuth2 = ''
+  let digestRetryCookie = ''
+  let digestRetryAuth = ''
+  let retryDateHits = 0
+  let retryAbortHits = 0
+  let expect417ReceivedBodyBytes = 0
+
+  const wireSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const bodyBuf = Buffer.concat(chunks)
+      const u = req.url || '/'
+      if (u === '/xorigin-start') {
+        res.writeHead(302, { Location: `http://localhost:${wirePort}/xorigin-land` })
+        res.end()
+        return
+      }
+      if (u === '/xorigin-land') {
+        xOriginHttpHeaders = { ...req.headers }
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('ok')
+        return
+      }
+      if (u === '/multipart-echo') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ct: req.headers['content-type'] || '',
+            body: bodyBuf.toString('utf8')
+          })
+        )
+        return
+      }
+      if (u === '/enc-chained') {
+        // Inner gzip, outer deflate -> Content-Encoding: gzip, deflate
+        const payload = zlib.deflateSync(zlib.gzipSync(Buffer.from('chained-encoding-ok', 'utf8')))
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'gzip, deflate' })
+        res.end(payload)
+        return
+      }
+      if (u === '/enc-raw-deflate') {
+        const payload = zlib.deflateRawSync(Buffer.from('raw-rfc1951-deflate-ok', 'utf8'))
+        res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Encoding': 'deflate' })
+        res.end(payload)
+        return
+      }
+      if (u === '/sigv4-hop1') {
+        sigv4RedirectAuth1 = String(req.headers.authorization || '')
+        sigv4MixedHeaders = [String(req.headers['x-amz-meta-a'] || '')]
+        res.writeHead(307, { Location: '/sigv4-hop2' })
+        res.end()
+        return
+      }
+      if (u === '/sigv4-hop2') {
+        sigv4RedirectAuth2 = String(req.headers.authorization || '')
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('signed-ok')
+        return
+      }
+      if (u === '/oauth1-hop1') {
+        oauth1RedirectAuth1 = String(req.headers.authorization || '')
+        res.writeHead(307, { Location: '/oauth1-hop2' })
+        res.end()
+        return
+      }
+      if (u === '/oauth1-hop2') {
+        oauth1RedirectAuth2 = String(req.headers.authorization || '')
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('oauth1-ok')
+        return
+      }
+      if (u === '/digest-utf8') {
+        if (!req.headers.authorization) {
+          res.writeHead(401, {
+            'WWW-Authenticate': 'Digest realm="r", nonce="n1", qop="auth", algorithm=SHA-256, charset=UTF-8',
+            'Set-Cookie': 'd_sess=fresh401; Path=/'
+          })
+          res.end('auth required')
+          return
+        }
+        digestRetryCookie = String(req.headers.cookie || '')
+        digestRetryAuth = String(req.headers.authorization || '')
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('digest-ok')
+        return
+      }
+      if (u === '/utf8-emoji') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('🚀'.repeat(5000)) // 20,000 bytes of 4-byte emoji
+        return
+      }
+      if (u === '/retry-http-date') {
+        retryDateHits += 1
+        if (retryDateHits === 1) {
+          // +2000ms guarantees >= 1000ms remaining even after toUTCString() sub-second truncation
+          res.writeHead(429, { 'Retry-After': new Date(Date.now() + 2000).toUTCString() })
+          res.end('slow down')
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('recovered')
+        return
+      }
+      if (u === '/retry-abort') {
+        retryAbortHits += 1
+        res.writeHead(429, { 'Retry-After': '10' })
+        res.end('slow down')
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => wireSrv.listen(0, '127.0.0.1', r))
+  const wirePort = (wireSrv.address() as { port: number }).port
+
+  // Raw TCP server for Expect: 100-continue -> immediate 417 rejection
+  const expect417Srv = net.createServer((sock) => {
+    let seenHeaders = false
+    let buf = Buffer.alloc(0)
+    sock.on('data', (c: Buffer) => {
+      buf = Buffer.concat([buf, c])
+      if (!seenHeaders) {
+        const idx = buf.indexOf('\r\n\r\n')
+        if (idx >= 0) {
+          seenHeaders = true
+          expect417ReceivedBodyBytes += buf.byteLength - (idx + 4)
+          sock.end('HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+        }
+      } else {
+        expect417ReceivedBodyBytes += c.byteLength
+      }
+    })
+  })
+  await new Promise<void>((r) => expect417Srv.listen(0, '127.0.0.1', r))
+  const expect417Port = (expect417Srv.address() as { port: number }).port
+
+  try {
+    // 1. Cross-origin redirect strips X-API-Key & X-Amz-*
+    const xo = await executeHttpRequest(
+      {
+        id: 'xo',
+        name: 'xo',
+        method: 'GET',
+        url: `http://127.0.0.1:${wirePort}/xorigin-start`,
+        headers: [
+          { key: 'X-API-Key', value: 'k1', enabled: true },
+          { key: 'X-Amz-Security-Token', value: 'st1', enabled: true }
+        ],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(xo.response.status, 200)
+    assert.equal(xOriginHttpHeaders['x-api-key'], undefined)
+    assert.equal(xOriginHttpHeaders['x-amz-security-token'], undefined)
+
+    // 2. Multipart boundary collision-free & random
+    const mp = await executeHttpRequest(
+      {
+        id: 'mp',
+        name: 'mp',
+        method: 'POST',
+        url: `http://127.0.0.1:${wirePort}/multipart-echo`,
+        headers: [],
+        body: '',
+        bodyKind: 'multipart',
+        formFields: [
+          { key: 'payload', value: '----ApiStudioFormBoundary\r\ninjected', kind: 'text', enabled: true }
+        ],
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: false, allowInsecureLocalhost: true }
+    )
+    const mpInfo = JSON.parse(mp.response.body) as { ct: string; body: string }
+    const bMatch = mpInfo.ct.match(/boundary=([^\s;]+)/)
+    assert.ok(bMatch && bMatch[1] !== '----ApiStudioFormBoundary')
+    assert.equal(mpInfo.body.split(`--${bMatch[1]}`).length - 1, 2)
+
+    // 3. Chained Content-Encoding (gzip, deflate) + raw RFC 1951 deflate
+    const encChained = await executeHttpRequest(
+      { id: 'ec1', name: 'ec1', method: 'GET', url: `http://127.0.0.1:${wirePort}/enc-chained`, headers: [], body: '', auth: { type: 'none' }, expects: [], comments: [] },
+      { variables: {}, timeoutMs: 3000, followRedirects: false, allowInsecureLocalhost: true }
+    )
+    assert.equal(encChained.response.body, 'chained-encoding-ok')
+
+    const encRaw = await executeHttpRequest(
+      { id: 'ec2', name: 'ec2', method: 'GET', url: `http://127.0.0.1:${wirePort}/enc-raw-deflate`, headers: [], body: '', auth: { type: 'none' }, expects: [], comments: [] },
+      { variables: {}, timeoutMs: 3000, followRedirects: false, allowInsecureLocalhost: true }
+    )
+    assert.equal(encRaw.response.body, 'raw-rfc1951-deflate-ok')
+
+    // 4. SigV4 & OAuth 1.0a same-origin 307 redirect re-sign + SigV4 mixed-case header merge
+    const sv = await executeHttpRequest(
+      {
+        id: 'sv',
+        name: 'sv',
+        method: 'POST',
+        url: `http://127.0.0.1:${wirePort}/sigv4-hop1`,
+        headers: [
+          { key: 'X-Amz-Meta-A', value: 'first', enabled: true },
+          { key: 'x-amz-meta-a', value: 'second', enabled: true }
+        ],
+        body: 'payload',
+        auth: { type: 'aws-sigv4', accessKeyId: 'AKIA1', secretAccessKey: 'SK1', region: 'us-east-1', service: 's3' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(sv.response.status, 200)
+    assert.equal(sigv4MixedHeaders[0], 'first,second')
+    assert.notEqual(sigv4RedirectAuth1, sigv4RedirectAuth2)
+
+    const o1 = await executeHttpRequest(
+      {
+        id: 'o1',
+        name: 'o1',
+        method: 'POST',
+        url: `http://127.0.0.1:${wirePort}/oauth1-hop1`,
+        headers: [],
+        body: '',
+        auth: { type: 'oauth1', consumerKey: 'ck', consumerSecret: 'cs', signatureMethod: 'HMAC-SHA256' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(o1.response.status, 200)
+    assert.notEqual(oauth1RedirectAuth1, oauth1RedirectAuth2)
+
+    // 5. UTF-8 Digest username*= + 401 Set-Cookie sent on Digest retry
+    const jar = new CookieJar()
+    const dig = await executeHttpRequest(
+      {
+        id: 'dig',
+        name: 'dig',
+        method: 'GET',
+        url: `http://127.0.0.1:${wirePort}/digest-utf8`,
+        headers: [],
+        body: '',
+        auth: { type: 'digest', username: '用户', password: 'pw', algorithm: 'SHA-256' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: {},
+        timeoutMs: 3000,
+        followRedirects: false,
+        allowInsecureLocalhost: true,
+        getCookieHeader: (u) => jar.getCookieHeader(u),
+        storeSetCookies: (u, sc) => jar.storeFromSetCookie(u, sc)
+      }
+    )
+    assert.equal(dig.response.status, 200)
+    assert.ok(digestRetryAuth.includes("username*=UTF-8''"), `Expected RFC 7616 username*=, got ${digestRetryAuth}`)
+    assert.ok(digestRetryCookie.includes('d_sess=fresh401'))
+
+    // 6. Expect: 100-continue gated when server rejects with 417
+    const exp417 = await executeHttpRequest(
+      {
+        id: 'e417',
+        name: 'e417',
+        method: 'POST',
+        url: `http://127.0.0.1:${expect417Port}/upload`,
+        headers: [{ key: 'Expect', value: '100-continue', enabled: true }],
+        body: 'SHOULD_NOT_BE_SENT',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: false, allowInsecureLocalhost: true }
+    )
+    assert.equal(exp417.response.status, 417)
+    assert.equal(expect417ReceivedBodyBytes, 0)
+
+    // 7. UTF-8 multi-byte emoji clean cut at maxBodyBytes (16385 is 1 byte into a 4-byte emoji)
+    const utf8Cut = await executeHttpRequest(
+      { id: 'u8', name: 'u8', method: 'GET', url: `http://127.0.0.1:${wirePort}/utf8-emoji`, headers: [], body: '', auth: { type: 'none' }, expects: [], comments: [] },
+      { variables: {}, timeoutMs: 3000, followRedirects: false, allowInsecureLocalhost: true, maxBodyBytes: 16385 }
+    )
+    assert.equal(utf8Cut.response.bodyTruncated, true)
+    assert.equal(utf8Cut.response.body.includes('\uFFFD'), false)
+
+    // 8. Mid-retry AbortSignal returns Cancelled
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 80)
+    const abortedRetry = await executeHttpRequest(
+      { id: 'ra', name: 'ra', method: 'GET', url: `http://127.0.0.1:${wirePort}/retry-abort`, headers: [], body: '', auth: { type: 'none' }, expects: [], retryCount: 2, retryDelayMs: 50, comments: [] },
+      { variables: {}, timeoutMs: 5000, followRedirects: false, allowInsecureLocalhost: true, signal: ac.signal }
+    )
+    assert.equal(retryAbortHits, 1)
+    assert.equal(abortedRetry.response.statusText, 'Cancelled')
+
+    // 9. RFC 9110 HTTP-date Retry-After honored
+    const t0 = Date.now()
+    const retryDateRes = await executeHttpRequest(
+      { id: 'rd', name: 'rd', method: 'GET', url: `http://127.0.0.1:${wirePort}/retry-http-date`, headers: [], body: '', auth: { type: 'none' }, expects: [], retryCount: 1, retryDelayMs: 50, comments: [] },
+      { variables: {}, timeoutMs: 5000, followRedirects: false, allowInsecureLocalhost: true }
+    )
+    const elapsed = Date.now() - t0
+    assert.equal(retryDateRes.response.status, 200)
+    assert.ok(elapsed >= 700, `Expected HTTP-date Retry-After to wait >=700ms, got ${elapsed}ms`)
+  } finally {
+    await new Promise<void>((r) => wireSrv.close(() => r()))
+    await new Promise<void>((r) => expect417Srv.close(() => r()))
+  }
+})
+
+test('Wave 2 regression: ReDoS checkPatternSafety, codegen fixes, TS Record collision, diffLines 63k, yaml __proto__/depth, JSONPath grouping/!, srcdoc, HAR Map/Record, monorepo routes, GraphQL : Type, path containment, and RecordingProxy *.localhost/[::1]', async () => {
+  // 1. checkPatternSafety ReDoS blocks
+  assert.ok(checkPatternSafety('((?:a)|a)+$') !== null)
+  assert.ok(checkPatternSafety('.*a.*a.*a.*a.*a.*b') !== null)
+  assert.equal(checkPatternSafety('^[a-z0-9_-]{1,32}$'), null)
+
+  // 2. Codegen security & syntax fixes across Ruby, PowerShell, cURL, Go, Rust, Python-httpx, Java, C#, PHP, HTTPie
+  const codegenReq = {
+    id: 'cg-w2',
+    name: 'Codegen W2',
+    method: 'DELETE' as const,
+    url: 'https://api.test/items/{a,b}',
+    headers: [{ key: 'X-Note', value: "O'Brien\nline2", enabled: true }],
+    body: '{"r":"#{system(\\"id\\")} #$x #@y","ctrl":"\\u001b"}',
+    bodyKind: 'raw' as const,
+    auth: { type: 'digest' as const, username: 'alice', password: 'SECRET_DIGEST_PW', algorithm: 'SHA-256' as const },
+    expects: [],
+    comments: []
+  }
+  const rubyCode = generateCodeSnippet('ruby', codegenReq, {})
+  assert.ok(rubyCode.includes('\\#{') && rubyCode.includes('\\#$') && rubyCode.includes('\\#@'))
+  const psCode = generateCodeSnippet(
+    'powershell',
+    {
+      ...codegenReq,
+      method: 'POST',
+      headers: [{ key: 'X-Curly', value: 'O’Brien', enabled: true }],
+      bodyKind: 'form',
+      formFields: [
+        { key: 'tag', value: 'a', kind: 'text', enabled: true },
+        { key: 'tag', value: 'b', kind: 'text', enabled: true }
+      ]
+    },
+    {}
+  )
+  assert.ok(psCode.includes('O\u2019\u2019Brien'))
+  assert.ok(!psCode.includes('@{\n  \'tag\' = \'a\'\n  \'tag\' = \'b\''))
+  const curlGet = toCurlCommand(
+    { ...codegenReq, method: 'GET', body: '{"leftover":true}' },
+    {}
+  )
+  assert.ok(curlGet.includes(' -g '))
+  assert.ok(!curlGet.includes('--data-raw') && !curlGet.includes(' -d '))
+  assert.ok(curlGet.includes('<DIGEST_PASSWORD>'))
+  const curlForm = toCurlCommand(
+    {
+      ...codegenReq,
+      method: 'POST',
+      bodyKind: 'multipart',
+      formFields: [{ key: 'f', value: '@literal-at', kind: 'text', enabled: true }]
+    },
+    {}
+  )
+  assert.ok(curlForm.includes('--form-string'))
+  const curlRaw = toCurlCommand({ ...codegenReq, method: 'POST', body: '@not-a-file' }, {})
+  assert.ok(curlRaw.includes('--data-raw'))
+  const goMultipart = generateCodeSnippet(
+    'go',
+    {
+      ...codegenReq,
+      method: 'POST',
+      bodyKind: 'multipart',
+      formFields: [{ key: 'txt', value: 'v', kind: 'text', enabled: true }]
+    },
+    {}
+  )
+  assert.ok(!goMultipart.includes('"os"'))
+  const goForm = generateCodeSnippet(
+    'go',
+    {
+      ...codegenReq,
+      method: 'POST',
+      bodyKind: 'form',
+      formFields: [
+        { key: 'tag', value: 'a', kind: 'text', enabled: true },
+        { key: 'tag', value: 'b', kind: 'text', enabled: true }
+      ]
+    },
+    {}
+  )
+  assert.ok(goForm.includes('form.Add('))
+  const rustCode = generateCodeSnippet('rust', { ...codegenReq, method: 'POST', body: 'esc:\x1b' }, {})
+  assert.ok(rustCode.includes('\\u{001b}'))
+  const httpxDelete = generateCodeSnippet('python-httpx', codegenReq, {})
+  assert.ok(httpxDelete.includes('httpx.request("DELETE"'))
+  const javaMp = generateCodeSnippet(
+    'java',
+    {
+      ...codegenReq,
+      method: 'POST',
+      bodyKind: 'multipart',
+      formFields: [{ key: 'k', value: 'v', kind: 'text', enabled: true }]
+    },
+    {}
+  )
+  assert.ok(!javaMp.includes('ofString("")'))
+  const csForm = generateCodeSnippet(
+    'csharp',
+    {
+      ...codegenReq,
+      method: 'POST',
+      bodyKind: 'form',
+      formFields: [{ key: 'k', value: 'v', kind: 'text', enabled: true }]
+    },
+    {}
+  )
+  assert.ok(csForm.includes('List<KeyValuePair<string, string>>'))
+  const phpCode = generateCodeSnippet('php', codegenReq, {})
+  assert.ok(phpCode.includes('\\n'))
+  const httpieMp = generateCodeSnippet(
+    'httpie',
+    {
+      ...codegenReq,
+      method: 'POST',
+      bodyKind: 'multipart',
+      formFields: [{ key: 'a:b', value: 'val', kind: 'text', enabled: true }]
+    },
+    {}
+  )
+  assert.ok(httpieMp.includes('--multipart') && httpieMp.includes('a\\:b'))
+
+  // 3. TS schema gen Record collision
+  const tsSchema = generateTypeScriptInterface(JSON.stringify({ record: { a: 1 }, empty: {} }), 'Response')
+  assert.ok(!tsSchema.includes('export interface Record {'))
+  assert.ok(tsSchema.includes('Record<string, unknown>'))
+
+  // 4. diffLines 63,000-line fallback without RangeError stack overflow
+  const bigLeft = Array.from({ length: 63_000 }, (_, i) => `L${i}`).join('\n')
+  const bigRight = Array.from({ length: 63_000 }, (_, i) => `R${i}`).join('\n')
+  const bigDiff = diffLines(bigLeft, bigRight)
+  assert.equal(bigDiff.length, 126_000)
+
+  // 5. yaml-parser __proto__ pollution blocked + depth 64 cap
+  const yamlProto = parseSimpleYaml('__proto__:\n  polluted: true\nsafe: ok\n') as Record<string, unknown>
+  assert.equal(({} as Record<string, unknown>).polluted, undefined)
+  assert.equal(yamlProto.safe, 'ok')
+  const deepYaml = Array.from({ length: 80 }, (_, i) => `${'  '.repeat(i)}k${i}:`).join('\n') + `\n${'  '.repeat(80)}v\n`
+  assert.throws(() => parseSimpleYaml(deepYaml), /depth/i)
+
+  // 6. JSONPath parenthesized boolean grouping & ! negation
+  const jpData = {
+    items: [
+      { id: 1, a: true, b: false, c: true, active: false },
+      { id: 2, a: false, b: true, c: true, active: true },
+      { id: 3, a: true, b: false, c: false, active: false }
+    ]
+  }
+  const grpRes = evaluateJsonPathExpression(jpData, '$.items[?((@.a == true || @.b == true) && @.c == true)].id')
+  assert.equal(grpRes.ok, true)
+  if (grpRes.ok) assert.deepEqual(grpRes.matches, [1, 2])
+  const negRes = evaluateJsonPathExpression(jpData, '$.items[?(!@.active)].id')
+  assert.equal(negRes.ok, true)
+  if (negRes.ok) assert.deepEqual(negRes.matches, [1, 3])
+
+  // 7. buildSandboxedPreviewSrcdoc strips script reassembly, srcdoc, meta refresh, base, foreignObject
+  const hostileHtml =
+    '<scr<script>ipt>alert(1)</scr</script>ipt><iframe srcdoc="<script>x</script>"></iframe><meta http-equiv="refresh" content="0;url=http://evil"><base href="http://evil"><svg><foreignObject><script>y</script></foreignObject></svg><p>ok</p>'
+  const safeSrcdoc = buildSandboxedPreviewSrcdoc(hostileHtml, false)
+  assert.ok(!/<script/i.test(safeSrcdoc))
+  assert.ok(!/srcdoc=/i.test(safeSrcdoc))
+  assert.ok(!/http-equiv=["']?refresh/i.test(safeSrcdoc))
+  assert.ok(!/<base\b/i.test(safeSrcdoc))
+  assert.ok(!/<foreignObject/i.test(safeSrcdoc))
+
+  // 8. exportToHar12 accepts Map AND Record and preserves api_key={{MY_KEY}}#details
+  const harDoc = parseHttpDocument('### U\nGET https://api.test/users?api_key={{MY_KEY}}#details\n')
+  const harFromMap = exportToHar12(harDoc, new Map())
+  const harFromRecord = exportToHar12(harDoc, {})
+  assert.ok(harFromMap.includes('api_key={{MY_KEY}}#details'))
+  assert.ok(harFromRecord.includes('api_key={{MY_KEY}}#details'))
+
+  // 9. routes.scan monorepo Next.js & named Express routers + path containment (ADS / NUL / openFile)
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-w2-'))
+  try {
+    fs.mkdirSync(path.join(tmpWs, 'apps/web/app/api/orders/[id]'), { recursive: true })
+    fs.writeFileSync(
+      path.join(tmpWs, 'apps/web/app/api/orders/[id]/route.ts'),
+      'export async function GET() {}\nexport async function POST() {}\n',
+      'utf8'
+    )
+    fs.mkdirSync(path.join(tmpWs, 'apps/web/pages/api/health'), { recursive: true })
+    fs.writeFileSync(
+      path.join(tmpWs, 'apps/web/pages/api/health/ping.ts'),
+      'export default function handler() {}\n',
+      'utf8'
+    )
+    fs.mkdirSync(path.join(tmpWs, 'services/api'), { recursive: true })
+    fs.writeFileSync(
+      path.join(tmpWs, 'services/api/orders.ts'),
+      'ordersRouter.get("/orders/:id", h)\n',
+      'utf8'
+    )
+    const discovered = scanWorkspaceRoutes(tmpWs)
+    assert.ok(discovered.some((r) => r.sourceFile === 'apps/web/app/api/orders/[id]/route.ts' && r.method === 'GET'))
+    assert.ok(discovered.some((r) => r.sourceFile === 'apps/web/pages/api/health/ping.ts'))
+    assert.ok(discovered.some((r) => r.sourceFile === 'services/api/orders.ts' && r.path === '/orders/{{id}}'))
+
+    // Path containment: NTFS ADS, NUL reserved device, C: drive-relative
+    assert.throws(() => safeWriteWorkspaceFile(tmpWs, 'existing.txt:hidden.http', 'GET http://a\n', true))
+    assert.throws(() => safeWriteWorkspaceFile(tmpWs, 'NUL.http', 'GET http://a\n', true))
+    assert.throws(() => safeWriteWorkspaceFile(tmpWs, 'C:rel.http', 'GET http://a\n', true))
+    assert.throws(() => loadWorkspaceProto(tmpWs, 'existing.txt:hidden.proto'))
+    assert.throws(() => loadWorkspaceProto(tmpWs, 'NUL.proto'))
+
+    // GraphQL Schema Explorer `: Type` field format + workspace.openFile containment via mounted worker
+    const gqlSrv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          data: {
+            __schema: {
+              queryType: { name: 'Query' },
+              mutationType: null,
+              subscriptionType: null,
+              types: [
+                {
+                  kind: 'OBJECT',
+                  name: 'Query',
+                  fields: [
+                    {
+                      name: 'user',
+                      args: [{ name: 'id', type: { kind: 'NON_NULL', name: null, ofType: { kind: 'SCALAR', name: 'ID' } } }],
+                      type: { kind: 'OBJECT', name: 'User' }
+                    }
+                  ]
+                },
+                {
+                  kind: 'OBJECT',
+                  name: 'User',
+                  fields: [
+                    { name: 'id', args: [], type: { kind: 'NON_NULL', name: null, ofType: { kind: 'SCALAR', name: 'ID' } } },
+                    { name: 'email', args: [], type: { kind: 'SCALAR', name: 'String' } }
+                  ]
+                }
+              ]
+            }
+          }
+        })
+      )
+    })
+    await new Promise<void>((r) => gqlSrv.listen(0, '127.0.0.1', r))
+    const gqlPort = (gqlSrv.address() as { port: number }).port
+
+    const wHost = mockHost({
+      results: {
+        'workspace.readContext': { workspaceId: 'ws-w2-loc', branch: 'main', displayName: 'loc', terminals: [] },
+        'workspace.list': {
+          workspaces: [{ id: 'ws-w2-loc', name: 'loc', branch: 'main', path: tmpWs, hostId: 'local' }],
+          truncated: false
+        },
+        'secrets.protection': { status: 'os-keyring' },
+        'statusBar.update': { ok: true },
+        'editor.open': { ok: true }
+      },
+      settings: { defaultTimeoutMs: 5000, allowInsecureLocalhost: true }
+    })
+    const worker = await mountWorker(workerModule, { host: wHost })
+    try {
+      const introspected = await worker.request('graphql.introspect', {
+        url: `http://127.0.0.1:${gqlPort}/graphql`
+      })
+      const userType = introspected.types.find((t) => t.name === 'User')
+      assert.ok(userType && userType.fields.includes('id: ID!') && userType.fields.includes('email: String'))
+      const snippet = buildGraphqlOperationSnippet(introspected, 'query', introspected.queries[0])
+      assert.ok(snippet.snippet.includes('id') && snippet.snippet.includes('email'))
+      assert.ok(!snippet.snippet.includes('__typename'))
+
+      // workspace.openFile blocks traversal, ADS, and NUL
+      await assert.rejects(worker.request('workspace.openFile', { relativePath: '../escape.http' }))
+      await assert.rejects(worker.request('workspace.openFile', { relativePath: 'a.txt:hidden.http' }))
+      await assert.rejects(worker.request('workspace.openFile', { relativePath: 'NUL.http' }))
+    } finally {
+      await worker.deactivate()
+      await new Promise<void>((r) => gqlSrv.close(() => r()))
+    }
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true })
+  }
+
+  // 10. RecordingProxyServer *.localhost & [::1] loop detection -> 508 Loop Detected
+  const proxy = new RecordingProxyServer()
+  const pSt = await proxy.start({ port: 0 })
+  try {
+    for (const hostHeader of [`sub.localhost:${pSt.port}`, `a.b.localhost.:${pSt.port}`, `[::1]:${pSt.port}`]) {
+      const respLine = await new Promise<string>((resolve, reject) => {
+        const sock = net.connect(pSt.port!, '127.0.0.1', () => {
+          sock.write(`GET http://${hostHeader}/loop HTTP/1.1\r\nHost: ${hostHeader}\r\nConnection: close\r\n\r\n`)
+        })
+        let data = ''
+        sock.on('data', (c: Buffer) => {
+          data += c.toString('utf8')
+        })
+        sock.on('end', () => resolve(data.split('\r\n')[0] || ''))
+        sock.on('error', reject)
+      })
+      assert.ok(respLine.includes('508'), `Expected 508 Loop Detected for ${hostHeader}, got ${respLine}`)
+    }
+  } finally {
+    await proxy.stop()
   }
 })

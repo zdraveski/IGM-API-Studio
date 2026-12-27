@@ -488,7 +488,14 @@ async function executeGrpcWebUnaryCall(
           let responseJson: unknown = undefined
           let rawDataBytes: Buffer | null = null
           try {
-            const { frames } = extractLpmFrames(binaryBuf, MAX_GRPC_BODY_BYTES)
+            const { frames, remainder } = extractLpmFrames(binaryBuf, MAX_GRPC_BODY_BYTES)
+            if (remainder.byteLength > 0 && (httpStatus < 400 || frames.length > 0)) {
+              fail(
+                13,
+                `Truncated trailing gRPC-Web frame (${remainder.byteLength} leftover bytes).`
+              )
+              return
+            }
             for (const f of frames) {
               const isTrailer = (f.flag & 0x80) !== 0
               const isCompressed = (f.flag & 0x01) !== 0
@@ -768,6 +775,11 @@ export async function executeGrpcUnaryCall(options: GrpcCallOptions): Promise<Gr
             )
             return
           }
+          if (5 + msgLen < combined.byteLength) {
+            const extraBytes = combined.byteLength - (5 + msgLen)
+            fail(13, `Truncated trailing gRPC frame (${extraBytes} leftover bytes).`)
+            return
+          }
           let msgBuf: Buffer = combined.subarray(5, 5 + msgLen)
           if (compressedFlag === 1) {
             try {
@@ -919,31 +931,36 @@ async function reflectViaVersion(
       const { frames, remainder } = extractLpmFrames(buf, MAX_GRPC_STREAM_FRAME_BYTES)
       buf = remainder
       for (const f of frames) {
-        decodeChain = decodeChain.then(async () => {
-          const payloadBuf =
-            (f.flag & 0x01) !== 0
-              ? await gunzipBounded(f.payload, MAX_GRPC_STREAM_FRAME_BYTES)
-              : f.payload
-          const msg = decodeProtoMessage(
-            REFLECTION_SCHEMA,
-            'ServerReflectionResponse',
-            new Uint8Array(payloadBuf)
-          )
-          const waiter = waiters.shift()
-          if (waiter) waiter.resolve(msg)
-          else responseQueue.push(msg)
-        })
-        decodeChain.catch((err) => {
-          rejectAllWaiters(err instanceof Error ? err : new Error(String(err)))
-        })
+        decodeChain = decodeChain
+          .then(async () => {
+            if (closeError) return
+            const payloadBuf =
+              (f.flag & 0x01) !== 0
+                ? await gunzipBounded(f.payload, MAX_GRPC_STREAM_FRAME_BYTES)
+                : f.payload
+            const msg = decodeProtoMessage(
+              REFLECTION_SCHEMA,
+              'ServerReflectionResponse',
+              new Uint8Array(payloadBuf)
+            )
+            const waiter = waiters.shift()
+            if (waiter) waiter.resolve(msg)
+            else responseQueue.push(msg)
+          })
+          .catch((err) => {
+            rejectAllWaiters(err instanceof Error ? err : new Error(String(err)))
+          })
       }
     } catch (err) {
       rejectAllWaiters(err instanceof Error ? err : new Error(String(err)))
     }
   })
 
+  let streamDoneHandled = false
   const onStreamDone = () => {
     closed = true
+    if (streamDoneHandled) return
+    streamDoneHandled = true
     void decodeChain.finally(() => {
       if (respGrpcStatus === 12 || respHttpStatus === 404) {
         const err = new Error(UNIMPLEMENTED_SENTINEL)
@@ -955,6 +972,12 @@ async function reflectViaVersion(
           new Error(
             `gRPC reflection error ${grpcStatusName(respGrpcStatus)} (${respGrpcStatus})${respGrpcMessage ? `: ${respGrpcMessage}` : ''}`
           )
+        )
+        return
+      }
+      if (buf.byteLength > 0) {
+        rejectAllWaiters(
+          new Error(`Truncated trailing gRPC reflection frame (${buf.byteLength} leftover bytes).`)
         )
         return
       }
@@ -1226,6 +1249,7 @@ export class GrpcStreamManager {
     let buf: Buffer = Buffer.alloc(0)
     let msgCount = 0
     let streamEnded = false
+    let receivedHeaders = false
     let decodeChain: Promise<void> = Promise.resolve()
     let headersTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -1250,6 +1274,8 @@ export class GrpcStreamManager {
       }
     }
 
+    let armHeadersTimer = () => {}
+
     const entry: ActiveGrpcStream = {
       id: streamId,
       mode,
@@ -1270,6 +1296,7 @@ export class GrpcStreamManager {
         if (entry.closed || entry.halfClosed) return
         entry.halfClosed = true
         req.end()
+        armHeadersTimer()
       },
       close: (emitCloseEvent: boolean) => {
         if (entry.closed) return
@@ -1315,22 +1342,31 @@ export class GrpcStreamManager {
       })
     }
 
-    if (
-      typeof options.timeoutMs === 'number' &&
-      Number.isFinite(options.timeoutMs) &&
-      options.timeoutMs > 0
-    ) {
-      const effectiveTimeoutMs = Math.max(200, options.timeoutMs)
-      headersTimer = setTimeout(() => {
-        headersTimer = null
-        failStream(
-          4,
-          `gRPC stream timed out waiting for response headers after ${effectiveTimeoutMs}ms`
-        )
-      }, effectiveTimeoutMs)
+    armHeadersTimer = () => {
+      if (headersTimer || receivedHeaders || entry.closed) return
+      if (
+        typeof options.timeoutMs === 'number' &&
+        Number.isFinite(options.timeoutMs) &&
+        options.timeoutMs > 0
+      ) {
+        const effectiveTimeoutMs = Math.max(200, options.timeoutMs)
+        headersTimer = setTimeout(() => {
+          headersTimer = null
+          failStream(
+            4,
+            `gRPC stream timed out waiting for response headers after ${effectiveTimeoutMs}ms`
+          )
+        }, effectiveTimeoutMs)
+      }
+    }
+
+    // For client-streaming & bidi RPCs, arm headersTimer only when halfClose() is called
+    if (!method.clientStreaming) {
+      armHeadersTimer()
     }
 
     req.on('response', (hdrs) => {
+      receivedHeaders = true
       clearHeadersTimer()
       if (entry.closed) return
       for (const [k, v] of Object.entries(hdrs)) {
@@ -1372,30 +1408,31 @@ export class GrpcStreamManager {
             return
           }
           msgCount += 1
-          decodeChain = decodeChain.then(async () => {
-            if (entry.closed) return
-            const compressed = (f.flag & 0x01) !== 0
-            const payloadBuf = compressed
-              ? await gunzipBounded(f.payload, MAX_GRPC_STREAM_FRAME_BYTES)
-              : f.payload
-            const payloadJson = decodeProtoMessage(
-              schema,
-              method.outputType,
-              new Uint8Array(payloadBuf)
-            )
-            this.emit({
-              streamId,
-              kind: 'message',
-              payloadJson,
-              ...(payloadBuf.byteLength > 0 && payloadBuf.byteLength <= 4096
-                ? { rawHex: payloadBuf.toString('hex') }
-                : {}),
-              timestamp: Date.now()
+          decodeChain = decodeChain
+            .then(async () => {
+              if (entry.closed) return
+              const compressed = (f.flag & 0x01) !== 0
+              const payloadBuf = compressed
+                ? await gunzipBounded(f.payload, MAX_GRPC_STREAM_FRAME_BYTES)
+                : f.payload
+              const payloadJson = decodeProtoMessage(
+                schema,
+                method.outputType,
+                new Uint8Array(payloadBuf)
+              )
+              this.emit({
+                streamId,
+                kind: 'message',
+                payloadJson,
+                ...(payloadBuf.byteLength > 0 && payloadBuf.byteLength <= 4096
+                  ? { rawHex: payloadBuf.toString('hex') }
+                  : {}),
+                timestamp: Date.now()
+              })
             })
-          })
-          decodeChain.catch((err) => {
-            failStream(13, err instanceof Error ? err.message : 'Failed to decode gRPC stream frame.')
-          })
+            .catch((err) => {
+              failStream(13, err instanceof Error ? err.message : 'Failed to decode gRPC stream frame.')
+            })
         }
       } catch (err) {
         failStream(13, err instanceof Error ? err.message : 'Malformed gRPC stream frame.')
@@ -1417,6 +1454,10 @@ export class GrpcStreamManager {
         }
         if (respHeaders[':status'] === undefined) {
           failStream(14, 'gRPC stream ended without HTTP/2 :status response header.')
+          return
+        }
+        if (buf.byteLength > 0) {
+          failStream(13, `Truncated trailing gRPC frame (${buf.byteLength} leftover bytes).`)
           return
         }
         entry.closed = true
@@ -1663,39 +1704,40 @@ export class GrpcStreamManager {
             }
             msgCount += 1
           }
-          decodeChain = decodeChain.then(async () => {
-            if (entry.closed) return
-            const payloadBuf = isCompressed
-              ? await gunzipBounded(f.payload, MAX_GRPC_STREAM_FRAME_BYTES)
-              : f.payload
-            if (isTrailer) {
-              Object.assign(respTrailers, parseGrpcWebTrailers(payloadBuf))
-              this.emit({
-                streamId,
-                kind: 'trailers',
-                trailers: { ...respTrailers },
-                timestamp: Date.now()
-              })
-            } else {
-              const payloadJson = decodeProtoMessage(
-                schema,
-                method.outputType,
-                new Uint8Array(payloadBuf)
-              )
-              this.emit({
-                streamId,
-                kind: 'message',
-                payloadJson,
-                ...(payloadBuf.byteLength > 0 && payloadBuf.byteLength <= 4096
-                  ? { rawHex: payloadBuf.toString('hex') }
-                  : {}),
-                timestamp: Date.now()
-              })
-            }
-          })
-          decodeChain.catch((err) => {
-            failStream(13, err instanceof Error ? err.message : 'Failed to decode gRPC-Web frame.')
-          })
+          decodeChain = decodeChain
+            .then(async () => {
+              if (entry.closed) return
+              const payloadBuf = isCompressed
+                ? await gunzipBounded(f.payload, MAX_GRPC_STREAM_FRAME_BYTES)
+                : f.payload
+              if (isTrailer) {
+                Object.assign(respTrailers, parseGrpcWebTrailers(payloadBuf))
+                this.emit({
+                  streamId,
+                  kind: 'trailers',
+                  trailers: { ...respTrailers },
+                  timestamp: Date.now()
+                })
+              } else {
+                const payloadJson = decodeProtoMessage(
+                  schema,
+                  method.outputType,
+                  new Uint8Array(payloadBuf)
+                )
+                this.emit({
+                  streamId,
+                  kind: 'message',
+                  payloadJson,
+                  ...(payloadBuf.byteLength > 0 && payloadBuf.byteLength <= 4096
+                    ? { rawHex: payloadBuf.toString('hex') }
+                    : {}),
+                  timestamp: Date.now()
+                })
+              }
+            })
+            .catch((err) => {
+              failStream(13, err instanceof Error ? err.message : 'Failed to decode gRPC-Web frame.')
+            })
         }
       } catch (err) {
         failStream(13, err instanceof Error ? err.message : 'Malformed gRPC-Web frame.')
@@ -1736,10 +1778,17 @@ export class GrpcStreamManager {
         if (decodeAsText) processBytes(b64Decoder.flush())
         void decodeChain.finally(() => {
           if (entry.closed) return
+          const httpStatus = Number(respHeaders[':status'] || '200')
+          if (buf.byteLength > 0 && (httpStatus < 400 || msgCount > 0)) {
+            failStream(
+              13,
+              `Truncated trailing gRPC-Web frame (${buf.byteLength} leftover bytes).`
+            )
+            return
+          }
           entry.closed = true
           this.streams.delete(streamId)
           const rawStatusStr = respTrailers['grpc-status'] ?? respHeaders['grpc-status']
-          const httpStatus = Number(respHeaders[':status'] || '200')
           const grpcStatus =
             rawStatusStr !== undefined && /^\d+$/.test(rawStatusStr.trim())
               ? Number(rawStatusStr.trim())

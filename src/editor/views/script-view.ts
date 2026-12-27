@@ -160,7 +160,7 @@ export function renderScriptEditorSection(
   postTa.value = req.postScript || ''
   postTa.disabled = locked
   postTa.placeholder =
-    "// Runs after receiving response\nassert.equal(res.status, 200, 'Expected 200 OK');\nif (res.json?.id) env.set('lastId', String(res.json.id));"
+    "// Runs after receiving response\nassert.equal(res.status, 200, 'Expected 200 OK');\nif (res.json()?.id) env.set('lastId', String(res.json().id));"
   postTa.addEventListener('input', () => {
     syncStatusBadge(preTa.value, postTa.value)
     onChange({ preScript: preTa.value, postScript: postTa.value }, 450)

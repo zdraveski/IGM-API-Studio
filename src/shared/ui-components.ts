@@ -1,9 +1,9 @@
-import type { ContractReport } from './contract-diff'
 import { diffLines, tryFormatJson } from './diff'
 import { type IconName, createIcon } from './icons'
 import { copyText, formatTimeAgo, showToast, statusClass } from './styles'
 import type {
   AgentHandoffGoal,
+  ContractReport,
   GoldenSnapshot,
   HistoryEntry,
   HttpResponseRecord,
@@ -642,13 +642,19 @@ export async function openAgentHandoffDialog(opts: {
   dlg.append(form)
   document.body.append(dlg)
 
+  let briefGen = 0
   const refreshBrief = async () => {
+    const myGen = ++briefGen
+    loadedPrompt = ''
     pre.textContent = 'Preparing redacted brief…'
     launchBtn.textContent = `Launch (${humanizeGoal(currentGoal)})`
     try {
-      loadedPrompt = await opts.buildBrief(currentGoal, opts.extraInstruction)
-      pre.textContent = loadedPrompt
+      const prompt = await opts.buildBrief(currentGoal, opts.extraInstruction)
+      if (myGen !== briefGen || !dlg.open) return
+      loadedPrompt = prompt
+      pre.textContent = prompt
     } catch (err) {
+      if (myGen !== briefGen || !dlg.open) return
       pre.textContent = err instanceof Error ? err.message : 'Failed to build brief.'
     }
   }
@@ -658,6 +664,7 @@ export async function openAgentHandoffDialog(opts: {
   })
 
   dlg.addEventListener('close', () => {
+    briefGen += 1
     const rv = dlg.returnValue
     dlg.returnValue = ''
     const saveSkip = skipCb.checked

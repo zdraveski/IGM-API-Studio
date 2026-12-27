@@ -5,6 +5,7 @@ import {
   type DevicePendingState,
   type OAuthCachedStatus,
   type PkcePendingState,
+  pruneJwtDrafts,
   renderAuthPanel,
   renderFileDefaultAuthBar
 } from '../shared/auth-panel'
@@ -22,6 +23,7 @@ import {
   extractPathParams,
   parseExpectRule,
   parseQueryParams,
+  resolveEffectiveAuth,
   resolveTemplate
 } from '../shared/http-parser'
 import { createIcon } from '../shared/icons'
@@ -51,7 +53,8 @@ import {
   parseCsvPreviewRows,
   renderHexDumpView,
   renderSandboxedHtmlPreview,
-  renderSortableDataTable
+  renderSortableDataTable,
+  type ResponseSearchBarElement
 } from '../shared/response-preview'
 import { generateResponseSchema, type ResponseSchemaFormat } from '../shared/response-schema-gen'
 import {
@@ -133,9 +136,11 @@ let benchCount = 20
 let benchConcurrency = 4
 let benchmarkByReqId = new Map<string, BenchmarkResult>()
 let benchmarkBaselineByReqId = new Map<string, BenchmarkResult>()
+const MAX_CACHED_RESPONSES = 50
 let responseByReqId = new Map<string, { entry: HistoryEntry; response: HttpResponseRecord }>()
 let goldens: GoldenSnapshot[] = []
 let codegenLang: CodegenTarget = 'fetch'
+let codegenMaskSecrets = true
 let showVars = false
 let showFileAuth = false
 let lastHandledFocusToken = ''
@@ -162,6 +167,38 @@ function cancelPendingAuthForReq(reqId: string): void {
 function cancelAllPendingAuth(): void {
   const ids = new Set<string>([...pkcePendingByReqId.keys(), ...devicePendingByReqId.keys()])
   for (const id of ids) cancelPendingAuthForReq(id)
+}
+
+function setBoundedResponse(
+  reqId: string,
+  entry: HistoryEntry,
+  response: HttpResponseRecord
+): void {
+  responseByReqId.delete(reqId)
+  responseByReqId.set(reqId, { entry, response })
+  while (responseByReqId.size > MAX_CACHED_RESPONSES) {
+    const oldestKey = responseByReqId.keys().next().value
+    if (oldestKey === undefined) break
+    responseByReqId.delete(oldestKey)
+  }
+}
+
+function pruneStaleRequestState(): void {
+  const liveIds = new Set(httpDoc.requests.map((r) => r.id))
+  for (const map of [
+    responseByReqId,
+    benchmarkByReqId,
+    benchmarkBaselineByReqId,
+    runResults,
+    gqlSchemaByReqId,
+    gqlVarsDraftByReqId,
+    oauthStatusByReqId
+  ]) {
+    for (const id of map.keys()) {
+      if (!liveIds.has(id)) map.delete(id)
+    }
+  }
+  pruneJwtDrafts(liveIds)
 }
 let introspectingReqId: string | null = null
 let introspectAbort: AbortController | null = null
@@ -348,6 +385,17 @@ for (const target of CODEGEN_TARGETS) {
   codeLangSel.append(opt)
 }
 codeHead.append(codeTitle, codeLangSel)
+const codeMaskRow = document.createElement('label')
+codeMaskRow.className = 'row'
+codeMaskRow.style.cssText = 'font-size:0.75rem;cursor:pointer;'
+const codeMaskCb = document.createElement('input')
+codeMaskCb.type = 'checkbox'
+codeMaskCb.checked = true
+codeMaskCb.setAttribute('aria-label', 'Mask secrets in generated code')
+const codeMaskTxt = document.createElement('span')
+codeMaskTxt.className = 'muted'
+codeMaskTxt.textContent = 'Mask secrets (redact API keys, tokens, cookies & credentials)'
+codeMaskRow.append(codeMaskCb, codeMaskTxt)
 const codeOut = document.createElement('pre')
 codeOut.id = 'code-out'
 codeOut.className = 'code-view'
@@ -364,7 +412,7 @@ codeCloseBtn.type = 'submit'
 codeCloseBtn.value = 'close'
 codeCloseBtn.textContent = 'Close'
 codeFooter.append(codeCopyBtn, codeCloseBtn)
-codeForm.append(codeHead, codeOut, codeFooter)
+codeForm.append(codeHead, codeMaskRow, codeOut, codeFooter)
 codeDialog.append(codeForm)
 document.body.append(codeDialog)
 
@@ -374,18 +422,22 @@ codeDialog.addEventListener('close', () => {
 
 function openCodegenDialog(): void {
   codeLangSel.value = codegenLang
+  codeMaskCb.checked = codegenMaskSecrets
   const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
   const vars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
   const update = () => {
     codegenLang = codeLangSel.value as CodegenTarget
+    codegenMaskSecrets = codeMaskCb.checked
     codeOut.textContent = generateCodeSnippet(
       codegenLang,
       activeRequest(),
       vars,
-      httpDoc.defaultAuth
+      httpDoc.defaultAuth,
+      { maskSecrets: codegenMaskSecrets }
     )
   }
   codeLangSel.onchange = update
+  codeMaskCb.onchange = update
   codeCopyBtn.onclick = async () => {
     await copyText(codeOut.textContent || '')
     showToast(`Copied ${codegenLang} snippet`, 'ok')
@@ -408,9 +460,9 @@ async function exportSuiteFormat(kind: 'openapi' | 'postman' | 'har'): Promise<v
       fileName = 'exports/postman-v2.1.json'
       label = 'Postman v2.1'
     } else {
-      const histByReqId: Record<string, HistoryEntry> = {}
+      const histByReqId = new Map<string, HistoryEntry>()
       for (const [reqId, run] of responseByReqId.entries()) {
-        histByReqId[reqId] = run.entry
+        histByReqId.set(reqId, run.entry)
       }
       content = exportToHar12(httpDoc, histByReqId)
       fileName = 'exports/collection.har.json'
@@ -442,8 +494,11 @@ function openEditorEnvMatrix(): void {
         workspace = await orca.plugin.request('workspace.snapshot', { refresh: true })
         syncEnvDropdown()
         renderTopBar()
-      } catch {
-        // ignore snapshot refresh error
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Failed to refresh workspace snapshot',
+          'warn'
+        )
       }
     }
   })
@@ -465,9 +520,9 @@ function openEditorRunner(initialTab: RunnerModalTab = 'dataset'): void {
           fileVariables: { ...fileVarsMap(), ...extraVars },
           ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
         },
-        { signal }
+        { signal, timeoutMs: 120_000 }
       )
-      responseByReqId.set(req.id, { entry: res.entry, response: res.response })
+      setBoundedResponse(req.id, res.entry, res.response)
       const assertionsOk = res.response.assertions.every((a) => a.passed)
       runResults.set(req.id, {
         status: res.response.status,
@@ -1021,7 +1076,13 @@ function commitDoc(next: HttpDocument, recordUndo = true, coalesceMs = 0): void 
 }
 
 function activeRun(): { entry: HistoryEntry; response: HttpResponseRecord } | null {
-  return responseByReqId.get(activeRequest().id) || null
+  const id = activeRequest().id
+  const hit = responseByReqId.get(id) || null
+  if (hit) {
+    responseByReqId.delete(id)
+    responseByReqId.set(id, hit)
+  }
+  return hit
 }
 
 function updateActiveRequest(
@@ -1179,9 +1240,9 @@ async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Pr
       fileVariables: fileVarsMap(),
       ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
     },
-    signal ? { signal } : undefined
+    signal ? { signal, timeoutMs: 120_000 } : { timeoutMs: 120_000 }
   )
-  responseByReqId.set(req.id, { entry: res.entry, response: res.response })
+  setBoundedResponse(req.id, res.entry, res.response)
   const assertionsOk = res.response.assertions.every((a) => a.passed)
   runResults.set(req.id, {
     status: res.response.status,
@@ -1780,8 +1841,10 @@ function renderRail(): void {
             e.key === 'ArrowDown'
               ? (pos + 1) % rowButtons.length
               : (pos - 1 + rowButtons.length) % rowButtons.length
-          rowButtons[nextPos]?.focus()
           rowButtons[nextPos]?.click()
+          const liveActive = rail.querySelector<HTMLButtonElement>('.list-item.active')
+          liveActive?.focus()
+          liveActive?.scrollIntoView({ block: 'nearest' })
         }
       })
       rowButtons.push(item)
@@ -1989,13 +2052,15 @@ function renderTopBar(): void {
   envSel.title = 'Worktree environment (.env / http-client.env.json / custom)'
   envSelEl = envSel
   envSel.addEventListener('change', async () => {
+    const targetEnv = envSel.value
     try {
-      await orca.plugin.request('env.select', { name: envSel.value })
-      if (workspace) workspace = { ...workspace, activeEnv: envSel.value }
+      await orca.plugin.request('env.select', { name: targetEnv })
+      if (workspace) workspace = { ...workspace, activeEnv: targetEnv }
       syncEnvMatrixButton()
       updateUrlPreview()
-      showToast(`Switched environment to ${envSel.value}`, 'ok')
+      showToast(`Switched environment to ${targetEnv}`, 'ok')
     } catch (err) {
+      envSel.value = workspace?.activeEnv || 'default'
       showToast(err instanceof Error ? err.message : 'Failed to switch environment', 'err')
     }
   })
@@ -2117,10 +2182,20 @@ function renderTopBar(): void {
         onSelect: () => {
           if (httpDoc.requests.length <= 1) return
           const removed = activeRequest()
+          if (sendingReqId === removed.id) {
+            activeSendAbort?.abort()
+          }
+          if (benchmarkingReqId === removed.id) {
+            activeBenchAbort?.abort()
+          }
+          if (introspectingReqId === removed.id) {
+            introspectAbort?.abort()
+          }
           cancelPendingAuthForReq(removed.id)
           const next = httpDoc.requests.filter((_, i) => i !== selectedReqIdx)
           selectedReqIdx = Math.max(0, selectedReqIdx - 1)
           commitDoc({ ...httpDoc, requests: next })
+          pruneStaleRequestState()
           restoreMatchingResponse()
           render()
           showToast(`Deleted "${removed.name || removed.url}" — press Ctrl+Z to undo`, 'info')
@@ -2162,7 +2237,9 @@ function renderTopBar(): void {
   urlInput.disabled = isReadOnly || runningAll
   urlInputEl = urlInput
   const syncParamsDebounced = debounce(() => {
-    if (reqTab === 'params') renderRequestPane()
+    if (reqTab !== 'params') return
+    if (document.activeElement && reqPane.contains(document.activeElement)) return
+    renderRequestPane()
   }, 220)
   urlInput.addEventListener('input', () => {
     updateActiveRequest((r) => ({ ...r, url: urlInput.value }), false, 450)
@@ -2957,11 +3034,11 @@ function renderRequestPane(): void {
             {
               url: liveReq.url,
               headers: rawHdrs,
-              auth: liveReq.auth,
+              auth: resolveEffectiveAuth(liveReq.auth, httpDoc.defaultAuth),
               ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {}),
               fileVariables: fileVarsMap()
             },
-            { signal: introspectAbort.signal }
+            { signal: introspectAbort.signal, timeoutMs: 120_000 }
           )
           if (myGen !== introspectGen) return
           gqlSchemaByReqId.set(targetReqId, loaded)
@@ -2976,7 +3053,7 @@ function renderRequestPane(): void {
           if (myGen === introspectGen) {
             introspectingReqId = null
             introspectAbort = null
-            if (activeRequest().id === targetReqId && reqTab === 'body') {
+            if (reqTab === 'body') {
               renderRequestPane()
             }
           }
@@ -3956,10 +4033,15 @@ function renderOpenApiContractSection(
     openApiPanelOpen = true
     renderResponsePane()
     try {
-      const res = await orca.plugin.request('openapi.fetchUrl', {
-        url: target,
-        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-      })
+      const res = await orca.plugin.request(
+        'openapi.fetchUrl',
+        {
+          url: target,
+          fileVariables: fileVarsMap(),
+          ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+        },
+        { timeoutMs: 120_000 }
+      )
       if (myGen !== openApiFetchGen) return
       openApiSpecText = res.specText
       openApiSpecTitle = res.version ? `${res.title} v${res.version}` : res.title
@@ -3986,6 +4068,7 @@ function renderOpenApiContractSection(
       const diff = syncOpenApiIntoHttpDoc(httpDoc, openApiSpecText)
       commitDoc(diff.doc)
       normalizeDocAndSelection(activeRequest().id)
+      pruneStaleRequestState()
       render()
       showToast(
         `OpenAPI synced: +${diff.added} added, ${diff.updated} updated, ${diff.preserved} preserved`,
@@ -4138,7 +4221,9 @@ function renderOpenApiContractSection(
     if (openApiFetching) {
       openApiFetching = false
       fetchBtn.disabled = false
+      fetchBtn.textContent = ''
       fTxt.textContent = 'Fetch URL'
+      fetchBtn.append(createIcon('globe', 13), fTxt)
     }
     openApiSpecText = pasteTa.value
     openApiSpecTitle = ''
@@ -4605,6 +4690,7 @@ function renderResponsePane(): void {
         let currentDisplayText = baseText
         let activeSearchQuery = ''
         let activeSearchIdx = -1
+        let searchBarRef: ResponseSearchBarElement | null = null
 
         // Optional JSONPath live filter bar for JSON responses
         if (formattedJson.isJson && parsedJsonRoot !== undefined) {
@@ -4640,7 +4726,7 @@ function renderResponsePane(): void {
               jpBadge.style.color = ''
               jpCopyBtn.style.display = 'none'
               currentDisplayText = baseText
-              renderBodyPre()
+              if (!searchBarRef?.refresh()) renderBodyPre()
               return
             }
             const evalRes = evaluateJsonPathExpression(parsedJsonRoot, q)
@@ -4658,7 +4744,7 @@ function renderResponsePane(): void {
               null,
               2
             )
-            renderBodyPre()
+            if (!searchBarRef?.refresh()) renderBodyPre()
           }
           const debouncedJp = debounce(applyJsonPath, 150)
           jpInp.addEventListener('input', debouncedJp)
@@ -4691,6 +4777,7 @@ function renderResponsePane(): void {
             renderBodyPre()
           }
         )
+        searchBarRef = searchBar
         resSearchInputEl = searchBar.querySelector<HTMLInputElement>('input[type="search"]')
         content.append(searchBar)
 
@@ -5026,7 +5113,7 @@ function restoreMatchingResponse(): void {
       : undefined
   const match = exact || fallback
   if (match) {
-    responseByReqId.set(req.id, { entry: match, response: match.response })
+    setBoundedResponse(req.id, match, match.response)
   }
 }
 
@@ -5098,7 +5185,9 @@ async function boot(): Promise<void> {
     cancelAllPendingAuth()
     httpDoc = next
     normalizeDocAndSelection(prevId)
-    undoStack.reset(httpDoc)
+    pruneStaleRequestState()
+    undoStack.push(httpDoc)
+    syncHistoryButtons()
     render()
   })
 
@@ -5115,11 +5204,24 @@ async function boot(): Promise<void> {
       renderRequestPane()
     }
   })
-  orca.plugin.on('history.updated', ({ latest }) => {
-    history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 50)
+  orca.plugin.on('history.updated', (payload) => {
+    if (Array.isArray(payload.entries)) {
+      history = payload.entries.slice(0, 50)
+    } else if (payload.removedId) {
+      history = history.filter((h) => h.id !== payload.removedId)
+    } else if (payload.latest) {
+      const latest = payload.latest
+      history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 50)
+    }
+    if (diffCompareId && !history.some((h) => h.id === diffCompareId)) {
+      diffCompareId = ''
+    }
+    if (resTab === 'diff') renderResponsePane()
   })
   orca.plugin.on('history.cleared', () => {
     history = []
+    diffCompareId = ''
+    if (resTab === 'diff') renderResponsePane()
   })
 
   const signatures = httpDoc.requests.map((r) => ({

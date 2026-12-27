@@ -45,7 +45,7 @@ export function diffLines(leftText: string, rightText: string): DiffLine[] {
 
   if (n > 0 || m > 0) {
     if (n * m > 360000) {
-      out.push(...simpleFallbackDiff(midA, midB, prefix))
+      simpleFallbackDiff(midA, midB, prefix, out)
     } else {
       const dp: Int32Array[] = Array.from({ length: n + 1 }, () => new Int32Array(m + 1))
       for (let i = n - 1; i >= 0; i--) {
@@ -101,9 +101,13 @@ export function diffLines(leftText: string, rightText: string): DiffLine[] {
   return out
 }
 
-function simpleFallbackDiff(a: string[], b: string[], offset: number): DiffLine[] {
+function simpleFallbackDiff(
+  a: string[],
+  b: string[],
+  offset: number,
+  out: DiffLine[]
+): void {
   const max = Math.max(a.length, b.length)
-  const out: DiffLine[] = []
   for (let i = 0; i < max; i++) {
     const la = a[i]
     const rb = b[i]
@@ -114,5 +118,4 @@ function simpleFallbackDiff(a: string[], b: string[], offset: number): DiffLine[
       if (rb !== undefined) out.push({ type: 'add', text: rb, rightLine: offset + i + 1 })
     }
   }
-  return out
 }

@@ -3,7 +3,7 @@ import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as path from 'node:path'
-import type { OrcaWorkerApi } from 'orca/worker'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   appendQueryParamSafe,
   buildEffectiveHeaders,
@@ -40,7 +40,8 @@ import {
   safeWriteWorkspaceFile,
   scanWorkspaceGraphqlFiles,
   scanWorkspaceHttpFiles,
-  scanWorkspaceProtoFiles
+  scanWorkspaceProtoFiles,
+  validateRelativeWorkspacePath
 } from './worker/env-loader'
 import { executeGrpcUnaryCall, GrpcStreamManager, reflectGrpcServer } from './worker/grpc-client'
 import {
@@ -341,14 +342,62 @@ function normalizeRequestInput(raw: unknown): HttpRequestBlock {
   }
 }
 
+function isInsideRoot(realRoot: string, realTarget: string): boolean {
+  const rel = path.relative(realRoot, realTarget)
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false
+  }
+  return true
+}
+
+function resolveContainedLocalFile(
+  rawRel: string,
+  rootPath: string
+): { realTarget: string; normalizedRel: string } {
+  const pathErr = validateRelativeWorkspacePath(rawRel)
+  if (pathErr) {
+    throw new Error(pathErr)
+  }
+  const realRoot = fs.realpathSync(rootPath)
+  const cleanRel = rawRel.replace(/\\/g, '/').trim()
+  const candidate = path.resolve(realRoot, cleanRel)
+  if (!isInsideRoot(realRoot, candidate)) {
+    throw new Error('Path must stay inside the active workspace (outside workspace).')
+  }
+  let lst: fs.Stats
+  try {
+    lst = fs.lstatSync(candidate)
+  } catch {
+    throw new Error(`File not found: ${rawRel}`)
+  }
+  let realTarget: string
+  try {
+    realTarget = fs.realpathSync(candidate)
+  } catch {
+    if (lst.isSymbolicLink()) {
+      throw new Error('Path must stay inside the active workspace (outside workspace).')
+    }
+    throw new Error(`File not found: ${rawRel}`)
+  }
+  if (!isInsideRoot(realRoot, realTarget)) {
+    throw new Error('Path must stay inside the active workspace (outside workspace).')
+  }
+  const normalizedRel = path.relative(realRoot, realTarget).replace(/\\/g, '/')
+  return { realTarget, normalizedRel }
+}
+
 function resolveVariablesMultiPass(raw: Record<string, string>): Record<string, string> {
-  const cur: Record<string, string> = { ...raw }
+  const cur: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw || {})) {
+    if (!k || FORBIDDEN_KEYS.has(k) || typeof v !== 'string') continue
+    cur[k] = v
+  }
   const MAX_PASSES = 5
   const MAX_VAL_LEN = 32 * 1024
   for (let pass = 0; pass < MAX_PASSES; pass++) {
     let changed = false
     for (const [k, v] of Object.entries(cur)) {
-      if (!v || !v.includes('{{')) continue
+      if (typeof v !== 'string' || !v || !v.includes('{{')) continue
       // Prevent direct self-reference amplification (@a = x{{a}})
       const lookup: Record<string, string> = { ...cur }
       delete lookup[k]
@@ -385,7 +434,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function persistCookies(): Promise<void> {
     await withStorageLock(STORAGE_COOKIES, async () => {
       const list = cookieJar.toJSON()
-      await orca.storage.set(STORAGE_COOKIES, list)
+      await orca.storage.set(STORAGE_COOKIES, list as unknown as JsonValue)
       orca.panels.post('cookies.updated', { cookies: list })
     })
   }
@@ -461,11 +510,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
   const deviceSessions = new Map<string, DeviceFlowSession>()
   let pendingFocus: RequestFocusTarget | null = null
-
-  activeTransientCleanup.add(() => {
-    pendingFocus = null
-    deviceSessions.clear()
-  })
+  let lastUnreadableSecretKeys: string[] = []
+  const workerShutdownAc = new AbortController()
 
   interface CachedOAuthToken {
     accessToken: string
@@ -474,7 +520,73 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     refreshToken?: string
     scope?: string
   }
+  interface OAuthExchangeResult {
+    accessToken: string
+    tokenType: string
+    expiresIn: number
+    expiresAt: number
+    refreshToken?: string
+    scope?: string
+  }
+  const MAX_OAUTH_CACHE_ENTRIES = 100
   const oauthCache = new Map<string, CachedOAuthToken>()
+  const oauthInFlight = new Map<string, Promise<OAuthExchangeResult>>()
+
+  activeTransientCleanup.add(() => {
+    workerShutdownAc.abort()
+    pendingFocus = null
+    deviceSessions.clear()
+    oauthCache.clear()
+    oauthInFlight.clear()
+  })
+
+  function setOAuthCacheEntry(cacheKey: string, next: CachedOAuthToken): void {
+    const now = Date.now()
+    for (const [k, v] of oauthCache.entries()) {
+      if (v.expiresAt <= now && !v.refreshToken) {
+        oauthCache.delete(k)
+      }
+    }
+    const existing = oauthCache.get(cacheKey)
+    if (existing && next.expiresAt < existing.expiresAt) {
+      if (!existing.refreshToken && next.refreshToken) {
+        oauthCache.set(cacheKey, { ...existing, refreshToken: next.refreshToken })
+      }
+      return
+    }
+    const merged: CachedOAuthToken = {
+      ...next,
+      ...(next.refreshToken || existing?.refreshToken
+        ? { refreshToken: next.refreshToken || existing?.refreshToken }
+        : {})
+    }
+    oauthCache.delete(cacheKey)
+    oauthCache.set(cacheKey, merged)
+    while (oauthCache.size > MAX_OAUTH_CACHE_ENTRIES) {
+      const oldestKey = oauthCache.keys().next().value as string | undefined
+      if (!oldestKey) break
+      oauthCache.delete(oldestKey)
+    }
+  }
+
+  function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise
+    if (signal.aborted) return Promise.reject(new Error('Request cancelled'))
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new Error('Request cancelled'))
+      signal.addEventListener('abort', onAbort, { once: true })
+      promise.then(
+        (val) => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(val)
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort)
+          reject(err)
+        }
+      )
+    })
+  }
 
   function buildOAuthCacheKey(p: {
     tokenUrl: string
@@ -550,7 +662,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         variables: {},
         skipTemplate: true,
         timeoutMs: settings.defaultTimeoutMs,
-        followRedirects: settings.followRedirects,
+        followRedirects: false,
         allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
         workspaceRoot: snap.rootPath,
         proxyUrl: netCfg.proxyUrl,
@@ -655,52 +767,77 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    if (isInteractiveGrant) {
-      const rt = cached?.refreshToken || refreshToken
-      if (!rt) {
-        throw new Error(
-          params.grantType === 'device_code'
-            ? 'No cached OAuth 2.0 Device Flow token. Start Device Login in the Auth tab first.'
-            : 'No cached OAuth 2.0 PKCE token. Click "Sign In (Browser PKCE)" in the Auth tab first.'
-        )
+    if (!forceRefresh) {
+      const existingFlight = oauthInFlight.get(cacheKey)
+      if (existingFlight) {
+        return await raceWithAbortSignal(existingFlight, signal)
       }
-      const pairs: [string, string][] = [
-        ['grant_type', 'refresh_token'],
-        ['refresh_token', rt]
-      ]
-      if (clientId) pairs.push(['client_id', clientId])
-      if (clientSecret) pairs.push(['client_secret', clientSecret])
-      if (scope) pairs.push(['scope', scope])
-      const exchanged = await exchangeOAuthForm(tokenUrl, pairs, signal, envName)
-      oauthCache.set(cacheKey, {
+    }
+
+    const exchangeSignal = forceRefresh ? signal : workerShutdownAc.signal
+    const runExchange = async (): Promise<OAuthExchangeResult> => {
+      const latestCached = oauthCache.get(cacheKey)
+      if (isInteractiveGrant) {
+        const rt = latestCached?.refreshToken || refreshToken
+        if (!rt) {
+          throw new Error(
+            params.grantType === 'device_code'
+              ? 'No cached OAuth 2.0 Device Flow token. Start Device Login in the Auth tab first.'
+              : 'No cached OAuth 2.0 PKCE token. Click "Sign In (Browser PKCE)" in the Auth tab first.'
+          )
+        }
+        const pairs: [string, string][] = [
+          ['grant_type', 'refresh_token'],
+          ['refresh_token', rt]
+        ]
+        if (clientId) pairs.push(['client_id', clientId])
+        if (clientSecret) pairs.push(['client_secret', clientSecret])
+        if (scope) pairs.push(['scope', scope])
+        const exchanged = await exchangeOAuthForm(tokenUrl, pairs, exchangeSignal, envName)
+        setOAuthCacheEntry(cacheKey, {
+          accessToken: exchanged.accessToken,
+          tokenType: exchanged.tokenType,
+          expiresAt: exchanged.expiresAt,
+          refreshToken: exchanged.refreshToken || rt,
+          ...(exchanged.scope ? { scope: exchanged.scope } : {})
+        })
+        return exchanged
+      }
+
+      const effectiveRefreshToken = latestCached?.refreshToken || refreshToken
+      const formPairs: [string, string][] = [['grant_type', params.grantType]]
+      if (clientId) formPairs.push(['client_id', clientId])
+      if (clientSecret) formPairs.push(['client_secret', clientSecret])
+      if (params.grantType === 'refresh_token' && effectiveRefreshToken) {
+        formPairs.push(['refresh_token', effectiveRefreshToken])
+      }
+      if (scope) formPairs.push(['scope', scope])
+      if (audience) formPairs.push(['audience', audience])
+
+      const exchanged = await exchangeOAuthForm(tokenUrl, formPairs, exchangeSignal, envName)
+      const preservedRefresh = exchanged.refreshToken || effectiveRefreshToken
+      setOAuthCacheEntry(cacheKey, {
         accessToken: exchanged.accessToken,
         tokenType: exchanged.tokenType,
         expiresAt: exchanged.expiresAt,
-        refreshToken: exchanged.refreshToken || rt,
+        ...(preservedRefresh ? { refreshToken: preservedRefresh } : {}),
         ...(exchanged.scope ? { scope: exchanged.scope } : {})
       })
       return exchanged
     }
 
-    const effectiveRefreshToken = cached?.refreshToken || refreshToken
-    const formPairs: [string, string][] = [['grant_type', params.grantType]]
-    if (clientId) formPairs.push(['client_id', clientId])
-    if (clientSecret) formPairs.push(['client_secret', clientSecret])
-    if (params.grantType === 'refresh_token' && effectiveRefreshToken) {
-      formPairs.push(['refresh_token', effectiveRefreshToken])
+    if (!forceRefresh) {
+      const flight = runExchange().finally(() => {
+        if (oauthInFlight.get(cacheKey) === flight) {
+          oauthInFlight.delete(cacheKey)
+        }
+      })
+      flight.catch(() => undefined)
+      oauthInFlight.set(cacheKey, flight)
+      return await raceWithAbortSignal(flight, signal)
     }
-    if (scope) formPairs.push(['scope', scope])
-    if (audience) formPairs.push(['audience', audience])
 
-    const exchanged = await exchangeOAuthForm(tokenUrl, formPairs, signal, envName)
-    oauthCache.set(cacheKey, {
-      accessToken: exchanged.accessToken,
-      tokenType: exchanged.tokenType,
-      expiresAt: exchanged.expiresAt,
-      ...(exchanged.refreshToken ? { refreshToken: exchanged.refreshToken } : {}),
-      ...(exchanged.scope ? { scope: exchanged.scope } : {})
-    })
-    return exchanged
+    return await runExchange()
   }
 
   interface PkceSession {
@@ -738,15 +875,65 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return Array.isArray(stored) ? stored.filter((x): x is string => typeof x === 'string') : []
   }
 
+  async function loadActiveSecretValues(): Promise<string[]> {
+    const keys = await getSecretKeys()
+    const secretValues: string[] = []
+    for (const key of keys) {
+      try {
+        const val = await orca.secrets.get(key)
+        if (typeof val === 'string' && val.length >= 6) {
+          secretValues.push(val)
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        console.warn(`[api-studio] Failed to read secret "${key}" from keyring: ${msg}`)
+      }
+    }
+    return secretValues
+  }
+
+  async function getHistoryList(): Promise<HistoryEntry[]> {
+    const stored = await orca.storage.get(STORAGE_HISTORY)
+    if (!Array.isArray(stored)) return []
+    const out: HistoryEntry[] = []
+    for (const item of stored) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const e = item as unknown as Partial<HistoryEntry>
+      if (typeof e.id !== 'string' || !e.id) continue
+      if (!e.response || typeof e.response !== 'object' || Array.isArray(e.response)) continue
+      out.push(e as HistoryEntry)
+    }
+    return out
+  }
+
   async function getCustomEnvs(): Promise<Record<string, Record<string, string>>> {
     const stored = await orca.storage.get(STORAGE_CUSTOM_ENVS)
     if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
-    return stored as Record<string, Record<string, string>>
+    const out: Record<string, Record<string, string>> = {}
+    for (const [envName, val] of Object.entries(stored as Record<string, unknown>)) {
+      if (!envName || FORBIDDEN_KEYS.has(envName)) continue
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue
+      const cleanVars: Record<string, string> = {}
+      for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+        if (!k || FORBIDDEN_KEYS.has(k)) continue
+        if (typeof v === 'string') cleanVars[k] = v
+      }
+      out[envName] = cleanVars
+    }
+    return out
   }
 
   async function getGoldens(): Promise<GoldenSnapshot[]> {
     const stored = await orca.storage.get(STORAGE_GOLDENS)
-    return Array.isArray(stored) ? (stored as GoldenSnapshot[]) : []
+    if (!Array.isArray(stored)) return []
+    const out: GoldenSnapshot[] = []
+    for (const item of stored) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const g = item as unknown as Partial<GoldenSnapshot>
+      if (typeof g.key !== 'string' || !g.key) continue
+      out.push(g as GoldenSnapshot)
+    }
+    return out
   }
 
   async function resolveActiveWorkspace(): Promise<{
@@ -797,7 +984,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function buildWorkspaceSnapshot(): Promise<WorkspaceSnapshot> {
     const myGen = ++snapshotGen
     const ws = await resolveActiveWorkspace()
-    const diskEnvs = loadWorkspaceEnvironments(ws.rootPath)
+    const warnings: string[] = []
+    const diskEnvs = loadWorkspaceEnvironments(ws.rootPath, warnings)
     const customEnvMap = await getCustomEnvs()
     const envNetworkOverrides = await getEnvNetworkOverrides()
     const settings = await readSettings()
@@ -822,17 +1010,44 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     const storedActive = await orca.storage.get(STORAGE_ACTIVE_ENV)
-    let activeEnv = typeof storedActive === 'string' ? storedActive : ''
-    if (!activeEnv || !environments.some((e) => e.name === activeEnv)) {
-      activeEnv = environments[0]?.name || 'default'
+    let activeEnv = typeof storedActive === 'string' ? storedActive.trim() : ''
+    if (activeEnv === 'default') {
+      activeEnv = 'default'
+    } else if (activeEnv && environments.some((e) => e.name === activeEnv)) {
+      // keep explicitly selected environment
+    } else if (!activeEnv && cachedSnapshot?.activeEnv === 'default') {
+      // preserve 'default' when creating first custom environment without env.select
+      activeEnv = 'default'
+    } else {
+      activeEnv = diskEnvs[0]?.name || 'default'
     }
 
     let secretsAvailable = true
     try {
       const prot = await orca.host.call('secrets.protection', {})
       secretsAvailable = prot?.status === 'os-keyring'
-    } catch {
-      secretsAvailable = true
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const code =
+        err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+          ? (err as { code: string }).code
+          : ''
+      const isUnimplemented =
+        /unknown[_\s-]?method|not[_\s-]?(?:implemented|supported|found|registered)|unsupported|unimplemented/i.test(
+          `${code} ${msg}`
+        )
+      if (isUnimplemented) {
+        secretsAvailable = true
+      } else {
+        secretsAvailable = false
+        warnings.push(`OS keyring unavailable: ${msg || 'unable to verify keyring protection'}`)
+      }
+    }
+
+    if (lastUnreadableSecretKeys.length > 0) {
+      warnings.push(
+        `Could not read keyring secret(s): ${lastUnreadableSecretKeys.join(', ')}`
+      )
     }
 
     const secretKeys = await getSecretKeys()
@@ -854,7 +1069,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       activeEnv,
       secretKeys,
       secretsAvailable,
-      allowScripts: settings.allowScripts
+      allowScripts: settings.allowScripts,
+      ...(warnings.length > 0 ? { warnings } : {})
     }
 
     if (myGen === snapshotGen) {
@@ -920,6 +1136,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     if (profile) Object.assign(rawMerged, profile.variables)
 
+    const unreadableKeys: string[] = []
     for (const key of snap.secretKeys) {
       try {
         const val = await orca.secrets.get(key)
@@ -927,13 +1144,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           rawMerged[key] = val
           if (val.length >= 6) secretValues.push(val)
         }
-      } catch {
-        // ignore unreadable secret
+      } catch (err) {
+        unreadableKeys.push(key)
+        const msg = err instanceof Error ? err.message : String(err)
+        console.warn(`[api-studio] Failed to read secret "${key}" from keyring: ${msg}`)
       }
     }
+    lastUnreadableSecretKeys = unreadableKeys
 
     if (fileVariables && typeof fileVariables === 'object') {
       for (const [k, v] of Object.entries(fileVariables)) {
+        if (!k || FORBIDDEN_KEYS.has(k)) continue
         if (typeof v === 'string') rawMerged[k] = v
       }
     }
@@ -945,19 +1166,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   }
 
-  async function appendHistory(entry: HistoryEntry): Promise<HistoryEntry> {
-    const safeEntry = redactHistoryEntry(entry)
+  async function appendHistory(
+    entry: HistoryEntry,
+    secretValues?: string[]
+  ): Promise<HistoryEntry> {
+    const safeEntry = redactHistoryEntry(entry, secretValues)
     await withStorageLock(STORAGE_HISTORY, async () => {
       const settings = await readSettings()
-      const stored = await orca.storage.get(STORAGE_HISTORY)
-      const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
+      const list = await getHistoryList()
       const combined = [safeEntry, ...list]
       const pinned = combined.filter((e) => e.pinned === true).slice(0, settings.maxHistory)
       const unpinnedSlots = Math.max(0, settings.maxHistory - pinned.length)
       const unpinned = combined.filter((e) => e.pinned !== true).slice(0, unpinnedSlots)
       const kept = new Set<HistoryEntry>([...pinned, ...unpinned])
       const next = combined.filter((e) => kept.has(e))
-      await orca.storage.set(STORAGE_HISTORY, next)
+      await orca.storage.set(STORAGE_HISTORY, next as unknown as JsonValue)
       if (kept.has(safeEntry)) {
         orca.panels.post('history.updated', { latest: safeEntry, total: next.length })
       }
@@ -987,7 +1210,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   )
   const storedMocks = await orca.storage.get(STORAGE_MOCK_ROUTES)
   if (Array.isArray(storedMocks) && storedMocks.length > 0) {
-    activeWebhook.setMockRoutes(storedMocks as MockRouteRule[])
+    activeWebhook.setMockRoutes(storedMocks as unknown as MockRouteRule[])
   }
 
   activeRecordingProxy = new RecordingProxyServer(
@@ -1011,12 +1234,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!input || typeof input.relativePath !== 'string' || !input.relativePath.trim()) {
       return { opened: false }
     }
+    const pathErr = validateRelativeWorkspacePath(input.relativePath)
+    if (pathErr) {
+      throw new Error(pathErr)
+    }
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.workspaceId) return { opened: false }
+    let targetPath: string
+    if (snap.rootPath) {
+      const { normalizedRel } = resolveContainedLocalFile(input.relativePath, snap.rootPath)
+      targetPath = normalizedRel
+    } else {
+      // Remote / SSH workspace mode: validateRelativeWorkspacePath already blocked traversal/absolute/ADS/reserved names
+      targetPath = input.relativePath.replace(/\\/g, '/').trim().replace(/^\.\//, '')
+    }
     try {
       await orca.host.call('editor.open', {
         workspaceId: snap.workspaceId,
-        path: input.relativePath
+        path: targetPath
       })
       return { opened: true }
     } catch {
@@ -1031,20 +1266,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.workspaceId || !snap.rootPath) return { opened: false }
 
-    const rawRel = input.relativePath.replace(/\\/g, '/').trim()
-    if (path.isAbsolute(rawRel)) {
-      throw new Error('Request file path must be relative to the active workspace.')
-    }
-    const realRoot = fs.realpathSync(snap.rootPath)
-    const candidate = path.resolve(realRoot, rawRel)
-    if (!fs.existsSync(candidate)) {
-      throw new Error(`File not found: ${input.relativePath}`)
-    }
-    const realTarget = fs.realpathSync(candidate)
-    const rel = path.relative(realRoot, realTarget)
-    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-      throw new Error('Path outside workspace.')
-    }
+    const { realTarget, normalizedRel } = resolveContainedLocalFile(
+      input.relativePath,
+      snap.rootPath
+    )
     const lowerTarget = realTarget.toLowerCase()
     if (!lowerTarget.endsWith('.http') && !lowerTarget.endsWith('.rest')) {
       throw new Error('Only .http and .rest files support request focus.')
@@ -1054,7 +1279,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       throw new Error('Target must be a regular file under 512 KB.')
     }
 
-    const normalizedRel = rel.replace(/\\/g, '/')
     const text = fs.readFileSync(realTarget, 'utf8')
     const doc = parseHttpDocument(text)
 
@@ -1211,15 +1435,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('env.saveCustom', async (input) => {
     const name = typeof input?.name === 'string' ? input.name.trim() : ''
-    if (!name) throw new Error('Environment name is required.')
+    if (!name || FORBIDDEN_KEYS.has(name)) {
+      throw new Error('Valid environment name is required.')
+    }
+    const sanitizedVars: Record<string, string> = {}
+    if (input.variables && typeof input.variables === 'object' && !Array.isArray(input.variables)) {
+      for (const [k, v] of Object.entries(input.variables)) {
+        if (!k || FORBIDDEN_KEYS.has(k)) continue
+        if (typeof v === 'string') sanitizedVars[k] = v
+      }
+    }
     await withStorageLock(STORAGE_CUSTOM_ENVS, async () => {
       const all = await getCustomEnvs()
-      all[name] = input.variables && typeof input.variables === 'object' ? input.variables : {}
+      all[name] = sanitizedVars
       await orca.storage.set(STORAGE_CUSTOM_ENVS, all)
     })
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
-    return { ok: true }
+    return { ok: true as const }
   })
 
   orca.panels.handle('env.deleteCustom', async (input) => {
@@ -1237,7 +1470,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const allOverrides = await getEnvNetworkOverrides()
         if (Object.prototype.hasOwnProperty.call(allOverrides, name)) {
           delete allOverrides[name]
-          await orca.storage.set(STORAGE_ENV_NETWORK, allOverrides)
+          await orca.storage.set(STORAGE_ENV_NETWORK, allOverrides as unknown as JsonValue)
         }
       })
     }
@@ -1247,7 +1480,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
-    return { ok: true }
+    return { ok: true as const }
   })
 
   orca.panels.handle('env.saveNetworkOverride', async (input) => {
@@ -1263,11 +1496,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const all = await getEnvNetworkOverrides()
       if (sanitized) all[name] = sanitized
       else delete all[name]
-      await orca.storage.set(STORAGE_ENV_NETWORK, all)
+      await orca.storage.set(STORAGE_ENV_NETWORK, all as unknown as JsonValue)
     })
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
-    return { ok: true }
+    return { ok: true as const }
   })
 
   orca.panels.handle('secret.set', async (input) => {
@@ -1276,6 +1509,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const value = typeof input?.value === 'string' ? input.value : String(input?.value ?? '')
     await orca.secrets.set(key, value)
     oauthCache.clear()
+    oauthInFlight.clear()
+    lastUnreadableSecretKeys = lastUnreadableSecretKeys.filter((k) => k !== key)
     const keys = await withStorageLock(STORAGE_SECRET_KEYS, async () => {
       const current = await getSecretKeys()
       if (!current.includes(key)) {
@@ -1287,7 +1522,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
-    return { ok: true, secretKeys: keys }
+    return { ok: true as const, secretKeys: keys }
   })
 
   orca.panels.handle('secret.delete', async (input) => {
@@ -1295,6 +1530,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!key) throw new Error('Secret key is required.')
     await orca.secrets.delete(key)
     oauthCache.clear()
+    oauthInFlight.clear()
+    lastUnreadableSecretKeys = lastUnreadableSecretKeys.filter((k) => k !== key)
     const keys = await withStorageLock(STORAGE_SECRET_KEYS, async () => {
       const filtered = (await getSecretKeys()).filter((k) => k !== key)
       await orca.storage.set(STORAGE_SECRET_KEYS, filtered)
@@ -1302,7 +1539,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     })
     const snap = await buildWorkspaceSnapshot()
     orca.panels.post('workspace.updated', snap)
-    return { ok: true, secretKeys: keys }
+    return { ok: true as const, secretKeys: keys }
   })
 
   orca.panels.handle('cookies.list', async () => ({ cookies: cookieJar.list() }))
@@ -1396,9 +1633,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     if (ctx.signal.aborted) {
-      return { entry: redactHistoryEntry(entry), response: exec.response }
+      return { entry: redactHistoryEntry(entry, secretValues), response: exec.response }
     }
-    const safeEntry = await appendHistory(entry)
+    const safeEntry = await appendHistory(entry, secretValues)
     return { entry: safeEntry, response: exec.response }
   })
 
@@ -1409,16 +1646,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.rootPath) throw new Error('No local workspace folder is focused.')
 
-    const realRoot = fs.realpathSync(snap.rootPath)
-    const candidate = path.resolve(realRoot, input.relativePath)
-    if (!fs.existsSync(candidate)) {
-      throw new Error(`File not found: ${input.relativePath}`)
-    }
-    const realTarget = fs.realpathSync(candidate)
-    const rel = path.relative(realRoot, realTarget)
-    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-      throw new Error('Path outside workspace.')
-    }
+    const { realTarget } = resolveContainedLocalFile(input.relativePath, snap.rootPath)
     const lowerTarget = realTarget.toLowerCase()
     if (!lowerTarget.endsWith('.http') && !lowerTarget.endsWith('.rest')) {
       throw new Error('Only .http and .rest files can be executed.')
@@ -1510,9 +1738,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       response: exec.response
     }
     if (ctx.signal.aborted) {
-      return { entry: redactHistoryEntry(entry), response: exec.response }
+      return { entry: redactHistoryEntry(entry, secretValues), response: exec.response }
     }
-    const safeEntry = await appendHistory(entry)
+    const safeEntry = await appendHistory(entry, secretValues)
     return { entry: safeEntry, response: exec.response }
   })
 
@@ -1524,7 +1752,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const defaultAuth = normalizeDefaultAuth(input.defaultAuth)
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    const { merged, resolvedEnvName } = await resolveVariables(input.envName, input.fileVariables)
+    const { merged, resolvedEnvName, secretValues } = await resolveVariables(
+      input.envName,
+      input.fileVariables
+    )
     const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
     const req = await resolveRequestOAuth(reqRaw, merged, ctx.signal, defaultAuth, resolvedEnvName)
     const benchReq: HttpRequestBlock = {
@@ -1541,6 +1772,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         variables: merged,
         ...(defaultAuth ? { defaultAuth } : {}),
         allowScripts: false,
+        secretValues,
         timeoutMs: settings.defaultTimeoutMs,
         followRedirects: settings.followRedirects,
         allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
@@ -1561,44 +1793,49 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('history.list', async (input) => {
     const settings = await readSettings()
-    const stored = await orca.storage.get(STORAGE_HISTORY)
-    const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
+    const list = await getHistoryList()
     const limit = clampInt(input?.limit, settings.maxHistory, 1, 200)
     return { entries: list.slice(0, limit) }
   })
 
   orca.panels.handle('history.clear', async (input) => {
     const keepPinned = input?.keepPinned === true
-    let remainingCount = 0
+    let retained: HistoryEntry[] = []
     await withStorageLock(STORAGE_HISTORY, async () => {
       if (keepPinned) {
-        const stored = await orca.storage.get(STORAGE_HISTORY)
-        const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
-        const retained = list.filter((e) => e.pinned === true)
-        remainingCount = retained.length
-        await orca.storage.set(STORAGE_HISTORY, retained)
+        const list = await getHistoryList()
+        retained = list.filter((e) => e.pinned === true)
+        await orca.storage.set(STORAGE_HISTORY, retained as unknown as JsonValue)
       } else {
-        remainingCount = 0
+        retained = []
         await orca.storage.set(STORAGE_HISTORY, [])
       }
     })
-    if (remainingCount === 0) {
+    if (retained.length === 0) {
       orca.panels.post('history.cleared', { ok: true })
+    } else {
+      orca.panels.post('history.updated', {
+        entries: retained,
+        total: retained.length
+      })
     }
-    return { ok: true }
+    return { ok: true as const }
   })
 
   orca.panels.handle('history.delete', async (input) => {
     const id = typeof input?.id === 'string' ? input.id : ''
+    let next: HistoryEntry[] = []
     await withStorageLock(STORAGE_HISTORY, async () => {
-      const stored = await orca.storage.get(STORAGE_HISTORY)
-      const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
-      await orca.storage.set(
-        STORAGE_HISTORY,
-        list.filter((e) => e.id !== id)
-      )
+      const list = await getHistoryList()
+      next = list.filter((e) => e.id !== id)
+      await orca.storage.set(STORAGE_HISTORY, next as unknown as JsonValue)
     })
-    return { ok: true }
+    orca.panels.post('history.updated', {
+      removedId: id,
+      entries: next,
+      total: next.length
+    })
+    return { ok: true as const }
   })
 
   orca.panels.handle('history.togglePin', async (input) => {
@@ -1607,8 +1844,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     let updatedEntry: HistoryEntry | null = null
     let updatedList: HistoryEntry[] = []
     await withStorageLock(STORAGE_HISTORY, async () => {
-      const stored = await orca.storage.get(STORAGE_HISTORY)
-      const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
+      const list = await getHistoryList()
       updatedList = list.map((e) => {
         if (e.id !== id) return e
         const nextPinned = typeof input.pinned === 'boolean' ? input.pinned : !e.pinned
@@ -1623,14 +1859,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return nextEntry
       })
       if (updatedEntry) {
-        await orca.storage.set(STORAGE_HISTORY, updatedList)
+        await orca.storage.set(STORAGE_HISTORY, updatedList as unknown as JsonValue)
         orca.panels.post('history.updated', {
-          latest: updatedEntry,
+          entries: updatedList,
           total: updatedList.length
         })
       }
     })
-    return { ok: true, entry: updatedEntry, entries: updatedList }
+    return { ok: true as const, entry: updatedEntry, entries: updatedList }
   })
 
   orca.panels.handle('openapi.fetchUrl', async (input, ctx) => {
@@ -1639,7 +1875,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    const { merged, resolvedEnvName } = await resolveVariables(input.envName, input.fileVariables)
+    const { merged, resolvedEnvName, secretValues } = await resolveVariables(
+      input.envName,
+      input.fileVariables
+    )
     const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
 
     const resolvedUrl = resolveTemplateNode(input.url.trim(), merged)
@@ -1690,6 +1929,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const exec = await executeHttpRequest(fetchReq, {
       variables: merged,
+      secretValues,
       timeoutMs: settings.defaultTimeoutMs,
       followRedirects: settings.followRedirects,
       allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
@@ -1743,7 +1983,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     return {
-      url: redactUrl(exec.resolvedUrl),
+      url: redactUrl(exec.resolvedUrl, secretValues),
       title,
       version,
       specText,
@@ -1759,9 +1999,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!input?.snapshot || typeof input.snapshot.key !== 'string') {
       throw new Error('Golden snapshot is required.')
     }
+    const secretValues = await loadActiveSecretValues()
     const safeSnapshot: GoldenSnapshot = {
       ...input.snapshot,
-      body: redactBody(input.snapshot.body || '', 64000)
+      body: redactBody(input.snapshot.body || '', 64000, secretValues)
     }
     const next = await withStorageLock(STORAGE_GOLDENS, async () => {
       const existing = await getGoldens()
@@ -1769,7 +2010,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         safeSnapshot,
         ...existing.filter((g) => g.key !== safeSnapshot.key)
       ].slice(0, 100)
-      await orca.storage.set(STORAGE_GOLDENS, updated)
+      await orca.storage.set(STORAGE_GOLDENS, updated as unknown as JsonValue)
       return updated
     })
     return { snapshots: next }
@@ -1780,7 +2021,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const next = await withStorageLock(STORAGE_GOLDENS, async () => {
       const existing = await getGoldens()
       const updated = existing.filter((g) => g.key !== key)
-      await orca.storage.set(STORAGE_GOLDENS, updated)
+      await orca.storage.set(STORAGE_GOLDENS, updated as unknown as JsonValue)
       return updated
     })
     return { snapshots: next }
@@ -1825,14 +2066,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       throw new Error('connectionId and data are required.')
     }
     activeStreams!.send(input.connectionId, typeof input.data === 'string' ? input.data : '')
-    return { ok: true }
+    return { ok: true as const }
   })
 
   orca.panels.handle('stream.disconnect', async (input) => {
     if (input && typeof input.connectionId === 'string') {
       activeStreams!.disconnect(input.connectionId)
     }
-    return { ok: true }
+    return { ok: true as const }
   })
 
   orca.panels.handle('stream.status', async () => ({ connections: activeStreams!.list() }))
@@ -1869,7 +2110,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('mock.setRoutes', async (input) => {
     const routes = Array.isArray(input?.routes) ? input.routes : []
     const status = activeWebhook!.setMockRoutes(routes)
-    await orca.storage.set(STORAGE_MOCK_ROUTES, status.mockRoutes)
+    await withStorageLock(STORAGE_MOCK_ROUTES, async () => {
+      await orca.storage.set(
+        STORAGE_MOCK_ROUTES,
+        activeWebhook!.getStatus().mockRoutes as unknown as JsonValue
+      )
+    })
     return status
   })
 
@@ -1936,7 +2182,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    const { merged, resolvedEnvName } = await resolveVariables(input.envName, input.fileVariables)
+    const { merged, resolvedEnvName, secretValues } = await resolveVariables(
+      input.envName,
+      input.fileVariables
+    )
     const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
     const userHeaders = Object.entries(input.headers || {}).filter(([k]) => k.trim())
     const hasAccept = userHeaders.some(([k]) => k.trim().toLowerCase() === 'accept')
@@ -1970,6 +2219,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     let cookiesChanged = false
     const exec = await executeHttpRequest(introspectReq, {
       variables: merged,
+      secretValues,
       timeoutMs: settings.defaultTimeoutMs,
       followRedirects: settings.followRedirects,
       allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
@@ -2070,7 +2320,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         kind: t.kind,
         fields:
           (t.fields?.length || 0) > 0
-            ? (t.fields || []).slice(0, 25).map((f) => f.name)
+            ? (t.fields || []).slice(0, 25).map((f) => `${f.name}: ${formatGqlType(f.type)}`)
             : (t.inputFields?.length || 0) > 0
               ? (t.inputFields || [])
                   .slice(0, 25)
@@ -2079,7 +2329,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }))
 
     const summary: GraphqlSchemaSummary = {
-      url: redactUrl(exec.resolvedUrl),
+      url: redactUrl(exec.resolvedUrl, secretValues),
       queries: toFields(qName),
       mutations: toFields(mName),
       subscriptions: sName ? toFields(sName) : [],
@@ -2095,7 +2345,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (typeof input.query !== 'string' || !input.query.trim()) {
       throw new Error('GraphQL subscription query is required.')
     }
+    const settings = await readSettings()
     const { merged, resolvedEnvName } = await resolveVariables(input.envName)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
 
     const headerRows: KeyValueRow[] = []
     for (const [k, v] of Object.entries(input.headers || {})) {
@@ -2164,7 +2416,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ? { operationName: input.operationName.trim() }
           : {}),
         headers: resolvedHeaders,
-        ...(resolvedConnParams ? { connectionParams: resolvedConnParams } : {})
+        ...(resolvedConnParams ? { connectionParams: resolvedConnParams } : {}),
+        allowInsecureLocalhost: netCfg.allowInsecureLocalhost
       },
       (ev) => orca.panels.post('graphql.subEvent', ev)
     )
@@ -2174,7 +2427,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (input && typeof input.subscriptionId === 'string' && input.subscriptionId.trim()) {
       activeStreams!.stopGraphqlSubscription(input.subscriptionId.trim())
     }
-    return { ok: true }
+    return { ok: true as const }
   })
 
   orca.panels.handle('auth.fetchOAuthToken', async (input, ctx) => {
@@ -2232,20 +2485,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     let listenPort = 0
+    let listenHost = '127.0.0.1'
     let callbackPath = '/callback'
     let customRedirectHost = '127.0.0.1'
     const customRedirectRaw = resolveTemplateNode((input.redirectUri || '').trim(), merged)
     if (customRedirectRaw) {
       const parsedRedir = new URL(customRedirectRaw)
+      const h = parsedRedir.hostname.toLowerCase()
       if (
         parsedRedir.protocol !== 'http:' ||
-        (parsedRedir.hostname !== '127.0.0.1' && parsedRedir.hostname !== 'localhost')
+        (h !== '127.0.0.1' && h !== 'localhost' && h !== '[::1]' && h !== '::1')
       ) {
-        throw new Error('PKCE Redirect URI must use http://127.0.0.1 or http://localhost.')
+        throw new Error(
+          'PKCE Redirect URI must use http://127.0.0.1, http://[::1], or http://localhost.'
+        )
       }
       listenPort = parsedRedir.port ? Number(parsedRedir.port) : 80
       callbackPath = parsedRedir.pathname || '/callback'
-      customRedirectHost = parsedRedir.hostname
+      if (h === '[::1]' || h === '::1') {
+        listenHost = '::1'
+        customRedirectHost = '[::1]'
+      } else {
+        listenHost = '127.0.0.1'
+        customRedirectHost = parsedRedir.hostname
+      }
     }
 
     // Cap concurrent pending PKCE sessions to 3 by cancelling the oldest
@@ -2322,7 +2585,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     await new Promise<void>((res, rej) => {
       srv.once('error', rej)
-      srv.listen(listenPort, '127.0.0.1', () => {
+      srv.listen(listenPort, listenHost, () => {
         srv.off('error', rej)
         res()
       })
@@ -2393,7 +2656,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           clientSecret,
           refreshToken: ''
         })
-        oauthCache.set(cacheKey, {
+        setOAuthCacheEntry(cacheKey, {
           accessToken: exchanged.accessToken,
           tokenType: exchanged.tokenType,
           expiresAt: exchanged.expiresAt,
@@ -2504,7 +2767,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         variables: {},
         skipTemplate: true,
         timeoutMs: settings.defaultTimeoutMs,
-        followRedirects: settings.followRedirects,
+        followRedirects: false,
         allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
         workspaceRoot: snap.rootPath,
         proxyUrl: netCfg.proxyUrl,
@@ -2600,7 +2863,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const now = Date.now()
     if (!sess || now >= sess.expiresAt) {
       deviceSessions.delete(sid)
-      return { status: 'expired', error: 'Device authorization expired.' }
+      return { status: 'expired' as const, error: 'Device authorization expired.' }
     }
 
     const settings = await readSettings()
@@ -2640,7 +2903,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         variables: {},
         skipTemplate: true,
         timeoutMs: settings.defaultTimeoutMs,
-        followRedirects: settings.followRedirects,
+        followRedirects: false,
         allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
         workspaceRoot: snap.rootPath,
         proxyUrl: netCfg.proxyUrl,
@@ -2652,7 +2915,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     )
 
     if (exec.response.error) {
-      return { status: 'error', error: exec.response.error }
+      return { status: 'error' as const, error: exec.response.error }
     }
 
     let parsed: Record<string, unknown> = {}
@@ -2662,7 +2925,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (exec.response.status >= 400) {
         deviceSessions.delete(sid)
         return {
-          status: 'error',
+          status: 'error' as const,
           error: `Device token endpoint failed (HTTP ${exec.response.status}).`
         }
       }
@@ -2673,7 +2936,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       typeof parsed.error_description === 'string' ? parsed.error_description.trim() : ''
     if (errCode === 'authorization_pending') {
       return {
-        status: 'pending',
+        status: 'pending' as const,
         intervalSec: sess.intervalSec,
         expiresAt: sess.expiresAt
       }
@@ -2681,18 +2944,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (errCode === 'slow_down') {
       sess.intervalSec = Math.min(60, sess.intervalSec + 5)
       return {
-        status: 'slow_down',
+        status: 'slow_down' as const,
         intervalSec: sess.intervalSec,
         expiresAt: sess.expiresAt
       }
     }
     if (errCode === 'access_denied') {
       deviceSessions.delete(sid)
-      return { status: 'denied', error: errDesc || 'Authorization denied by user.' }
+      return { status: 'denied' as const, error: errDesc || 'Authorization denied by user.' }
     }
     if (errCode === 'expired_token') {
       deviceSessions.delete(sid)
-      return { status: 'expired', error: errDesc || 'Device code expired.' }
+      return { status: 'expired' as const, error: errDesc || 'Device code expired.' }
     }
 
     const accessToken = typeof parsed.access_token === 'string' ? parsed.access_token : ''
@@ -2716,7 +2979,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         clientSecret: sess.clientSecret,
         refreshToken: ''
       })
-      oauthCache.set(cacheKey, {
+      setOAuthCacheEntry(cacheKey, {
         accessToken,
         tokenType,
         expiresAt,
@@ -2726,7 +2989,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       deviceSessions.delete(sid)
 
       return {
-        status: 'authorized',
+        status: 'authorized' as const,
         tokenType,
         expiresIn,
         expiresAt,
@@ -2737,7 +3000,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     deviceSessions.delete(sid)
     return {
-      status: 'error',
+      status: 'error' as const,
       error: errDesc || errCode || `Device poll failed (HTTP ${exec.response.status}).`
     }
   })
@@ -3122,14 +3385,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('agent.buildBrief', async (input) => {
     if (!input?.entry) throw new Error('History entry is required.')
+    const secretValues = await loadActiveSecretValues()
     return {
-      prompt: buildAgentBrief(input.goal || 'debug', input.entry, input.extraInstruction)
+      prompt: buildAgentBrief(
+        input.goal || 'debug',
+        input.entry,
+        input.extraInstruction,
+        secretValues
+      )
     }
   })
 
   orca.panels.handle('agent.handoff', async (input) => {
     if (!input?.entry) throw new Error('History entry is required.')
-    const prompt = buildAgentBrief(input.goal || 'debug', input.entry, input.extraInstruction)
+    const secretValues = await loadActiveSecretValues()
+    const prompt = buildAgentBrief(
+      input.goal || 'debug',
+      input.entry,
+      input.extraInstruction,
+      secretValues
+    )
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     if (!snap.workspaceId) {
@@ -3187,16 +3462,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // --- Workspace Events & Commands ---
 
   orca.events.on('workspace.changed', async (payload) => {
-    const incomingWsId =
-      payload && typeof payload === 'object' && 'context' in payload
-        ? (payload as { context?: { workspaceId?: string | null } }).context?.workspaceId
-        : undefined
-    // Skip redundant filesystem rescan when only terminal state changed inside same workspace
-    if (cachedSnapshot && incomingWsId && incomingWsId === cachedSnapshot.workspaceId) {
-      return
+    try {
+      const incomingWsId =
+        payload && typeof payload === 'object' && 'context' in payload
+          ? (payload as { context?: { workspaceId?: string | null } }).context?.workspaceId
+          : undefined
+      // Skip redundant filesystem rescan when only terminal state changed inside same workspace
+      if (cachedSnapshot && incomingWsId && incomingWsId === cachedSnapshot.workspaceId) {
+        return
+      }
+      const snap = await buildWorkspaceSnapshot()
+      orca.panels.post('workspace.updated', snap)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.warn(`[api-studio] workspace.changed handler failed: ${msg}`)
     }
-    const snap = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', snap)
   })
 
   orca.commands.register('api-studio.refreshWorkspace', async () => {

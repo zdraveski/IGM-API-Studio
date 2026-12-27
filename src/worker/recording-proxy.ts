@@ -125,9 +125,14 @@ function expandIpv6ToWords(rawAddr: string): number[] | null {
 }
 
 function isLoopbackHost(rawHost: string): boolean {
-  const host = stripIpv6Brackets(rawHost).toLowerCase().replace(/\.+$/, '')
+  const host = stripIpv6Brackets(rawHost.trim().replace(/\.+$/, '')).toLowerCase().replace(/\.+$/, '')
   if (!host) return false
-  if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0') {
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0'
+  ) {
     return true
   }
   if (/^127(?:\.\d{1,3}){3}$/.test(host)) return true
@@ -239,19 +244,31 @@ function decodeCapturedBody(
   wasCaptureTruncated: boolean
 ): string {
   if (buf.byteLength === 0) return ''
-  const enc = (contentEncoding || '').trim().toLowerCase()
-  if (
-    !wasCaptureTruncated &&
-    (enc === 'gzip' || enc === 'x-gzip' || enc === 'deflate' || enc === 'br')
-  ) {
+  const encodings = (contentEncoding || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s && s !== 'identity')
+  if (!wasCaptureTruncated && encodings.length > 0 && encodings.length <= 5) {
     try {
-      const inflated =
-        enc === 'deflate'
-          ? zlib.inflateSync(buf, { maxOutputLength: MAX_CAPTURE_BYTES })
-          : enc === 'br'
-            ? zlib.brotliDecompressSync(buf, { maxOutputLength: MAX_CAPTURE_BYTES })
-            : zlib.gunzipSync(buf, { maxOutputLength: MAX_CAPTURE_BYTES })
-      return inflated.toString('utf8')
+      let current = buf
+      for (let i = encodings.length - 1; i >= 0; i--) {
+        const enc = encodings[i]
+        if (enc === 'gzip' || enc === 'x-gzip') {
+          current = zlib.gunzipSync(current, { maxOutputLength: MAX_CAPTURE_BYTES })
+        } else if (enc === 'br') {
+          current = zlib.brotliDecompressSync(current, { maxOutputLength: MAX_CAPTURE_BYTES })
+        } else if (enc === 'deflate') {
+          try {
+            current = zlib.inflateSync(current, { maxOutputLength: MAX_CAPTURE_BYTES })
+          } catch {
+            // RFC 1951 raw deflate fallback when server omits zlib header
+            current = zlib.inflateRawSync(current, { maxOutputLength: MAX_CAPTURE_BYTES })
+          }
+        } else {
+          return buf.toString('utf8')
+        }
+      }
+      return current.toString('utf8')
     } catch {
       // Fallback to raw UTF-8 preview if decompression fails or exceeds cap
     }
@@ -287,7 +304,7 @@ function buildEntryRequestName(method: string, rawUrl: string): string {
 
 export class RecordingProxyServer {
   private server: http.Server | null = null
-  private startPromise: Promise<RecordingProxyStatus> | null = null
+  private lifecycleChain: Promise<void> = Promise.resolve()
   private port: number | null = null
   private entries: ProxyRecordedEntry[] = []
   private totalCaptured = 0
@@ -305,6 +322,15 @@ export class RecordingProxyServer {
   ) {
     this.onStatus = onStatus
     this.onHit = onHit
+  }
+
+  private enqueueLifecycle<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleChain.then(op, op)
+    this.lifecycleChain = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
   }
 
   isRunning(): boolean {
@@ -381,10 +407,9 @@ export class RecordingProxyServer {
       )
     }
 
-    if (this.isRunning()) return this.getStatus()
-    if (this.startPromise) return await this.startPromise
+    return await this.enqueueLifecycle(async () => {
+      if (this.isRunning()) return this.getStatus()
 
-    this.startPromise = (async () => {
       const server = http.createServer((req, res) => {
         this.handleHttpRequest(req, res)
       })
@@ -436,61 +461,54 @@ export class RecordingProxyServer {
       const status = this.getStatus()
       this.onStatus(status)
       return status
-    })()
-
-    try {
-      return await this.startPromise
-    } finally {
-      this.startPromise = null
-    }
+    })
   }
 
   async stop(): Promise<RecordingProxyStatus> {
-    this.generation += 1
-    for (const timer of this.pendingTimers) {
-      clearTimeout(timer)
-    }
-    this.pendingTimers.clear()
-
-    if (this.startPromise) {
-      try {
-        await this.startPromise
-      } catch {
-        // ignore failed startup
+    return await this.enqueueLifecycle(async () => {
+      this.generation += 1
+      for (const timer of this.pendingTimers) {
+        clearTimeout(timer)
       }
-    }
+      this.pendingTimers.clear()
 
-    for (const req of this.activeUpstreamReqs) {
-      try {
-        req.destroy()
-      } catch {
-        // ignore
+      for (const req of this.activeUpstreamReqs) {
+        try {
+          req.destroy()
+        } catch {
+          // ignore
+        }
       }
-    }
-    this.activeUpstreamReqs.clear()
+      this.activeUpstreamReqs.clear()
 
-    for (const sock of this.sockets) {
-      try {
-        sock.destroy()
-      } catch {
-        // ignore
+      for (const sock of this.sockets) {
+        try {
+          sock.destroy()
+        } catch {
+          // ignore
+        }
       }
-    }
-    this.sockets.clear()
+      this.sockets.clear()
 
-    if (!this.server) return this.getStatus()
-    const srv = this.server
-    this.server = null
-    this.port = null
+      if (!this.server) return this.getStatus()
+      const srv = this.server
+      this.server = null
+      this.port = null
 
-    await new Promise<void>((resolve) => {
-      srv.close(() => resolve())
-      srv.closeAllConnections?.()
+      await new Promise<void>((resolve) => {
+        srv.close(() => resolve())
+        srv.closeAllConnections?.()
+      })
+
+      for (const timer of this.pendingTimers) {
+        clearTimeout(timer)
+      }
+      this.pendingTimers.clear()
+
+      const status = this.getStatus()
+      this.onStatus(status)
+      return status
     })
-
-    const status = this.getStatus()
-    this.onStatus(status)
-    return status
   }
 
   exportHttp(options?: ProxyExportHttpOptions): { content: string; count: number } {

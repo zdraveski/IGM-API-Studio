@@ -10,7 +10,11 @@ export interface ProtoField {
   repeated: boolean
   mapKeyType?: string
   mapValType?: string
+  oneofGroup?: string
 }
+
+const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype'])
+const MAX_PROTO_FIELD_NUMBER = 536_870_911
 
 export interface ProtoMessage {
   name: string
@@ -299,9 +303,10 @@ export function parseProtoSchema(protoText: string): ProtoSchema {
         cursor = closeIdx + 1
         continue
       }
-      // Oneof block — flatten its fields into parent message
-      const oneofHdr = rest.match(/^oneof\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/)
+      // Oneof block — flatten its fields into parent message while tracking oneofGroup for last-field-wins
+      const oneofHdr = rest.match(/^oneof\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/)
       if (oneofHdr) {
+        const oneofName = oneofHdr[1]
         const openIdx = cursor + oneofHdr[0].length - 1
         const closeIdx = findMatchingBrace(body, openIdx)
         if (closeIdx === -1) break
@@ -310,8 +315,14 @@ export function parseProtoSchema(protoText: string): ProtoSchema {
           const fm = stmt
             .trim()
             .match(/^([.A-Za-z_][.A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)/)
-          if (fm) {
-            fields.push({ name: fm[2], type: fm[1], number: Number(fm[3]), repeated: false })
+          if (fm && !FORBIDDEN_KEYS.has(fm[2])) {
+            fields.push({
+              name: fm[2],
+              type: fm[1],
+              number: Number(fm[3]),
+              repeated: false,
+              oneofGroup: oneofName
+            })
           }
         }
         cursor = closeIdx + 1
@@ -328,21 +339,23 @@ export function parseProtoSchema(protoText: string): ProtoSchema {
         /^map\s*<\s*([A-Za-z0-9_]+)\s*,\s*([.A-Za-z_][.A-Za-z0-9_]*)\s*>\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)/
       )
       if (mapMatch) {
-        fields.push({
-          name: mapMatch[3],
-          type: 'map',
-          number: Number(mapMatch[4]),
-          repeated: false,
-          mapKeyType: mapMatch[1],
-          mapValType: mapMatch[2]
-        })
+        if (!FORBIDDEN_KEYS.has(mapMatch[3])) {
+          fields.push({
+            name: mapMatch[3],
+            type: 'map',
+            number: Number(mapMatch[4]),
+            repeated: false,
+            mapKeyType: mapMatch[1],
+            mapValType: mapMatch[2]
+          })
+        }
         continue
       }
 
       const fieldMatch = stmt.match(
         /^(?:(repeated|optional|required)\s+)?([.A-Za-z_][.A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)/
       )
-      if (fieldMatch) {
+      if (fieldMatch && !FORBIDDEN_KEYS.has(fieldMatch[3])) {
         fields.push({
           name: fieldMatch[3],
           type: fieldMatch[2],
@@ -654,15 +667,16 @@ const textEnc = new TextEncoder()
 const textDec = new TextDecoder()
 
 function base64ToBytes(b64: string): Uint8Array {
-  if (typeof Buffer !== 'undefined') return new Uint8Array(Buffer.from(b64, 'base64'))
-  const bin = atob(b64)
+  const clean = b64.replace(/\s+/g, '')
+  if (!clean) return new Uint8Array(0)
+  const padded = clean.length % 4 ? clean + '='.repeat(4 - (clean.length % 4)) : clean
+  const bin = atob(padded)
   const out = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
   return out
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
-  if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64')
   let bin = ''
   for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
   return btoa(bin)
@@ -678,7 +692,7 @@ function pushVarintBig(out: number[], value: bigint): void {
 }
 
 function pushTag(out: number[], fieldNumber: number, wireType: number): void {
-  if (!Number.isInteger(fieldNumber) || fieldNumber <= 0) {
+  if (!Number.isInteger(fieldNumber) || fieldNumber < 1 || fieldNumber > MAX_PROTO_FIELD_NUMBER) {
     throw new Error(`Invalid Protobuf field number: ${fieldNumber}`)
   }
   pushVarintBig(out, (BigInt(fieldNumber) << 3n) | BigInt(wireType & 7))
@@ -699,7 +713,8 @@ function zigzagEncode64(n: bigint): bigint {
 }
 
 function zigzagDecode64(u: bigint): bigint {
-  return (u >> 1n) ^ -(u & 1n)
+  const u64 = BigInt.asUintN(64, u)
+  return (u64 >> 1n) ^ -(u64 & 1n)
 }
 
 function toBigIntSafe(val: unknown): bigint {
@@ -743,9 +758,14 @@ function encodeScalarField(
     pushVarintBig(out, truthy ? 1n : 0n)
     return
   }
-  if (typeName === 'int32' || typeName === 'uint32') {
+  if (typeName === 'int32') {
     pushTag(out, fieldNumber, 0)
-    pushVarintBig(out, toBigIntSafe(val))
+    pushVarintBig(out, BigInt.asIntN(32, toBigIntSafe(val)))
+    return
+  }
+  if (typeName === 'uint32') {
+    pushTag(out, fieldNumber, 0)
+    pushVarintBig(out, BigInt.asUintN(32, toBigIntSafe(val)))
     return
   }
   if (typeName === 'int64' || typeName === 'uint64') {
@@ -848,7 +868,7 @@ function readVarintBig(buf: Uint8Array, pos: number): { value: bigint; next: num
     if (i >= buf.length) throw new Error('Truncated Protobuf varint.')
     const byte = buf[i++]
     result |= BigInt(byte & 0x7f) << shift
-    if ((byte & 0x80) === 0) return { value: result, next: i }
+    if ((byte & 0x80) === 0) return { value: BigInt.asUintN(64, result), next: i }
     shift += 7n
   }
   throw new Error('Malformed Protobuf varint (>10 bytes).')
@@ -861,7 +881,10 @@ function decodeVarintScalar(
   enclosingScope?: string
 ): unknown {
   if (typeName === 'bool') return raw !== 0n
-  if (typeName === 'sint32') return Number(zigzagDecode64(raw))
+  if (typeName === 'sint32') {
+    const u32 = Number(BigInt.asUintN(32, raw)) >>> 0
+    return (u32 >>> 1) ^ -(u32 & 1)
+  }
   if (typeName === 'sint64') {
     const v = zigzagDecode64(raw)
     return v >= -9007199254740991n && v <= 9007199254740991n ? Number(v) : v.toString()
@@ -935,24 +958,80 @@ function formatBigInt64(v: bigint, signed: boolean): number | string {
   return norm >= -9007199254740991n && norm <= 9007199254740991n ? Number(norm) : norm.toString()
 }
 
-export function decodeProtoMessage(
+function expectedWireTypeForField(
+  schema: ProtoSchema,
+  field: ProtoField,
+  enclosingScope?: string
+): number | null {
+  const t = field.type
+  if (t === 'map' || t === 'string' || t === 'bytes') return 2
+  if (t === 'double' || t === 'fixed64' || t === 'sfixed64') return 1
+  if (t === 'float' || t === 'fixed32' || t === 'sfixed32') return 5
+  if (
+    t === 'bool' ||
+    t === 'int32' ||
+    t === 'int64' ||
+    t === 'uint32' ||
+    t === 'uint64' ||
+    t === 'sint32' ||
+    t === 'sint64'
+  ) {
+    return 0
+  }
+  if (lookupEnum(schema, t, enclosingScope)) return 0
+  if (lookupMessage(schema, t, enclosingScope)) return 2
+  return null
+}
+
+function decodeProtoMessageInto(
   schema: ProtoSchema,
   messageName: string,
   buf: Uint8Array,
+  out: Record<string, unknown>,
   depth = 0
 ): Record<string, unknown> {
   if (depth > 16) throw new Error('Protobuf decoding exceeded maximum nesting depth (16).')
   const msg = lookupMessage(schema, messageName)
   const fieldsByNum = new Map<number, ProtoField>()
+  const oneofSiblings = new Map<string, string[]>()
   if (msg) {
-    for (const f of msg.fields) fieldsByNum.set(f.number, f)
+    for (const f of msg.fields) {
+      fieldsByNum.set(f.number, f)
+      if (f.oneofGroup) {
+        let group = oneofSiblings.get(f.oneofGroup)
+        if (!group) {
+          group = []
+          oneofSiblings.set(f.oneofGroup, group)
+        }
+        group.push(f.name)
+      }
+    }
   }
 
-  const out: Record<string, unknown> = {}
+  const clearOneofSiblings = (field: ProtoField | undefined) => {
+    if (!field?.oneofGroup) return
+    const siblings = oneofSiblings.get(field.oneofGroup)
+    if (!siblings) return
+    for (const sib of siblings) {
+      if (sib !== field.name && Object.prototype.hasOwnProperty.call(out, sib)) {
+        delete out[sib]
+      }
+    }
+  }
+
   const pushVal = (field: ProtoField | undefined, num: number, val: unknown) => {
     const key = field ? field.name : `field_${num}`
+    if (FORBIDDEN_KEYS.has(key)) return
+    clearOneofSiblings(field)
     if (field?.repeated) {
-      if (!Array.isArray(out[key])) out[key] = []
+      if (!Object.prototype.hasOwnProperty.call(out, key) || !Array.isArray(out[key])) {
+        Object.defineProperty(out, key, {
+          value: [],
+          enumerable: true,
+          writable: true,
+          configurable: true
+        })
+      }
       ;(out[key] as unknown[]).push(val)
     } else {
       Object.defineProperty(out, key, {
@@ -968,12 +1047,30 @@ export function decodeProtoMessage(
   while (pos < buf.length) {
     const tagRes = readVarintBig(buf, pos)
     pos = tagRes.next
-    const fieldNumber = Number(tagRes.value >> 3n)
-    if (!Number.isSafeInteger(fieldNumber) || fieldNumber <= 0) {
-      throw new Error(`Invalid Protobuf field number: ${fieldNumber}`)
+    const fieldNumBig = tagRes.value >> 3n
+    if (fieldNumBig < 1n || fieldNumBig > BigInt(MAX_PROTO_FIELD_NUMBER)) {
+      throw new Error(`Invalid Protobuf field number: ${fieldNumBig.toString()}`)
     }
+    const fieldNumber = Number(fieldNumBig)
     const wireType = Number(tagRes.value & 7n)
     const field = fieldsByNum.get(fieldNumber)
+
+    if (wireType === 4) {
+      throw new Error(`Unexpected Protobuf END_GROUP wire type (4) for field ${fieldNumber}.`)
+    }
+
+    if (field) {
+      const expectedWt = expectedWireTypeForField(schema, field, msg?.fullName)
+      if (expectedWt !== null && wireType !== expectedWt) {
+        const isValidPacked =
+          wireType === 2 && field.repeated && isPackableType(schema, field.type, msg?.fullName)
+        if (!isValidPacked) {
+          throw new Error(
+            `Wire type mismatch for field "${field.name}" (#${fieldNumber}, type ${field.type}): expected wire type ${expectedWt}, got ${wireType}.`
+          )
+        }
+      }
+    }
 
     if (wireType === 0) {
       const vRes = readVarintBig(buf, pos)
@@ -1001,6 +1098,7 @@ export function decodeProtoMessage(
       pos += len
 
       if (field?.type === 'map' && field.mapKeyType && field.mapValType) {
+        if (FORBIDDEN_KEYS.has(field.name)) continue
         const mapEntryFullName = msg?.fullName ? `${msg.fullName}.__MapEntry__` : '__MapEntry__'
         const entrySchema: ProtoSchema = {
           ...schema,
@@ -1017,7 +1115,12 @@ export function decodeProtoMessage(
           }
         }
         const entry = decodeProtoMessage(entrySchema, mapEntryFullName, slice, depth + 1)
-        if (!out[field.name] || typeof out[field.name] !== 'object') {
+        if (
+          !Object.prototype.hasOwnProperty.call(out, field.name) ||
+          !out[field.name] ||
+          typeof out[field.name] !== 'object' ||
+          Array.isArray(out[field.name])
+        ) {
           Object.defineProperty(out, field.name, {
             value: {},
             enumerable: true,
@@ -1084,14 +1187,38 @@ export function decodeProtoMessage(
         pushVal(field, fieldNumber, bytesToBase64(slice))
       } else if (field && lookupMessage(schema, field.type, msg?.fullName)) {
         const targetMsg = lookupMessage(schema, field.type, msg?.fullName)!
-        pushVal(field, fieldNumber, decodeProtoMessage(schema, targetMsg.fullName, slice, depth + 1))
+        if (!field.repeated) {
+          if (FORBIDDEN_KEYS.has(field.name)) continue
+          clearOneofSiblings(field)
+          const existing = Object.prototype.hasOwnProperty.call(out, field.name)
+            ? out[field.name]
+            : undefined
+          if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
+            decodeProtoMessageInto(
+              schema,
+              targetMsg.fullName,
+              slice,
+              existing as Record<string, unknown>,
+              depth + 1
+            )
+          } else {
+            const subObj: Record<string, unknown> = {}
+            decodeProtoMessageInto(schema, targetMsg.fullName, slice, subObj, depth + 1)
+            Object.defineProperty(out, field.name, {
+              value: subObj,
+              enumerable: true,
+              writable: true,
+              configurable: true
+            })
+          }
+        } else {
+          pushVal(field, fieldNumber, decodeProtoMessage(schema, targetMsg.fullName, slice, depth + 1))
+        }
       } else {
         pushVal(field, fieldNumber, textDec.decode(slice))
       }
     } else if (wireType === 3) {
       pos = skipProtoGroup(buf, pos, fieldNumber, depth + 1)
-    } else if (wireType === 4) {
-      break
     } else if (wireType === 5) {
       if (pos + 4 > buf.length) throw new Error('Truncated 32-bit Protobuf field.')
       const dv = new DataView(buf.buffer, buf.byteOffset + pos, 4)
@@ -1110,6 +1237,15 @@ export function decodeProtoMessage(
   return out
 }
 
+export function decodeProtoMessage(
+  schema: ProtoSchema,
+  messageName: string,
+  buf: Uint8Array,
+  depth = 0
+): Record<string, unknown> {
+  return decodeProtoMessageInto(schema, messageName, buf, {}, depth)
+}
+
 function skipProtoGroup(
   buf: Uint8Array,
   startPos: number,
@@ -1121,11 +1257,17 @@ function skipProtoGroup(
   while (pos < buf.length) {
     const tagRes = readVarintBig(buf, pos)
     pos = tagRes.next
-    const fn = Number(tagRes.value >> 3n)
+    const fnBig = tagRes.value >> 3n
+    if (fnBig < 1n || fnBig > BigInt(MAX_PROTO_FIELD_NUMBER)) {
+      throw new Error(`Invalid Protobuf field number inside group: ${fnBig.toString()}`)
+    }
+    const fn = Number(fnBig)
     const wt = Number(tagRes.value & 7n)
     if (wt === 4) {
       if (fn === groupFieldNumber) return pos
-      continue
+      throw new Error(
+        `Mismatched Protobuf END_GROUP field number ${fn} (expected ${groupFieldNumber}).`
+      )
     }
     if (wt === 0) {
       pos = readVarintBig(buf, pos).next
@@ -1182,7 +1324,11 @@ function walkRawWire(
   while (pos < buf.length) {
     const tagRes = readVarintBig(buf, pos)
     pos = tagRes.next
-    const fieldNumber = Number(tagRes.value >> 3n)
+    const fieldNumBig = tagRes.value >> 3n
+    if (fieldNumBig < 1n || fieldNumBig > BigInt(MAX_PROTO_FIELD_NUMBER)) {
+      throw new Error(`Invalid FileDescriptorProto field number: ${fieldNumBig.toString()}`)
+    }
+    const fieldNumber = Number(fieldNumBig)
     const wireType = Number(tagRes.value & 7n)
     if (wireType === 0) {
       const vRes = readVarintBig(buf, pos)
@@ -1206,7 +1352,7 @@ function walkRawWire(
     } else if (wireType === 3) {
       pos = skipProtoGroup(buf, pos, fieldNumber, depth + 1)
     } else if (wireType === 4) {
-      break
+      throw new Error(`Unexpected FileDescriptorProto END_GROUP wire type (4) for field ${fieldNumber}.`)
     } else if (wireType === 5) {
       if (pos + 4 > buf.length) throw new Error('Truncated 32-bit FileDescriptorProto field.')
       const slice = buf.subarray(pos, pos + 4)
@@ -1266,6 +1412,8 @@ interface RawDescriptorField {
   label: number
   typeNum: number
   typeName: string
+  oneofIndex?: number
+  proto3Optional?: boolean
 }
 
 interface DecodedMapEntry {
@@ -1285,6 +1433,7 @@ function decodeDescriptorProto(
   const rawFields: RawDescriptorField[] = []
   const nestedMsgBuffers: Uint8Array[] = []
   const nestedEnumBuffers: Uint8Array[] = []
+  const oneofNames: string[] = []
   let isMapEntry = false
 
   walkRawWire(
@@ -1303,11 +1452,15 @@ function decodeDescriptorProto(
             else if (ffn === 5 && fwt === 0) rf.typeNum = Number(fv)
             else if (ffn === 6 && fwt === 2 && fbytes) {
               rf.typeName = textDec.decode(fbytes).replace(/^\./, '')
+            } else if (ffn === 9 && fwt === 0) {
+              rf.oneofIndex = Number(BigInt.asIntN(32, fv))
+            } else if (ffn === 17 && fwt === 0) {
+              rf.proto3Optional = fv !== 0n
             }
           },
           depth + 1
         )
-        if (rf.name && rf.number > 0) rawFields.push(rf)
+        if (rf.name && rf.number > 0 && !FORBIDDEN_KEYS.has(rf.name)) rawFields.push(rf)
       } else if (fn === 3 && wt === 2 && bytes) {
         nestedMsgBuffers.push(bytes)
       } else if (fn === 4 && wt === 2 && bytes) {
@@ -1321,6 +1474,17 @@ function decodeDescriptorProto(
           },
           depth + 1
         )
+      } else if (fn === 8 && wt === 2 && bytes) {
+        // OneofDescriptorProto: field 1 is name
+        let oName = ''
+        walkRawWire(
+          bytes,
+          (ofn, owt, _ov, obytes) => {
+            if (ofn === 1 && owt === 2 && obytes) oName = textDec.decode(obytes)
+          },
+          depth + 1
+        )
+        oneofNames.push(oName || `oneof_${oneofNames.length}`)
       }
     },
     depth
@@ -1364,6 +1528,10 @@ function decodeDescriptorProto(
         ? nestedMapEntries.get(resolvedType) ||
           nestedMapEntries.get(qualifyName(fullName, resolvedType))
         : undefined
+    const oneofGroup =
+      rf.oneofIndex !== undefined && rf.oneofIndex >= 0 && !rf.proto3Optional
+        ? oneofNames[rf.oneofIndex] || `oneof_${rf.oneofIndex}`
+        : undefined
     if (mapEntry) {
       fields.push({
         name: rf.name,
@@ -1378,7 +1546,8 @@ function decodeDescriptorProto(
         name: rf.name,
         type: resolvedType,
         number: rf.number,
-        repeated: rf.label === 3
+        repeated: rf.label === 3,
+        ...(oneofGroup ? { oneofGroup } : {})
       })
     }
   }

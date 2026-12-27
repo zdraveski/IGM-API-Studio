@@ -640,6 +640,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
           })
           inp.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
+              e.preventDefault()
               e.stopPropagation()
               td.focus()
             }
@@ -809,6 +810,13 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
   filterInp.addEventListener('input', debouncedFilter)
 
   wireDialogLightDismissFallback(dlg)
+  dlg.addEventListener('cancel', (e) => {
+    const active = document.activeElement
+    if (active instanceof HTMLInputElement && tableSlot.contains(active)) {
+      e.preventDefault()
+      active.closest<HTMLElement>('[role="gridcell"]')?.focus()
+    }
+  })
   dlg.addEventListener('close', () => {
     dlg.returnValue = ''
     dlg.remove()

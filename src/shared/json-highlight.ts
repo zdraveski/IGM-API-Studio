@@ -266,17 +266,29 @@ export function enableTablistKeyboard(tablist: HTMLElement): void {
     else if (e.key === 'End') nextIdx = tabs.length - 1
     if (nextIdx >= 0) {
       e.preventDefault()
+      const nextTabId = tabs[nextIdx].id
       const parent = tablist.parentElement
       tabs[nextIdx].click()
-      const liveTablist = tablist.isConnected
-        ? tablist
-        : parent?.querySelector<HTMLElement>('[role="tablist"]') || null
-      if (liveTablist) {
-        syncTablistRoving(liveTablist)
-        const active = liveTablist.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')
+      if (tablist.isConnected) {
+        syncTablistRoving(tablist)
+        const active = tablist.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')
         if (active) {
           active.focus()
           active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+        }
+      } else {
+        const liveBtn = nextTabId ? document.getElementById(nextTabId) : null
+        const liveTablist =
+          liveBtn?.closest<HTMLElement>('[role="tablist"]') ||
+          (parent?.isConnected ? parent.querySelector<HTMLElement>('[role="tablist"]') : null)
+        if (liveTablist) syncTablistRoving(liveTablist)
+        const targetFocus =
+          (liveBtn instanceof HTMLButtonElement ? liveBtn : null) ||
+          liveTablist?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]') ||
+          null
+        if (targetFocus) {
+          targetFocus.focus()
+          targetFocus.scrollIntoView({ block: 'nearest', inline: 'nearest' })
         }
       }
     }

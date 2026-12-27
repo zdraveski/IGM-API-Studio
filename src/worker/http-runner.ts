@@ -4,6 +4,7 @@ import * as http from 'node:http'
 import * as https from 'node:https'
 import * as net from 'node:net'
 import * as path from 'node:path'
+import * as stream from 'node:stream'
 import * as tls from 'node:tls'
 import * as zlib from 'node:zlib'
 import {
@@ -14,7 +15,12 @@ import {
   resolveTemplate,
   type ResolveTemplateOptions
 } from '../shared/http-parser'
-import { redactScriptResult, redactSentWire, redactUrl } from '../shared/redaction'
+import {
+  redactScriptResult,
+  redactSentWire,
+  redactUrl,
+  SENSITIVE_HEADER_RE
+} from '../shared/redaction'
 import type {
   AssertionResult,
   BenchmarkHistogramBucket,
@@ -41,6 +47,7 @@ import {
   signJwtToken,
   signOAuth1Header
 } from './auth-signer'
+import { validateRelativeWorkspacePath } from './env-loader'
 import { runPostScript, runPreScript } from './script-runner'
 
 export interface ExecuteOptions {
@@ -105,28 +112,54 @@ function isInsideRoot(realRoot: string, realTarget: string): boolean {
   return true
 }
 
+function resolveContainedWorkspaceFile(
+  rawPath: string,
+  workspaceRoot: string,
+  label: string
+): string {
+  const pathErr = validateRelativeWorkspacePath(rawPath)
+  if (pathErr) {
+    const lowerFirst = `${pathErr.charAt(0).toLowerCase()}${pathErr.slice(1)}`
+    throw new Error(`${label} ${lowerFirst}`)
+  }
+  const realRoot = fs.realpathSync(workspaceRoot)
+  const clean = rawPath.replace(/\\/g, '/').trim()
+  const candidate = path.resolve(realRoot, clean)
+  if (!isInsideRoot(realRoot, candidate)) {
+    throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
+  }
+  let lst: fs.Stats
+  try {
+    lst = fs.lstatSync(candidate)
+  } catch {
+    throw new Error(`${label} not found: ${clean}`)
+  }
+  let realTarget: string
+  try {
+    realTarget = fs.realpathSync(candidate)
+  } catch {
+    if (lst.isSymbolicLink()) {
+      throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
+    }
+    throw new Error(`${label} not found: ${clean}`)
+  }
+  if (!isInsideRoot(realRoot, realTarget)) {
+    throw new Error(`${label} path must stay inside the active workspace (outside workspace).`)
+  }
+  return realTarget
+}
+
 export function loadWorkspacePemFile(
   relPath: string | null | undefined,
   workspaceRoot?: string | null,
   label = 'PEM file'
 ): Buffer | undefined {
-  const clean = (relPath || '').trim()
-  if (!clean) return undefined
+  const raw = typeof relPath === 'string' ? relPath : ''
+  if (!raw.trim()) return undefined
   if (!workspaceRoot) {
     throw new Error(`${label} requires an active local workspace.`)
   }
-  const realRoot = fs.realpathSync(workspaceRoot)
-  if (path.isAbsolute(clean)) {
-    throw new Error(`${label} path must be relative to the active workspace.`)
-  }
-  const candidate = path.resolve(realRoot, clean)
-  if (!fs.existsSync(candidate)) {
-    throw new Error(`${label} not found: ${clean}`)
-  }
-  const realTarget = fs.realpathSync(candidate)
-  if (!isInsideRoot(realRoot, realTarget)) {
-    throw new Error(`${label} path must stay inside the active workspace.`)
-  }
+  const realTarget = resolveContainedWorkspaceFile(raw, workspaceRoot, label)
   const stat = fs.statSync(realTarget)
   if (!stat.isFile() || stat.size > MAX_PEM_FILE_BYTES) {
     throw new Error(`${label} must be a regular file under 1 MB.`)
@@ -233,6 +266,30 @@ const MAX_REDIRECTS = 10
 const MAX_UPLOAD_FILE_BYTES = 16 * 1024 * 1024
 const MAX_BINARY_BODY_BYTES = 10 * 1024 * 1024
 const MAX_WIRE_PREVIEW_CHARS = 8192
+const MAX_WIRE_REDACT_INPUT_BYTES = 256 * 1024
+
+function trimIncompleteTrailingUtf8(buf: Buffer): Buffer {
+  const len = buf.byteLength
+  if (len === 0) return buf
+  let i = len - 1
+  let contBytes = 0
+  while (i >= 0 && contBytes < 3 && (buf[i] & 0xc0) === 0x80) {
+    i -= 1
+    contBytes += 1
+  }
+  if (i < 0) return buf
+  const lead = buf[i]
+  if (lead < 0x80) return buf
+  let expectedLen = 1
+  if ((lead & 0xe0) === 0xc0) expectedLen = 2
+  else if ((lead & 0xf0) === 0xe0) expectedLen = 3
+  else if ((lead & 0xf8) === 0xf0) expectedLen = 4
+  else return buf
+  if (len - i < expectedLen) {
+    return buf.subarray(0, i)
+  }
+  return buf
+}
 
 function resolveMaxBodyBytes(raw?: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return MAX_BODY_CAPTURE_BYTES
@@ -324,12 +381,182 @@ function roundMs(n: number): number {
   return Math.max(0, Math.round(n * 10) / 10)
 }
 
-function createDecompressor(encoding: string | undefined): zlib.Gunzip | zlib.Inflate | zlib.BrotliDecompress | null {
-  const enc = (encoding || '').toLowerCase().trim()
-  if (enc === 'gzip' || enc === 'x-gzip') return zlib.createGunzip()
-  if (enc === 'deflate') return zlib.createInflate()
-  if (enc === 'br') return zlib.createBrotliDecompress()
-  return null
+function parseContentEncodings(rawEncoding: string | string[] | undefined): string[] {
+  if (!rawEncoding) return []
+  const combined = Array.isArray(rawEncoding) ? rawEncoding.join(',') : rawEncoding
+  return combined
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0 && s !== 'identity')
+}
+
+function createAutoDeflateStream(): stream.Transform {
+  let inner: zlib.Inflate | zlib.InflateRaw | null = null
+  let headerBuf: Buffer = Buffer.alloc(0)
+  let failed = false
+  let pendingWriteCb: ((err?: Error | null) => void) | null = null
+  let pendingFlushCb: ((err?: Error | null) => void) | null = null
+
+  const attachInner = (z: zlib.Inflate | zlib.InflateRaw) => {
+    inner = z
+    z.on('data', (d: Buffer) => {
+      if (!failed) out.push(d)
+    })
+    z.on('error', (err) => {
+      if (failed) return
+      failed = true
+      const fcb = pendingFlushCb
+      pendingFlushCb = null
+      const wcb = pendingWriteCb
+      pendingWriteCb = null
+      if (fcb) fcb(err)
+      else if (wcb) wcb(err)
+      else out.destroy(err)
+    })
+  }
+
+  const out = new stream.Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      if (failed) {
+        cb()
+        return
+      }
+      if (!inner) {
+        headerBuf = headerBuf.byteLength === 0 ? chunk : Buffer.concat([headerBuf, chunk])
+        if (headerBuf.byteLength < 2) {
+          cb()
+          return
+        }
+        const b0 = headerBuf[0]
+        const b1 = headerBuf[1]
+        const isZlib =
+          (b0 & 0x0f) === 8 && (b0 >>> 4) <= 7 && (b0 * 256 + b1) % 31 === 0
+        attachInner(isZlib ? zlib.createInflate() : zlib.createInflateRaw())
+        const toWrite = headerBuf
+        headerBuf = Buffer.alloc(0)
+        pendingWriteCb = cb
+        inner!.write(toWrite, (err) => {
+          const wcb = pendingWriteCb
+          pendingWriteCb = null
+          if (!wcb) return
+          wcb(failed ? undefined : err || undefined)
+        })
+        return
+      }
+      pendingWriteCb = cb
+      inner.write(chunk, (err) => {
+        const wcb = pendingWriteCb
+        pendingWriteCb = null
+        if (!wcb) return
+        wcb(failed ? undefined : err || undefined)
+      })
+    },
+    flush(cb) {
+      if (failed) {
+        cb()
+        return
+      }
+      if (!inner) {
+        if (headerBuf.byteLength === 0) {
+          cb()
+          return
+        }
+        attachInner(zlib.createInflateRaw())
+        const toWrite = headerBuf
+        headerBuf = Buffer.alloc(0)
+        pendingFlushCb = cb
+        inner!.once('end', () => {
+          const fcb = pendingFlushCb
+          pendingFlushCb = null
+          if (fcb && !failed) fcb()
+        })
+        inner!.end(toWrite)
+        return
+      }
+      pendingFlushCb = cb
+      inner.once('end', () => {
+        const fcb = pendingFlushCb
+        pendingFlushCb = null
+        if (fcb && !failed) fcb()
+      })
+      inner.end()
+    },
+    destroy(err, cb) {
+      failed = true
+      pendingWriteCb = null
+      pendingFlushCb = null
+      if (inner && !inner.destroyed) {
+        inner.destroy()
+      }
+      cb(err)
+    }
+  })
+  return out
+}
+
+function createDecompressorChain(rawEncoding: string | string[] | undefined): {
+  input: stream.Writable
+  output: stream.Readable
+  stages: stream.Transform[]
+  hasDeflate: boolean
+  encodings: string[]
+} | null {
+  const encodings = parseContentEncodings(rawEncoding)
+  if (encodings.length === 0 || encodings.length > 5) return null
+  const stages: stream.Transform[] = []
+  // RFC 9110 §8.4: decode in reverse order of Content-Encoding tokens
+  for (let i = encodings.length - 1; i >= 0; i--) {
+    const enc = encodings[i]
+    if (enc === 'gzip' || enc === 'x-gzip') {
+      stages.push(zlib.createGunzip())
+    } else if (enc === 'deflate') {
+      stages.push(createAutoDeflateStream())
+    } else if (enc === 'br') {
+      stages.push(zlib.createBrotliDecompress())
+    } else {
+      for (const s of stages) s.destroy()
+      return null
+    }
+  }
+  for (let i = 0; i < stages.length - 1; i++) {
+    stages[i].pipe(stages[i + 1])
+  }
+  return {
+    input: stages[0],
+    output: stages[stages.length - 1],
+    stages,
+    hasDeflate: encodings.includes('deflate'),
+    encodings
+  }
+}
+
+function tryFallbackDeflateRawChain(
+  rawChunks: Buffer[],
+  encodings: string[],
+  maxOutputLength: number
+): Buffer | null {
+  try {
+    let cur = Buffer.concat(rawChunks)
+    for (let i = encodings.length - 1; i >= 0; i--) {
+      const enc = encodings[i]
+      if (enc === 'gzip' || enc === 'x-gzip') {
+        cur = zlib.gunzipSync(cur, { maxOutputLength })
+      } else if (enc === 'deflate') {
+        try {
+          cur = zlib.inflateRawSync(cur, { maxOutputLength })
+        } catch {
+          cur = zlib.inflateSync(cur, { maxOutputLength })
+        }
+      } else if (enc === 'br') {
+        cur = zlib.brotliDecompressSync(cur, { maxOutputLength })
+      } else {
+        return null
+      }
+    }
+    return cur
+  } catch {
+    return null
+  }
 }
 
 function guessMime(fileName: string): string {
@@ -361,18 +588,7 @@ function resolveSafeUploadPath(
   if (!workspaceRoot) {
     throw new Error(`${label}s require an active local workspace.`)
   }
-  const realRoot = fs.realpathSync(workspaceRoot)
-  if (!cleanPath || path.isAbsolute(cleanPath)) {
-    throw new Error(`${label} path must be relative to the active workspace.`)
-  }
-  const candidate = path.resolve(realRoot, cleanPath)
-  if (!fs.existsSync(candidate)) {
-    throw new Error(`${label} not found: ${cleanPath}`)
-  }
-  const realTarget = fs.realpathSync(candidate)
-  if (!isInsideRoot(realRoot, realTarget)) {
-    throw new Error(`${label} path must stay inside the active workspace.`)
-  }
+  const realTarget = resolveContainedWorkspaceFile(cleanPath, workspaceRoot, label)
   const stat = fs.statSync(realTarget)
   if (!stat.isFile()) {
     throw new Error(`${label} target must be a regular file: ${cleanPath}`)
@@ -461,37 +677,49 @@ function buildRedactedSentWire(params: {
   headers: Record<string, string>
   bodyBuffer: Buffer | null
   bodySummary?: string
+  secretValues?: string[]
 }): SentWireSnapshot {
   const effectiveBuf =
     params.bodyBuffer && !['GET', 'HEAD'].includes(params.method.toUpperCase())
       ? params.bodyBuffer
       : null
   const bodyBytes = effectiveBuf ? effectiveBuf.byteLength : 0
-  let bodyPreview = ''
+  let rawBody = ''
   let truncated = false
   if (params.bodySummary !== undefined) {
-    bodyPreview = params.bodySummary
-    if (bodyPreview.length > MAX_WIRE_PREVIEW_CHARS) {
-      bodyPreview = bodyPreview.slice(0, MAX_WIRE_PREVIEW_CHARS)
+    rawBody = params.bodySummary
+    if (rawBody.length > MAX_WIRE_REDACT_INPUT_BYTES) {
+      rawBody = rawBody.slice(0, MAX_WIRE_REDACT_INPUT_BYTES)
+      truncated = true
+    } else if (rawBody.length > MAX_WIRE_PREVIEW_CHARS) {
       truncated = true
     }
   } else if (effectiveBuf && bodyBytes > 0) {
-    const text = effectiveBuf.toString('utf8')
-    if (text.length > MAX_WIRE_PREVIEW_CHARS) {
-      bodyPreview = text.slice(0, MAX_WIRE_PREVIEW_CHARS)
+    if (effectiveBuf.byteLength > MAX_WIRE_REDACT_INPUT_BYTES) {
+      rawBody = trimIncompleteTrailingUtf8(
+        effectiveBuf.subarray(0, MAX_WIRE_REDACT_INPUT_BYTES)
+      ).toString('utf8')
       truncated = true
     } else {
-      bodyPreview = text
+      rawBody = effectiveBuf.toString('utf8')
+      if (rawBody.length > MAX_WIRE_PREVIEW_CHARS) {
+        truncated = true
+      }
     }
   }
-  return redactSentWire({
-    method: params.method.toUpperCase(),
-    url: params.url,
-    headers: params.headers,
-    bodyPreview,
-    bodyBytes,
-    ...(truncated ? { truncated: true } : {})
-  })
+  // Pass full body (up to 256 KiB) into redactSentWire/redactBody so JSON parsing & key redaction
+  // run BEFORE truncation to MAX_WIRE_PREVIEW_CHARS (8192).
+  return redactSentWire(
+    {
+      method: params.method.toUpperCase(),
+      url: params.url,
+      headers: params.headers,
+      bodyPreview: rawBody,
+      bodyBytes,
+      ...(truncated ? { truncated: true } : {})
+    },
+    params.secretValues
+  )
 }
 
 function buildMultipartBody(
@@ -500,11 +728,13 @@ function buildMultipartBody(
   workspaceRoot?: string | null,
   skipTemplate = false
 ): { buffer: Buffer; contentType: string; summary: string } {
-  const boundary = `----OrcaApiStudio${Date.now().toString(16)}${Math.random().toString(16).slice(2, 8)}`
-  const parts: Buffer[] = []
-  const summaryLines: string[] = []
   const resolveVal = (s: string) => (skipTemplate ? s : resolveTemplateNode(s, variables))
 
+  type ResolvedPart =
+    | { kind: 'file'; fieldName: string; fileName: string; mime: string; data: Buffer }
+    | { kind: 'text'; fieldName: string; value: string; valueBuf: Buffer }
+
+  const resolvedParts: ResolvedPart[] = []
   for (const field of fields) {
     if (!field.enabled || !field.key.trim()) continue
     const fieldName = resolveVal(field.key.trim()).replace(/["\r\n]/g, '')
@@ -516,23 +746,55 @@ function buildMultipartBody(
       const fileData = fs.readFileSync(filePath)
       const fileName = path.basename(filePath).replace(/["\r\n]/g, '')
       const mime = guessMime(fileName)
+      resolvedParts.push({ kind: 'file', fieldName, fileName, mime, data: fileData })
+    } else {
+      resolvedParts.push({
+        kind: 'text',
+        fieldName,
+        value: resolvedVal,
+        valueBuf: Buffer.from(resolvedVal, 'utf8')
+      })
+    }
+  }
+
+  // RFC 2046 §5.1.1 / RFC 7578: cryptographically strong boundary guaranteed absent from all parts
+  const newBoundary = () => `----OrcaApiStudio${crypto.randomBytes(16).toString('hex')}`
+  let boundary = newBoundary()
+  while (
+    resolvedParts.some((p) =>
+      p.kind === 'file'
+        ? p.data.includes(boundary) ||
+          p.fieldName.includes(boundary) ||
+          p.fileName.includes(boundary)
+        : p.valueBuf.includes(boundary) || p.fieldName.includes(boundary)
+    )
+  ) {
+    boundary = newBoundary()
+  }
+
+  const parts: Buffer[] = []
+  const summaryLines: string[] = []
+  for (const p of resolvedParts) {
+    if (p.kind === 'file') {
       parts.push(
         Buffer.from(
-          `--${boundary}\r\nContent-Disposition: form-data; name="${fieldName}"; filename="${fileName}"\r\nContent-Type: ${mime}\r\n\r\n`,
+          `--${boundary}\r\nContent-Disposition: form-data; name="${p.fieldName}"; filename="${p.fileName}"\r\nContent-Type: ${p.mime}\r\n\r\n`,
           'utf8'
         ),
-        fileData,
+        p.data,
         Buffer.from('\r\n', 'utf8')
       )
-      summaryLines.push(`${fieldName}=@${fileName} (${fileData.byteLength} bytes)`)
+      summaryLines.push(`${p.fieldName}=@${p.fileName} (${p.data.byteLength} bytes)`)
     } else {
       parts.push(
         Buffer.from(
-          `--${boundary}\r\nContent-Disposition: form-data; name="${fieldName}"\r\n\r\n${resolvedVal}\r\n`,
+          `--${boundary}\r\nContent-Disposition: form-data; name="${p.fieldName}"\r\n\r\n`,
           'utf8'
-        )
+        ),
+        p.valueBuf,
+        Buffer.from('\r\n', 'utf8')
       )
-      summaryLines.push(`${fieldName}=${resolvedVal}`)
+      summaryLines.push(`${p.fieldName}=${p.value}`)
     }
   }
 
@@ -692,6 +954,7 @@ async function performSingleRequest(params: {
   cert?: Buffer
   key?: Buffer
   maxBodyBytes?: number
+  secretValues?: string[]
   signal?: AbortSignal
   onSentWire?: (wire: SentWireSnapshot) => void
 }): Promise<{
@@ -844,7 +1107,8 @@ async function performSingleRequest(params: {
       url: params.url,
       headers: reqHeaders,
       bodyBuffer: bodyBuf,
-      bodySummary: params.bodySummary
+      bodySummary: params.bodySummary,
+      secretValues: params.secretValues
     })
     params.onSentWire?.(sentWire)
 
@@ -874,22 +1138,28 @@ async function performSingleRequest(params: {
       }
 
       const rawEncoding = res.headers['content-encoding']
-      const encStr = Array.isArray(rawEncoding) ? rawEncoding[0] : rawEncoding
       const ctHeader = headers['content-type'] || ''
       const binary = isBinaryContentType(ctHeader)
 
       const decodedChunks: Buffer[] = []
       const rawFallbackChunks: Buffer[] = []
+      let rawFallbackBytes = 0
       let capturedBytes = 0
       let rawBytes = 0
       let decodedTotalBytes = 0
       let truncated = false
       let stoppedEarly = false
 
-      const finish = (useRawFallback = false) => {
+      const finish = (useRawFallback = false, overrideBuf?: Buffer) => {
         const tEnd = performance.now()
-        const combined = Buffer.concat(useRawFallback ? rawFallbackChunks : decodedChunks)
-        const reportedBytes = useRawFallback ? rawBytes : Math.max(rawBytes, decodedTotalBytes)
+        const combined = overrideBuf
+          ? overrideBuf
+          : Buffer.concat(useRawFallback ? rawFallbackChunks : decodedChunks)
+        const reportedBytes = overrideBuf
+          ? Math.max(rawBytes, overrideBuf.byteLength)
+          : useRawFallback
+            ? rawBytes
+            : Math.max(rawBytes, decodedTotalBytes)
         let body = ''
         let bodyBase64: string | undefined
         if (binary) {
@@ -898,7 +1168,8 @@ async function performSingleRequest(params: {
             bodyBase64 = combined.toString('base64')
           }
         } else {
-          body = combined.toString('utf8')
+          const textBuf = truncated ? trimIncompleteTrailingUtf8(combined) : combined
+          body = textBuf.toString('utf8')
         }
 
         const dnsMs = roundMs(tLookup - t0)
@@ -927,10 +1198,15 @@ async function performSingleRequest(params: {
 
       const bodyCap = resolveMaxBodyBytes(params.maxBodyBytes)
       const rawDrainCap = Math.max(MAX_RAW_DRAIN_BYTES, bodyCap * 2)
-      const decomp = createDecompressor(encStr)
+      const decompChain = createDecompressorChain(rawEncoding)
 
-      if (decomp) {
+      if (decompChain) {
         let decompFailed = false
+        const destroyAllStages = () => {
+          for (const st of decompChain.stages) {
+            if (!st.destroyed) st.destroy()
+          }
+        }
         const pushDecoded = (chunk: Buffer) => {
           decodedTotalBytes += chunk.byteLength
           if (capturedBytes < bodyCap) {
@@ -950,47 +1226,82 @@ async function performSingleRequest(params: {
           if (decodedTotalBytes > bodyCap * 2 && !stoppedEarly) {
             stoppedEarly = true
             truncated = true
-            res.unpipe(decomp)
-            decomp.destroy()
+            destroyAllStages()
             res.destroy()
             finish(false)
           }
         }
 
-        decomp.on('data', pushDecoded)
-        decomp.on('end', () => {
-          if (!decompFailed && !stoppedEarly) finish(false)
-        })
-        decomp.on('error', () => {
-          if (stoppedEarly) return
+        const finishFallback = () => {
+          if (
+            decompChain.hasDeflate &&
+            rawBytes > 0 &&
+            rawFallbackBytes === rawBytes &&
+            rawBytes <= bodyCap
+          ) {
+            const recovered = tryFallbackDeflateRawChain(
+              rawFallbackChunks,
+              decompChain.encodings,
+              bodyCap * 2
+            )
+            if (recovered) {
+              if (recovered.byteLength > bodyCap) {
+                truncated = true
+                finish(false, recovered.subarray(0, bodyCap))
+              } else {
+                finish(false, recovered)
+              }
+              return
+            }
+          }
+          if (rawBytes > rawFallbackBytes) truncated = true
+          finish(true)
+        }
+
+        const onStageError = () => {
+          if (stoppedEarly || decompFailed) return
           decompFailed = true
-          // Wait for res to finish if still open, or finish immediately with raw bytes
-          if (res.readableEnded || res.destroyed) finish(true)
+          destroyAllStages()
+          // Wait for res to finish if still open, or finish immediately with fallback
+          if (res.readableEnded || res.destroyed) finishFallback()
+        }
+
+        for (const st of decompChain.stages) {
+          st.on('error', onStageError)
+        }
+        decompChain.output.on('data', pushDecoded)
+        decompChain.output.on('end', () => {
+          if (!decompFailed && !stoppedEarly) finish(false)
         })
 
         res.on('data', (chunk: Buffer) => {
           rawBytes += chunk.byteLength
-          if (rawFallbackChunks.reduce((s, c) => s + c.byteLength, 0) < bodyCap) {
-            rawFallbackChunks.push(chunk)
+          if (rawFallbackBytes < bodyCap) {
+            const rem = bodyCap - rawFallbackBytes
+            const slice = chunk.byteLength <= rem ? chunk : chunk.subarray(0, rem)
+            rawFallbackChunks.push(slice)
+            rawFallbackBytes += slice.byteLength
           }
           if (rawBytes > rawDrainCap && !stoppedEarly) {
             stoppedEarly = true
             truncated = true
             res.destroy()
-            decomp.destroy()
-            finish(decompFailed)
+            destroyAllStages()
+            if (decompFailed) finishFallback()
+            else finish(false)
             return
           }
           if (!decompFailed && !stoppedEarly) {
-            decomp.write(chunk)
+            decompChain.input.write(chunk)
           }
         })
         res.on('end', () => {
           if (stoppedEarly) return
-          if (decompFailed) finish(true)
-          else decomp.end()
+          if (decompFailed) finishFallback()
+          else decompChain.input.end()
         })
         res.on('error', (err) => {
+          destroyAllStages()
           if (!stoppedEarly) done(err)
         })
       } else {
@@ -1072,9 +1383,62 @@ async function performSingleRequest(params: {
       req.once('close', () => params.signal?.removeEventListener('abort', onAbort))
     }
 
-    if (bodyBuf) req.write(bodyBuf)
-    req.end()
+    const expectEntry = Object.entries(reqHeaders).find(
+      ([k]) => k.toLowerCase() === 'expect'
+    )
+    const expects100Continue = Boolean(
+      bodyBuf && expectEntry && /\b100-continue\b/i.test(expectEntry[1])
+    )
+    if (expects100Continue && bodyBuf) {
+      let bodyDispatched = false
+      let continueTimer: ReturnType<typeof setTimeout> | null = null
+      const clearContinue = () => {
+        if (continueTimer) {
+          clearTimeout(continueTimer)
+          continueTimer = null
+        }
+        req.off('continue', sendBody)
+      }
+      const sendBody = () => {
+        if (bodyDispatched || req.destroyed || req.writableEnded) return
+        bodyDispatched = true
+        clearContinue()
+        req.write(bodyBuf)
+        req.end()
+      }
+      req.once('continue', sendBody)
+      req.once('response', () => {
+        bodyDispatched = true
+        clearContinue()
+        if (!req.writableEnded && !req.destroyed) req.end()
+      })
+      req.once('error', clearContinue)
+      req.once('close', clearContinue)
+      continueTimer = setTimeout(sendBody, Math.min(1000, Math.max(100, params.timeoutMs)))
+      req.flushHeaders()
+    } else {
+      if (bodyBuf) req.write(bodyBuf)
+      req.end()
+    }
   })
+}
+
+function parseRetryAfterMs(raw: string | undefined): number | null {
+  if (!raw) return null
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed)
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(10_000, secs * 1000)
+    }
+    return null
+  }
+  const parsedMs = Date.parse(trimmed)
+  if (Number.isFinite(parsedMs)) {
+    return Math.min(10_000, Math.max(0, parsedMs - Date.now()))
+  }
+  return null
 }
 
 function deleteHeaderCaseInsensitive(headers: Record<string, string>, nameLower: string): void {
@@ -1173,16 +1537,45 @@ export async function executeHttpRequest(
     if (!shouldRetry) {
       return result
     }
-    const retryAfterRaw = r.headers['retry-after']
-    const retryAfterSec = retryAfterRaw && /^\d+$/.test(retryAfterRaw.trim()) ? Number(retryAfterRaw.trim()) : 0
+    const retryAfterMs = parseRetryAfterMs(r.headers['retry-after'])
     const delayMs =
-      retryAfterSec > 0
-        ? Math.min(10_000, retryAfterSec * 1000)
+      retryAfterMs !== null
+        ? retryAfterMs
         : Math.min(30_000, baseDelayMs * attempt)
     try {
       await abortableSleep(delayMs, options.signal)
-    } catch {
-      return result
+    } catch (err) {
+      const msg = formatNetError(err)
+      return {
+        resolvedUrl: result.resolvedUrl,
+        resolvedHeaders: result.resolvedHeaders,
+        resolvedBody: result.resolvedBody,
+        setCookies: result.setCookies,
+        ...(result.mutatedVars ? { mutatedVars: result.mutatedVars } : {}),
+        response: {
+          ok: false,
+          status: 0,
+          statusText: 'Cancelled',
+          url: result.response.url || request.url,
+          method: result.response.method || request.method,
+          headers: {},
+          body: '',
+          bodyTruncated: false,
+          contentType: '',
+          sizeBytes: 0,
+          timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 0, downloadMs: 0, totalMs: 0 },
+          redirects: result.response.redirects || [],
+          assertions: (request.expects || []).map((rule) => ({
+            rule: rule.raw,
+            passed: false,
+            actual: msg
+          })),
+          attempts: attempt,
+          error: msg,
+          errorHint: diagnoseNetworkError(msg, result.response.url || request.url),
+          timestamp: Date.now()
+        }
+      }
     }
   }
 }
@@ -1250,12 +1643,15 @@ async function executeHttpRequestOnce(
     if (options.allowScripts !== true) {
       const reason =
         preOut.error || 'Scripts are disabled in API Studio Settings (allowScripts: false).'
-      const safeScriptResult = redactScriptResult({
-        skipped: true,
-        skippedReason: reason,
-        preError: reason,
-        logs: scriptLogs
-      })
+      const safeScriptResult = redactScriptResult(
+        {
+          skipped: true,
+          skippedReason: reason,
+          preError: reason,
+          logs: scriptLogs
+        },
+        options.secretValues
+      )
       return {
         resolvedUrl: request.url,
         resolvedHeaders: rawPreHeaders,
@@ -1290,11 +1686,14 @@ async function executeHttpRequestOnce(
 
     if (!preOut.ok) {
       preError = preOut.error || 'Pre-script failed'
-      const safeScriptResult = redactScriptResult({
-        preDurationMs,
-        preError,
-        logs: scriptLogs
-      })
+      const safeScriptResult = redactScriptResult(
+        {
+          preDurationMs,
+          preError,
+          logs: scriptLogs
+        },
+        options.secretValues
+      )
       return {
         resolvedUrl: request.url,
         resolvedHeaders: rawPreHeaders,
@@ -1507,54 +1906,68 @@ async function executeHttpRequestOnce(
     }
 
     // Apply request-level cryptographic signing AFTER exact URL + bodyBuffer are finalized
-    if (effectiveAuth.type === 'aws-sigv4') {
-      const signed = signAwsSigV4({
-        method: currentMethod,
-        url: currentUrl,
-        headers: hopHeaders,
-        body: bodyBuffer,
-        config: {
-          accessKeyId: tpl(effectiveAuth.accessKeyId),
-          secretAccessKey: tpl(effectiveAuth.secretAccessKey),
-          ...(effectiveAuth.sessionToken
-            ? { sessionToken: tpl(effectiveAuth.sessionToken) }
-            : {}),
-          region: tpl(effectiveAuth.region),
-          service: tpl(effectiveAuth.service),
-          unsignedPayload: effectiveAuth.unsignedPayload
-        }
-      })
-      for (const k of Object.keys(hopHeaders)) delete hopHeaders[k]
-      Object.assign(hopHeaders, signed.headers)
+    const applyRequestSigning = (
+      targetMethod: string,
+      targetUrl: string,
+      targetHeaders: Record<string, string>,
+      targetBuf: Buffer | null
+    ): void => {
+      if (effectiveAuth.type === 'aws-sigv4') {
+        deleteHeaderCaseInsensitive(targetHeaders, 'authorization')
+        deleteHeaderCaseInsensitive(targetHeaders, 'x-amz-date')
+        deleteHeaderCaseInsensitive(targetHeaders, 'x-amz-content-sha256')
+        deleteHeaderCaseInsensitive(targetHeaders, 'x-amz-security-token')
+        const signed = signAwsSigV4({
+          method: targetMethod,
+          url: targetUrl,
+          headers: targetHeaders,
+          body: targetBuf,
+          config: {
+            accessKeyId: tpl(effectiveAuth.accessKeyId),
+            secretAccessKey: tpl(effectiveAuth.secretAccessKey),
+            ...(effectiveAuth.sessionToken
+              ? { sessionToken: tpl(effectiveAuth.sessionToken) }
+              : {}),
+            region: tpl(effectiveAuth.region),
+            service: tpl(effectiveAuth.service),
+            unsignedPayload: effectiveAuth.unsignedPayload
+          }
+        })
+        for (const k of Object.keys(targetHeaders)) delete targetHeaders[k]
+        Object.assign(targetHeaders, signed.headers)
+      } else if (effectiveAuth.type === 'oauth1') {
+        const ctEntry = Object.entries(targetHeaders).find(
+          ([k]) => k.toLowerCase() === 'content-type'
+        )
+        const oauthHeader = signOAuth1Header({
+          method: targetMethod,
+          url: targetUrl,
+          contentType: ctEntry ? ctEntry[1] : undefined,
+          body: targetBuf,
+          config: {
+            consumerKey: tpl(effectiveAuth.consumerKey),
+            consumerSecret: tpl(effectiveAuth.consumerSecret),
+            ...(effectiveAuth.token ? { token: tpl(effectiveAuth.token) } : {}),
+            ...(effectiveAuth.tokenSecret
+              ? { tokenSecret: tpl(effectiveAuth.tokenSecret) }
+              : {}),
+            signatureMethod: effectiveAuth.signatureMethod
+          }
+        })
+        deleteHeaderCaseInsensitive(targetHeaders, 'authorization')
+        targetHeaders['Authorization'] = oauthHeader
+      }
+    }
+
+    if (effectiveAuth.type === 'aws-sigv4' || effectiveAuth.type === 'oauth1') {
+      applyRequestSigning(currentMethod, currentUrl, hopHeaders, bodyBuffer)
       for (const k of Object.keys(resolvedHeaders)) delete resolvedHeaders[k]
-      Object.assign(resolvedHeaders, signed.headers)
-    } else if (effectiveAuth.type === 'oauth1') {
-      const ctEntry = Object.entries(hopHeaders).find(
-        ([k]) => k.toLowerCase() === 'content-type'
-      )
-      const oauthHeader = signOAuth1Header({
-        method: currentMethod,
-        url: currentUrl,
-        contentType: ctEntry ? ctEntry[1] : undefined,
-        body: bodyBuffer,
-        config: {
-          consumerKey: tpl(effectiveAuth.consumerKey),
-          consumerSecret: tpl(effectiveAuth.consumerSecret),
-          ...(effectiveAuth.token ? { token: tpl(effectiveAuth.token) } : {}),
-          ...(effectiveAuth.tokenSecret
-            ? { tokenSecret: tpl(effectiveAuth.tokenSecret) }
-            : {}),
-          signatureMethod: effectiveAuth.signatureMethod
-        }
-      })
-      deleteHeaderCaseInsensitive(hopHeaders, 'authorization')
-      deleteHeaderCaseInsensitive(resolvedHeaders, 'authorization')
-      hopHeaders['Authorization'] = oauthHeader
-      resolvedHeaders['Authorization'] = oauthHeader
+      Object.assign(resolvedHeaders, hopHeaders)
     }
 
     let currentBuf = bodyBuffer
     const initialOrigin = new URL(currentUrl).origin
+    let leftInitialOrigin = false
     const visited = new Set<string>([`${currentMethod} ${currentUrl}`])
 
     let lastResult = await performSingleRequest({
@@ -1570,6 +1983,7 @@ async function executeHttpRequestOnce(
       cert: certBuf,
       key: keyBuf,
       maxBodyBytes: options.maxBodyBytes,
+      secretValues: options.secretValues,
       signal: deadlineAc.signal,
       onSentWire: (wire) => {
         finalSentWire = wire
@@ -1612,6 +2026,14 @@ async function executeHttpRequestOnce(
         deleteHeaderCaseInsensitive(resolvedHeaders, 'authorization')
         hopHeaders['Authorization'] = digestHeader
         resolvedHeaders['Authorization'] = digestHeader
+        // Refresh cookies received on the 401 challenge response before retrying
+        if (options.getCookieHeader && !userProvidedCookie) {
+          deleteHeaderCaseInsensitive(hopHeaders, 'cookie')
+          const refreshedCookie = options.getCookieHeader(currentUrl)
+          if (refreshedCookie) {
+            hopHeaders['Cookie'] = refreshedCookie
+          }
+        }
         const remainingMs = Math.max(100, options.timeoutMs - (Date.now() - startedAt))
         lastResult = await performSingleRequest({
           url: currentUrl,
@@ -1626,6 +2048,7 @@ async function executeHttpRequestOnce(
           cert: certBuf,
           key: keyBuf,
           maxBodyBytes: options.maxBodyBytes,
+          secretValues: options.secretValues,
           signal: deadlineAc.signal,
           onSentWire: (wire) => {
             finalSentWire = wire
@@ -1669,15 +2092,24 @@ async function executeHttpRequestOnce(
       })
 
       const isCrossOrigin = nextParsed.origin !== prevParsed.origin
+      if (nextParsed.origin !== initialOrigin) {
+        leftInitialOrigin = true
+      }
       if (isCrossOrigin) {
-        deleteHeaderCaseInsensitive(hopHeaders, 'authorization')
-        deleteHeaderCaseInsensitive(hopHeaders, 'proxy-authorization')
-        deleteHeaderCaseInsensitive(hopHeaders, 'cookie')
-        deleteHeaderCaseInsensitive(hopHeaders, 'host')
-        deleteHeaderCaseInsensitive(hopHeaders, 'x-amz-security-token')
-        deleteHeaderCaseInsensitive(hopHeaders, 'x-amz-date')
-        deleteHeaderCaseInsensitive(hopHeaders, 'x-amz-content-sha256')
-        if (apiKeyHeaderLower) deleteHeaderCaseInsensitive(hopHeaders, apiKeyHeaderLower)
+        for (const k of Object.keys(hopHeaders)) {
+          const lower = k.trim().toLowerCase()
+          if (
+            lower === 'authorization' ||
+            lower === 'proxy-authorization' ||
+            lower === 'cookie' ||
+            lower === 'host' ||
+            lower.startsWith('x-amz-') ||
+            (apiKeyHeaderLower !== null && lower === apiKeyHeaderLower) ||
+            SENSITIVE_HEADER_RE.test(lower)
+          ) {
+            delete hopHeaders[k]
+          }
+        }
       }
 
       if (
@@ -1703,6 +2135,16 @@ async function executeHttpRequestOnce(
         }
       }
 
+      // Re-sign AWS SigV4 & OAuth 1.0a for updated method/URL/body on same-origin redirects
+      if (
+        !leftInitialOrigin &&
+        !isCrossOrigin &&
+        nextParsed.origin === initialOrigin &&
+        (effectiveAuth.type === 'aws-sigv4' || effectiveAuth.type === 'oauth1')
+      ) {
+        applyRequestSigning(currentMethod, nextUrl, hopHeaders, currentBuf)
+      }
+
       const visitKey = `${currentMethod} ${nextUrl}`
       if (visited.has(visitKey)) {
         throw new Error(`Redirect loop detected at ${nextUrl}`)
@@ -1724,8 +2166,13 @@ async function executeHttpRequestOnce(
         cert: certBuf,
         key: keyBuf,
         maxBodyBytes: options.maxBodyBytes,
-        signal: deadlineAc.signal
+        secretValues: options.secretValues,
+        signal: deadlineAc.signal,
+        onSentWire: (wire) => {
+          finalSentWire = wire
+        }
       })
+      finalSentWire = lastResult.sentWire
       if (lastResult.tlsInfo) finalTlsInfo = lastResult.tlsInfo
       if (lastResult.setCookies.length > 0) {
         allSetCookies.push(...lastResult.setCookies)
@@ -1859,15 +2306,18 @@ async function executeHttpRequestOnce(
 
     let scriptResult: ScriptRunResult | undefined
     if (hasPreScript || hasPostScript) {
-      scriptResult = redactScriptResult({
-        ...(scriptSkipped ? { skipped: true } : {}),
-        ...(scriptSkippedReason ? { skippedReason: scriptSkippedReason } : {}),
-        ...(preDurationMs !== undefined ? { preDurationMs } : {}),
-        ...(postDurationMs !== undefined ? { postDurationMs } : {}),
-        ...(preError ? { preError } : {}),
-        ...(postError ? { postError } : {}),
-        logs: scriptLogs
-      })
+      scriptResult = redactScriptResult(
+        {
+          ...(scriptSkipped ? { skipped: true } : {}),
+          ...(scriptSkippedReason ? { skippedReason: scriptSkippedReason } : {}),
+          ...(preDurationMs !== undefined ? { preDurationMs } : {}),
+          ...(postDurationMs !== undefined ? { postDurationMs } : {}),
+          ...(preError ? { preError } : {}),
+          ...(postError ? { postError } : {}),
+          logs: scriptLogs
+        },
+        options.secretValues
+      )
     }
 
     const response: HttpResponseRecord = {
@@ -1893,13 +2343,16 @@ async function executeHttpRequestOnce(
     const isCancelled = Boolean(options.signal?.aborted) || /cancel|abort/i.test(msg)
     const errScriptResult =
       hasPreScript || hasPostScript
-        ? redactScriptResult({
-            ...(scriptSkipped ? { skipped: true } : {}),
-            ...(scriptSkippedReason ? { skippedReason: scriptSkippedReason } : {}),
-            ...(preDurationMs !== undefined ? { preDurationMs } : {}),
-            ...(preError ? { preError } : {}),
-            logs: scriptLogs
-          })
+        ? redactScriptResult(
+            {
+              ...(scriptSkipped ? { skipped: true } : {}),
+              ...(scriptSkippedReason ? { skippedReason: scriptSkippedReason } : {}),
+              ...(preDurationMs !== undefined ? { preDurationMs } : {}),
+              ...(preError ? { preError } : {}),
+              logs: scriptLogs
+            },
+            options.secretValues
+          )
         : undefined
     const response: HttpResponseRecord = {
       ok: false,
@@ -2048,7 +2501,7 @@ export async function runHttpBenchmark(
   const sum = latencies.reduce((a, b) => a + b, 0)
 
   return {
-    url: redactUrl(resolvedUrl),
+    url: redactUrl(resolvedUrl, options.secretValues),
     method: request.method,
     totalRequests: latencies.length,
     concurrency: workers,

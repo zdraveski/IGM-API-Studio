@@ -1,4 +1,4 @@
-import { redactTextSecrets, redactUrl } from './redaction'
+import { redactInlineUrlsAndSecrets, redactTextSecrets, redactUrl } from './redaction'
 import type { AuthConfig, EffectiveAuthConfig, HttpDocument } from './types'
 
 export interface ParsedDataset {
@@ -46,7 +46,6 @@ const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']
 const VALID_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/
 const ENV_SET_RE = /\benv\s*\.\s*set\s*\(\s*(['"`])([A-Za-z_][A-Za-z0-9_.-]*)\1/g
 const ENV_GET_RE = /\benv\s*\.\s*(?:get|has)\s*\(\s*(['"`])([A-Za-z_][A-Za-z0-9_.-]*)\1/g
-const URL_IN_TEXT_RE = /https?:\/\/[^\s`"')>]+/gi
 
 function clampMaxRows(maxRows: number): number {
   if (typeof maxRows !== 'number' || !Number.isFinite(maxRows)) return HARD_MAX_ROWS
@@ -68,11 +67,18 @@ function toCellString(val: unknown): string {
   }
 }
 
-function parseRfc4180Csv(input: string): string[][] {
-  const records: string[][] = []
+interface ParsedCsvRecord {
+  cells: string[]
+  hadQuotes: boolean
+}
+
+function parseRfc4180Csv(input: string): ParsedCsvRecord[] {
+  const records: ParsedCsvRecord[] = []
   let row: string[] = []
   let field = ''
   let inQuotes = false
+  let rowHadQuotes = false
+  let cellTouched = false
   let i = 0
   const len = input.length
 
@@ -96,38 +102,46 @@ function parseRfc4180Csv(input: string): string[][] {
 
     if (ch === '"' && field.length === 0) {
       inQuotes = true
+      rowHadQuotes = true
+      cellTouched = true
       i += 1
     } else if (ch === ',') {
       row.push(field)
       field = ''
+      cellTouched = false
       i += 1
     } else if (ch === '\r') {
       row.push(field)
       field = ''
-      records.push(row)
+      records.push({ cells: row, hadQuotes: rowHadQuotes })
       row = []
+      rowHadQuotes = false
+      cellTouched = false
       i += i + 1 < len && input[i + 1] === '\n' ? 2 : 1
     } else if (ch === '\n') {
       row.push(field)
       field = ''
-      records.push(row)
+      records.push({ cells: row, hadQuotes: rowHadQuotes })
       row = []
+      rowHadQuotes = false
+      cellTouched = false
       i += 1
     } else {
       field += ch
+      cellTouched = true
       i += 1
     }
   }
 
-  if (field.length > 0 || row.length > 0) {
+  if (field.length > 0 || row.length > 0 || cellTouched) {
     row.push(field)
-    records.push(row)
+    records.push({ cells: row, hadQuotes: rowHadQuotes })
   }
 
-  // Trim empty trailing lines
+  // Trim unquoted empty trailing lines while preserving explicit quoted empty cells ("")
   while (records.length > 0) {
     const last = records[records.length - 1]
-    if (last.length === 1 && last[0].trim() === '') {
+    if (!last.hadQuotes && last.cells.length === 1 && last.cells[0].trim() === '') {
       records.pop()
     } else {
       break
@@ -135,6 +149,39 @@ function parseRfc4180Csv(input: string): string[][] {
   }
 
   return records
+}
+
+function buildCsvDataset(records: ParsedCsvRecord[], limit: number): ParsedDataset {
+  if (records.length === 0) {
+    return { format: 'csv', columns: [], rows: [], truncated: false }
+  }
+
+  const headerRow = records[0].cells
+  const colDefs: { idx: number; name: string }[] = []
+  const seenCols = new Set<string>()
+  for (let c = 0; c < headerRow.length; c++) {
+    const name = headerRow[c].trim()
+    if (!isSafeKey(name) || seenCols.has(name)) continue
+    seenCols.add(name)
+    colDefs.push({ idx: c, name })
+  }
+
+  const dataRecords = records
+    .slice(1)
+    .filter((rec) => rec.hadQuotes || !(rec.cells.length === 1 && rec.cells[0].trim() === ''))
+
+  const truncated = dataRecords.length > limit
+  const sliced = dataRecords.slice(0, limit)
+  const columns = colDefs.map((d) => d.name)
+  const rows: Record<string, string>[] = sliced.map((rec) => {
+    const out: Record<string, string> = {}
+    for (const col of colDefs) {
+      out[col.name] = rec.cells[col.idx] ?? ''
+    }
+    return out
+  })
+
+  return { format: 'csv', columns, rows, truncated }
 }
 
 function parseJsonDataset(trimmed: string, limit: number): ParsedDataset {
@@ -207,47 +254,31 @@ function parseJsonDataset(trimmed: string, limit: number): ParsedDataset {
  */
 export function parseDatasetText(text: string, maxRows = HARD_MAX_ROWS): ParsedDataset {
   const limit = clampMaxRows(maxRows)
-  const noBom = text.replace(/^\uFEFF/, '')
+  const safeText = typeof text === 'string' ? text : String(text ?? '')
+  const noBom = safeText.replace(/^\uFEFF+/, '')
   const trimmed = noBom.trim()
   if (!trimmed) {
     return { format: 'csv', columns: [], rows: [], truncated: false }
   }
 
   if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-    return parseJsonDataset(trimmed, limit)
-  }
-
-  const records = parseRfc4180Csv(noBom)
-  if (records.length === 0) {
-    return { format: 'csv', columns: [], rows: [], truncated: false }
-  }
-
-  const headerRow = records[0]
-  const colDefs: { idx: number; name: string }[] = []
-  const seenCols = new Set<string>()
-  for (let c = 0; c < headerRow.length; c++) {
-    const name = headerRow[c].trim()
-    if (!isSafeKey(name) || seenCols.has(name)) continue
-    seenCols.add(name)
-    colDefs.push({ idx: c, name })
-  }
-
-  const dataRecords = records
-    .slice(1)
-    .filter((rec) => !(rec.length === 1 && rec[0].trim() === ''))
-
-  const truncated = dataRecords.length > limit
-  const sliced = dataRecords.slice(0, limit)
-  const columns = colDefs.map((d) => d.name)
-  const rows: Record<string, string>[] = sliced.map((rec) => {
-    const out: Record<string, string> = {}
-    for (const col of colDefs) {
-      out[col.name] = rec[col.idx] ?? ''
+    try {
+      return parseJsonDataset(trimmed, limit)
+    } catch (jsonErr) {
+      const firstLine = noBom.replace(/\r\n|\r/g, '\n').split('\n')[0] || ''
+      const firstTrim = firstLine.trim()
+      const looksLikeBrokenJsonContainer = firstTrim === '[' || firstTrim === '{'
+      if (!looksLikeBrokenJsonContainer) {
+        const csvRecords = parseRfc4180Csv(noBom)
+        if (csvRecords.length >= 2) {
+          return buildCsvDataset(csvRecords, limit)
+        }
+      }
+      throw jsonErr
     }
-    return out
-  })
+  }
 
-  return { format: 'csv', columns, rows, truncated }
+  return buildCsvDataset(parseRfc4180Csv(noBom), limit)
 }
 
 // ---------------------------------------------------------------------------
@@ -582,7 +613,7 @@ export function getUpstreamChainIndices(doc: HttpDocument, targetIdx: number): n
 
 function scrubInline(text: string): string {
   if (!text) return ''
-  return redactTextSecrets(text.replace(URL_IN_TEXT_RE, (u) => redactUrl(u)))
+  return redactInlineUrlsAndSecrets(text)
 }
 
 function scrubUrlSafe(url: string): string {
@@ -590,8 +621,27 @@ function scrubUrlSafe(url: string): string {
   return redactTextSecrets(redactUrl(url))
 }
 
+function stripLoneSurrogates(s: string): string {
+  let out = ''
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += s[i] + s[i + 1]
+        i += 1
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      // drop unpaired low surrogate
+    } else {
+      out += s[i]
+    }
+  }
+  return out
+}
+
 function escapeXml(str: string): string {
-  return str
+  return stripLoneSurrogates(str)
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -857,7 +907,7 @@ export function generateHtmlRunReport(run: SuiteRunReport): string {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';">
 <title>${safeTitle}</title>
 <style>
   :root {
