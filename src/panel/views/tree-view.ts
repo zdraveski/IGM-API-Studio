@@ -317,7 +317,9 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
         chev.append(createIcon(isExpanded ? 'chevronDown' : 'chevronRight', 13))
       }
 
-      const iconEl = createIcon(isExpanded ? 'folderOpen' : 'file', 14)
+      const hBadge = document.createElement('span')
+      hBadge.className = 'badge tree-kind m-GET'
+      hBadge.textContent = 'HTTP'
 
       const lbl = document.createElement('span')
       lbl.className = 'tree-label mono'
@@ -345,7 +347,7 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       })
       actions.append(openBtn)
 
-      row.append(chev, iconEl, lbl, meta, actions)
+      row.append(chev, hBadge, lbl, meta, actions)
       row.addEventListener('click', () => {
         state.focusedId = fileId
         if (hasChildren) toggleExpand(fileId)
@@ -439,7 +441,7 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       }
 
       const gBadge = document.createElement('span')
-      gBadge.className = 'badge m-PATCH'
+      gBadge.className = 'badge tree-kind m-PATCH'
       gBadge.textContent = 'GQL'
 
       const lbl = document.createElement('span')
@@ -539,7 +541,7 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       chev.append(createIcon('layers', 13))
 
       const pBadge = document.createElement('span')
-      pBadge.className = 'badge m-PUT'
+      pBadge.className = 'badge tree-kind m-PUT'
       pBadge.textContent = 'gRPC'
 
       const lbl = document.createElement('span')
@@ -547,7 +549,21 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       lbl.textContent = parts.base
       lbl.title = `Open ${proto.relativePath} in gRPC Studio`
 
-      row.append(chev, pBadge, lbl)
+      const actions = document.createElement('span')
+      actions.className = 'tree-actions'
+      const studioBtn = document.createElement('button')
+      studioBtn.type = 'button'
+      studioBtn.className = 'sm ghost'
+      studioBtn.textContent = 'Studio'
+      studioBtn.title = `Open ${proto.relativePath} in gRPC Studio`
+      studioBtn.tabIndex = -1
+      studioBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        activateByNode(li)
+      })
+      actions.append(studioBtn)
+
+      row.append(chev, pBadge, lbl, actions)
       row.addEventListener('click', () => activateByNode(li))
       li.append(row)
       tree.append(li)

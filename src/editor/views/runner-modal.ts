@@ -25,7 +25,8 @@ import {
   createIconButton,
   nextUid,
   plural,
-  truncateCodePoints
+  truncateCodePoints,
+  wireDialogLightDismissFallback
 } from '../../shared/ui-components'
 
 export type RunnerModalTab = 'dataset' | 'chain' | 'workspace'
@@ -683,7 +684,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       if (datasetParsed.columns.length > 8) {
         const more = document.createElement('span')
         more.className = 'muted'
-        more.style.fontSize = '0.72rem'
+        more.style.fontSize = '0.75rem'
         more.textContent = `+${datasetParsed.columns.length - 8} more`
         infoRow.append(more)
       }
@@ -1105,7 +1106,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       if (node.produces.length > 0 || node.consumes.length > 0) {
         const varsRow = document.createElement('div')
         varsRow.className = 'row wrap'
-        varsRow.style.fontSize = '0.72rem'
+        varsRow.style.fontSize = '0.75rem'
 
         if (node.produces.length > 0) {
           const pLbl = document.createElement('span')
@@ -1137,7 +1138,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       // Resolved chain visualization
       const chainRow = document.createElement('div')
       chainRow.className = 'row wrap'
-      chainRow.style.fontSize = '0.72rem'
+      chainRow.style.fontSize = '0.75rem'
       if (node.upstreamIndices.length > 0) {
         const lbl = document.createElement('span')
         lbl.className = 'muted'
@@ -1478,21 +1479,10 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
     if (progressText) statusSpan.textContent = progressText
   }
 
-  // Backdrop click fallback when native closedby="any" is unsupported
-  dlg.addEventListener('click', (e) => {
-    if (e.target === dlg) {
-      dlg.close()
-    }
-  })
-
-  dlg.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      e.preventDefault()
-      dlg.close()
-    }
-  })
+  wireDialogLightDismissFallback(dlg)
 
   dlg.addEventListener('close', () => {
+    dlg.returnValue = ''
     closed = true
     if (activeAbort && !activeAbort.signal.aborted) {
       activeAbort.abort()

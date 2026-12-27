@@ -89,6 +89,10 @@ html.dark {
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 ::selection {
   background: var(--as-selection-bg);
   color: var(--as-fg);
@@ -118,6 +122,11 @@ body {
 
 a, summary {
   text-underline-offset: 0.2em;
+}
+
+summary {
+  min-block-size: 24px;
+  padding-block: 3px;
 }
 
 button, input, select, textarea {
@@ -315,6 +324,9 @@ button.pill-status {
   font-weight: 600;
   padding: 3px 9px;
   min-block-size: 26px;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border-color: var(--as-border);
   background: var(--as-muted);
   color: var(--as-fg);
@@ -338,7 +350,39 @@ textarea {
   border-radius: var(--as-radius);
   padding: 4px 8px;
   min-inline-size: 0;
+  max-inline-size: 100%;
   min-block-size: 26px;
+}
+
+select {
+  text-overflow: ellipsis;
+}
+
+.pane-head select[aria-label="Active environment"],
+.pn-head select {
+  max-inline-size: min(180px, 100%);
+}
+
+/* Keep technical code, JSON, wire/hex dumps, diffs, and URLs strictly LTR even under RTL UI locales */
+pre.code-view,
+textarea.code,
+.wire-dump,
+.hex-table,
+.diff-box,
+.url-preview-btn,
+input[type="url"],
+input[aria-label*="URL"],
+input[aria-label*="url"] {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+pre.code-view,
+textarea.code,
+.wire-dump,
+.hex-table,
+.diff-box {
+  text-align: left;
 }
 
 input:disabled,
@@ -437,6 +481,7 @@ textarea.code {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-inline-size: 0;
   flex: none;
 }
 
@@ -532,6 +577,10 @@ textarea.code {
 
 .badge.m-fixed {
   min-inline-size: 58px;
+}
+
+.badge.tree-kind {
+  min-inline-size: 46px;
 }
 
 .m-GET { color: var(--as-ok); background: var(--as-ok-bg); }
@@ -721,7 +770,7 @@ select.method-sel.m-OPTIONS { color: var(--as-fg); background: var(--as-bg); }
   margin-inline-start: auto;
   color: var(--as-muted-fg);
   font-family: var(--as-mono);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
 }
 
 /* Key-Value Table (zoom-safe tracks) */
@@ -1070,6 +1119,7 @@ button.json-pick:hover {
 
 .ed-main {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   min-inline-size: 0;
   min-block-size: 0;
@@ -1104,7 +1154,7 @@ button.json-pick:hover {
 
 @container ed-root (inline-size < 780px) {
   .ed-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);
   }
   .splitter {
@@ -1133,7 +1183,7 @@ button.json-pick:hover {
     display: flex;
   }
   .ed-split {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(0, 1fr);
   }
   .ed-split[data-narrow-pane="request"] .ed-pane-res,
@@ -1142,20 +1192,21 @@ button.json-pick:hover {
   }
 }
 
-@container ed-root (inline-size < 360px) {
+@container ed-root (inline-size < 400px) {
   .pn-shell .tablist {
     padding-inline: 4px;
     gap: 0;
   }
   .pn-shell .tablist [role="tab"] {
     padding: 7px 6px;
-    font-size: 0.7rem;
+    font-size: 0.75rem;
   }
 }
 
 /* Sidebar Panel Shell */
 .pn-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto minmax(0, 1fr);
   block-size: 100%;
   inline-size: 100%;
@@ -1167,10 +1218,16 @@ button.json-pick:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-inline-size: 0;
+}
+
+.pn-head > .row {
+  flex-wrap: wrap;
 }
 
 .pn-body {
   min-block-size: 0;
+  min-inline-size: 0;
   padding: 10px;
   display: flex;
   flex-direction: column;
@@ -1200,7 +1257,7 @@ button.json-pick:hover {
 .empty-state code,
 .kbd-chip {
   font-family: var(--as-mono);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   padding: 2px 6px;
   border-radius: 4px;
   background: var(--as-surface-inset);
@@ -1210,7 +1267,7 @@ button.json-pick:hover {
 
 .url-preview {
   font-family: var(--as-mono);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   color: var(--as-muted-fg);
   padding-inline-start: 0;
   overflow: hidden;
@@ -1347,7 +1404,7 @@ dialog.wide-dialog[open] {
 
 .cmd-palette-group {
   padding: 6px 8px 3px;
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 600;
   color: var(--as-muted-fg);
 }
@@ -1381,7 +1438,7 @@ dialog.wide-dialog[open] {
   padding: 6px 12px;
   border-block-start: 1px solid var(--as-border);
   background: var(--as-surface-inset);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   color: var(--as-muted-fg);
   flex: none;
 }
@@ -1559,7 +1616,7 @@ ul[role="tree"] {
 
 .tree-meta {
   font-family: var(--as-mono);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   color: var(--as-muted-fg);
   font-variant-numeric: tabular-nums;
   flex: none;
@@ -1570,6 +1627,10 @@ ul[role="tree"] {
   align-items: center;
   gap: 2px;
   flex: none;
+}
+
+.tree-actions button:not(.icon-btn) {
+  min-inline-size: 54px;
 }
 
 /* Env Matrix (role="grid") & CSV Data Table (sticky headers + zoom-safe scroll) */
@@ -1785,7 +1846,7 @@ iframe.preview-frame {
 
 .script-log-time {
   color: var(--as-muted-fg);
-  font-size: 0.7rem;
+  font-size: 0.75rem;
   flex: none;
 }
 
@@ -1873,7 +1934,7 @@ iframe.preview-frame {
   padding: 1px 6px;
   border-radius: 4px;
   font-family: var(--as-mono);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   background: var(--as-info-bg);
   color: var(--as-info);
 }
@@ -1945,10 +2006,13 @@ iframe.preview-frame {
   }
 }
 
-@container pn-body (inline-size < 340px) {
+@container pn-body (inline-size < 280px) {
   .filter-bar > input[type="search"] {
     flex: 1 1 100%;
   }
+}
+
+@container pn-body (inline-size < 320px) {
   .tree-meta {
     display: none;
   }

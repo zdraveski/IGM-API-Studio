@@ -380,7 +380,7 @@ export function renderGraphqlSubscriptionsView(
         const desc = document.createElement('span')
         desc.textContent = isLive
           ? `Connected over graphql-transport-ws to ${state.endpointUrl}. Incoming next/error/complete frames appear live here.`
-          : 'Write a `subscription { ... }` operation and click Subscribe to stream real-time GraphQL events.'
+          : 'Write a subscription { ... } operation and click Subscribe to stream real-time GraphQL events.'
         empty.append(strong, desc)
       } else {
         empty.textContent = `No subscription events matching "${state.filterText}".`
@@ -403,7 +403,7 @@ export function renderGraphqlSubscriptionsView(
 
       const timeEl = document.createElement('span')
       timeEl.className = 'mono muted grow'
-      timeEl.style.fontSize = '0.72rem'
+      timeEl.style.fontSize = '0.75rem'
       timeEl.textContent = new Date(ev.timestamp).toLocaleTimeString()
 
       rowHead.append(b, timeEl)

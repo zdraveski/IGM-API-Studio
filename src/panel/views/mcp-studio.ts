@@ -818,7 +818,7 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
               lbl.textContent = isReq ? `${propKey} (required)` : propKey
               const typeBadge = document.createElement('span')
               typeBadge.className = 'muted mono'
-              typeBadge.style.fontSize = '0.68rem'
+              typeBadge.style.fontSize = '0.75rem'
               typeBadge.textContent = Array.isArray(propDef.enum) ? 'enum' : pType
               lblRow.append(lbl, typeBadge)
               grp.append(lblRow)
@@ -827,7 +827,7 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
                 const hint = document.createElement('span')
                 hint.id = hintId
                 hint.className = 'muted'
-                hint.style.fontSize = '0.7rem'
+                hint.style.fontSize = '0.75rem'
                 hint.textContent = propDef.description
                 grp.append(hint)
               }
@@ -1146,7 +1146,7 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
           nameEl.textContent = resItem.name || resItem.uri
           const uriEl = document.createElement('div')
           uriEl.className = 'mono muted truncate'
-          uriEl.style.fontSize = '0.7rem'
+          uriEl.style.fontSize = '0.75rem'
           uriEl.textContent = resItem.uri
           info.append(nameEl, uriEl)
 

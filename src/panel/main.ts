@@ -783,7 +783,7 @@ function renderHeader(): void {
     mockPill.textContent = `Proxy :${proxyState.status.port}`
     mockPill.title = `Recording Proxy running at ${proxyState.status.url}`
   } else {
-    mockPill.textContent = 'Mock Off'
+    mockPill.textContent = 'Servers Off'
     mockPill.title = 'Open Mock, Webhook & Proxy tab'
   }
   mockPill.addEventListener('click', () => {
@@ -799,16 +799,37 @@ function renderHeader(): void {
 
 function renderTabs(): void {
   tabBar.textContent = ''
+  const totalFileCount =
+    (workspace?.files.length ?? 0) +
+    (workspace?.graphqlFiles?.length ?? 0) +
+    (workspace?.protoFiles?.length ?? 0)
   const serverBadgeCount = webhookStatus.hits.length + proxyState.status.entries.length
-  const tabs: { id: PanelTab; label: string }[] = [
-    { id: 'files', label: `Files (${workspace?.files.length ?? 0})` },
-    { id: 'history', label: `History (${history.length})` },
-    { id: 'streams', label: 'Streams' },
+  const tabs: { id: PanelTab; label: string; title: string }[] = [
+    {
+      id: 'files',
+      label: `Files (${totalFileCount})`,
+      title: `Workspace API files (.http, .graphql, .proto — ${totalFileCount})`
+    },
+    {
+      id: 'history',
+      label: `History (${history.length})`,
+      title: `Request History (${history.length})`
+    },
+    {
+      id: 'streams',
+      label: 'Streams',
+      title: 'WebSocket, SSE, MCP Studio & gRPC Studio'
+    },
     {
       id: 'webhooks',
-      label: `Mock/Proxy${serverBadgeCount ? ` (${serverBadgeCount})` : ''}`
+      label: `Servers${serverBadgeCount ? ` (${serverBadgeCount})` : ''}`,
+      title: 'Webhook Catcher, Local Mock Routes & Recording Proxy'
     },
-    { id: 'import', label: 'Env/Import' }
+    {
+      id: 'import',
+      label: 'Env',
+      title: 'Environments, Importers, OpenAPI URL Fetch, Secrets & Cookies'
+    }
   ]
   for (const t of tabs) {
     const btn = document.createElement('button')
@@ -816,6 +837,7 @@ function renderTabs(): void {
     btn.id = `pn-tab-${t.id}`
     btn.setAttribute('role', 'tab')
     btn.setAttribute('aria-selected', String(t.id === activeTab))
+    btn.title = t.title
     btn.textContent = t.label
     btn.addEventListener('click', () => {
       activeTab = t.id
@@ -1057,7 +1079,7 @@ function renderFilesTab(): void {
 
   const demoBtn = document.createElement('button')
   demoBtn.type = 'button'
-  demoBtn.className = 'sm ghost'
+  demoBtn.className = 'sm'
   demoBtn.textContent = webhookStatus.running ? 'Demo Mock On' : 'Demo Mock'
   demoBtn.title = 'Start local mock server with 3 starter routes and select Env: demo'
   demoBtn.disabled = webhookStatus.running && webhookStatus.mockRoutes.length > 0
@@ -1222,7 +1244,7 @@ function buildStreamMessageNode(m: StreamMessage, deferred = false): HTMLDivElem
       : m.direction.toUpperCase()
   const t = document.createElement('span')
   t.className = 'mono muted'
-  t.style.fontSize = '0.72rem'
+  t.style.fontSize = '0.75rem'
   t.textContent = new Date(m.timestamp).toLocaleTimeString()
   meta.append(dir, t)
   if (m.eventId) {
@@ -1723,7 +1745,7 @@ function renderStreamsTab(): void {
     const protoLbl = document.createElement('label')
     protoLbl.htmlFor = protoId
     protoLbl.className = 'muted'
-    protoLbl.style.fontSize = '0.73rem'
+    protoLbl.style.fontSize = '0.75rem'
     protoLbl.textContent = 'Subprotocols'
     const protoInp = document.createElement('input')
     protoInp.id = protoId
@@ -1749,14 +1771,10 @@ function renderStreamsTab(): void {
     })
     const reconLbl = document.createElement('label')
     reconLbl.className = 'row'
-    reconLbl.style.cursor = 'pointer'
-    reconLbl.style.fontSize = '0.74rem'
+    reconLbl.style.cssText = 'min-block-size:24px;cursor:pointer;font-size:0.75rem;'
     const reconTxt = document.createElement('span')
     reconTxt.textContent = 'Auto-reconnect'
-    reconLbl.append(
-      createCheckboxHitbox(reconCb, 'Auto-reconnect WebSocket on unexpected disconnect'),
-      reconTxt
-    )
+    reconLbl.append(reconCb, reconTxt)
 
     wsOptRow.append(protoLbl, protoInp, reconLbl)
     form.append(wsOptRow)
@@ -1839,7 +1857,7 @@ function renderStreamsTab(): void {
       presetRow.setAttribute('aria-label', 'Saved WebSocket message presets')
       const pLbl = document.createElement('span')
       pLbl.className = 'muted'
-      pLbl.style.fontSize = '0.72rem'
+      pLbl.style.fontSize = '0.75rem'
       pLbl.textContent = 'Presets:'
       presetRow.append(pLbl)
 
@@ -1885,7 +1903,7 @@ function renderStreamsTab(): void {
     const leidLbl = document.createElement('label')
     leidLbl.htmlFor = leidId
     leidLbl.className = 'muted'
-    leidLbl.style.fontSize = '0.73rem'
+    leidLbl.style.fontSize = '0.75rem'
     leidLbl.textContent = 'Last-Event-ID'
 
     const leidInp = document.createElement('input')
@@ -1929,7 +1947,7 @@ function renderStreamsTab(): void {
   const orderBtn = document.createElement('button')
   orderBtn.type = 'button'
   orderBtn.className = 'sm ghost'
-  orderBtn.textContent = streamNewestFirst ? 'Newest first' : 'Oldest first'
+  orderBtn.textContent = streamNewestFirst ? 'Newest' : 'Oldest'
   orderBtn.title = 'Toggle message sort order'
   orderBtn.addEventListener('click', () => {
     streamNewestFirst = !streamNewestFirst
@@ -2341,7 +2359,7 @@ function renderWebhooksTab(): void {
       const rStLbl = document.createElement('label')
       rStLbl.htmlFor = rStId
       rStLbl.className = 'muted'
-      rStLbl.style.fontSize = '0.72rem'
+      rStLbl.style.fontSize = '0.75rem'
       rStLbl.textContent = 'Status'
       const stInpRule = document.createElement('input')
       stInpRule.id = rStId
@@ -2360,7 +2378,7 @@ function renderWebhooksTab(): void {
       const rDlLbl = document.createElement('label')
       rDlLbl.htmlFor = rDlId
       rDlLbl.className = 'muted'
-      rDlLbl.style.fontSize = '0.72rem'
+      rDlLbl.style.fontSize = '0.75rem'
       rDlLbl.textContent = 'Delay (ms)'
       const dlInp = document.createElement('input')
       dlInp.id = rDlId
@@ -2375,7 +2393,7 @@ function renderWebhooksTab(): void {
 
       const savedBadge = document.createElement('span')
       savedBadge.className = 'muted'
-      savedBadge.style.cssText = 'font-size:0.7rem;margin-inline-start:auto;'
+      savedBadge.style.cssText = 'font-size:0.75rem;margin-inline-start:auto;'
       r2.append(rStGrp, rDlGrp, savedBadge)
 
       const bTa = document.createElement('textarea')
@@ -2520,7 +2538,7 @@ function renderWebhookHitsSection(): void {
     pSpan.textContent = hit.path
     const tSpan = document.createElement('span')
     tSpan.className = 'mono muted'
-    tSpan.style.fontSize = '0.72rem'
+    tSpan.style.fontSize = '0.75rem'
     tSpan.textContent = new Date(hit.timestamp).toLocaleTimeString()
     btn.append(mBadge, pSpan, tSpan)
     btn.addEventListener('click', () => {

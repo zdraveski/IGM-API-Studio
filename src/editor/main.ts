@@ -205,6 +205,11 @@ const main = document.createElement('main')
 main.className = 'ed-main'
 main.setAttribute('aria-label', 'HTTP request editor')
 
+const srH1 = document.createElement('h1')
+srH1.className = 'sr-only'
+srH1.textContent = 'API Studio HTTP Editor'
+main.append(srH1)
+
 const railSplitter = createSplitResizer({
   container: shell,
   cssVar: '--as-rail-w',
@@ -750,7 +755,7 @@ function openCiExportDialog(): void {
   const hint = document.createElement('p')
   hint.className = 'dialog-hint'
   hint.textContent =
-    'Runs every request, # @set variable chain, # @expect assertion, and pinned Golden Contract with `node --test` and zero npm packages.'
+    'Runs every request, # @set variable chain, # @expect assertion, and pinned Golden Contract with node --test and zero npm packages.'
 
   const pre = document.createElement('pre')
   pre.className = 'code-view'
@@ -1715,11 +1720,11 @@ function renderRail(): void {
     }
 
     const rowButtons: HTMLButtonElement[] = []
-    visibleItems.forEach(({ req, idx }) => {
+    visibleItems.forEach(({ req, idx }, visIdx) => {
       const isSelected = idx === selectedReqIdx
       const item = document.createElement('button')
       item.type = 'button'
-      item.className = `list-item${isSelected ? ' active' : ''}`
+      item.className = `list-item${isSelected ? ' active' : ''}${visIdx >= 40 ? ' cv-row' : ''}`
       if (isSelected) item.setAttribute('aria-current', 'true')
 
       const m = document.createElement('span')
@@ -1783,7 +1788,7 @@ function renderRail(): void {
     orderRow.style.cssText = 'padding:4px 8px;border-block-start:1px solid var(--as-border);'
     const ordLbl = document.createElement('span')
     ordLbl.className = 'muted grow'
-    ordLbl.style.fontSize = '0.72rem'
+    ordLbl.style.fontSize = '0.75rem'
     ordLbl.textContent = 'Order'
     const upBtn = createIconButton({
       icon: 'arrowUp',
@@ -2275,7 +2280,7 @@ function renderRequestPane(): void {
       pCount.textContent = plural(detectedPathParams.length, 'param')
       const pHint = document.createElement('span')
       pHint.className = 'muted grow'
-      pHint.style.fontSize = '0.72rem'
+      pHint.style.fontSize = '0.75rem'
       pHint.textContent = 'Substituted into :param / {param} URL segments (# @path).'
       pHead.append(pTitle, pCount, pHint)
       pathBanner.append(pHead)
@@ -2744,7 +2749,7 @@ function renderRequestPane(): void {
       presetRow.className = 'row wrap'
       const pLbl = document.createElement('span')
       pLbl.className = 'muted'
-      pLbl.style.fontSize = '0.72rem'
+      pLbl.style.fontSize = '0.75rem'
       pLbl.textContent = 'Set Content-Type:'
       presetRow.append(pLbl)
       for (const ct of ['application/octet-stream', 'application/pdf', 'image/png']) {
@@ -3109,7 +3114,8 @@ function renderRequestPane(): void {
     }
   } else if (reqTab === 'tests') {
     const noteRow = document.createElement('div')
-    noteRow.className = 'row wrap'
+    noteRow.className = 'row'
+    noteRow.style.alignItems = 'flex-start'
     const note = document.createElement('p')
     note.className = 'muted grow'
     note.style.margin = '0'
@@ -3704,7 +3710,7 @@ function renderBenchmarkPanel(content: HTMLElement): void {
     const cell = document.createElement('div')
     const kEl = document.createElement('div')
     kEl.className = 'muted'
-    kEl.style.fontSize = '0.72rem'
+    kEl.style.fontSize = '0.75rem'
     kEl.textContent = k
     const vEl = document.createElement('div')
     vEl.className = 'mono num'
@@ -4029,7 +4035,7 @@ function renderOpenApiContractSection(
         : `${plural(validation.issues.length, 'drift issue')}`
     const vSum = document.createElement('span')
     vSum.className = 'mono muted grow'
-    vSum.style.fontSize = '0.73rem'
+    vSum.style.fontSize = '0.75rem'
     vSum.textContent = validation.operationLabel
       ? `${validation.operationLabel} — ${validation.summary}`
       : validation.summary
@@ -4040,7 +4046,7 @@ function renderOpenApiContractSection(
       for (const issue of validation.issues.slice(0, 30)) {
         const line = document.createElement('div')
         line.className = 'mono'
-        line.style.cssText = 'font-size:0.73rem;color:var(--as-err);'
+        line.style.cssText = 'font-size:0.75rem;color:var(--as-err);'
         line.textContent = `• ${issue.path} [${issue.keyword}]: ${issue.message}`
         valCard.append(line)
       }
@@ -4415,7 +4421,14 @@ function renderResponsePane(): void {
         ctLow.includes('html') ||
         ctLow.includes('svg') ||
         /^\s*(?:<!doctype\s+html|<html\b|<svg\b|<\?xml[\s\S]*?<svg\b)/i.test(r.body)
-      const parsedTable = parseCsvPreviewRows(r.body, 500, r.contentType)
+      const parsedTable =
+        !isHtmlOrSvg &&
+        (ctLow.includes('csv') ||
+          ctLow.includes('tab-separated') ||
+          ctLow.includes('tsv') ||
+          (formattedJson.isJson && r.body.trimStart().startsWith('[')))
+          ? parseCsvPreviewRows(r.body, 500, r.contentType)
+          : null
 
       let effectiveMode: ResBodyMode = resBodyMode
       if (effectiveMode === 'preview' && !isHtmlOrSvg) effectiveMode = 'pretty'
@@ -4557,7 +4570,7 @@ function renderResponsePane(): void {
 
           const jpBadge = document.createElement('span')
           jpBadge.className = 'mono muted'
-          jpBadge.style.fontSize = '0.72rem'
+          jpBadge.style.fontSize = '0.75rem'
 
           const jpCopyBtn = document.createElement('button')
           jpCopyBtn.type = 'button'

@@ -1,6 +1,12 @@
 import '../protocol'
+import {
+  renderSentWireSection,
+  renderTimingPopoverTrigger,
+  renderTimingTab
+} from '../editor/views/telemetry-view'
 import { authSchemeLabel, cancelPendingAuthFlows, renderAuthPanel } from '../shared/auth-panel'
-import { generateCodeSnippet } from '../shared/codegen'
+import { CODEGEN_TARGETS, generateCodeSnippet } from '../shared/codegen'
+import { createCommandPalette, type CommandPaletteItem } from '../shared/command-palette'
 import { compareAgainstGolden, endpointContractKey } from '../shared/contract-diff'
 import { tryFormatJson } from '../shared/diff'
 import { createUndoHistory, resolveTemplate } from '../shared/http-parser'
@@ -11,6 +17,7 @@ import {
   renderHighlightedJson,
   syncTablistRoving
 } from '../shared/json-highlight'
+import { downloadResponseBody } from '../shared/response-preview'
 import {
   copyText,
   formatBytes,
@@ -47,7 +54,7 @@ import {
   renderBootErrorCard,
   renderContractView,
   renderDiffView,
-  renderTimingWaterfall
+  wireDialogLightDismissFallback
 } from '../shared/ui-components'
 import { type GraphqlDocument, listGraphqlOperations, startGraphqlEditorSession } from './sync'
 import {
@@ -116,6 +123,10 @@ const main = document.createElement('main')
 main.className = 'ed-main'
 main.style.cssText = 'block-size:100%;inline-size:100%;'
 main.setAttribute('aria-label', 'GraphQL Studio')
+const srH1 = document.createElement('h1')
+srH1.className = 'sr-only'
+srH1.textContent = 'API Studio GraphQL Studio'
+main.append(srH1)
 document.body.append(main)
 
 const topBar = document.createElement('header')
@@ -244,6 +255,7 @@ function buildGraphqlRequestBlock(): HttpRequestBlock {
 
 function openGqlCodegenDialog(): void {
   const dlg = document.createElement('dialog')
+  dlg.setAttribute('closedby', 'any')
   const titleId = nextUid('gql-code-title')
   dlg.setAttribute('aria-labelledby', titleId)
 
@@ -256,22 +268,15 @@ function openGqlCodegenDialog(): void {
   const h1 = document.createElement('h1')
   h1.id = titleId
   h1.className = 'dialog-title grow'
-  h1.textContent = 'Generate GraphQL Client Code'
+  h1.textContent = 'Generate GraphQL Client Code (14 Languages)'
 
   const sel = document.createElement('select')
   sel.setAttribute('aria-label', 'Target language')
-  for (const [v, t] of [
-    ['fetch', 'JavaScript / TS (fetch)'],
-    ['axios', 'Axios'],
-    ['curl', 'cURL'],
-    ['python', 'Python (requests)'],
-    ['go', 'Go (net/http)'],
-    ['powershell', 'PowerShell (Invoke-RestMethod)']
-  ]) {
+  for (const target of CODEGEN_TARGETS) {
     const opt = document.createElement('option')
-    opt.value = v
-    opt.textContent = t
-    opt.selected = v === codegenLang
+    opt.value = target.id
+    opt.textContent = target.label
+    opt.selected = target.id === codegenLang
     sel.append(opt)
   }
   head.append(h1, sel)
@@ -310,12 +315,143 @@ function openGqlCodegenDialog(): void {
   form.append(head, out, footer)
   dlg.append(form)
   document.body.append(dlg)
+  wireDialogLightDismissFallback(dlg)
   dlg.addEventListener('close', () => {
     dlg.returnValue = ''
     dlg.remove()
   })
   dlg.showModal()
 }
+
+function buildGqlCommandItems(): CommandPaletteItem[] {
+  const isSub = isActiveOperationSubscription()
+  const items: CommandPaletteItem[] = [
+    {
+      id: 'gql-exec',
+      group: 'Actions',
+      label: subState.activeSubId
+        ? 'Stop Active Subscription'
+        : isSub
+          ? 'Start GraphQL Subscription'
+          : 'Send GraphQL Operation',
+      hint: 'Ctrl+Enter',
+      icon: isSub ? 'radio' : 'play',
+      run: () => void executePrimaryAction()
+    },
+    {
+      id: 'gql-introspect',
+      group: 'Actions',
+      label: introspecting ? 'Cancel Schema Introspection' : 'Introspect GraphQL Schema',
+      icon: 'globe',
+      keywords: ['schema', 'queries', 'mutations', 'subscriptions'],
+      run: () => void runIntrospect()
+    },
+    {
+      id: 'gql-codegen',
+      group: 'Actions',
+      label: 'Generate Client Code (14 Languages)',
+      icon: 'code',
+      keywords: ['curl', 'fetch', 'python', 'go', 'rust'],
+      run: () => openGqlCodegenDialog()
+    },
+    {
+      id: 'gql-tab-schema',
+      group: 'Navigation',
+      label: 'Open Schema Explorer Tab',
+      icon: 'layers',
+      run: () => {
+        leftTab = 'schema'
+        renderLeftPane()
+      }
+    },
+    {
+      id: 'gql-tab-auth',
+      group: 'Navigation',
+      label: 'Open Auth Settings Tab',
+      icon: 'key',
+      run: () => {
+        leftTab = 'auth'
+        renderLeftPane()
+      }
+    },
+    {
+      id: 'gql-tab-subs',
+      group: 'Navigation',
+      label: 'Open Live Subscriptions Feed',
+      icon: 'radio',
+      run: () => {
+        rightTab = 'subscriptions'
+        narrowPane = 'response'
+        split.dataset.narrowPane = narrowPane
+        renderTopBar()
+        renderRightPane()
+      }
+    },
+    {
+      id: 'gql-help',
+      group: 'Actions',
+      label: 'Shortcuts & Directive Reference',
+      icon: 'help',
+      run: () => openShortcutsHelpDialog()
+    }
+  ]
+
+  if (lastEntry) {
+    items.push({
+      id: 'gql-agent',
+      group: 'Actions',
+      label: 'Hand Off Active Response to Coding Agent',
+      icon: 'sparkle',
+      run: () => stageAgentHandoff('debug')
+    })
+  }
+
+  for (const op of listGraphqlOperations(gqlDoc.query)) {
+    const tag = op.kind === 'mutation' ? 'M' : op.kind === 'subscription' ? 'S' : 'Q'
+    const cls = op.kind === 'mutation' ? 'm-POST' : op.kind === 'subscription' ? 'm-PATCH' : 'm-GET'
+    items.push({
+      id: `gql-op:${op.kind}:${op.name}`,
+      group: 'Operations in File',
+      label: op.name,
+      badge: tag,
+      badgeClass: cls,
+      keywords: [op.kind],
+      run: () => {
+        selectedOperationName = op.name
+        updateTopBarControls()
+        if (op.kind === 'subscription') {
+          rightTab = 'subscriptions'
+          renderRightPane()
+        }
+      }
+    })
+  }
+
+  for (const env of workspace?.environments || []) {
+    const isActive = env.name === workspace?.activeEnv
+    items.push({
+      id: `gql-env:${env.name}`,
+      group: 'Environments',
+      label: `Switch Environment: ${env.name}`,
+      badge: isActive ? 'Active' : env.source,
+      badgeClass: isActive ? 'st-2xx' : 'm-HEAD',
+      icon: 'table',
+      run: async () => {
+        await orca.plugin.request('env.select', { name: env.name })
+        if (workspace) workspace = { ...workspace, activeEnv: env.name }
+        updateTopBarControls()
+        showToast(`Switched environment to ${env.name}`, 'ok')
+      }
+    })
+  }
+
+  return items
+}
+
+const gqlCommandPalette = createCommandPalette(() => buildGqlCommandItems(), {
+  placeholder: 'Run query, introspect, switch operation or env…',
+  ariaLabel: 'GraphQL Studio command palette'
+})
 
 function isTextInputFocused(): boolean {
   const el = document.activeElement
@@ -764,11 +900,22 @@ function renderTopBar(): void {
   })
   redoBtnEl = redoBtn
 
+  const cmdBtn = document.createElement('button')
+  cmdBtn.type = 'button'
+  cmdBtn.className = 'sm cmd-trigger'
+  cmdBtn.setAttribute('aria-label', 'Open Command Palette (Ctrl/Cmd + K)')
+  cmdBtn.title = 'Command Palette (Ctrl/Cmd + K)'
+  cmdBtn.append(createIcon('command', 13))
+  const cmdKbd = document.createElement('kbd')
+  cmdKbd.textContent = 'K'
+  cmdBtn.append(cmdKbd)
+  cmdBtn.addEventListener('click', () => gqlCommandPalette.open())
+
   const codeBtn = document.createElement('button')
   codeBtn.type = 'button'
   codeBtn.className = 'sm ghost'
   codeBtn.textContent = 'Code'
-  codeBtn.title = 'Generate 6-language GraphQL client snippet'
+  codeBtn.title = 'Generate 14-language GraphQL client snippet'
   codeBtn.addEventListener('click', () => openGqlCodegenDialog())
 
   const helpBtn = createIconButton({
@@ -787,7 +934,7 @@ function renderTopBar(): void {
   sendBtnEl = sendBtn
   sendBtn.addEventListener('click', () => void executePrimaryAction())
 
-  row.append(epInp, opSel, envSel, undoBtn, redoBtn, codeBtn, helpBtn, introBtn, sendBtn)
+  row.append(epInp, opSel, cmdBtn, envSel, undoBtn, redoBtn, codeBtn, helpBtn, introBtn, sendBtn)
 
   const previewEl = document.createElement('div')
   previewEl.className = 'url-preview'
@@ -1132,9 +1279,10 @@ function renderRightPane(): void {
       ? `${r.status} · ${plural(gqlErrors.length, 'GraphQL error')}`
       : stInfo.label
 
-  const metaSpan = document.createElement('span')
-  metaSpan.className = 'mono muted'
-  metaSpan.textContent = `${r.timing.totalMs} ms · ${formatBytes(r.sizeBytes)}`
+  const timingTrigger = renderTimingPopoverTrigger(r)
+  const sizeSpan = document.createElement('span')
+  sizeSpan.className = 'mono muted'
+  sizeSpan.textContent = formatBytes(r.sizeBytes)
   const spacer = document.createElement('span')
   spacer.className = 'spacer'
 
@@ -1179,7 +1327,7 @@ function renderRightPane(): void {
       }
     ]
   })
-  line1.append(stBadge, metaSpan, spacer, agentMenu.wrap)
+  line1.append(stBadge, timingTrigger, sizeSpan, spacer, agentMenu.wrap)
   head.append(line1)
 
   const opName = resolveSelectedOperationName() || extractOperationName(gqlDoc.query)
@@ -1315,30 +1463,22 @@ function renderRightPane(): void {
     const copyBtn = document.createElement('button')
     copyBtn.type = 'button'
     copyBtn.className = 'sm ghost'
-    copyBtn.textContent = 'Copy Body'
+    copyBtn.textContent = 'Copy'
     copyBtn.addEventListener('click', async () => {
       await copyText(r.body)
       showToast('Response body copied', 'ok')
     })
 
-    const saveBtn = document.createElement('button')
-    saveBtn.type = 'button'
-    saveBtn.className = 'sm ghost'
-    saveBtn.textContent = 'Save…'
-    saveBtn.addEventListener('click', async () => {
-      if (!orca.files?.saveAs) {
-        showToast('Save dialog is available in Orca desktop.', 'info')
-        return
-      }
-      try {
-        await orca.files.saveAs({
-          suggestedName: 'graphql-response.json',
-          mimeType: 'application/json',
-          data: prettyJson ? tryFormatJson(r.body).formatted : r.body
-        })
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to save response', 'err')
-      }
+    const dlBtn = document.createElement('button')
+    dlBtn.type = 'button'
+    dlBtn.className = 'sm ghost'
+    dlBtn.append(createIcon('download', 12))
+    const dlTxt = document.createElement('span')
+    dlTxt.textContent = 'Download'
+    dlBtn.append(dlTxt)
+    dlBtn.addEventListener('click', () => {
+      const bodyOut = prettyJson ? tryFormatJson(r.body).formatted : r.body
+      void downloadResponseBody(bodyOut, r.contentType || 'application/json', 'graphql-response.json', false)
     })
 
     const searchInp = document.createElement('input')
@@ -1348,7 +1488,7 @@ function renderRightPane(): void {
     searchInp.value = responseSearch
     searchInp.style.flex = '1 1 120px'
     resSearchInputEl = searchInp
-    tools.append(fmtSeg, copyBtn, saveBtn, searchInp)
+    tools.append(fmtSeg, copyBtn, dlBtn, searchInp)
     bodyWrap.append(tools)
 
     const fullText = prettyJson ? tryFormatJson(r.body).formatted : r.body
@@ -1445,8 +1585,10 @@ function renderRightPane(): void {
         .map(([k, v]) => `${k}: ${v}`)
         .join('\n') || '(no headers)'
     bodyWrap.append(pre)
+    const sentWireEl = renderSentWireSection(r)
+    if (sentWireEl) bodyWrap.append(sentWireEl)
   } else if (rightTab === 'timing') {
-    bodyWrap.append(renderTimingWaterfall(r.timing))
+    bodyWrap.append(renderTimingTab(r))
   } else if (rightTab === 'diff') {
     const others = history.filter((h) => h.id !== lastEntry?.id)
     if (others.length === 0) {
@@ -1546,8 +1688,14 @@ function renderRightPane(): void {
 }
 
 window.addEventListener('keydown', (e) => {
-  if (document.querySelector('dialog[open]')) return
   const mod = e.ctrlKey || e.metaKey
+  if (mod && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    if (gqlCommandPalette.isOpen()) gqlCommandPalette.close()
+    else gqlCommandPalette.open()
+    return
+  }
+  if (document.querySelector('dialog[open]')) return
   if (mod && e.key === 'Enter') {
     e.preventDefault()
     void executePrimaryAction()

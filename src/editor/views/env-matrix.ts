@@ -2,7 +2,7 @@ import '../../protocol'
 import { createIcon } from '../../shared/icons'
 import { showToast } from '../../shared/styles'
 import type { AuthConfig, HttpDocument, WorkspaceSnapshot } from '../../shared/types'
-import { debounce, nextUid, plural } from '../../shared/ui-components'
+import { debounce, nextUid, plural, wireDialogLightDismissFallback } from '../../shared/ui-components'
 
 export interface EnvMatrixDialogOptions {
   doc: HttpDocument
@@ -310,7 +310,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
 
   const footHint = document.createElement('span')
   footHint.className = 'muted grow'
-  footHint.style.fontSize = '0.73rem'
+  footHint.style.fontSize = '0.75rem'
   footHint.textContent =
     'File-backed (.env / http-client) cells are read-only. Custom environment edits save to workspace storage.'
 
@@ -505,7 +505,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
 
       const srcTag = document.createElement('span')
       srcTag.className = 'muted'
-      srcTag.style.fontSize = '0.68rem'
+      srcTag.style.fontSize = '0.75rem'
       srcTag.textContent = col.isCustom ? 'custom' : col.source
       colHead.append(srcTag)
 
@@ -750,10 +750,9 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
   }, 120)
   filterInp.addEventListener('input', debouncedFilter)
 
-  dlg.addEventListener('click', (e) => {
-    if (e.target === dlg) dlg.close('cancel')
-  })
+  wireDialogLightDismissFallback(dlg)
   dlg.addEventListener('close', () => {
+    dlg.returnValue = ''
     dlg.remove()
     if (previouslyFocused && previouslyFocused.isConnected) {
       try {

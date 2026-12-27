@@ -902,7 +902,7 @@ export function generateHtmlRunReport(run: SuiteRunReport): string {
   .url { max-width: 360px; overflow-wrap: anywhere; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   .method { font-weight: 700; color: var(--accent); }
-  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 12px; font-weight: 700; }
   .badge-pass { background: rgba(34, 197, 94, 0.16); color: var(--pass); }
   .badge-fail { background: rgba(239, 68, 68, 0.16); color: var(--fail); }
   .muted { color: var(--muted); }

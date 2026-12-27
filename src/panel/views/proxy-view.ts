@@ -5,7 +5,6 @@ import { renderHighlightedJson } from '../../shared/json-highlight'
 import { copyText, formatBytes, showToast } from '../../shared/styles'
 import type { ProxyRecordedEntry, RecordingProxyStatus } from '../../shared/types'
 import {
-  createCheckboxHitbox,
   debounce,
   nextUid,
   plural,
@@ -285,7 +284,7 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
 
   const countEl = document.createElement('span')
   countEl.className = 'mono muted'
-  countEl.style.fontSize = '0.74rem'
+  countEl.style.fontSize = '0.75rem'
   countEl.textContent = `${st.totalCaptured} captured`
 
   headerRow.append(titleWrap, statusBadge, countEl)
@@ -306,7 +305,7 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
   portInp.min = '0'
   portInp.max = '65535'
   portInp.className = 'mono'
-  portInp.style.inlineSize = '84px'
+  portInp.style.inlineSize = '68px'
   portInp.placeholder = '0 = auto'
   portInp.value = state.preferredPort
   portInp.disabled = st.running || state.busyAction !== ''
@@ -338,10 +337,11 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
   toggleLbl.textContent = st.running
     ? state.busyAction === 'stop'
       ? 'Stopping…'
-      : 'Stop Proxy'
+      : 'Stop'
     : state.busyAction === 'start'
       ? 'Starting…'
-      : 'Start Proxy'
+      : 'Start'
+  toggleBtn.title = st.running ? 'Stop Local Recording Proxy' : 'Start Local Recording Proxy'
   toggleBtn.append(toggleLbl)
   toggleBtn.addEventListener('click', () => {
     if (st.running) void handleStop()
@@ -412,7 +412,7 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
 
     const envHint = document.createElement('div')
     envHint.className = 'muted'
-    envHint.style.fontSize = '0.72rem'
+    envHint.style.fontSize = '0.75rem'
     envHint.textContent =
       'Loopback-only listener (127.0.0.1). Auth/Cookie headers are automatically redacted in logs and exports.'
     envBox.append(envRow, envHint)
@@ -431,11 +431,10 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
   })
   const staticLbl = document.createElement('label')
   staticLbl.className = 'row grow'
-  staticLbl.style.cursor = 'pointer'
-  staticLbl.style.fontSize = '0.76rem'
+  staticLbl.style.cssText = 'min-block-size:24px;cursor:pointer;font-size:0.75rem;'
   const staticTxt = document.createElement('span')
   staticTxt.textContent = 'Include static assets'
-  staticLbl.append(createCheckboxHitbox(staticCb, 'Include static assets in .http export'), staticTxt)
+  staticLbl.append(staticCb, staticTxt)
 
   const httpTotalCount = st.entries.filter((e) => e.kind === 'http').length
   const exportBtn = document.createElement('button')
@@ -463,7 +462,7 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
   if (state.lastExportInfo) {
     const expInfo = document.createElement('div')
     expInfo.className = 'row'
-    expInfo.style.fontSize = '0.74rem'
+    expInfo.style.fontSize = '0.75rem'
     expInfo.style.color = 'var(--as-ok)'
     expInfo.append(createIcon('checkCircle', 13))
     const txt = document.createElement('span')
@@ -539,7 +538,22 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
     if (filtered.length === 0) {
       const noMatch = document.createElement('div')
       noMatch.className = 'empty-state card'
-      noMatch.textContent = `No captured entries matching "${state.searchFilter || state.kindFilter}".`
+      const msg = document.createElement('span')
+      msg.textContent = `No captured entries matching "${state.searchFilter || state.kindFilter}".`
+      const resetBtn = document.createElement('button')
+      resetBtn.type = 'button'
+      resetBtn.className = 'sm ghost'
+      resetBtn.textContent = 'Reset Filters'
+      resetBtn.addEventListener('click', () => {
+        state.searchFilter = ''
+        state.kindFilter = 'all'
+        searchInp.value = ''
+        for (const child of Array.from(kindSeg.querySelectorAll('button'))) {
+          child.setAttribute('aria-pressed', String(child.textContent === 'All'))
+        }
+        renderTrafficList()
+      })
+      noMatch.append(msg, resetBtn)
       listWrap.append(noMatch)
       return
     }
@@ -558,13 +572,10 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
 
       toggleRow.append(createIcon(isExpanded ? 'chevronDown' : 'chevronRight', 13))
 
-      const kindBadge = document.createElement('span')
-      kindBadge.className = `badge ${entry.kind === 'connect' ? 'm-PUT' : 'm-GET'}`
-      kindBadge.textContent = entry.kind === 'connect' ? 'CONNECT' : 'HTTP'
-
-      const methBadge = document.createElement('span')
-      methBadge.className = `badge ${methodBadgeClass(entry.method)}`
-      methBadge.textContent = entry.method
+      const primaryBadge = document.createElement('span')
+      primaryBadge.className =
+        entry.kind === 'connect' ? 'badge m-PUT' : `badge ${methodBadgeClass(entry.method)}`
+      primaryBadge.textContent = entry.kind === 'connect' ? 'CONNECT' : entry.method
 
       const statusBadgeEl = document.createElement('span')
       statusBadgeEl.className = `badge ${statusBadgeClass(entry.status)}`
@@ -578,11 +589,11 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
 
       const durEl = document.createElement('span')
       durEl.className = 'mono muted'
-      durEl.style.fontSize = '0.72rem'
+      durEl.style.fontSize = '0.75rem'
       durEl.style.flex = 'none'
       durEl.textContent = `${entry.durationMs} ms`
 
-      toggleRow.append(kindBadge, methBadge, statusBadgeEl, urlEl, durEl)
+      toggleRow.append(primaryBadge, statusBadgeEl, urlEl, durEl)
       toggleRow.addEventListener('click', () => {
         if (state.expandedIds.has(entry.id)) state.expandedIds.delete(entry.id)
         else state.expandedIds.add(entry.id)
@@ -598,12 +609,12 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
         metaRow.className = 'row wrap'
         const metaInfo = document.createElement('span')
         metaInfo.className = 'mono muted grow'
-        metaInfo.style.fontSize = '0.72rem'
+        metaInfo.style.fontSize = '0.75rem'
         metaInfo.textContent = `${formatCaptureTime(entry.timestamp)} · ${entry.host} · ${formatBytes(entry.sizeBytes)}`
 
         const shield = document.createElement('span')
         shield.className = 'row muted'
-        shield.style.fontSize = '0.7rem'
+        shield.style.fontSize = '0.75rem'
         shield.append(createIcon('shieldCheck', 12))
         const shTxt = document.createElement('span')
         shTxt.textContent = 'Redacted'

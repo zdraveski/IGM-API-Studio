@@ -244,7 +244,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       }
     ]
   })
-  if (entries.length === 0) clearMenu.button.disabled = true
+  if (entries.length === 0) clearMenu.trigger.disabled = true
 
   row1.append(searchInp, clearMenu.wrap)
 
@@ -414,7 +414,26 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     if (filtered.length === 0) {
       const empty = document.createElement('div')
       empty.className = 'empty-state card'
-      empty.textContent = 'No history entries match the active filters.'
+      const msg = document.createElement('span')
+      msg.textContent = 'No history entries match the active filters.'
+      const resetBtn = document.createElement('button')
+      resetBtn.type = 'button'
+      resetBtn.className = 'sm ghost'
+      resetBtn.textContent = 'Reset Filters'
+      resetBtn.addEventListener('click', () => {
+        state.searchText = ''
+        state.methodFilter = 'ALL'
+        state.statusFilter = 'all'
+        state.latencyFilter = 'all'
+        state.pinnedOnly = false
+        searchInp.value = ''
+        methSel.value = 'ALL'
+        statusSel.value = 'all'
+        latSel.value = 'all'
+        pinFilterBtn.setAttribute('aria-pressed', 'false')
+        renderContent()
+      })
+      empty.append(msg, resetBtn)
       contentHost.append(empty)
       return
     }
@@ -464,7 +483,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
         if (leftEntry && rightEntry) {
           const cap = document.createElement('div')
           cap.className = 'mono muted'
-          cap.style.fontSize = '0.72rem'
+          cap.style.fontSize = '0.75rem'
           cap.textContent = `A: ${leftEntry.method} ${leftEntry.name} (${leftEntry.response.status || 'ERR'})  vs  B: ${rightEntry.method} ${rightEntry.name} (${rightEntry.response.status || 'ERR'})`
           cmpCard.append(
             cap,
@@ -533,15 +552,11 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
 
       const latEl = document.createElement('span')
       latEl.className = 'mono muted'
-      latEl.style.fontSize = '0.7rem'
+      latEl.style.fontSize = '0.75rem'
       latEl.style.flex = 'none'
       latEl.textContent = `${h.response.timing?.totalMs ?? 0}ms`
 
       itemBtn.append(mBadge, stB, nameEl, latEl)
-      if (h.pinned) {
-        const pinMark = createIcon('pin', 12)
-        itemBtn.append(pinMark)
-      }
       itemBtn.addEventListener('click', () => {
         state.selectedId = h.id
         renderContent()
@@ -580,7 +595,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
 
       const meta = document.createElement('span')
       meta.className = 'mono muted grow'
-      meta.style.fontSize = '0.73rem'
+      meta.style.fontSize = '0.75rem'
       meta.textContent = `${cur.response.timing.totalMs} ms · ${formatBytes(cur.response.sizeBytes)} · ${formatTimeAgo(cur.response.timestamp)}`
 
       if (cur.pinned) {
@@ -594,7 +609,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
 
       const urlLine = document.createElement('div')
       urlLine.className = 'mono truncate'
-      urlLine.style.fontSize = '0.74rem'
+      urlLine.style.fontSize = '0.75rem'
       urlLine.textContent = `${cur.method} ${cur.resolvedUrl || cur.url}`
       urlLine.title = urlLine.textContent
 

@@ -37,6 +37,34 @@ export function debounce<T extends (...args: never[]) => void>(fn: T, waitMs: nu
   }) as T
 }
 
+/**
+ * Wires Modern Web Guidance light-dismiss fallback for `<dialog closedby="any">`:
+ * - Resets `dlg.returnValue = ''` on close.
+ * - Only attaches backdrop-click fallback when native `HTMLDialogElement.prototype.closedBy`
+ *   is unsupported, checking pointer coordinates against the dialog's bounding rect so
+ *   internal padding/gap clicks never accidentally dismiss the dialog.
+ */
+export function wireDialogLightDismissFallback(dlg: HTMLDialogElement): void {
+  dlg.addEventListener('close', () => {
+    dlg.returnValue = ''
+  })
+  if (typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype) {
+    return
+  }
+  dlg.addEventListener('click', (e) => {
+    if (e.target !== dlg) return
+    const rect = dlg.getBoundingClientRect()
+    const outside =
+      e.clientX < rect.left ||
+      e.clientX > rect.right ||
+      e.clientY < rect.top ||
+      e.clientY > rect.bottom
+    if (outside && dlg.open) {
+      dlg.close('dismiss')
+    }
+  })
+}
+
 export function humanizeAgent(agent?: string): string {
   const map: Record<string, string> = {
     claude: 'Claude Code',
@@ -866,7 +894,7 @@ export function renderContractView(opts: {
 export function renderTruncationNotice(shown: number, total: number, noun: string): HTMLDivElement {
   const el = document.createElement('div')
   el.className = 'muted'
-  el.style.fontSize = '0.72rem'
+  el.style.fontSize = '0.75rem'
   el.textContent = `Showing ${shown} of ${total} ${noun} — use the filter to narrow results.`
   return el
 }
@@ -897,6 +925,7 @@ export function renderBootErrorCard(
 
 export function openShortcutsHelpDialog(): void {
   const dlg = document.createElement('dialog')
+  dlg.setAttribute('closedby', 'any')
   const titleId = nextUid('help-title')
   dlg.setAttribute('aria-labelledby', titleId)
 
@@ -910,13 +939,18 @@ export function openShortcutsHelpDialog(): void {
   h1.textContent = 'Shortcuts & .http Directives'
 
   const rows: [string, string][] = [
-    ['Ctrl / Cmd + Enter', 'Send active request or GraphQL operation'],
+    ['Ctrl / Cmd + K', 'Open Command Palette (jump to requests, envs, runners, or actions)'],
+    ['Ctrl / Cmd + Enter', 'Send active request or GraphQL operation / subscription'],
     ['Enter (in URL bar)', 'Send active request'],
     ['Ctrl / Cmd + L', 'Focus URL / endpoint bar'],
-    ['Ctrl / Cmd + F', 'Focus response body filter'],
+    ['Ctrl / Cmd + F', 'Focus response body search'],
     ['Ctrl / Cmd + Z / Shift + Z', 'Undo / Redo structural edits'],
+    ['# @auth-default bearer {{TOKEN}}', 'File-level inherited default auth (Bearer, SigV4, Digest, OAuth1/2)'],
+    ['# @path id = 42', 'Substitute :id or {id} URL path parameters cleanly'],
+    ['# @pre-script / # @post-script', 'Sandboxed JS request/response hooks (enable via allowScripts setting)'],
+    ['< ./payload.bin', 'Stream raw binary file body directly from workspace'],
     ['# @expect status 200', 'Assert HTTP status, latency (time < 500), header, or JSONPath'],
-    ['# @set token = $.access_token', 'Capture JSON response field into {{token}} for Run All chaining'],
+    ['# @set token = $.access_token', 'Capture JSON response field into {{token}} for chain & suite runs'],
     ['{{$isoTimestamp}} / {{$guid}}', 'Dynamic built-in variables resolved at request time']
   ]
 
@@ -949,6 +983,7 @@ export function openShortcutsHelpDialog(): void {
   form.append(h1, list, footer)
   dlg.append(form)
   document.body.append(dlg)
+  wireDialogLightDismissFallback(dlg)
   dlg.addEventListener('close', () => {
     dlg.returnValue = ''
     dlg.remove()

@@ -1,6 +1,6 @@
 import { createIcon, type IconName } from './icons'
 import { showToast } from './styles'
-import { debounce, nextUid, plural } from './ui-components'
+import { debounce, nextUid, plural, wireDialogLightDismissFallback } from './ui-components'
 
 export interface CommandPaletteItem {
   id: string
@@ -120,9 +120,13 @@ export function createCommandPalette(
   input.setAttribute('aria-controls', listboxId)
   input.setAttribute('aria-activedescendant', '')
 
-  const escKbd = document.createElement('kbd')
-  escKbd.textContent = 'Esc'
-  head.append(searchIcon, input, escKbd)
+  const escBtn = document.createElement('button')
+  escBtn.type = 'button'
+  escBtn.className = 'sm ghost'
+  escBtn.setAttribute('aria-label', 'Close command palette')
+  escBtn.textContent = 'Esc'
+  escBtn.addEventListener('click', () => close())
+  head.append(searchIcon, input, escBtn)
 
   const liveRegion = document.createElement('div')
   liveRegion.className = 'sr-only'
@@ -292,7 +296,7 @@ export function createCommandPalette(
       if (q && item.group) {
         const gSpan = document.createElement('span')
         gSpan.className = 'muted'
-        gSpan.style.fontSize = '0.7rem'
+        gSpan.style.fontSize = '0.75rem'
         gSpan.textContent = item.group
         li.append(gSpan)
       }
@@ -300,7 +304,7 @@ export function createCommandPalette(
       if (item.hint) {
         const h = document.createElement('span')
         h.className = 'mono muted'
-        h.style.fontSize = '0.72rem'
+        h.style.fontSize = '0.75rem'
         h.textContent = item.hint
         li.append(h)
       }
@@ -359,14 +363,10 @@ export function createCommandPalette(
     }
   })
 
-  // Backdrop click fallback when native closedby="any" is unsupported
-  dlg.addEventListener('click', (e) => {
-    if (e.target === dlg) {
-      close()
-    }
-  })
+  wireDialogLightDismissFallback(dlg)
 
   dlg.addEventListener('close', () => {
+    dlg.returnValue = ''
     input.setAttribute('aria-expanded', 'false')
     liveRegion.textContent = ''
     const restore = previouslyFocused

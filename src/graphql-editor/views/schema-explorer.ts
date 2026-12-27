@@ -350,7 +350,7 @@ export function renderSchemaExplorer(opts: SchemaExplorerOptions): HTMLDivElemen
         if (f.description) {
           const descEl = document.createElement('div')
           descEl.className = 'muted truncate'
-          descEl.style.cssText = 'font-size:0.7rem;padding-inline-start:32px;'
+          descEl.style.cssText = 'font-size:0.75rem;padding-inline-start:32px;'
           descEl.title = f.description
           descEl.textContent = f.description
           rowWrap.append(descEl)
@@ -412,7 +412,7 @@ export function renderSchemaExplorer(opts: SchemaExplorerOptions): HTMLDivElemen
           if (t.fields.length > 0) {
             const fields = document.createElement('div')
             fields.className = 'mono muted'
-            fields.style.fontSize = '0.72rem'
+            fields.style.fontSize = '0.75rem'
             fields.textContent = t.fields.join(', ')
             card.append(fields)
           }

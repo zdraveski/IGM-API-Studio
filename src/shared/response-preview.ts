@@ -643,7 +643,7 @@ export function renderSandboxedHtmlPreview(htmlOrSvg: string, contentType: strin
   infoRow.className = 'row wrap'
   const secTag = document.createElement('span')
   secTag.className = 'row muted grow'
-  secTag.style.fontSize = '0.73rem'
+  secTag.style.fontSize = '0.75rem'
   secTag.append(createIcon('shieldCheck', 13))
   const secTxt = document.createElement('span')
   secTxt.textContent = isSvg
@@ -793,7 +793,7 @@ export function renderSortableDataTable(
     btn.type = 'button'
     btn.className = 'sm ghost'
     btn.style.cssText =
-      'inline-size:100%;justify-content:flex-start;padding:0;border:0;min-block-size:22px;font-weight:600;'
+      'inline-size:100%;justify-content:flex-start;padding:0;border:0;min-block-size:24px;font-weight:600;'
     const lbl = document.createElement('span')
     lbl.textContent = h
     const iconSlot = document.createElement('span')
@@ -830,7 +830,7 @@ export function renderSortableDataTable(
   if (truncated) {
     const note = document.createElement('div')
     note.className = 'muted'
-    note.style.fontSize = '0.73rem'
+    note.style.fontSize = '0.75rem'
     note.textContent = `Showing first ${rows.length} rows (display cap reached).`
     outer.append(note)
   }
@@ -883,7 +883,7 @@ export function renderHexDumpView(
   head.className = 'row wrap'
   const meta = document.createElement('span')
   meta.className = 'mono muted grow'
-  meta.style.fontSize = '0.74rem'
+  meta.style.fontSize = '0.75rem'
   meta.textContent = `${formatBytes(totalBytes)} (${totalBytes} bytes)${totalBytes > shownBytes ? ` · showing first ${formatBytes(shownBytes)}` : ''}`
 
   const cpBtn = document.createElement('button')
@@ -993,7 +993,7 @@ export function createResponseSearchBar(
 
   const counter = document.createElement('span')
   counter.className = 'mono muted'
-  counter.style.cssText = 'font-size:0.72rem;min-inline-size:3.5rem;text-align:center;'
+  counter.style.cssText = 'font-size:0.75rem;min-inline-size:3.5rem;text-align:center;'
   counter.setAttribute('aria-live', 'polite')
 
   let currentQuery = ''

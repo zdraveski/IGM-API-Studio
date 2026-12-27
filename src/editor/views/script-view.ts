@@ -35,7 +35,7 @@ export function renderScriptEditorSection(
   const chev = createIcon(details.open ? 'chevronDown' : 'chevronRight', 13)
   const titleSpan = document.createElement('span')
   titleSpan.className = 'grow'
-  titleSpan.textContent = 'Pre / Post Scripts (# @pre-script / # @post-script)'
+  titleSpan.textContent = 'Pre / Post Scripts'
 
   const statusBadge = document.createElement('span')
   const syncStatusBadge = (preVal: string, postVal: string) => {
@@ -76,7 +76,7 @@ export function renderScriptEditorSection(
     gate.append(createIcon('shield', 14))
     const gateTxt = document.createElement('span')
     gateTxt.textContent =
-      'Workspace scripts disabled — enable `allowScripts` in API Studio plugin settings to run `# @pre-script` / `# @post-script`.'
+      'Workspace scripts disabled — enable allowScripts in API Studio plugin settings to run # @pre-script / # @post-script.'
     gate.append(gateTxt)
     body.append(gate)
   }
@@ -84,7 +84,7 @@ export function renderScriptEditorSection(
   // Compact API hint strip
   const apiRow = document.createElement('div')
   apiRow.className = 'row wrap'
-  apiRow.style.fontSize = '0.72rem'
+  apiRow.style.fontSize = '0.75rem'
   const apiLbl = document.createElement('span')
   apiLbl.className = 'muted'
   apiLbl.textContent = 'Sandbox API (1500 ms):'

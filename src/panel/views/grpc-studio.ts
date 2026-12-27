@@ -782,7 +782,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         if (info.importedFiles.length > 0) {
           const impEl = document.createElement('div')
           impEl.className = 'muted mono'
-          impEl.style.fontSize = '0.72rem'
+          impEl.style.fontSize = '0.75rem'
           impEl.textContent = `Resolved imports (${info.importedFiles.length}): ${info.importedFiles.join(', ')}`
           summary.append(impEl)
         }
@@ -832,7 +832,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
       vBadge.textContent = `Reflection ${ref.reflectionVersion}`
       const svcSummary = document.createElement('span')
       svcSummary.className = 'mono muted grow'
-      svcSummary.style.fontSize = '0.74rem'
+      svcSummary.style.fontSize = '0.75rem'
       svcSummary.textContent = `${plural(ref.services.length, 'service')}: ${ref.services.join(', ') || '(none)'}`
       rHead.append(vBadge, svcSummary)
       refBox.append(rHead)
@@ -999,7 +999,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
 
     const sigLine = document.createElement('div')
     sigLine.className = 'mono muted truncate'
-    sigLine.style.fontSize = '0.72rem'
+    sigLine.style.fontSize = '0.75rem'
     const inSig = method.clientStreaming ? `stream ${method.inputType}` : method.inputType
     const outSig = method.serverStreaming ? `stream ${method.outputType}` : method.outputType
     sigLine.textContent = `${method.fullPath} (${inSig}) -> (${outSig})`
@@ -1454,7 +1454,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
 
         const timeEl = document.createElement('span')
         timeEl.className = 'mono muted'
-        timeEl.style.fontSize = '0.72rem'
+        timeEl.style.fontSize = '0.75rem'
         timeEl.textContent = formatFrameTime(frame.timestamp)
 
         meta.append(kindBadge, timeEl)
@@ -1468,7 +1468,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         if (frame.byteLength !== undefined) {
           const sz = document.createElement('span')
           sz.className = 'mono muted'
-          sz.style.fontSize = '0.72rem'
+          sz.style.fontSize = '0.75rem'
           sz.textContent = formatBytes(frame.byteLength)
           meta.append(sz)
         }
@@ -1479,7 +1479,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
           const errLine = document.createElement('div')
           errLine.className = 'mono'
           errLine.style.color = 'var(--as-err)'
-          errLine.style.fontSize = '0.74rem'
+          errLine.style.fontSize = '0.75rem'
           errLine.textContent = frame.error
           row.append(errLine)
         }

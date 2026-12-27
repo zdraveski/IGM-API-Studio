@@ -149,7 +149,7 @@ export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanEle
 
     const subj = document.createElement('div')
     subj.className = 'mono muted truncate'
-    subj.style.fontSize = '0.72rem'
+    subj.style.fontSize = '0.75rem'
     subj.title = `Subject: ${res.tlsInfo.subject} · Issuer: ${res.tlsInfo.issuer}`
     subj.textContent = `${res.tlsInfo.subject || 'Certificate'} · ${res.tlsInfo.issuer || ''}`
     tlsBox.append(tlsHead, subj)
@@ -409,7 +409,7 @@ export function renderSentWireSection(res: HttpResponseRecord): HTMLElement | nu
   bar.append(createIcon('shieldCheck', 13))
   const note = document.createElement('span')
   note.className = 'muted grow'
-  note.style.fontSize = '0.72rem'
+  note.style.fontSize = '0.75rem'
   note.textContent = 'Exact outbound request snapshot with Authorization, cookies & keys redacted.'
 
   const copyBtn = document.createElement('button')
@@ -433,7 +433,7 @@ export function renderSentWireSection(res: HttpResponseRecord): HTMLElement | nu
   if (wire.truncated) {
     const trunc = document.createElement('div')
     trunc.className = 'muted'
-    trunc.style.fontSize = '0.72rem'
+    trunc.style.fontSize = '0.75rem'
     trunc.textContent = `Body preview truncated (total sent body: ${formatBytes(wire.bodyBytes)}).`
     body.append(trunc)
   }

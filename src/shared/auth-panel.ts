@@ -482,7 +482,7 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
 
       const unverified = document.createElement('span')
       unverified.className = 'muted'
-      unverified.style.fontSize = '0.72rem'
+      unverified.style.fontSize = '0.75rem'
       unverified.textContent = 'Decoded locally (signature unverified)'
       head.append(unverified)
       box.append(head)
@@ -1917,7 +1917,7 @@ export function renderFileDefaultAuthBar(
 
     const hint = document.createElement('span')
     hint.className = 'muted'
-    hint.style.fontSize = '0.7rem'
+    hint.style.fontSize = '0.75rem'
     hint.textContent = 'Saved as # @auth-default at top of file.'
     bodyBox.append(fieldsHost, hint)
   }

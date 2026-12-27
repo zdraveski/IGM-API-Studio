@@ -3,7 +3,6 @@ import { createIcon } from '../../shared/icons'
 import { copyText, showToast } from '../../shared/styles'
 import type { CookieEntry } from '../../shared/types'
 import {
-  createCheckboxHitbox,
   createIconButton,
   debounce,
   nextUid,
@@ -11,8 +10,6 @@ import {
   renderTruncationNotice,
   truncateCodePoints
 } from '../../shared/ui-components'
-
-export type CookieSameSite = 'Lax' | 'Strict' | 'None'
 
 export interface CookiesViewState {
   domainFilter: string
@@ -25,7 +22,6 @@ export interface CookiesViewState {
   draftSecure: boolean
   draftHttpOnly: boolean
   draftHostOnly: boolean
-  draftSameSite: CookieSameSite
   draftExpires: string
   busy: boolean
 }
@@ -49,7 +45,6 @@ export function createCookiesViewState(): CookiesViewState {
     draftSecure: false,
     draftHttpOnly: false,
     draftHostOnly: true,
-    draftSameSite: 'Lax',
     draftExpires: '',
     busy: false
   }
@@ -105,7 +100,6 @@ function openCreateForm(state: CookiesViewState): void {
   state.draftSecure = false
   state.draftHttpOnly = false
   state.draftHostOnly = true
-  state.draftSameSite = 'Lax'
   state.draftExpires = ''
 }
 
@@ -119,7 +113,6 @@ function openEditForm(state: CookiesViewState, cookie: CookieEntry): void {
   state.draftSecure = Boolean(cookie.secure)
   state.draftHttpOnly = Boolean(cookie.httpOnly)
   state.draftHostOnly = cookie.hostOnly !== false
-  state.draftSameSite = 'Lax'
   state.draftExpires = formatEpochForInput(cookie.expiresAt)
 }
 
@@ -240,33 +233,6 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
     const rowC = document.createElement('div')
     rowC.className = 'row wrap'
 
-    const ssId = nextUid('ck-ss')
-    const ssGrp = document.createElement('div')
-    ssGrp.className = 'field-group'
-    ssGrp.style.minInlineSize = '96px'
-    const ssLbl = document.createElement('label')
-    ssLbl.htmlFor = ssId
-    ssLbl.className = 'field-label'
-    ssLbl.textContent = 'SameSite'
-    const ssSel = document.createElement('select')
-    ssSel.id = ssId
-    for (const optVal of ['Lax', 'Strict', 'None'] as CookieSameSite[]) {
-      const o = document.createElement('option')
-      o.value = optVal
-      o.textContent = optVal
-      o.selected = state.draftSameSite === optVal
-      ssSel.append(o)
-    }
-    ssSel.addEventListener('change', () => {
-      const v = ssSel.value
-      state.draftSameSite = v === 'Strict' || v === 'None' ? v : 'Lax'
-      if (state.draftSameSite === 'None') {
-        state.draftSecure = true
-        secCb.checked = true
-      }
-    })
-    ssGrp.append(ssLbl, ssSel)
-
     const expF = mkField(
       'exp',
       'Expires (ISO / UTC, optional)',
@@ -276,7 +242,7 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
         state.draftExpires = v
       }
     )
-    rowC.append(ssGrp, expF.grp)
+    rowC.append(expF.grp)
 
     const flagsRow = document.createElement('div')
     flagsRow.className = 'row wrap'
@@ -289,10 +255,10 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
     })
     const secLbl = document.createElement('label')
     secLbl.className = 'row'
-    secLbl.style.cssText = 'cursor:pointer;font-size:0.75rem;'
+    secLbl.style.cssText = 'min-block-size:24px;cursor:pointer;font-size:0.75rem;'
     const secTxt = document.createElement('span')
     secTxt.textContent = 'Secure'
-    secLbl.append(createCheckboxHitbox(secCb, 'Secure cookie (HTTPS only)'), secTxt)
+    secLbl.append(secCb, secTxt)
 
     const httpCb = document.createElement('input')
     httpCb.type = 'checkbox'
@@ -302,10 +268,10 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
     })
     const httpLbl = document.createElement('label')
     httpLbl.className = 'row'
-    httpLbl.style.cssText = 'cursor:pointer;font-size:0.75rem;'
+    httpLbl.style.cssText = 'min-block-size:24px;cursor:pointer;font-size:0.75rem;'
     const httpTxt = document.createElement('span')
     httpTxt.textContent = 'HttpOnly'
-    httpLbl.append(createCheckboxHitbox(httpCb, 'HttpOnly cookie'), httpTxt)
+    httpLbl.append(httpCb, httpTxt)
 
     const hostCb = document.createElement('input')
     hostCb.type = 'checkbox'
@@ -315,10 +281,10 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
     })
     const hostLbl = document.createElement('label')
     hostLbl.className = 'row'
-    hostLbl.style.cssText = 'cursor:pointer;font-size:0.75rem;'
+    hostLbl.style.cssText = 'min-block-size:24px;cursor:pointer;font-size:0.75rem;'
     const hostTxt = document.createElement('span')
     hostTxt.textContent = 'Host-Only'
-    hostLbl.append(createCheckboxHitbox(hostCb, 'Restrict cookie to exact host'), hostTxt)
+    hostLbl.append(hostCb, hostTxt)
 
     flagsRow.append(secLbl, httpLbl, hostLbl)
 
@@ -452,7 +418,7 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
 
       const dCnt = document.createElement('span')
       dCnt.className = 'muted mono'
-      dCnt.style.fontSize = '0.7rem'
+      dCnt.style.fontSize = '0.75rem'
       dCnt.textContent = plural(items.length, 'cookie')
 
       const clrDomBtn = document.createElement('button')
@@ -498,7 +464,7 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
         nameEl.textContent = c.name
         const valPreview = document.createElement('span')
         valPreview.className = 'mono muted truncate'
-        valPreview.style.fontSize = '0.72rem'
+        valPreview.style.fontSize = '0.75rem'
         valPreview.textContent = `= ${truncateCodePoints(c.value, 32)}`
         topLine.append(nameEl, valPreview)
 
@@ -507,7 +473,7 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
         metaLine.style.gap = '4px'
         const pathSpan = document.createElement('span')
         pathSpan.className = 'mono muted'
-        pathSpan.style.fontSize = '0.7rem'
+        pathSpan.style.fontSize = '0.75rem'
         pathSpan.textContent = `${c.path || '/'} · ${formatEpochShort(c.expiresAt)}`
         metaLine.append(pathSpan)
 
@@ -526,7 +492,7 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
         if (c.hostOnly) {
           const hob = document.createElement('span')
           hob.className = 'badge m-HEAD'
-          hob.textContent = 'HostOnly'
+          hob.textContent = 'Host-Only'
           metaLine.append(hob)
         }
 
