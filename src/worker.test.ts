@@ -35,11 +35,15 @@ import { extractJsonPaths } from './shared/json-highlight'
 import { extractLlmDelta } from './shared/llm-stream'
 import {
   buildSampleProtoPayload,
+  decodeFileDescriptorProtoBytes,
+  decodeFileDescriptorProtoWithDeps,
   decodeProtoMessage,
   encodeProtoMessage,
   parseProtoSchema,
-  SAMPLE_GRPC_PROTO
+  SAMPLE_GRPC_PROTO,
+  WELL_KNOWN_PROTO_SOURCES
 } from './shared/proto-parser'
+import { generateMcpSmokeHttp } from './panel/views/mcp-studio'
 import {
   buildAgentBrief,
   redactBody,
@@ -63,6 +67,7 @@ import {
 import { CookieJar } from './worker/cookie-jar'
 import { loadWorkspaceEnvironments, parseDotEnv, safeWriteWorkspaceFile } from './worker/env-loader'
 import { executeHttpRequest, resolveTemplateNode } from './worker/http-runner'
+import { RecordingProxyServer } from './worker/recording-proxy'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 import { runPostScript, runPreScript } from './worker/script-runner'
 import { StreamManager } from './worker/stream-manager'
@@ -4742,5 +4747,1611 @@ GET https://api.example.com/device
     await new Promise<void>((r) => httpsSrv.close(() => r()))
     fs.rmSync(wsDir, { recursive: true, force: true })
     fs.rmSync(outsideDir, { recursive: true, force: true })
+  }
+})
+
+// --- Milestone B Permanent E2E & Security Regression Tests ---
+
+function encodeTestVarint(n: number | bigint): Buffer {
+  const out: number[] = []
+  let v = BigInt(n)
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n))
+    v >>= 7n
+  }
+  out.push(Number(v))
+  return Buffer.from(out)
+}
+
+function fdpBytesField(fieldNumber: number, payload: Buffer): Buffer {
+  return Buffer.concat([
+    encodeTestVarint((fieldNumber << 3) | 2),
+    encodeTestVarint(payload.byteLength),
+    payload
+  ])
+}
+
+function fdpStringField(fieldNumber: number, value: string): Buffer {
+  return fdpBytesField(fieldNumber, Buffer.from(value, 'utf8'))
+}
+
+function fdpVarintField(fieldNumber: number, value: number): Buffer {
+  return Buffer.concat([encodeTestVarint((fieldNumber << 3) | 0), encodeTestVarint(value)])
+}
+
+function frameGrpcPayload(payload: Buffer | Uint8Array, compressed = false): Buffer {
+  const body = compressed ? zlib.gzipSync(Buffer.from(payload)) : Buffer.from(payload)
+  const frame = Buffer.allocUnsafe(5 + body.byteLength)
+  frame.writeUInt8(compressed ? 1 : 0, 0)
+  frame.writeUInt32BE(body.byteLength, 1)
+  body.copy(frame, 5)
+  return frame
+}
+
+function frameGrpcWebTrailers(trailers: Record<string, string>): Buffer {
+  const text = Object.entries(trailers)
+    .map(([k, v]) => `${k}: ${v}\r\n`)
+    .join('')
+  const body = Buffer.from(text, 'utf8')
+  const frame = Buffer.allocUnsafe(5 + body.byteLength)
+  frame.writeUInt8(0x80, 0)
+  frame.writeUInt32BE(body.byteLength, 1)
+  body.copy(frame, 5)
+  return frame
+}
+
+async function waitForCondition(
+  predicate: () => boolean,
+  timeoutMs = 3000,
+  label = 'condition'
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((r) => setTimeout(r, 15))
+  }
+  throw new Error(`Timed out waiting for ${label} after ${timeoutMs}ms`)
+}
+
+// Minimal zero-dep RFC 6455 WebSocket upgrade server helper for loopback GraphQL WS & subprotocol tests
+function createMinimalWsServer(
+  onClient: (client: {
+    req: http.IncomingMessage
+    sendText: (text: string) => void
+    close: (code?: number) => void
+    onMessage: (cb: (text: string) => void) => void
+    onClose: (cb: () => void) => void
+  }) => { protocol?: string } | void
+): { server: http.Server; closeAll: () => Promise<void> } {
+  const sockets = new Set<net.Socket>()
+  const server = http.createServer((_req, res) => {
+    res.writeHead(426, { 'Content-Type': 'text/plain' })
+    res.end('Upgrade Required')
+  })
+
+  server.on('upgrade', (req, socket) => {
+    const netSock = socket as net.Socket
+    sockets.add(netSock)
+    netSock.on('close', () => sockets.delete(netSock))
+    netSock.on('error', () => {
+      // ignore client disconnect
+    })
+
+    const key = String(req.headers['sec-websocket-key'] || '')
+    const accept = crypto
+      .createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64')
+
+    const msgListeners: ((text: string) => void)[] = []
+    const closeListeners: (() => void)[] = []
+
+    const writeFrame = (opcode: number, payload: Buffer) => {
+      if (netSock.destroyed || !netSock.writable) return
+      let header: Buffer
+      if (payload.byteLength < 126) {
+        header = Buffer.from([0x80 | opcode, payload.byteLength])
+      } else if (payload.byteLength < 65536) {
+        header = Buffer.alloc(4)
+        header[0] = 0x80 | opcode
+        header[1] = 126
+        header.writeUInt16BE(payload.byteLength, 2)
+      } else {
+        header = Buffer.alloc(10)
+        header[0] = 0x80 | opcode
+        header[1] = 127
+        header.writeBigUInt64BE(BigInt(payload.byteLength), 2)
+      }
+      netSock.write(Buffer.concat([header, payload]))
+    }
+
+    const clientApi = {
+      req,
+      sendText: (text: string) => writeFrame(0x1, Buffer.from(text, 'utf8')),
+      close: (code = 1000) => {
+        const b = Buffer.alloc(2)
+        b.writeUInt16BE(code, 0)
+        writeFrame(0x8, b)
+        netSock.end()
+      },
+      onMessage: (cb: (text: string) => void) => msgListeners.push(cb),
+      onClose: (cb: () => void) => closeListeners.push(cb)
+    }
+
+    const negotiated = onClient(clientApi)
+    const respLines = [
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`
+    ]
+    if (negotiated && negotiated.protocol) {
+      respLines.push(`Sec-WebSocket-Protocol: ${negotiated.protocol}`)
+    }
+    netSock.write(`${respLines.join('\r\n')}\r\n\r\n`)
+
+    let rx: Buffer = Buffer.alloc(0)
+    netSock.on('data', (chunk: Buffer) => {
+      rx = rx.byteLength === 0 ? chunk : Buffer.concat([rx, chunk])
+      while (rx.byteLength >= 2) {
+        const opcode = rx[0] & 0x0f
+        const masked = (rx[1] & 0x80) !== 0
+        let len = rx[1] & 0x7f
+        let offset = 2
+        if (len === 126) {
+          if (rx.byteLength < 4) return
+          len = rx.readUInt16BE(2)
+          offset = 4
+        } else if (len === 127) {
+          if (rx.byteLength < 10) return
+          len = Number(rx.readBigUInt64BE(2))
+          offset = 10
+        }
+        const maskLen = masked ? 4 : 0
+        if (rx.byteLength < offset + maskLen + len) return
+        const mask = masked ? rx.subarray(offset, offset + 4) : null
+        const payload = Buffer.from(rx.subarray(offset + maskLen, offset + maskLen + len))
+        if (mask) {
+          for (let i = 0; i < payload.byteLength; i++) {
+            payload[i] ^= mask[i & 3]
+          }
+        }
+        rx = rx.subarray(offset + maskLen + len)
+        if (opcode === 0x8) {
+          for (const cb of closeListeners) cb()
+          netSock.end()
+          return
+        }
+        if (opcode === 0x9) {
+          writeFrame(0x0a, payload)
+          continue
+        }
+        if (opcode === 0x1) {
+          const txt = payload.toString('utf8')
+          for (const cb of msgListeners) cb(txt)
+        }
+      }
+    })
+    netSock.on('close', () => {
+      for (const cb of closeListeners) cb()
+    })
+  })
+
+  return {
+    server,
+    closeAll: async () => {
+      for (const s of sockets) {
+        try {
+          s.destroy()
+        } catch {
+          // ignore
+        }
+      }
+      sockets.clear()
+      server.closeAllConnections?.()
+      await new Promise<void>((r) => server.close(() => r()))
+    }
+  }
+}
+
+test('grpc.loadWorkspaceProto resolves multi-file imports, Google WKTs, cycles, depth caps, and blocks traversal & symlink escapes', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-proto-ws-'))
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-proto-out-'))
+
+  fs.writeFileSync(
+    path.join(outsideDir, 'escape.proto'),
+    'syntax = "proto3";\npackage evil;\nmessage Secret { string leak = 1; }\n',
+    'utf8'
+  )
+  fs.symlinkSync(
+    outsideDir,
+    path.join(wsDir, 'linked-out'),
+    process.platform === 'win32' ? 'junction' : 'dir'
+  )
+
+  fs.mkdirSync(path.join(wsDir, 'protos', 'common'), { recursive: true })
+  fs.writeFileSync(
+    path.join(wsDir, 'protos', 'common', 'types.proto'),
+    `syntax = "proto3";
+package common.v1;
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/wrappers.proto";
+message Status {
+  int32 code = 1;
+  string detail = 2;
+  google.protobuf.Timestamp at = 3;
+  google.protobuf.StringValue note = 4;
+}
+`,
+    'utf8'
+  )
+  fs.writeFileSync(
+    path.join(wsDir, 'protos', 'cycle_a.proto'),
+    `syntax = "proto3";
+package cycle.v1;
+import "cycle_b.proto";
+import "google/protobuf/empty.proto";
+message NodeA { string label = 1; }
+`,
+    'utf8'
+  )
+  fs.writeFileSync(
+    path.join(wsDir, 'protos', 'cycle_b.proto'),
+    `syntax = "proto3";
+package cycle.v1;
+import "cycle_a.proto";
+message NodeB { string label = 1; }
+`,
+    'utf8'
+  )
+  fs.writeFileSync(
+    path.join(wsDir, 'protos', 'orders.proto'),
+    `syntax = "proto3";
+package orders.v1;
+import "common/types.proto";
+import "cycle_a.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/field_mask.proto";
+import "google/protobuf/any.proto";
+import "missing/nope.proto";
+import "linked-out/escape.proto";
+
+message Status {
+  string order_state = 1;
+}
+
+message Order {
+  Status local_status = 1;
+  common.v1.Status shared_status = 2;
+  google.protobuf.Duration ttl = 3;
+  google.protobuf.FieldMask mask = 4;
+}
+
+service OrderApi {
+  rpc GetOrder (Order) returns (Order);
+}
+`,
+    'utf8'
+  )
+  fs.writeFileSync(path.join(wsDir, 'notes.txt'), 'not a proto file', 'utf8')
+
+  // Depth chain d0 -> d1 -> ... -> d9 (exceeds MAX_IMPORT_DEPTH = 8)
+  fs.mkdirSync(path.join(wsDir, 'deep'), { recursive: true })
+  for (let d = 0; d <= 9; d++) {
+    const imp = d < 9 ? `import "d${d + 1}.proto";\n` : ''
+    fs.writeFileSync(
+      path.join(wsDir, 'deep', `d${d}.proto`),
+      `syntax = "proto3";\n${imp}message Level${d} { string v = 1; }\n`,
+      'utf8'
+    )
+  }
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-proto', branch: 'main', displayName: 'proto', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws-proto', kind: 'folder', name: 'proto', path: wsDir, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    const loaded = await worker.request('grpc.loadWorkspaceProto', {
+      relativePath: 'protos/orders.proto'
+    })
+    assert.equal(loaded.relativePath, 'protos/orders.proto')
+    assert.ok(loaded.importedFiles.includes('protos/common/types.proto'))
+    assert.ok(loaded.importedFiles.includes('protos/cycle_a.proto'))
+    assert.ok(loaded.importedFiles.includes('protos/cycle_b.proto'))
+    for (const wkt of Object.keys(WELL_KNOWN_PROTO_SOURCES)) {
+      assert.ok(loaded.importedFiles.includes(wkt), `Expected built-in WKT ${wkt} to load`)
+    }
+    assert.ok(loaded.missingImports.includes('missing/nope.proto'))
+    assert.ok(loaded.missingImports.includes('linked-out/escape.proto'))
+    assert.equal(loaded.schema.messages['evil.Secret'], undefined)
+    assert.equal(loaded.schema.messages.Secret, undefined)
+
+    // Cross-package Status short-name collision must encode/decode cleanly
+    const orderPayload = {
+      local_status: { order_state: 'SHIPPED' },
+      shared_status: {
+        code: 200,
+        detail: 'ok',
+        at: { seconds: 1700000000, nanos: 123 },
+        note: { value: 'verified' }
+      },
+      ttl: { seconds: 60, nanos: 0 },
+      mask: { paths: ['local_status', 'ttl'] }
+    }
+    const wire = encodeProtoMessage(loaded.schema, 'Order', orderPayload)
+    assert.deepEqual(decodeProtoMessage(loaded.schema, 'Order', wire), orderPayload)
+
+    // Depth cap test
+    const deep = await worker.request('grpc.loadWorkspaceProto', { relativePath: 'deep/d0.proto' })
+    assert.ok(deep.importedFiles.includes('deep/d8.proto'))
+    assert.ok(deep.missingImports.includes('d9.proto'))
+
+    // Security containment blocks .., symlink/junction escape, absolute path, and non-.proto
+    await assert.rejects(
+      () => worker.request('grpc.loadWorkspaceProto', { relativePath: '../escape.proto' }),
+      /traverse|workspace/i
+    )
+    await assert.rejects(
+      () => worker.request('grpc.loadWorkspaceProto', { relativePath: 'linked-out/escape.proto' }),
+      /outside|workspace/i
+    )
+    await assert.rejects(
+      () =>
+        worker.request('grpc.loadWorkspaceProto', {
+          relativePath: path.join(outsideDir, 'escape.proto')
+        }),
+      /relative/i
+    )
+    await assert.rejects(
+      () => worker.request('grpc.loadWorkspaceProto', { relativePath: 'notes.txt' }),
+      /\.proto/i
+    )
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    fs.rmSync(wsDir, { recursive: true, force: true })
+    fs.rmSync(outsideDir, { recursive: true, force: true })
+  }
+})
+
+test('grpc.reflect executes zero-dep HTTP/2 Server Reflection v1 with transitive file_by_filename + WKT fallback and auto-falls back to v1alpha on UNIMPLEMENTED (12)', async () => {
+  // Construct real binary FileDescriptorProto payloads for common.proto and orders.proto
+  const commonTagMsg = Buffer.concat([
+    fdpStringField(1, 'Tag'),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'key'), fdpVarintField(3, 1), fdpVarintField(4, 1), fdpVarintField(5, 9)])),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'val'), fdpVarintField(3, 2), fdpVarintField(4, 1), fdpVarintField(5, 9)]))
+  ])
+  const commonKindEnum = Buffer.concat([
+    fdpStringField(1, 'Kind'),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'STANDARD'), fdpVarintField(2, 0)])),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'EXPRESS'), fdpVarintField(2, 1)]))
+  ])
+  const commonFdp = Buffer.concat([
+    fdpStringField(1, 'common.proto'),
+    fdpStringField(2, 'acme.common'),
+    fdpBytesField(4, commonTagMsg),
+    fdpBytesField(5, commonKindEnum),
+    fdpStringField(12, 'proto3')
+  ])
+
+  const labelsMapEntry = Buffer.concat([
+    fdpStringField(1, 'LabelsEntry'),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'key'), fdpVarintField(3, 1), fdpVarintField(4, 1), fdpVarintField(5, 9)])),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'value'), fdpVarintField(3, 2), fdpVarintField(4, 1), fdpVarintField(5, 9)])),
+    fdpBytesField(7, fdpVarintField(7, 1)) // MessageOptions.map_entry = true
+  ])
+  const orderReqMsg = Buffer.concat([
+    fdpStringField(1, 'OrderReq'),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'id'), fdpVarintField(3, 1), fdpVarintField(4, 1), fdpVarintField(5, 9)])),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'tag'), fdpVarintField(3, 2), fdpVarintField(4, 1), fdpVarintField(5, 11), fdpStringField(6, '.acme.common.Tag')])),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'kind'), fdpVarintField(3, 3), fdpVarintField(4, 1), fdpVarintField(5, 14), fdpStringField(6, '.acme.common.Kind')])),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'labels'), fdpVarintField(3, 4), fdpVarintField(4, 3), fdpVarintField(5, 11), fdpStringField(6, '.acme.orders.OrderReq.LabelsEntry')])),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'created_at'), fdpVarintField(3, 5), fdpVarintField(4, 1), fdpVarintField(5, 11), fdpStringField(6, '.google.protobuf.Timestamp')])),
+    fdpBytesField(3, labelsMapEntry)
+  ])
+  const orderResMsg = Buffer.concat([
+    fdpStringField(1, 'OrderRes'),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'accepted'), fdpVarintField(3, 1), fdpVarintField(4, 1), fdpVarintField(5, 8)]))
+  ])
+  const orderSvc = Buffer.concat([
+    fdpStringField(1, 'OrderService'),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'Create'), fdpStringField(2, '.acme.orders.OrderReq'), fdpStringField(3, '.acme.orders.OrderRes')])),
+    fdpBytesField(2, Buffer.concat([fdpStringField(1, 'Watch'), fdpStringField(2, '.acme.orders.OrderReq'), fdpStringField(3, '.acme.orders.OrderRes'), fdpVarintField(6, 1)]))
+  ])
+  const unknownGroup = Buffer.concat([
+    encodeTestVarint((77 << 3) | 3),
+    fdpStringField(1, 'proto2-group-skip'),
+    encodeTestVarint((77 << 3) | 4)
+  ])
+  const ordersFdp = Buffer.concat([
+    fdpStringField(1, 'orders.proto'),
+    fdpStringField(2, 'acme.orders'),
+    fdpStringField(3, 'common.proto'),
+    fdpStringField(3, 'google/protobuf/timestamp.proto'),
+    fdpBytesField(4, orderReqMsg),
+    fdpBytesField(4, orderResMsg),
+    fdpBytesField(6, orderSvc),
+    unknownGroup,
+    fdpStringField(12, 'proto3')
+  ])
+
+  // Direct FileDescriptorProto unit spot check
+  const directDecoded = decodeFileDescriptorProtoWithDeps(new Uint8Array(ordersFdp))
+  assert.equal(directDecoded.name, 'orders.proto')
+  assert.deepEqual(directDecoded.dependencies, ['common.proto', 'google/protobuf/timestamp.proto'])
+  assert.equal(decodeFileDescriptorProtoBytes(new Uint8Array(commonFdp)).pkg, 'acme.common')
+
+  const reflectionSchema = parseProtoSchema(`syntax = "proto3";
+package grpc.reflection.v1;
+message ServerReflectionRequest {
+  string host = 1;
+  string file_by_filename = 3;
+  string file_containing_symbol = 4;
+  string list_services = 7;
+}
+message ServerReflectionResponse {
+  string valid_host = 1;
+  FileDescriptorResponse file_descriptor_response = 4;
+  ListServiceResponse list_services_response = 6;
+  ErrorResponse error_response = 7;
+}
+message FileDescriptorResponse { repeated bytes file_descriptor_proto = 1; }
+message ListServiceResponse { repeated ServiceResponse service = 1; }
+message ServiceResponse { string name = 1; }
+message ErrorResponse { int32 error_code = 1; string error_message = 2; }
+`)
+
+  let v1Enabled = true
+  const seenPaths: string[] = []
+  const seenFilenames: string[] = []
+  let seenAuthMeta = ''
+
+  const h2Srv = http2.createServer()
+  h2Srv.on('stream', (stream, headers) => {
+    const reqPath = String(headers[':path'] || '')
+    seenPaths.push(reqPath)
+    seenAuthMeta = String(headers.authorization || '')
+
+    if (reqPath.includes('.v1.') && !v1Enabled) {
+      stream.respond(
+        {
+          ':status': 200,
+          'content-type': 'application/grpc',
+          'grpc-status': '12',
+          'grpc-message': 'v1%20unimplemented'
+        },
+        { endStream: true }
+      )
+      return
+    }
+
+    stream.respond(
+      { ':status': 200, 'content-type': 'application/grpc' },
+      { waitForTrailers: true }
+    )
+    stream.on('wantTrailers', () => {
+      stream.sendTrailers({ 'grpc-status': '0' })
+    })
+
+    let rx: Buffer = Buffer.alloc(0)
+    stream.on('data', (chunk: Buffer) => {
+      rx = rx.byteLength === 0 ? chunk : Buffer.concat([rx, chunk])
+      while (rx.byteLength >= 5) {
+        const len = rx.readUInt32BE(1)
+        if (rx.byteLength < 5 + len) break
+        const msgBuf = rx.subarray(5, 5 + len)
+        rx = rx.subarray(5 + len)
+
+        const reqMsg = decodeProtoMessage(
+          reflectionSchema,
+          'ServerReflectionRequest',
+          new Uint8Array(msgBuf)
+        )
+        let respObj: Record<string, unknown>
+        if (reqMsg.list_services) {
+          respObj = {
+            valid_host: '127.0.0.1',
+            list_services_response: {
+              service: [
+                { name: 'grpc.reflection.v1.ServerReflection' },
+                { name: 'acme.orders.OrderService' }
+              ]
+            }
+          }
+        } else if (reqMsg.file_containing_symbol === 'acme.orders.OrderService') {
+          respObj = {
+            valid_host: '127.0.0.1',
+            file_descriptor_response: {
+              file_descriptor_proto: [ordersFdp.toString('base64')]
+            }
+          }
+        } else if (typeof reqMsg.file_by_filename === 'string') {
+          seenFilenames.push(reqMsg.file_by_filename)
+          if (reqMsg.file_by_filename === 'common.proto') {
+            respObj = {
+              valid_host: '127.0.0.1',
+              file_descriptor_response: {
+                file_descriptor_proto: [commonFdp.toString('base64')]
+              }
+            }
+          } else {
+            // Simulate server omitting built-in WKT so client falls back to WELL_KNOWN_PROTO_SOURCES
+            respObj = {
+              valid_host: '127.0.0.1',
+              error_response: { error_code: 5, error_message: 'File not found' }
+            }
+          }
+        } else {
+          respObj = {
+            valid_host: '127.0.0.1',
+            error_response: { error_code: 5, error_message: 'Unknown reflection request' }
+          }
+        }
+
+        const encodedResp = encodeProtoMessage(
+          reflectionSchema,
+          'ServerReflectionResponse',
+          respObj
+        )
+        stream.write(frameGrpcPayload(encodedResp))
+      }
+    })
+    stream.on('end', () => {
+      stream.end()
+    })
+  })
+
+  await new Promise<void>((r) => h2Srv.listen(0, '127.0.0.1', r))
+  const port = (h2Srv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-refl', branch: 'main', displayName: 'refl', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    await worker.request('secret.set', { key: 'REFL_TOK', value: 'refl-secret-7' })
+
+    // 1. Reflection v1 + transitive file_by_filename + built-in WKT fallback
+    const v1Res = await worker.request('grpc.reflect', {
+      targetUrl: `http://127.0.0.1:${port}`,
+      metadata: { authorization: 'Bearer {{REFL_TOK}}' }
+    })
+    assert.equal(v1Res.reflectionVersion, 'v1')
+    assert.equal(seenAuthMeta, 'Bearer refl-secret-7')
+    assert.deepEqual(v1Res.services, ['acme.orders.OrderService'])
+    assert.ok(seenFilenames.includes('common.proto'))
+    assert.ok(seenFilenames.includes('google/protobuf/timestamp.proto'))
+    assert.ok(v1Res.schema.messages['acme.common.Tag'])
+    assert.ok(v1Res.schema.enums['acme.common.Kind'])
+    assert.ok(v1Res.schema.messages['google.protobuf.Timestamp'])
+    const labelsField = v1Res.schema.messages['acme.orders.OrderReq'].fields.find(
+      (f) => f.name === 'labels'
+    )
+    assert.equal(labelsField?.type, 'map')
+    assert.equal(labelsField?.mapKeyType, 'string')
+    assert.equal(labelsField?.mapValType, 'string')
+    assert.ok(v1Res.protoPreview.includes('service OrderService'))
+    assert.ok(v1Res.protoPreview.includes('stream acme.orders.OrderRes'))
+
+    // Reflected schema must encode & decode messages including transitive deps + WKT + map
+    const reqObj = {
+      id: 'ord-9',
+      tag: { key: 'tier', val: 'gold' },
+      kind: 'EXPRESS',
+      labels: { env: 'prod', region: 'us' },
+      created_at: { seconds: 1700000100, nanos: 9 }
+    }
+    const reqWire = encodeProtoMessage(v1Res.schema, 'acme.orders.OrderReq', reqObj)
+    assert.deepEqual(decodeProtoMessage(v1Res.schema, 'acme.orders.OrderReq', reqWire), reqObj)
+
+    // 2. Automatic v1alpha fallback when v1 returns UNIMPLEMENTED (12)
+    v1Enabled = false
+    seenPaths.length = 0
+    const alphaRes = await worker.request('grpc.reflect', {
+      targetUrl: `http://127.0.0.1:${port}`
+    })
+    assert.equal(alphaRes.reflectionVersion, 'v1alpha')
+    assert.equal(seenPaths[0], '/grpc.reflection.v1.ServerReflection/ServerReflectionInfo')
+    assert.equal(seenPaths[1], '/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo')
+    assert.deepEqual(alphaRes.services, ['acme.orders.OrderService'])
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((r) => h2Srv.close(() => r()))
+  }
+})
+
+test('supports all 4 gRPC streaming modes over HTTP/2 (incl. gzip), gRPC-Web binary & base64 text with 0x80 trailers, client/bidi rejection, and gRPC TLS/Custom CA', async () => {
+  const streamProto = `syntax = "proto3";
+package chat.v1;
+
+message Msg {
+  string text = 1;
+  int32 seq = 2;
+}
+
+service Chat {
+  rpc Echo (Msg) returns (Msg);
+  rpc Watch (Msg) returns (stream Msg);
+  rpc Upload (stream Msg) returns (Msg);
+  rpc Talk (stream Msg) returns (stream Msg);
+}
+`
+  const chatSchema = parseProtoSchema(streamProto)
+
+  // 1. Live HTTP/2 server supporting Unary, ServerStream (incl. gzip + split TCP chunk), ClientStream, BidiStream
+  const h2Srv = http2.createServer()
+  h2Srv.on('stream', (stream, headers) => {
+    const rpcPath = String(headers[':path'] || '')
+    stream.respond(
+      { ':status': 200, 'content-type': 'application/grpc', 'x-srv': 'h2-chat' },
+      { waitForTrailers: true }
+    )
+    stream.on('wantTrailers', () => {
+      stream.sendTrailers({ 'grpc-status': '0', 'x-done': 'yes' })
+    })
+
+    let rx: Buffer = Buffer.alloc(0)
+    const received: Record<string, unknown>[] = []
+
+    const consumeFrames = (onMsg: (m: Record<string, unknown>) => void) => {
+      while (rx.byteLength >= 5) {
+        const len = rx.readUInt32BE(1)
+        if (rx.byteLength < 5 + len) break
+        const payload = rx.subarray(5, 5 + len)
+        rx = rx.subarray(5 + len)
+        onMsg(decodeProtoMessage(chatSchema, 'Msg', new Uint8Array(payload)))
+      }
+    }
+
+    stream.on('data', (chunk: Buffer) => {
+      rx = rx.byteLength === 0 ? chunk : Buffer.concat([rx, chunk])
+      if (rpcPath === '/chat.v1.Chat/Talk') {
+        consumeFrames((m) => {
+          const reply = encodeProtoMessage(chatSchema, 'Msg', {
+            text: `bidi:${m.text}`,
+            seq: Number(m.seq || 0) * 10
+          })
+          stream.write(frameGrpcPayload(reply))
+        })
+      } else {
+        consumeFrames((m) => received.push(m))
+      }
+    })
+
+    stream.on('end', () => {
+      if (rpcPath === '/chat.v1.Chat/Watch') {
+        const seed = String(received[0]?.text || 'watch')
+        const f1 = frameGrpcPayload(encodeProtoMessage(chatSchema, 'Msg', { text: `${seed}-1`, seq: 1 }), false)
+        const f2 = frameGrpcPayload(encodeProtoMessage(chatSchema, 'Msg', { text: `${seed}-2-gz`, seq: 2 }), true)
+        const f3 = frameGrpcPayload(encodeProtoMessage(chatSchema, 'Msg', { text: `${seed}-3`, seq: 3 }), false)
+        // Split frame 1 across chunks to prove incremental LPM framing
+        stream.write(f1.subarray(0, 3))
+        stream.write(f1.subarray(3))
+        stream.write(f2)
+        stream.end(f3)
+        return
+      }
+      if (rpcPath === '/chat.v1.Chat/Upload') {
+        const joined = received.map((m) => String(m.text || '')).join('+')
+        const reply = encodeProtoMessage(chatSchema, 'Msg', { text: joined, seq: received.length })
+        stream.end(frameGrpcPayload(reply))
+        return
+      }
+      if (rpcPath === '/chat.v1.Chat/Talk') {
+        const done = encodeProtoMessage(chatSchema, 'Msg', { text: 'bidi:fin', seq: 999 })
+        stream.end(frameGrpcPayload(done))
+        return
+      }
+      const first = received[0] || {}
+      const reply = encodeProtoMessage(chatSchema, 'Msg', {
+        text: `unary:${first.text || ''}`,
+        seq: Number(first.seq || 0)
+      })
+      stream.end(frameGrpcPayload(reply))
+    })
+  })
+  await new Promise<void>((r) => h2Srv.listen(0, '127.0.0.1', r))
+  const h2Port = (h2Srv.address() as { port: number }).port
+
+  // 2. Live HTTP/1.1 gRPC-Web server (binary `grpc-web` + base64 `grpc-web-text` w/ 0x80 trailer frame)
+  const webSrv = http.createServer((req, res) => {
+    const bufs: Buffer[] = []
+    req.on('data', (c: Buffer) => bufs.push(c))
+    req.on('end', () => {
+      assert.equal(req.headers['x-grpc-web'], '1')
+      const reqCt = String(req.headers['content-type'] || '')
+      const isText = reqCt.includes('grpc-web-text')
+      const raw = Buffer.concat(bufs)
+      const bin = isText ? Buffer.from(raw.toString('ascii'), 'base64') : raw
+      const msgLen = bin.readUInt32BE(1)
+      const inObj = decodeProtoMessage(chatSchema, 'Msg', new Uint8Array(bin.subarray(5, 5 + msgLen)))
+
+      if (req.url === '/chat.v1.Chat/Watch') {
+        const outBin = Buffer.concat([
+          frameGrpcPayload(encodeProtoMessage(chatSchema, 'Msg', { text: `web:${inObj.text}:1`, seq: 1 })),
+          frameGrpcPayload(encodeProtoMessage(chatSchema, 'Msg', { text: `web:${inObj.text}:2`, seq: 2 }), true),
+          frameGrpcWebTrailers({ 'grpc-status': '0', 'x-web-stream': 'ok' })
+        ])
+        res.writeHead(200, {
+          'Content-Type': isText ? 'application/grpc-web-text+proto' : 'application/grpc-web+proto'
+        })
+        if (isText) {
+          // Deliberately split base64 across non-4-byte boundaries (3 chars, 5 chars, remainder)
+          const b64 = outBin.toString('base64')
+          res.write(b64.slice(0, 3))
+          res.write(b64.slice(3, 8))
+          res.end(b64.slice(8))
+        } else {
+          res.end(outBin)
+        }
+        return
+      }
+
+      const respBin = Buffer.concat([
+        frameGrpcPayload(
+          encodeProtoMessage(chatSchema, 'Msg', {
+            text: `${isText ? 'webtext' : 'webbin'}:${inObj.text}`,
+            seq: Number(inObj.seq || 0) + 1
+          })
+        ),
+        frameGrpcWebTrailers({
+          'grpc-status': '0',
+          'x-web-mode': isText ? 'text' : 'binary'
+        })
+      ])
+      res.writeHead(200, {
+        'Content-Type': isText ? 'application/grpc-web-text+proto' : 'application/grpc-web+proto'
+      })
+      res.end(isText ? respBin.toString('base64') : respBin)
+    })
+  })
+  await new Promise<void>((r) => webSrv.listen(0, '127.0.0.1', r))
+  const webPort = (webSrv.address() as { port: number }).port
+
+  // 3. Live HTTPS/HTTP2 TLS gRPC server requiring Custom CA when allowInsecureLocalhost=false
+  const { certPem, keyPem } = generateLocalhostSelfSignedPem()
+  const tlsH2Srv = http2.createSecureServer({ cert: certPem, key: keyPem })
+  tlsH2Srv.on('stream', (stream) => {
+    const bufs: Buffer[] = []
+    stream.on('data', (c: Buffer) => bufs.push(c))
+    stream.on('end', () => {
+      const raw = Buffer.concat(bufs)
+      const len = raw.readUInt32BE(1)
+      const inObj = decodeProtoMessage(chatSchema, 'Msg', new Uint8Array(raw.subarray(5, 5 + len)))
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true })
+      stream.on('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0', 'x-tls': 'verified' }))
+      stream.end(
+        frameGrpcPayload(encodeProtoMessage(chatSchema, 'Msg', { text: `tls:${inObj.text}`, seq: 7 }))
+      )
+    })
+  })
+  await new Promise<void>((r) => tlsH2Srv.listen(0, '127.0.0.1', r))
+  const tlsPort = (tlsH2Srv.address() as { port: number }).port
+
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-grpc-tls-'))
+  fs.writeFileSync(path.join(wsDir, 'ca.pem'), certPem, 'utf8')
+  fs.writeFileSync(path.join(wsDir, 'chat.proto'), streamProto, 'utf8')
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-gstream', branch: 'main', displayName: 'gstream', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws-gstream', kind: 'folder', name: 'gstream', path: wsDir, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: false }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  const eventsFor = (streamId: string) =>
+    worker.posts
+      .filter((p) => p.event === 'grpc.event' && (p.payload as { streamId?: string })?.streamId === streamId)
+      .map((p) => p.payload as { kind: string; payloadJson?: Record<string, unknown>; grpcStatus?: number; trailers?: Record<string, string> })
+
+  try {
+    // A. HTTP/2 Server-Streaming (incl. split chunk + gzipped frame)
+    const srvOpen = await worker.request('grpc.streamOpen', {
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoText: streamProto,
+      serviceName: 'chat.v1.Chat',
+      methodName: 'Watch',
+      initialPayloadJson: JSON.stringify({ text: 'alpha', seq: 0 })
+    })
+    assert.equal(srvOpen.mode, 'server')
+    await waitForCondition(
+      () => eventsFor(srvOpen.streamId).some((e) => e.kind === 'close'),
+      3000,
+      'server-stream close'
+    )
+    const srvEvs = eventsFor(srvOpen.streamId)
+    const srvMsgs = srvEvs.filter((e) => e.kind === 'message').map((e) => e.payloadJson)
+    assert.deepEqual(srvMsgs, [
+      { text: 'alpha-1', seq: 1 },
+      { text: 'alpha-2-gz', seq: 2 },
+      { text: 'alpha-3', seq: 3 }
+    ])
+    assert.equal(srvEvs.find((e) => e.kind === 'close')?.grpcStatus, 0)
+    assert.equal(srvEvs.find((e) => e.kind === 'trailers')?.trailers?.['x-done'], 'yes')
+
+    // B. HTTP/2 Client-Streaming
+    const cliOpen = await worker.request('grpc.streamOpen', {
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoText: streamProto,
+      serviceName: 'chat.v1.Chat',
+      methodName: 'Upload'
+    })
+    assert.equal(cliOpen.mode, 'client')
+    await worker.request('grpc.streamSend', { streamId: cliOpen.streamId, payloadJson: JSON.stringify({ text: 'a', seq: 1 }) })
+    await worker.request('grpc.streamSend', { streamId: cliOpen.streamId, payloadJson: JSON.stringify({ text: 'b', seq: 2 }) })
+    await worker.request('grpc.streamSend', { streamId: cliOpen.streamId, payloadJson: JSON.stringify({ text: 'c', seq: 3 }) })
+    await worker.request('grpc.streamHalfClose', { streamId: cliOpen.streamId })
+    await waitForCondition(
+      () => eventsFor(cliOpen.streamId).some((e) => e.kind === 'close'),
+      3000,
+      'client-stream close'
+    )
+    const cliEvs = eventsFor(cliOpen.streamId)
+    assert.deepEqual(cliEvs.find((e) => e.kind === 'message')?.payloadJson, { text: 'a+b+c', seq: 3 })
+    assert.equal(cliEvs.find((e) => e.kind === 'close')?.grpcStatus, 0)
+
+    // C. HTTP/2 Bidi-Streaming + interactive send/receive + halfClose
+    const bidiOpen = await worker.request('grpc.streamOpen', {
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoText: streamProto,
+      serviceName: 'chat.v1.Chat',
+      methodName: 'Talk'
+    })
+    assert.equal(bidiOpen.mode, 'bidi')
+    await worker.request('grpc.streamSend', { streamId: bidiOpen.streamId, payloadJson: JSON.stringify({ text: 'one', seq: 1 }) })
+    await waitForCondition(
+      () => eventsFor(bidiOpen.streamId).filter((e) => e.kind === 'message').length >= 1,
+      3000,
+      'bidi first echo'
+    )
+    await worker.request('grpc.streamSend', { streamId: bidiOpen.streamId, payloadJson: JSON.stringify({ text: 'two', seq: 2 }) })
+    await waitForCondition(
+      () => eventsFor(bidiOpen.streamId).filter((e) => e.kind === 'message').length >= 2,
+      3000,
+      'bidi second echo'
+    )
+    await worker.request('grpc.streamHalfClose', { streamId: bidiOpen.streamId })
+    await waitForCondition(
+      () => eventsFor(bidiOpen.streamId).some((e) => e.kind === 'close'),
+      3000,
+      'bidi close'
+    )
+    const bidiMsgs = eventsFor(bidiOpen.streamId)
+      .filter((e) => e.kind === 'message')
+      .map((e) => e.payloadJson)
+    assert.deepEqual(bidiMsgs, [
+      { text: 'bidi:one', seq: 10 },
+      { text: 'bidi:two', seq: 20 },
+      { text: 'bidi:fin', seq: 999 }
+    ])
+
+    // Explicit streamClose emits CANCELLED (1)
+    const cancelOpen = await worker.request('grpc.streamOpen', {
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoText: streamProto,
+      serviceName: 'chat.v1.Chat',
+      methodName: 'Talk'
+    })
+    await worker.request('grpc.streamClose', { streamId: cancelOpen.streamId })
+    assert.equal(eventsFor(cancelOpen.streamId).find((e) => e.kind === 'close')?.grpcStatus, 1)
+
+    // D. gRPC-Web binary + gRPC-Web text (base64 + 0x80 trailer frame) + server-streaming + client/bidi rejection
+    const webBin = await worker.request('grpc.call', {
+      targetUrl: `http://127.0.0.1:${webPort}`,
+      protoText: streamProto,
+      serviceName: 'chat.v1.Chat',
+      methodName: 'Echo',
+      payloadJson: JSON.stringify({ text: 'hi', seq: 4 }),
+      transport: 'grpc-web'
+    })
+    assert.equal(webBin.ok, true)
+    assert.deepEqual(webBin.responseJson, { text: 'webbin:hi', seq: 5 })
+    assert.equal(webBin.trailers['x-web-mode'], 'binary')
+
+    const webText = await worker.request('grpc.call', {
+      targetUrl: `http://127.0.0.1:${webPort}`,
+      protoText: streamProto,
+      serviceName: 'chat.v1.Chat',
+      methodName: 'Echo',
+      payloadJson: JSON.stringify({ text: 'hello', seq: 9 }),
+      transport: 'grpc-web-text'
+    })
+    assert.equal(webText.ok, true)
+    assert.deepEqual(webText.responseJson, { text: 'webtext:hello', seq: 10 })
+    assert.equal(webText.trailers['x-web-mode'], 'text')
+
+    const webStream = await worker.request('grpc.streamOpen', {
+      targetUrl: `http://127.0.0.1:${webPort}`,
+      protoText: streamProto,
+      serviceName: 'chat.v1.Chat',
+      methodName: 'Watch',
+      initialPayloadJson: JSON.stringify({ text: 'b64', seq: 0 }),
+      transport: 'grpc-web-text'
+    })
+    await waitForCondition(
+      () => eventsFor(webStream.streamId).some((e) => e.kind === 'close'),
+      3000,
+      'grpc-web-text server-stream close'
+    )
+    const webStreamEvs = eventsFor(webStream.streamId)
+    assert.deepEqual(
+      webStreamEvs.filter((e) => e.kind === 'message').map((e) => e.payloadJson),
+      [
+        { text: 'web:b64:1', seq: 1 },
+        { text: 'web:b64:2', seq: 2 }
+      ]
+    )
+    assert.equal(webStreamEvs.find((e) => e.kind === 'trailers')?.trailers?.['x-web-stream'], 'ok')
+
+    for (const transport of ['grpc-web', 'grpc-web-text'] as const) {
+      for (const methodName of ['Upload', 'Talk']) {
+        await assert.rejects(
+          () =>
+            worker.request('grpc.streamOpen', {
+              targetUrl: `http://127.0.0.1:${webPort}`,
+              protoText: streamProto,
+              serviceName: 'chat.v1.Chat',
+              methodName,
+              transport
+            }),
+          /client-streaming|bidirectional-streaming/i
+        )
+      }
+    }
+
+    // E. gRPC TLS with Custom CA + protoFilePath
+    const tlsUntrusted = await worker.request('grpc.call', {
+      targetUrl: `https://127.0.0.1:${tlsPort}`,
+      protoFilePath: 'chat.proto',
+      serviceName: 'chat.v1.Chat',
+      methodName: 'Echo',
+      payloadJson: JSON.stringify({ text: 'untrusted', seq: 1 })
+    })
+    assert.equal(tlsUntrusted.ok, false)
+
+    await worker.request('env.saveCustom', { name: 'tls-env', variables: {} })
+    await worker.request('env.saveNetworkOverride', {
+      name: 'tls-env',
+      override: { customCaPath: 'ca.pem' }
+    })
+    const tlsVerified = await worker.request('grpc.call', {
+      targetUrl: `https://127.0.0.1:${tlsPort}`,
+      protoFilePath: 'chat.proto',
+      serviceName: 'chat.v1.Chat',
+      methodName: 'Echo',
+      payloadJson: JSON.stringify({ text: 'trusted', seq: 1 }),
+      envName: 'tls-env'
+    })
+    assert.equal(tlsVerified.ok, true, tlsVerified.error || 'Expected custom CA TLS call to succeed')
+    assert.deepEqual(tlsVerified.responseJson, { text: 'tls:trusted', seq: 7 })
+    assert.equal(tlsVerified.trailers['x-tls'], 'verified')
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    webSrv.closeAllConnections?.()
+    await new Promise<void>((r) => webSrv.close(() => r()))
+    await new Promise<void>((r) => h2Srv.close(() => r()))
+    await new Promise<void>((r) => tlsH2Srv.close(() => r()))
+    fs.rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('supports GraphQL introspect subscriptions + graphql-transport-ws lifecycle, WS subprotocols, SSE Last-Event-ID, MCP 202 notifications, and MCP smoke export scrubbing', async () => {
+  // 1. HTTP server for GraphQL introspection (with Subscription root), SSE id:/Last-Event-ID, and MCP 202 notification
+  let seenLastEventId = ''
+  let seenMcpNotificationHasId: boolean | null = null
+  const httpSrv = http.createServer((req, res) => {
+    const bufs: Buffer[] = []
+    req.on('data', (c: Buffer) => bufs.push(c))
+    req.on('end', () => {
+      if (req.url === '/graphql') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            data: {
+              __schema: {
+                queryType: { name: 'Query' },
+                mutationType: { name: 'Mutation' },
+                subscriptionType: { name: 'Subscription' },
+                types: [
+                  {
+                    kind: 'OBJECT',
+                    name: 'Query',
+                    fields: [{ name: 'ping', args: [], type: { kind: 'SCALAR', name: 'String' } }]
+                  },
+                  {
+                    kind: 'OBJECT',
+                    name: 'Mutation',
+                    fields: []
+                  },
+                  {
+                    kind: 'OBJECT',
+                    name: 'Subscription',
+                    fields: [
+                      {
+                        name: 'onMessage',
+                        description: 'Live messages',
+                        args: [{ name: 'channel', type: { kind: 'NON_NULL', ofType: { kind: 'SCALAR', name: 'String' } } }],
+                        type: { kind: 'OBJECT', name: 'ChatMessage' }
+                      }
+                    ]
+                  },
+                  {
+                    kind: 'OBJECT',
+                    name: 'ChatMessage',
+                    fields: [{ name: 'text', args: [], type: { kind: 'SCALAR', name: 'String' } }]
+                  }
+                ]
+              }
+            }
+          })
+        )
+        return
+      }
+      if (req.url === '/sse') {
+        seenLastEventId = String(req.headers['last-event-id'] || '')
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        res.write('event: tick\nid: evt-10\ndata: first\n\n')
+        res.write('event: tick\nid: bad\0null\ndata: ignore-null-id\n\n')
+        res.write('event: tick\nid: evt-11\ndata: second\n\n')
+        res.end()
+        return
+      }
+      if (req.url === '/mcp') {
+        const rpc = JSON.parse(Buffer.concat(bufs).toString('utf8')) as Record<string, unknown>
+        if (rpc.method === 'notifications/initialized') {
+          seenMcpNotificationHasId = 'id' in rpc
+          res.writeHead(202, { 'Mcp-Session-Id': 'sess-202' })
+          res.end()
+          return
+        }
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => httpSrv.listen(0, '127.0.0.1', r))
+  const httpPort = (httpSrv.address() as { port: number }).port
+
+  // 2. Live WebSocket server supporting BOTH graphql-transport-ws and custom subprotocol negotiation
+  let seenGqlWsProto = ''
+  let seenGqlWsAuth = ''
+  let seenGqlConnParams: unknown = null
+  let seenGqlSubscribe: Record<string, unknown> | null = null
+  let seenGqlPongPayload: unknown = null
+  let seenClientComplete = false
+  let gqlSubMode: 'complete' | 'hold' = 'complete'
+
+  const wsSrv = createMinimalWsServer((client) => {
+    const reqUrl = client.req.url || ''
+    const reqProto = String(client.req.headers['sec-websocket-protocol'] || '')
+    if (reqUrl.startsWith('/gql-ws')) {
+      seenGqlWsProto = reqProto
+      seenGqlWsAuth = String(client.req.headers.authorization || '')
+      client.onMessage((raw) => {
+        const msg = JSON.parse(raw) as { id?: string; type?: string; payload?: unknown }
+        if (msg.type === 'connection_init') {
+          seenGqlConnParams = msg.payload
+          client.sendText(JSON.stringify({ type: 'connection_ack' }))
+        } else if (msg.type === 'subscribe') {
+          seenGqlSubscribe = (msg.payload || {}) as Record<string, unknown>
+          client.sendText(JSON.stringify({ type: 'ping', payload: { beat: 42 } }))
+        } else if (msg.type === 'pong') {
+          seenGqlPongPayload = msg.payload
+          client.sendText(
+            JSON.stringify({
+              id: '1',
+              type: 'next',
+              payload: { data: { onMessage: { text: 'hello-gql-sub' } } }
+            })
+          )
+          if (gqlSubMode === 'complete') {
+            client.sendText(JSON.stringify({ id: '1', type: 'complete' }))
+          }
+        } else if (msg.type === 'complete') {
+          seenClientComplete = true
+        }
+      })
+      return { protocol: 'graphql-transport-ws' }
+    }
+
+    const offered = reqProto.split(',').map((s) => s.trim())
+    const chosen = offered.includes('chat.v2') ? 'chat.v2' : offered[0]
+    client.onMessage((txt) => client.sendText(`echo:${txt}`))
+    return chosen ? { protocol: chosen } : undefined
+  })
+  await new Promise<void>((r) => wsSrv.server.listen(0, '127.0.0.1', r))
+  const wsPort = (wsSrv.server.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-sub', branch: 'main', displayName: 'sub', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    await worker.request('secret.set', { key: 'GQL_SUB_TOK', value: 'sub-secret-88' })
+
+    // A. graphql.introspect populates subscriptions and omits Subscription from types
+    const schema = await worker.request('graphql.introspect', {
+      url: `http://127.0.0.1:${httpPort}/graphql`
+    })
+    assert.equal(schema.subscriptions?.length, 1)
+    assert.equal(schema.subscriptions?.[0].name, 'onMessage')
+    assert.deepEqual(schema.subscriptions?.[0].args, [{ name: 'channel', type: 'String!' }])
+    assert.equal(schema.subscriptions?.[0].returnType, 'ChatMessage')
+    assert.ok(!schema.types.some((t) => t.name === 'Subscription'))
+    assert.ok(schema.types.some((t) => t.name === 'ChatMessage'))
+
+    // B. GraphQL graphql-transport-ws full handshake: init -> ack -> subscribe -> ping/pong -> next -> complete
+    const started = await worker.request('graphql.subStart', {
+      url: `http://127.0.0.1:${wsPort}/gql-ws`,
+      query: 'subscription OnMsg($ch: String!) { onMessage(channel: $ch) { text } }',
+      variables: { ch: 'general' },
+      operationName: 'OnMsg',
+      auth: { type: 'bearer', token: '{{GQL_SUB_TOK}}' },
+      connectionParams: { apiToken: '{{GQL_SUB_TOK}}' }
+    })
+    const subEvents = () =>
+      worker.posts
+        .filter(
+          (p) =>
+            p.event === 'graphql.subEvent' &&
+            (p.payload as { subscriptionId?: string })?.subscriptionId === started.subscriptionId
+        )
+        .map((p) => p.payload as { kind: string; data?: string })
+
+    await waitForCondition(
+      () => subEvents().some((e) => e.kind === 'complete'),
+      3000,
+      'graphql subscription complete'
+    )
+    assert.equal(seenGqlWsProto, 'graphql-transport-ws')
+    assert.equal(seenGqlWsAuth, 'Bearer sub-secret-88')
+    assert.deepEqual(seenGqlConnParams, { apiToken: 'sub-secret-88' })
+    assert.equal((seenGqlSubscribe as { operationName?: string })?.operationName, 'OnMsg')
+    assert.deepEqual(seenGqlPongPayload, { beat: 42 })
+    assert.deepEqual(
+      subEvents().map((e) => e.kind).filter((k) => k !== 'closed'),
+      ['connecting', 'connected', 'next', 'complete']
+    )
+    assert.ok((subEvents().find((e) => e.kind === 'next')?.data || '').includes('hello-gql-sub'))
+
+    // Verify graphql.subStop sends client { id: '1', type: 'complete' }
+    gqlSubMode = 'hold'
+    const held = await worker.request('graphql.subStart', {
+      url: `http://127.0.0.1:${wsPort}/gql-ws`,
+      query: 'subscription Hold { onMessage(channel: "x") { text } }'
+    })
+    await waitForCondition(
+      () =>
+        worker.posts.some(
+          (p) =>
+            p.event === 'graphql.subEvent' &&
+            (p.payload as { subscriptionId?: string; kind?: string })?.subscriptionId === held.subscriptionId &&
+            (p.payload as { kind?: string })?.kind === 'next'
+        ),
+      3000,
+      'held subscription next'
+    )
+    await worker.request('graphql.subStop', { subscriptionId: held.subscriptionId })
+    await waitForCondition(() => seenClientComplete, 2000, 'client complete frame on subStop')
+
+    // C. WS subprotocol negotiation via stream.connect
+    const wsConn = await worker.request('stream.connect', {
+      kind: 'ws',
+      url: `ws://127.0.0.1:${wsPort}/chat`,
+      protocols: ['chat.v1', 'chat.v2']
+    })
+    await waitForCondition(
+      () =>
+        worker.posts.some(
+          (p) =>
+            p.event === 'stream.status' &&
+            (p.payload as { connectionId?: string; state?: string })?.connectionId === wsConn.connectionId &&
+            (p.payload as { state?: string })?.state === 'open'
+        ),
+      3000,
+      'ws subprotocol open'
+    )
+    const openStatus = worker.posts.find(
+      (p) =>
+        p.event === 'stream.status' &&
+        (p.payload as { connectionId?: string; state?: string })?.connectionId === wsConn.connectionId &&
+        (p.payload as { state?: string })?.state === 'open'
+    )?.payload as { protocol?: string }
+    assert.equal(openStatus.protocol, 'chat.v2')
+    await worker.request('stream.disconnect', { connectionId: wsConn.connectionId })
+
+    // D. SSE id: tracking, null-byte id ignore, and Last-Event-ID resume header
+    const sseConn = await worker.request('stream.connect', {
+      kind: 'sse',
+      url: `http://127.0.0.1:${httpPort}/sse`,
+      lastEventId: 'evt-9'
+    })
+    await waitForCondition(
+      () =>
+        worker.posts.some(
+          (p) =>
+            p.event === 'stream.status' &&
+            (p.payload as { connectionId?: string; state?: string })?.connectionId === sseConn.connectionId &&
+            (p.payload as { state?: string })?.state === 'closed'
+        ),
+      3000,
+      'sse closed'
+    )
+    assert.equal(seenLastEventId, 'evt-9')
+    const sseMsgs = worker.posts
+      .filter(
+        (p) =>
+          p.event === 'stream.message' &&
+          (p.payload as { connectionId?: string; direction?: string })?.connectionId === sseConn.connectionId &&
+          (p.payload as { direction?: string })?.direction === 'in'
+      )
+      .map((p) => p.payload as { data: string; eventId?: string })
+    assert.deepEqual(
+      sseMsgs.map((m) => ({ data: m.data, eventId: m.eventId })),
+      [
+        { data: 'first', eventId: 'evt-10' },
+        { data: 'ignore-null-id', eventId: 'evt-10' },
+        { data: 'second', eventId: 'evt-11' }
+      ]
+    )
+    const sseClosed = worker.posts
+      .filter(
+        (p) =>
+          p.event === 'stream.status' &&
+          (p.payload as { connectionId?: string })?.connectionId === sseConn.connectionId
+      )
+      .pop()?.payload as { lastEventId?: string }
+    assert.equal(sseClosed.lastEventId, 'evt-11')
+
+    // E. MCP 202 notification (omits id) + generateMcpSmokeHttp secret scrubbing
+    const notifRes = await worker.request('mcp.call', {
+      url: `http://127.0.0.1:${httpPort}/mcp`,
+      method: 'notifications/initialized',
+      sessionId: 'sess-202'
+    })
+    assert.equal(notifRes.ok, true)
+    assert.equal(notifRes.status, 202)
+    assert.equal(notifRes.result, null)
+    assert.equal(notifRes.sessionId, 'sess-202')
+    assert.equal(seenMcpNotificationHasId, false)
+
+    const smokeHttp = generateMcpSmokeHttp(
+      'https://mcp.example.com/mcp',
+      'Authorization: Bearer RAW_MCP_BEARER_99\nX-Api-Key: RAW_MCP_KEY_88\nX-Tenant: acme',
+      [
+        {
+          name: 'search_docs',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              query: { type: 'string' },
+              limit: { type: 'integer', minimum: 5 }
+            }
+          }
+        }
+      ],
+      'DemoMCP 1.0'
+    )
+    assert.ok(smokeHttp.includes('### 1. MCP Initialize'))
+    assert.ok(smokeHttp.includes('### 2. MCP List Tools'))
+    assert.ok(smokeHttp.includes('### 3. MCP Call Tool: search_docs'))
+    assert.ok(smokeHttp.includes('Authorization: Bearer {{MCP_TOKEN}}'))
+    assert.ok(smokeHttp.includes('X-Api-Key: {{MCP_TOKEN}}'))
+    assert.ok(smokeHttp.includes('X-Tenant: acme'))
+    assert.ok(!smokeHttp.includes('RAW_MCP_BEARER_99'))
+    assert.ok(!smokeHttp.includes('RAW_MCP_KEY_88'))
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    await wsSrv.closeAll()
+    httpSrv.closeAllConnections?.()
+    await new Promise<void>((r) => httpSrv.close(() => r()))
+  }
+})
+
+test('Local Recording Proxy captures and scrubs HTTP traffic, blocks 508 self-loops, tunnels HTTPS CONNECT, caps status <140KiB, exports filtered .http, and tears down cleanly on deactivate()', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-recproxy-'))
+  const { certPem, keyPem } = generateLocalhostSelfSignedPem()
+  fs.writeFileSync(path.join(wsDir, 'ca.pem'), certPem, 'utf8')
+
+  let seenHopHeader = ''
+  const targetHttp = http.createServer((req, res) => {
+    const bufs: Buffer[] = []
+    req.on('data', (c: Buffer) => bufs.push(c))
+    req.on('end', () => {
+      seenHopHeader = String(req.headers['x-orca-proxy-hop'] || '')
+      if (req.url === '/static/bundle.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript' })
+        res.end('window.boot = true;')
+        return
+      }
+      if (req.url === '/assets/logo.png') {
+        res.writeHead(200, { 'Content-Type': 'image/png' })
+        res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+        return
+      }
+      if (req.url?.startsWith('/big/')) {
+        res.writeHead(200, { 'Content-Type': 'text/plain' })
+        res.end('X'.repeat(16 * 1024))
+        return
+      }
+      res.writeHead(201, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': 'sid=RAW_PROXY_COOKIE_3; Path=/; HttpOnly'
+      })
+      res.end(
+        JSON.stringify({
+          created: true,
+          access_token: 'RAW_PROXY_RESP_TOK_2',
+          item: JSON.parse(Buffer.concat(bufs).toString('utf8') || '{}').item || ''
+        })
+      )
+    })
+  })
+  await new Promise<void>((r) => targetHttp.listen(0, '127.0.0.1', r))
+  const targetHttpPort = (targetHttp.address() as { port: number }).port
+
+  const targetHttps = https.createServer({ cert: certPem, key: keyPem }, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ tunneled: true }))
+  })
+  await new Promise<void>((r) => targetHttps.listen(0, '127.0.0.1', r))
+  const targetHttpsPort = (targetHttps.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-px', branch: 'main', displayName: 'px', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws-px', kind: 'folder', name: 'px', path: wsDir, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true },
+      'editor.open': { opened: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: false }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  const sendViaProxy = (
+    proxyPort: number,
+    targetUrl: string,
+    method = 'GET',
+    headers: Record<string, string> = {},
+    body = ''
+  ) =>
+    new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = http.request(
+        { host: '127.0.0.1', port: proxyPort, path: targetUrl, method, headers },
+        (res) => {
+          const bufs: Buffer[] = []
+          res.on('data', (c: Buffer) => bufs.push(c))
+          res.on('end', () =>
+            resolve({ status: res.statusCode || 0, body: Buffer.concat(bufs).toString('utf8') })
+          )
+        }
+      )
+      req.on('error', reject)
+      if (body) req.write(body)
+      req.end()
+    })
+
+  const sendRawConnect = (proxyPort: number, target: string, extraHeaders = '') =>
+    new Promise<string>((resolve, reject) => {
+      const sock = net.connect(proxyPort, '127.0.0.1', () => {
+        sock.write(`CONNECT ${target} HTTP/1.1\r\nHost: ${target}\r\n${extraHeaders}\r\n`)
+      })
+      let out = ''
+      sock.on('data', (c: Buffer) => {
+        out += c.toString('utf8')
+      })
+      sock.on('end', () => resolve(out))
+      sock.on('error', reject)
+    })
+
+  try {
+    // 1. Start recording proxy
+    const started = await worker.request('proxy.start', { port: 0 })
+    assert.equal(started.running, true)
+    assert.ok(started.port && started.port > 0)
+    assert.equal(started.url, `http://127.0.0.1:${started.port}`)
+    const proxyPort = started.port!
+
+    // 2. HTTP forward capture + secret scrubbing across URL, headers, and bodies
+    const fwd = await sendViaProxy(
+      proxyPort,
+      `http://127.0.0.1:${targetHttpPort}/api/orders?api_key=RAW_PROXY_URL_1&page=2`,
+      'POST',
+      {
+        Authorization: 'Bearer RAW_PROXY_HDR_4',
+        'Content-Type': 'application/json'
+      },
+      JSON.stringify({ password: 'RAW_PROXY_BODY_5', item: 'gpu' })
+    )
+    assert.equal(fwd.status, 201)
+    assert.equal(seenHopHeader, '1')
+    assert.equal(JSON.parse(fwd.body).item, 'gpu')
+
+    await waitForCondition(
+      () => worker.posts.some((p) => p.event === 'proxy.hit'),
+      2000,
+      'proxy.hit event'
+    )
+    const statusAfterApi = await worker.request('proxy.status')
+    assert.equal(statusAfterApi.entries.length, 1)
+    const apiEntry = statusAfterApi.entries[0]
+    assert.equal(apiEntry.kind, 'http')
+    assert.equal(apiEntry.status, 201)
+    assert.ok(apiEntry.url.includes('page=2'))
+    const entryBlob = JSON.stringify(apiEntry)
+    for (const secret of [
+      'RAW_PROXY_URL_1',
+      'RAW_PROXY_RESP_TOK_2',
+      'RAW_PROXY_COOKIE_3',
+      'RAW_PROXY_HDR_4',
+      'RAW_PROXY_BODY_5'
+    ]) {
+      assert.ok(!entryBlob.includes(secret), `Recording proxy leaked secret: ${secret}`)
+    }
+
+    // 3. 508 Loop Detected on HTTP self-loop, X-Orca-Proxy-Hop, and CONNECT self-loop
+    assert.equal((await sendViaProxy(proxyPort, `http://127.0.0.1:${proxyPort}/self`)).status, 508)
+    assert.equal((await sendViaProxy(proxyPort, `http://localhost:${proxyPort}/self`)).status, 508)
+    assert.equal(
+      (
+        await sendViaProxy(proxyPort, `http://127.0.0.1:${targetHttpPort}/api/orders`, 'GET', {
+          'X-Orca-Proxy-Hop': '1'
+        })
+      ).status,
+      508
+    )
+    assert.ok((await sendRawConnect(proxyPort, `127.0.0.1:${proxyPort}`)).startsWith('HTTP/1.1 508'))
+    assert.ok((await sendRawConnect(proxyPort, `localhost:${proxyPort}`)).startsWith('HTTP/1.1 508'))
+    assert.ok(
+      (
+        await sendRawConnect(
+          proxyPort,
+          `127.0.0.1:${targetHttpsPort}`,
+          'X-Orca-Proxy-Hop: 1\r\n'
+        )
+      ).startsWith('HTTP/1.1 508')
+    )
+
+    // 4. Transparent HTTPS CONNECT tunneling through recording proxy
+    const tunnelRes = await executeHttpRequest(
+      {
+        id: 'px-https',
+        name: 'Tunnel HTTPS',
+        method: 'GET',
+        url: `https://127.0.0.1:${targetHttpsPort}/secure`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: {},
+        timeoutMs: 5000,
+        followRedirects: false,
+        allowInsecureLocalhost: false,
+        workspaceRoot: wsDir,
+        proxyUrl: `http://127.0.0.1:${proxyPort}`,
+        customCaPath: 'ca.pem'
+      }
+    )
+    assert.equal(tunnelRes.response.status, 200, tunnelRes.response.error || 'CONNECT tunnel failed')
+    assert.deepEqual(JSON.parse(tunnelRes.response.body), { tunneled: true })
+
+    // 5. Static asset filtering + # @expect status in proxy.exportHttp
+    assert.equal((await sendViaProxy(proxyPort, `http://127.0.0.1:${targetHttpPort}/static/bundle.js`)).status, 200)
+    assert.equal((await sendViaProxy(proxyPort, `http://127.0.0.1:${targetHttpPort}/assets/logo.png`)).status, 200)
+
+    const expFiltered = await worker.request('proxy.exportHttp', {
+      fileName: 'captured-api.http',
+      overwrite: true
+    })
+    assert.equal(expFiltered.count, 1)
+    assert.equal(expFiltered.relativePath, 'captured-api.http')
+    assert.equal(expFiltered.opened, true)
+    const exportedText = fs.readFileSync(path.join(wsDir, 'captured-api.http'), 'utf8')
+    assert.ok(exportedText.includes('# @expect status 201'))
+    assert.ok(exportedText.includes('POST http://127.0.0.1:'))
+    assert.ok(!exportedText.includes('bundle.js'))
+    assert.ok(!exportedText.includes('logo.png'))
+    assert.ok(!exportedText.includes('CONNECT '))
+    assert.ok(!exportedText.includes('RAW_PROXY_HDR_4'))
+
+    const expAll = await worker.request('proxy.exportHttp', {
+      fileName: 'captured-all.http',
+      excludeStatic: false,
+      overwrite: true
+    })
+    assert.equal(expAll.count, 3)
+
+    // 6. getStatus() strictly stays < 140 KiB even under heavy response volume
+    const capProxy = new RecordingProxyServer()
+    const capSt = await capProxy.start({ port: 0 })
+    try {
+      for (let i = 0; i < 14; i++) {
+        const r = await sendViaProxy(capSt.port!, `http://127.0.0.1:${targetHttpPort}/big/${i}`)
+        assert.equal(r.status, 200)
+      }
+      const heavyStatus = capProxy.getStatus()
+      assert.equal(heavyStatus.totalCaptured, 14)
+      assert.ok(heavyStatus.entries.length > 0)
+      assert.ok(Buffer.byteLength(JSON.stringify(heavyStatus), 'utf8') < 140 * 1024)
+    } finally {
+      await capProxy.stop()
+    }
+
+    // 7. proxy.clear + proxy.stop
+    const cleared = await worker.request('proxy.clear')
+    assert.equal(cleared.entries.length, 0)
+    assert.equal(cleared.totalCaptured, 0)
+
+    const stopped = await worker.request('proxy.stop')
+    assert.equal(stopped.running, false)
+    assert.equal(stopped.port, null)
+
+    // 8. Clean deactivate() teardown releases listening socket immediately
+    const restarted = await worker.request('proxy.start', { port: 0 })
+    const livePort = restarted.port!
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+
+    let connectFailed = false
+    try {
+      await sendViaProxy(livePort, `http://127.0.0.1:${targetHttpPort}/after-deactivate`)
+    } catch {
+      connectFailed = true
+    }
+    assert.equal(connectFailed, true, 'Recording proxy port must be closed after worker.deactivate()')
+  } finally {
+    await worker.deactivate()
+    targetHttp.closeAllConnections?.()
+    targetHttps.closeAllConnections?.()
+    https.globalAgent.destroy()
+    await new Promise<void>((r) => targetHttp.close(() => r()))
+    await new Promise<void>((r) => targetHttps.close(() => r()))
+    fs.rmSync(wsDir, { recursive: true, force: true })
   }
 })

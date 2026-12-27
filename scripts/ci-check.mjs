@@ -174,6 +174,8 @@ const envLoader = await import('../src/worker/env-loader.ts')
 const httpRunner = await import('../src/worker/http-runner.ts')
 const authSigner = await import('../src/worker/auth-signer.ts')
 const scriptRunner = await import('../src/worker/script-runner.ts')
+const protoLoader = await import('../src/worker/proto-loader.ts')
+const { RecordingProxyServer } = await import('../src/worker/recording-proxy.ts')
 const { WebhookCatcherServer } = await import('../src/worker/webhook-server.ts')
 const { CookieJar } = await import('../src/worker/cookie-jar.ts')
 
@@ -572,6 +574,365 @@ GET https://api.test/dev
   })
   assert.equal(wire.headers.Authorization, 'Digest [REDACTED]')
   assert.ok(!wire.url.includes('RAW_SIG') && !wire.bodyPreview.includes('RAW_O1_SIG'))
+})
+
+addUnitCheck('milestone-b-graphql-sync', () => {
+  const schemes = [
+    {
+      type: 'oauth2',
+      tokenUrl: 'https://auth.test/tok',
+      deviceAuthUrl: 'https://auth.test/dev',
+      grantType: 'device_code',
+      clientId: 'cid',
+      clientSecret: '{{SEC}}',
+      scope: 'read'
+    },
+    {
+      type: 'aws-sigv4',
+      accessKeyId: '{{AK}}',
+      secretAccessKey: '{{SK}}',
+      sessionToken: '{{ST}}',
+      region: 'us-east-1',
+      service: 'appsync',
+      unsignedPayload: true
+    },
+    { type: 'digest', username: 'alice', password: '{{PW}}', algorithm: 'SHA-256' },
+    {
+      type: 'oauth1',
+      consumerKey: 'ck',
+      consumerSecret: '{{CS}}',
+      token: 'tk',
+      tokenSecret: '{{TS}}',
+      signatureMethod: 'HMAC-SHA256'
+    }
+  ]
+  for (const auth of schemes) {
+    const ser = gqlSync.serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v2',
+      headers: [],
+      auth,
+      variables: '{}',
+      query: 'query Ping { __typename }'
+    })
+    assert.ok(ser.includes(`# @auth ${auth.type} {`))
+    assert.deepEqual(gqlSync.parseGraphqlDocument(ser).auth, auth)
+  }
+  const noneDoc = gqlSync.parseGraphqlDocument(
+    '# @endpoint https://gql.test/v2\n# @auth bearer {{X}}\n# @auth none\n\nquery Ping { __typename }\n'
+  )
+  assert.equal(noneDoc.auth, undefined)
+
+  // 3-way merge canonical key-order check
+  const b = gqlSync.parseGraphqlDocument(
+    gqlSync.serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v2',
+      headers: [],
+      auth: schemes[1],
+      variables: '{}',
+      query: 'query A { a }'
+    })
+  )
+  const o = gqlSync.parseGraphqlDocument(
+    gqlSync.serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v2',
+      headers: [],
+      auth: schemes[2],
+      variables: '{}',
+      query: 'query A { a }'
+    })
+  )
+  const m = {
+    ...b,
+    query: 'query A { a b }',
+    auth: {
+      service: 'appsync',
+      region: 'us-east-1',
+      unsignedPayload: true,
+      sessionToken: '{{ST}}',
+      secretAccessKey: '{{SK}}',
+      accessKeyId: '{{AK}}',
+      type: 'aws-sigv4'
+    }
+  }
+  const merged = gqlSync.mergeGraphqlDocuments(b, o, m)
+  assert.deepEqual(merged.auth, schemes[2])
+  assert.equal(merged.query, 'query A { a b }')
+
+  // listGraphqlOperations ignores comments, strings, block strings, SDL, and anonymous ops
+  const ops = gqlSync.listGraphqlOperations([
+    '# query Commented { id }',
+    '"""',
+    'mutation InBlock { id }',
+    '"""',
+    'schema { query: Query }',
+    'type Query { query: String }',
+    'query ListUsers($q: String = "subscription InStr { id }") { users { id } }',
+    'mutation SaveUser($id: ID!) { saveUser(id: $id) { id } }',
+    'subscription OnEvent @live { event { id } }',
+    'query { anon }',
+    '{ shorthand }'
+  ].join('\n'))
+  assert.deepEqual(ops, [
+    { name: 'ListUsers', kind: 'query' },
+    { name: 'SaveUser', kind: 'mutation' },
+    { name: 'OnEvent', kind: 'subscription' }
+  ])
+})
+
+addUnitCheck('milestone-b-proto-fdp-and-wkts', () => {
+  // All 7 built-in Google WKTs parse cleanly
+  const wktKeys = Object.keys(protoParser.WELL_KNOWN_PROTO_SOURCES)
+  assert.equal(wktKeys.length, 7)
+  for (const key of wktKeys) {
+    const s = protoParser.parseProtoSchema(protoParser.WELL_KNOWN_PROTO_SOURCES[key])
+    assert.equal(s.pkg, 'google.protobuf')
+    assert.ok(Object.keys(s.messages).length > 0)
+  }
+
+  // Build binary FileDescriptorProto wire bytes with dependencies, enum, map_entry, streaming service, and proto2 group skip
+  const encVarint = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const fldBytes = (fn, buf) => Buffer.concat([encVarint((fn << 3) | 2), encVarint(buf.length), buf])
+  const fldStr = (fn, str) => fldBytes(fn, Buffer.from(str, 'utf8'))
+  const fldVar = (fn, val) => Buffer.concat([encVarint((fn << 3) | 0), encVarint(val)])
+
+  const roleEnum = Buffer.concat([
+    fldStr(1, 'Role'),
+    fldBytes(2, Buffer.concat([fldStr(1, 'GUEST'), fldVar(2, 0)])),
+    fldBytes(2, Buffer.concat([fldStr(1, 'ADMIN'), fldVar(2, 2)]))
+  ])
+  const mapEntryMsg = Buffer.concat([
+    fldStr(1, 'MetaEntry'),
+    fldBytes(2, Buffer.concat([fldStr(1, 'key'), fldVar(3, 1), fldVar(4, 1), fldVar(5, 9)])),
+    fldBytes(2, Buffer.concat([fldStr(1, 'value'), fldVar(3, 2), fldVar(4, 1), fldVar(5, 5)])),
+    fldBytes(7, fldVar(7, 1)) // MessageOptions.map_entry = true
+  ])
+  const itemMsg = Buffer.concat([
+    fldStr(1, 'Item'),
+    fldBytes(2, Buffer.concat([fldStr(1, 'id'), fldVar(3, 1), fldVar(4, 1), fldVar(5, 9)])),
+    fldBytes(2, Buffer.concat([fldStr(1, 'role'), fldVar(3, 2), fldVar(4, 1), fldVar(5, 14), fldStr(6, '.demo.v1.Role')])),
+    fldBytes(2, Buffer.concat([fldStr(1, 'meta'), fldVar(3, 3), fldVar(4, 3), fldVar(5, 11), fldStr(6, '.demo.v1.Item.MetaEntry')])),
+    fldBytes(3, mapEntryMsg)
+  ])
+  const streamMethod = Buffer.concat([
+    fldStr(1, 'Chat'),
+    fldStr(2, '.demo.v1.Item'),
+    fldStr(3, '.demo.v1.Item'),
+    fldVar(5, 1),
+    fldVar(6, 1)
+  ])
+  const svcDesc = Buffer.concat([fldStr(1, 'DemoService'), fldBytes(2, streamMethod)])
+  // Unknown proto2 wire-type 3/4 group (field 99) must be skipped cleanly
+  const groupSkip = Buffer.concat([encVarint((99 << 3) | 3), fldStr(1, 'ignored-group'), encVarint((99 << 3) | 4)])
+  const fdpBytes = Buffer.concat([
+    fldStr(1, 'demo.proto'),
+    fldStr(2, 'demo.v1'),
+    fldStr(3, 'google/protobuf/timestamp.proto'),
+    fldBytes(4, itemMsg),
+    fldBytes(5, roleEnum),
+    fldBytes(6, svcDesc),
+    groupSkip,
+    fldStr(12, 'proto3')
+  ])
+
+  const decoded = protoParser.decodeFileDescriptorProtoWithDeps(new Uint8Array(fdpBytes))
+  assert.equal(decoded.name, 'demo.proto')
+  assert.deepEqual(decoded.dependencies, ['google/protobuf/timestamp.proto'])
+  assert.equal(decoded.schema.pkg, 'demo.v1')
+  assert.equal(decoded.schema.services[0].methods[0].clientStreaming, true)
+  assert.equal(decoded.schema.services[0].methods[0].serverStreaming, true)
+  const metaField = decoded.schema.messages['demo.v1.Item'].fields.find((f) => f.name === 'meta')
+  assert.equal(metaField?.type, 'map')
+  assert.equal(metaField?.mapKeyType, 'string')
+  assert.equal(metaField?.mapValType, 'int32')
+
+  // Wire encode/decode round-trip on decoded FileDescriptorProto schema + preview generation
+  const wire = protoParser.encodeProtoMessage(decoded.schema, 'demo.v1.Item', {
+    id: 'x1',
+    role: 'ADMIN',
+    meta: { count: 7 }
+  })
+  assert.deepEqual(protoParser.decodeProtoMessage(decoded.schema, 'demo.v1.Item', wire), {
+    id: 'x1',
+    role: 'ADMIN',
+    meta: { count: 7 }
+  })
+  const preview = protoParser.schemaToProtoPreview(decoded.schema)
+  assert.ok(preview.includes('service DemoService') && preview.includes('map<string, int32> meta = 3;'))
+})
+
+addUnitCheck('milestone-b-proto-loader-security', async () => {
+  await withTempWorkspace(async (wsDir) => {
+    await withTempWorkspace(async (outsideDir) => {
+      fs.writeFileSync(path.join(outsideDir, 'escape.proto'), 'syntax = "proto3";\nmessage Evil { string s = 1; }\n')
+      fs.symlinkSync(outsideDir, path.join(wsDir, 'linked-out'), process.platform === 'win32' ? 'junction' : 'dir')
+
+      fs.mkdirSync(path.join(wsDir, 'protos', 'common'), { recursive: true })
+      fs.writeFileSync(
+        path.join(wsDir, 'protos', 'common', 'types.proto'),
+        'syntax = "proto3";\npackage common.v1;\nimport "google/protobuf/timestamp.proto";\nmessage Status { int32 code = 1; google.protobuf.Timestamp at = 2; }\n'
+      )
+      fs.writeFileSync(
+        path.join(wsDir, 'protos', 'cycle_a.proto'),
+        'syntax = "proto3";\npackage cyc;\nimport "cycle_b.proto";\nmessage A { string v = 1; }\n'
+      )
+      fs.writeFileSync(
+        path.join(wsDir, 'protos', 'cycle_b.proto'),
+        'syntax = "proto3";\npackage cyc;\nimport "cycle_a.proto";\nmessage B { string v = 1; }\n'
+      )
+      fs.writeFileSync(
+        path.join(wsDir, 'protos', 'main.proto'),
+        [
+          'syntax = "proto3";',
+          'package app.v1;',
+          'import "common/types.proto";',
+          'import "cycle_a.proto";',
+          'import "google/protobuf/empty.proto";',
+          'import "linked-out/escape.proto";',
+          'import "does/not/exist.proto";',
+          'message Status { string label = 1; }',
+          'message Req { Status local = 1; common.v1.Status shared = 2; }',
+          'service App { rpc Run (Req) returns (google.protobuf.Empty); }'
+        ].join('\n')
+      )
+
+      const loaded = protoLoader.loadWorkspaceProto(wsDir, 'protos/main.proto')
+      assert.equal(loaded.relativePath, 'protos/main.proto')
+      assert.ok(loaded.importedFiles.includes('protos/common/types.proto'))
+      assert.ok(loaded.importedFiles.includes('protos/cycle_a.proto'))
+      assert.ok(loaded.importedFiles.includes('protos/cycle_b.proto'))
+      assert.ok(loaded.importedFiles.includes('google/protobuf/timestamp.proto'))
+      assert.ok(loaded.importedFiles.includes('google/protobuf/empty.proto'))
+      assert.ok(loaded.missingImports.includes('linked-out/escape.proto'))
+      assert.ok(loaded.missingImports.includes('does/not/exist.proto'))
+      assert.equal(loaded.schema.messages.Evil, undefined)
+
+      // Cross-package Status collision round-trip
+      const encoded = protoParser.encodeProtoMessage(loaded.schema, 'Req', {
+        local: { label: 'ok' },
+        shared: { code: 200, at: { seconds: 1700000000, nanos: 1 } }
+      })
+      assert.deepEqual(protoParser.decodeProtoMessage(loaded.schema, 'Req', encoded), {
+        local: { label: 'ok' },
+        shared: { code: 200, at: { seconds: 1700000000, nanos: 1 } }
+      })
+
+      // Depth cap (8) check
+      fs.mkdirSync(path.join(wsDir, 'deep'), { recursive: true })
+      for (let d = 0; d <= 9; d++) {
+        const nextLine = d < 9 ? `import "d${d + 1}.proto";\n` : ''
+        fs.writeFileSync(path.join(wsDir, 'deep', `d${d}.proto`), `syntax = "proto3";\n${nextLine}message D${d} { string v = 1; }\n`)
+      }
+      const deepLoaded = protoLoader.loadWorkspaceProto(wsDir, 'deep/d0.proto')
+      assert.ok(deepLoaded.missingImports.includes('d9.proto'))
+
+      // Entry containment blocks .., symlink/junction escape, absolute path, and non-.proto
+      assert.throws(() => protoLoader.loadWorkspaceProto(wsDir, '../escape.proto'), /traverse|workspace/i)
+      assert.throws(() => protoLoader.loadWorkspaceProto(wsDir, 'linked-out/escape.proto'), /outside|workspace/i)
+      assert.throws(() => protoLoader.loadWorkspaceProto(wsDir, path.join(outsideDir, 'escape.proto')), /relative/i)
+      fs.writeFileSync(path.join(wsDir, 'notes.txt'), 'hi')
+      assert.throws(() => protoLoader.loadWorkspaceProto(wsDir, 'notes.txt'), /\.proto/i)
+    }, 'api-studio-ci-proto-out-')
+  }, 'api-studio-ci-proto-ws-')
+})
+
+addUnitCheck('milestone-b-recording-proxy', async () => {
+  const targetSrv = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      if (req.url === '/app.js') {
+        res.writeHead(200, { 'Content-Type': 'application/javascript' })
+        res.end('console.log("static")')
+        return
+      }
+      res.writeHead(201, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': 'sid=CI_PROXY_COOKIE_99; HttpOnly'
+      })
+      res.end(JSON.stringify({ ok: true, hop: req.headers['x-orca-proxy-hop'] || '', token: 'CI_PROXY_RESP_99' }))
+    })
+  })
+  await new Promise((r) => targetSrv.listen(0, '127.0.0.1', r))
+  const targetPort = targetSrv.address().port
+  const proxy = new RecordingProxyServer()
+
+  try {
+    const st = await proxy.start({ port: 0 })
+    assert.equal(st.running, true)
+    assert.ok(st.port && st.port > 0)
+
+    const sendViaProxy = (targetPath, headers = {}, method = 'POST', body = '') =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          { host: '127.0.0.1', port: st.port, path: targetPath, method, headers },
+          (res) => {
+            const bufs = []
+            res.on('data', (c) => bufs.push(c))
+            res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(bufs).toString('utf8') }))
+          }
+        )
+        req.on('error', reject)
+        if (body) req.write(body)
+        req.end()
+      })
+
+    const fwd = await sendViaProxy(
+      `http://127.0.0.1:${targetPort}/orders?api_key=CI_PROXY_URL_99&page=1`,
+      { Authorization: 'Bearer CI_PROXY_HDR_99', 'Content-Type': 'application/json' },
+      'POST',
+      '{"password":"CI_PROXY_BODY_99","sku":"A1"}'
+    )
+    assert.equal(fwd.status, 201)
+    assert.equal(JSON.parse(fwd.body).hop, '1')
+
+    await sendViaProxy(`http://127.0.0.1:${targetPort}/app.js`, {}, 'GET')
+
+    // 508 Loop Detected on self-loop (HTTP + X-Orca-Proxy-Hop + CONNECT)
+    const loopSelf = await sendViaProxy(`http://127.0.0.1:${st.port}/loop`, {}, 'GET')
+    assert.equal(loopSelf.status, 508)
+    const loopHop = await sendViaProxy(`http://127.0.0.1:${targetPort}/orders`, { 'X-Orca-Proxy-Hop': '1' }, 'GET')
+    assert.equal(loopHop.status, 508)
+
+    const netMod = await import('node:net')
+    const connect508 = await new Promise((resolve, reject) => {
+      const sock = netMod.connect(st.port, '127.0.0.1', () => {
+        sock.write(`CONNECT 127.0.0.1:${st.port} HTTP/1.1\r\nHost: 127.0.0.1:${st.port}\r\n\r\n`)
+      })
+      let data = ''
+      sock.on('data', (c) => {
+        data += c.toString('utf8')
+      })
+      sock.on('end', () => resolve(data))
+      sock.on('error', reject)
+    })
+    assert.ok(connect508.startsWith('HTTP/1.1 508'))
+
+    // Secret scrubbing + status size cap + exportHttp static filtering
+    const snap = proxy.getStatus()
+    assert.ok(Buffer.byteLength(JSON.stringify(snap), 'utf8') < 140 * 1024)
+    const snapStr = JSON.stringify(snap)
+    for (const sec of ['CI_PROXY_URL_99', 'CI_PROXY_HDR_99', 'CI_PROXY_BODY_99', 'CI_PROXY_RESP_99', 'CI_PROXY_COOKIE_99']) {
+      assert.ok(!snapStr.includes(sec), `Recording proxy leaked secret: ${sec}`)
+    }
+    const expFiltered = proxy.exportHttp()
+    assert.equal(expFiltered.count, 1)
+    assert.ok(expFiltered.content.includes('# @expect status 201') && !expFiltered.content.includes('/app.js'))
+    const expAll = proxy.exportHttp({ excludeStatic: false })
+    assert.equal(expAll.count, 2)
+  } finally {
+    await proxy.stop()
+    targetSrv.closeAllConnections?.()
+    await new Promise((r) => targetSrv.close(() => r()))
+  }
 })
 
 // Future Milestone A/B/C pure-Node unit & security sub-checks can be added above via addUnitCheck(name, fn)

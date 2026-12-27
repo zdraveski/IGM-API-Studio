@@ -1,3 +1,5 @@
+import type { ProtoSchema } from './proto-parser'
+
 export type HttpMethod =
   | 'GET'
   | 'POST'
@@ -116,7 +118,16 @@ export interface GraphqlSchemaSummary {
   url: string
   queries: GraphqlFieldSummary[]
   mutations: GraphqlFieldSummary[]
+  subscriptions?: GraphqlFieldSummary[]
   types: { name: string; kind: string; fields: string[] }[]
+}
+
+export interface GraphqlSubEvent {
+  subscriptionId: string
+  kind: 'connecting' | 'connected' | 'next' | 'error' | 'complete' | 'closed'
+  data?: string
+  error?: string
+  timestamp: number
 }
 
 export interface HttpDocument {
@@ -309,6 +320,7 @@ export interface StreamMessage {
   connectionId: string
   direction: 'in' | 'out' | 'system'
   eventType?: string
+  eventId?: string
   data: string
   timestamp: number
 }
@@ -318,7 +330,43 @@ export interface StreamStatus {
   kind: 'ws' | 'sse'
   url: string
   state: 'connecting' | 'open' | 'closed' | 'error'
+  protocol?: string
+  lastEventId?: string
   error?: string
+}
+
+export interface StreamConnectOptions {
+  kind: 'ws' | 'sse'
+  url: string
+  headers?: Record<string, string>
+  protocols?: string[]
+  lastEventId?: string
+  allowInsecureLocalhost?: boolean
+}
+
+export interface ProxyRecordedEntry {
+  id: string
+  timestamp: number
+  kind: 'http' | 'connect'
+  method: string
+  url: string
+  host: string
+  status: number
+  durationMs: number
+  requestHeaders: Record<string, string>
+  requestBody: string
+  responseHeaders: Record<string, string>
+  responseBody: string
+  sizeBytes: number
+  truncated?: boolean
+}
+
+export interface RecordingProxyStatus {
+  running: boolean
+  port: number | null
+  url: string | null
+  totalCaptured: number
+  entries: ProxyRecordedEntry[]
 }
 
 export interface WebhookHit {
@@ -373,6 +421,38 @@ export interface DiscoveredRoute {
   sourceFile: string
   name: string
   sampleBody?: string
+}
+
+export type GrpcTransport = 'grpc' | 'grpc-web' | 'grpc-web-text'
+
+export type GrpcStreamMode = 'unary' | 'server' | 'client' | 'bidi'
+
+export interface GrpcLoadedProto {
+  relativePath: string
+  protoText: string
+  schema: ProtoSchema
+  importedFiles: string[]
+  missingImports: string[]
+}
+
+export interface GrpcReflectResult {
+  schema: ProtoSchema
+  services: string[]
+  protoPreview: string
+  reflectionVersion: 'v1' | 'v1alpha'
+}
+
+export interface GrpcStreamEvent {
+  streamId: string
+  kind: 'open' | 'headers' | 'message' | 'trailers' | 'close' | 'error'
+  payloadJson?: unknown
+  rawHex?: string
+  headers?: Record<string, string>
+  trailers?: Record<string, string>
+  grpcStatus?: number
+  grpcStatusName?: string
+  error?: string
+  timestamp: number
 }
 
 export interface GrpcCallResult {

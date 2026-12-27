@@ -1,4 +1,5 @@
 import '../protocol'
+import { authSchemeLabel, cancelPendingAuthFlows, renderAuthPanel } from '../shared/auth-panel'
 import { generateCodeSnippet } from '../shared/codegen'
 import { compareAgainstGolden, endpointContractKey } from '../shared/contract-diff'
 import { tryFormatJson } from '../shared/diff'
@@ -32,7 +33,6 @@ import {
   confirmActionDialog,
   createCheckboxHitbox,
   createIconButton,
-  createPasswordInput,
   createPopupMenu,
   createSplitResizer,
   debounce,
@@ -47,14 +47,25 @@ import {
   renderBootErrorCard,
   renderContractView,
   renderDiffView,
-  renderTimingWaterfall,
-  renderTruncationNotice
+  renderTimingWaterfall
 } from '../shared/ui-components'
-import { type GraphqlDocument, startGraphqlEditorSession } from './sync'
+import { type GraphqlDocument, listGraphqlOperations, startGraphqlEditorSession } from './sync'
+import {
+  type GraphqlOpKind,
+  renderSchemaExplorer,
+  type SchemaExplorerSection
+} from './views/schema-explorer'
+import {
+  applyGraphqlSubEvent,
+  createGraphqlSubscriptionState,
+  isSubscriptionOperation,
+  renderGraphqlSubscriptionsView,
+  startGraphqlSubscription,
+  stopGraphqlSubscription
+} from './views/subscriptions-view'
 
 mountStudioStyles('GraphQL Studio — API Studio')
 
-const SCALAR_TYPES = new Set(['String', 'Int', 'Float', 'Boolean', 'ID'])
 const STARTER_QUERY_NORM = 'query{__typename}'
 
 let gqlDoc: GraphqlDocument = {
@@ -66,11 +77,13 @@ let gqlDoc: GraphqlDocument = {
 }
 let undoStack = createUndoHistory(gqlDoc)
 let leftTab: 'query' | 'headers' | 'auth' | 'schema' = 'query'
-let rightTab: 'body' | 'headers' | 'timing' | 'diff' | 'contract' = 'body'
+let rightTab: 'body' | 'headers' | 'timing' | 'diff' | 'contract' | 'subscriptions' = 'body'
 let narrowPane: 'request' | 'response' = 'request'
 let prettyJson = true
 let responseSearch = ''
 let schemaFilter = ''
+let schemaSection: SchemaExplorerSection = 'all'
+let selectedOperationName = ''
 let codegenLang: CodegenTarget = 'fetch'
 let pickedGqlLeaf: JsonPathLeaf | null = null
 let workspace: WorkspaceSnapshot | null = null
@@ -87,8 +100,10 @@ let lastEntry: HistoryEntry | null = null
 let lastResponse: HttpResponseRecord | null = null
 let isReadOnly = false
 let session: Awaited<ReturnType<typeof startGraphqlEditorSession>> | null = null
+const subState = createGraphqlSubscriptionState()
 
 let epInpEl: HTMLInputElement | null = null
+let opSelEl: HTMLSelectElement | null = null
 let envSelEl: HTMLSelectElement | null = null
 let undoBtnEl: HTMLButtonElement | null = null
 let redoBtnEl: HTMLButtonElement | null = null
@@ -131,6 +146,64 @@ rightPane.className = 'ed-pane ed-pane-res'
 rightPane.setAttribute('aria-label', 'GraphQL response inspector')
 split.append(leftPane, gqlSplitter, rightPane)
 
+function resolveSelectedOperationName(): string | undefined {
+  const ops = listGraphqlOperations(gqlDoc.query)
+  if (ops.length === 0) {
+    selectedOperationName = ''
+    return undefined
+  }
+  if (selectedOperationName && ops.some((o) => o.name === selectedOperationName)) {
+    return selectedOperationName
+  }
+  selectedOperationName = ops[0].name
+  return selectedOperationName
+}
+
+function isActiveOperationSubscription(): boolean {
+  const ops = listGraphqlOperations(gqlDoc.query)
+  const opName = resolveSelectedOperationName()
+  if (opName) {
+    const found = ops.find((o) => o.name === opName)
+    if (found) return found.kind === 'subscription'
+  }
+  return isSubscriptionOperation(gqlDoc.query, opName)
+}
+
+function mergeSampleVariables(existingText: string, sampleVarsJson: string): string {
+  const trimmedSample = (sampleVarsJson || '').trim()
+  if (!trimmedSample || trimmedSample === '{}') return existingText
+  let sampleObj: Record<string, unknown>
+  try {
+    const parsed: unknown = JSON.parse(trimmedSample)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return existingText
+    sampleObj = parsed as Record<string, unknown>
+  } catch {
+    return existingText
+  }
+  if (Object.keys(sampleObj).length === 0) return existingText
+
+  let existingObj: Record<string, unknown> = {}
+  const trimmedExisting = (existingText || '').trim()
+  if (trimmedExisting && trimmedExisting !== '{}') {
+    try {
+      const parsed: unknown = JSON.parse(trimmedExisting)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existingObj = parsed as Record<string, unknown>
+      }
+    } catch {
+      existingObj = {}
+    }
+  }
+
+  const merged: Record<string, unknown> = { ...existingObj }
+  for (const [k, v] of Object.entries(sampleObj)) {
+    if (!(k in merged) || merged[k] === null || merged[k] === undefined) {
+      merged[k] = v
+    }
+  }
+  return JSON.stringify(merged, null, 2)
+}
+
 function buildGraphqlRequestBlock(): HttpRequestBlock {
   let variables: unknown = undefined
   const trimmed = (gqlDoc.variables || '').trim()
@@ -149,10 +222,12 @@ function buildGraphqlRequestBlock(): HttpRequestBlock {
     ...(hasAccept ? [] : [{ key: 'Accept', value: 'application/json', enabled: true }]),
     ...userHeaders
   ]
-  const opName = extractOperationName(gqlDoc.query)
+  const chosenOp = resolveSelectedOperationName()
+  const opName = chosenOp || extractOperationName(gqlDoc.query)
   const displayName = opName !== 'anonymous' ? `GQL ${opName}` : 'GraphQL Query'
-  const payload =
-    variables !== undefined ? { query: gqlDoc.query, variables } : { query: gqlDoc.query }
+  const payload: Record<string, unknown> = { query: gqlDoc.query }
+  if (chosenOp) payload.operationName = chosenOp
+  if (variables !== undefined) payload.variables = variables
   return {
     id: 'graphql-doc',
     name: displayName,
@@ -279,21 +354,37 @@ function extractOperationName(query: string): string {
   return m ? m[1] : 'anonymous'
 }
 
-function buildSelectionSet(returnType: string): string {
-  const baseName = returnType.replace(/[[\]!]/g, '').trim()
-  if (!baseName || SCALAR_TYPES.has(baseName)) return ''
-  const typeDef = schema?.types.find((t) => t.name === baseName)
-  if (typeDef?.kind === 'ENUM' || typeDef?.kind === 'SCALAR') return ''
-  if (typeDef && typeDef.fields.length > 0) {
-    const sampleFields = typeDef.fields
-      .slice(0, 5)
-      .map((f) => f.split(':')[0].trim())
-      .filter(Boolean)
-    if (sampleFields.length > 0) {
-      return ` {\n    ${sampleFields.join('\n    ')}\n  }`
-    }
+async function insertSchemaSnippet(
+  snippet: string,
+  sampleVarsJson: string,
+  kind: GraphqlOpKind,
+  fieldName: string
+): Promise<void> {
+  if (isReadOnly) return
+  const currentNorm = gqlDoc.query.replace(/\s+/g, '')
+  if (currentNorm && currentNorm !== STARTER_QUERY_NORM) {
+    const ok = await confirmActionDialog({
+      title: `Replace query with ${fieldName}?`,
+      message:
+        'Your current GraphQL operation will be replaced. You can undo with Ctrl+Z if needed.',
+      confirmLabel: 'Replace Operation'
+    })
+    if (!ok) return
   }
-  return ' {\n    __typename\n  }'
+  const nextVars = mergeSampleVariables(gqlDoc.variables, sampleVarsJson)
+  selectedOperationName = fieldName
+  commit({
+    ...gqlDoc,
+    query: snippet,
+    variables: nextVars
+  })
+  leftTab = 'query'
+  if (kind === 'subscription') {
+    rightTab = 'subscriptions'
+  }
+  renderTopBar()
+  renderLeftPane()
+  renderRightPane()
 }
 
 function updateUrlPreview(): void {
@@ -331,6 +422,24 @@ function updateUrlPreview(): void {
 }
 
 function updateTopBarControls(): void {
+  if (opSelEl) {
+    const ops = listGraphqlOperations(gqlDoc.query)
+    const activeOp = resolveSelectedOperationName()
+    if (ops.length >= 2) {
+      opSelEl.style.display = ''
+      opSelEl.textContent = ''
+      for (const op of ops) {
+        const opt = document.createElement('option')
+        opt.value = op.name
+        const tag = op.kind === 'mutation' ? 'M' : op.kind === 'subscription' ? 'S' : 'Q'
+        opt.textContent = `${tag}: ${op.name}`
+        opt.selected = op.name === activeOp
+        opSelEl.append(opt)
+      }
+    } else {
+      opSelEl.style.display = 'none'
+    }
+  }
   if (envSelEl) {
     const envNames = workspace?.environments.map((e) => e.name) || ['default']
     const active = workspace?.activeEnv || 'default'
@@ -350,12 +459,70 @@ function updateTopBarControls(): void {
     introBtnEl.disabled = !gqlDoc.endpoint.trim() && !introspecting
   }
   if (sendBtnEl) {
-    sendBtnEl.className = sending ? 'danger' : 'primary'
-    sendBtnEl.textContent = sending ? 'Cancel' : 'Send'
-    sendBtnEl.title = sending ? 'Cancel in-flight operation' : 'Send GraphQL operation (Ctrl/Cmd + Enter)'
+    const subActive = Boolean(subState.activeSubId)
+    const isSubOp = isActiveOperationSubscription()
+    if (sending) {
+      sendBtnEl.className = 'danger'
+      sendBtnEl.textContent = 'Cancel'
+      sendBtnEl.title = 'Cancel in-flight operation'
+    } else if (subActive) {
+      sendBtnEl.className = 'danger'
+      sendBtnEl.textContent = 'Stop'
+      sendBtnEl.title = 'Stop active GraphQL subscription'
+    } else if (isSubOp) {
+      sendBtnEl.className = 'primary'
+      sendBtnEl.textContent = 'Subscribe'
+      sendBtnEl.title = 'Start GraphQL subscription (Ctrl/Cmd + Enter)'
+    } else {
+      sendBtnEl.className = 'primary'
+      sendBtnEl.textContent = 'Send'
+      sendBtnEl.title = 'Send GraphQL operation (Ctrl/Cmd + Enter)'
+    }
   }
   syncUndoButtons()
   updateUrlPreview()
+}
+
+async function runSubscribe(): Promise<void> {
+  if (subState.activeSubId) {
+    await stopGraphqlSubscription(subState, () => {
+      updateTopBarControls()
+      renderRightPane()
+    })
+    return
+  }
+  const opName = resolveSelectedOperationName()
+  rightTab = 'subscriptions'
+  narrowPane = 'response'
+  split.dataset.narrowPane = narrowPane
+  renderTopBar()
+  renderRightPane()
+  await startGraphqlSubscription({
+    state: subState,
+    url: gqlDoc.endpoint,
+    query: gqlDoc.query,
+    variablesText: gqlDoc.variables,
+    ...(opName ? { operationName: opName } : {}),
+    headers: headersMap(),
+    ...(gqlDoc.auth && gqlDoc.auth.type !== 'none' ? { auth: gqlDoc.auth } : {}),
+    ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {}),
+    onUpdate: () => {
+      updateTopBarControls()
+      renderRightPane()
+    }
+  })
+}
+
+async function executePrimaryAction(): Promise<void> {
+  if (sending) {
+    await sendQuery()
+    return
+  }
+  if (subState.activeSubId || isActiveOperationSubscription()) {
+    await runSubscribe()
+    return
+  }
+  await sendQuery()
 }
 
 async function runIntrospect(): Promise<void> {
@@ -387,8 +554,10 @@ async function runIntrospect(): Promise<void> {
     if (myGen !== introspectGen) return
     schema = res
     leftTab = 'schema'
+    const subCount = schema.subscriptions?.length || 0
+    const subSuffix = subCount > 0 ? `, ${plural(subCount, 'subscription')}` : ''
     showToast(
-      `Schema loaded: ${plural(schema.queries.length, 'query', 'queries')}, ${plural(schema.mutations.length, 'mutation')}, ${plural(schema.types.length, 'type')}`,
+      `Schema loaded: ${plural(schema.queries.length, 'query', 'queries')}, ${plural(schema.mutations.length, 'mutation')}${subSuffix}, ${plural(schema.types.length, 'type')}`,
       'ok'
     )
   } catch (err) {
@@ -531,7 +700,21 @@ function renderTopBar(): void {
   epInp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      void sendQuery()
+      void executePrimaryAction()
+    }
+  })
+
+  const opSel = document.createElement('select')
+  opSel.setAttribute('aria-label', 'Active GraphQL operation')
+  opSel.title = 'Select named GraphQL operation to execute'
+  opSel.style.display = 'none'
+  opSelEl = opSel
+  opSel.addEventListener('change', () => {
+    selectedOperationName = opSel.value
+    updateTopBarControls()
+    if (!lastResponse && isActiveOperationSubscription()) {
+      rightTab = 'subscriptions'
+      renderRightPane()
     }
   })
 
@@ -602,9 +785,9 @@ function renderTopBar(): void {
   const sendBtn = document.createElement('button')
   sendBtn.type = 'button'
   sendBtnEl = sendBtn
-  sendBtn.addEventListener('click', () => void sendQuery())
+  sendBtn.addEventListener('click', () => void executePrimaryAction())
 
-  row.append(epInp, envSel, undoBtn, redoBtn, codeBtn, helpBtn, introBtn, sendBtn)
+  row.append(epInp, opSel, envSel, undoBtn, redoBtn, codeBtn, helpBtn, introBtn, sendBtn)
 
   const previewEl = document.createElement('div')
   previewEl.className = 'url-preview'
@@ -615,9 +798,14 @@ function renderTopBar(): void {
   narrowSwitch.className = 'narrow-only row'
   const seg = document.createElement('div')
   seg.className = 'segmented grow'
+  const responseTabLabel = subState.activeSubId
+    ? 'Subscription (Live)'
+    : lastResponse
+      ? `Response (${lastResponse.status || 'ERR'})`
+      : 'Response'
   for (const [id, label] of [
     ['request', 'Query'],
-    ['response', lastResponse ? `Response (${lastResponse.status || 'ERR'})` : 'Response']
+    ['response', responseTabLabel]
   ] as ['request' | 'response', string][]) {
     const b = document.createElement('button')
     b.type = 'button'
@@ -646,13 +834,16 @@ function renderLeftPane(): void {
   const headersTabBtnRef: { el: HTMLButtonElement | null } = { el: null }
 
   const authCfg: AuthConfig = gqlDoc.auth || { type: 'none' }
+  const schemaOpCount = schema
+    ? schema.queries.length + schema.mutations.length + (schema.subscriptions?.length || 0)
+    : 0
   const tabs: { id: typeof leftTab; label: string }[] = [
     { id: 'query', label: 'Query & Variables' },
     { id: 'headers', label: `Headers (${gqlDoc.headers.filter((h) => h.enabled).length})` },
-    { id: 'auth', label: `Auth${authCfg.type !== 'none' ? ` · ${authCfg.type}` : ''}` },
+    { id: 'auth', label: `Auth${authCfg.type !== 'none' ? ` · ${authSchemeLabel(authCfg)}` : ''}` },
     {
       id: 'schema',
-      label: schema ? `Schema (${schema.queries.length + schema.mutations.length})` : 'Schema'
+      label: schema ? `Schema (${schemaOpCount})` : 'Schema'
     }
   ]
   for (const t of tabs) {
@@ -691,7 +882,10 @@ function renderLeftPane(): void {
     qTa.style.flex = '1.5 1 auto'
     qTa.value = gqlDoc.query
     qTa.disabled = isReadOnly
-    qTa.addEventListener('input', () => commit({ ...gqlDoc, query: qTa.value }, true, 450))
+    qTa.addEventListener('input', () => {
+      commit({ ...gqlDoc, query: qTa.value }, true, 450)
+      updateTopBarControls()
+    })
 
     const vId = nextUid('gql-vars')
     const vHead = document.createElement('div')
@@ -817,366 +1011,43 @@ function renderLeftPane(): void {
     })
     content.append(grid, add)
   } else if (leftTab === 'auth') {
-    const auth = gqlDoc.auth || { type: 'none' }
-    const authTypeId = nextUid('gql-auth-type')
-    const grp = document.createElement('div')
-    grp.className = 'field-group'
-    const lbl = document.createElement('label')
-    lbl.htmlFor = authTypeId
-    lbl.className = 'field-label'
-    lbl.textContent = 'Auth Type'
-    const sel = document.createElement('select')
-    sel.id = authTypeId
-    sel.disabled = isReadOnly
-    for (const [val, txt] of [
-      ['none', 'No Auth'],
-      ['bearer', 'Bearer Token'],
-      ['basic', 'Basic Auth'],
-      ['apikey', 'API Key']
-    ]) {
-      const o = document.createElement('option')
-      o.value = val
-      o.textContent = txt
-      o.selected = auth.type === val
-      sel.append(o)
-    }
-    sel.addEventListener('change', () => {
-      const t = sel.value
-      const nextAuth: AuthConfig =
-        t === 'bearer'
-          ? { type: 'bearer', token: '{{API_TOKEN}}' }
-          : t === 'basic'
-            ? { type: 'basic', username: '', password: '' }
-            : t === 'apikey'
-              ? { type: 'apikey', in: 'header', key: 'X-API-Key', value: '{{API_KEY}}' }
-              : { type: 'none' }
-      commit({ ...gqlDoc, auth: nextAuth })
-      renderLeftPane()
-    })
-    grp.append(lbl, sel)
-    content.append(grp)
-
-    const rawWarn = document.createElement('div')
-    rawWarn.className = 'field-warn'
-    rawWarn.append(createIcon('alert', 14))
-    const rwTxt = document.createElement('span')
-    rwTxt.textContent =
-      'Literal secret detected. Store tokens as {{SECRET_KEY}} in API Studio sidebar → Env/Import.'
-    rawWarn.append(rwTxt)
-    const checkRaw = (v: string) => {
-      const t = v.trim()
-      rawWarn.style.display = t.length >= 6 && !t.includes('{{') ? '' : 'none'
-    }
-
-    if (auth.type === 'bearer') {
-      const id = nextUid('gql-bearer')
-      const g = document.createElement('div')
-      g.className = 'field-group'
-      const l = document.createElement('label')
-      l.htmlFor = id
-      l.className = 'field-label'
-      l.textContent = 'Bearer Token'
-      const pw = createPasswordInput({
-        id,
-        value: auth.token,
-        placeholder: '{{API_TOKEN}}',
-        ariaLabel: 'Bearer token',
-        disabled: isReadOnly,
-        onInput: (val) => {
-          commit({ ...gqlDoc, auth: { type: 'bearer', token: val } }, true, 450)
-          checkRaw(val)
-        }
+    content.append(
+      renderAuthPanel({
+        scopeId: 'graphql-doc',
+        auth: gqlDoc.auth || { type: 'none' },
+        locked: isReadOnly,
+        allowInherit: false,
+        allowOAuth2: true,
+        activeEnv: () => workspace?.activeEnv,
+        onChange: (nextAuth, opts) => {
+          commit({ ...gqlDoc, auth: nextAuth }, true, opts?.coalesceMs ?? 0)
+          if (opts?.rerender !== false) renderLeftPane()
+        },
+        onRequestRerender: () => renderLeftPane(),
+        tipText:
+          'Saved via # @auth directives in this .graphql file and used for Send, Introspect, and Subscriptions.'
       })
-      checkRaw(auth.token)
-      g.append(l, pw.root)
-      content.append(g, rawWarn)
-    } else if (auth.type === 'basic') {
-      const uid = nextUid('gql-basic-u')
-      const pid = nextUid('gql-basic-p')
-      const ug = document.createElement('div')
-      ug.className = 'field-group'
-      const ul = document.createElement('label')
-      ul.htmlFor = uid
-      ul.className = 'field-label'
-      ul.textContent = 'Username'
-      const u = document.createElement('input')
-      u.id = uid
-      u.type = 'text'
-      u.value = auth.username
-      u.disabled = isReadOnly
-      ug.append(ul, u)
-
-      const pg = document.createElement('div')
-      pg.className = 'field-group'
-      const pl = document.createElement('label')
-      pl.htmlFor = pid
-      pl.className = 'field-label'
-      pl.textContent = 'Password'
-      const pw = createPasswordInput({
-        id: pid,
-        value: auth.password,
-        placeholder: '{{PASSWORD}}',
-        ariaLabel: 'Basic auth password',
-        disabled: isReadOnly,
-        onInput: (val) => {
-          commit(
-            { ...gqlDoc, auth: { type: 'basic', username: u.value, password: val } },
-            true,
-            450
-          )
-          checkRaw(val)
-        }
-      })
-      u.addEventListener('input', () =>
-        commit(
-          { ...gqlDoc, auth: { type: 'basic', username: u.value, password: pw.input.value } },
-          true,
-          450
-        )
-      )
-      checkRaw(auth.password)
-      pg.append(pl, pw.root)
-      content.append(ug, pg, rawWarn)
-    } else if (auth.type === 'apikey') {
-      const kid = nextUid('gql-ak-k')
-      const vid = nextUid('gql-ak-v')
-      const lid = nextUid('gql-ak-l')
-      const kg = document.createElement('div')
-      kg.className = 'field-group'
-      const kl = document.createElement('label')
-      kl.htmlFor = kid
-      kl.className = 'field-label'
-      kl.textContent = 'Key Name'
-      const k = document.createElement('input')
-      k.id = kid
-      k.type = 'text'
-      k.value = auth.key
-      k.disabled = isReadOnly
-      kg.append(kl, k)
-
-      const vg = document.createElement('div')
-      vg.className = 'field-group'
-      const vl = document.createElement('label')
-      vl.htmlFor = vid
-      vl.className = 'field-label'
-      vl.textContent = 'Key Value'
-      const pw = createPasswordInput({
-        id: vid,
-        value: auth.value,
-        placeholder: '{{API_KEY}}',
-        ariaLabel: 'API key value',
-        disabled: isReadOnly,
-        onInput: (val) => {
-          syncKey(val)
-          checkRaw(val)
-        }
-      })
-      vg.append(vl, pw.root)
-
-      const lg = document.createElement('div')
-      lg.className = 'field-group'
-      const ll = document.createElement('label')
-      ll.htmlFor = lid
-      ll.className = 'field-label'
-      ll.textContent = 'Add To'
-      const loc = document.createElement('select')
-      loc.id = lid
-      loc.disabled = isReadOnly
-      for (const [val, txt] of [
-        ['header', 'Header'],
-        ['query', 'Query Parameter']
-      ]) {
-        const o = document.createElement('option')
-        o.value = val
-        o.textContent = txt
-        o.selected = auth.in === val
-        loc.append(o)
-      }
-      lg.append(ll, loc)
-
-      const syncKey = (valOverride?: string) =>
-        commit(
-          {
-            ...gqlDoc,
-            auth: {
-              type: 'apikey',
-              in: loc.value === 'query' ? 'query' : 'header',
-              key: k.value,
-              value: valOverride ?? pw.input.value
-            }
-          },
-          true,
-          450
-        )
-      k.addEventListener('input', () => syncKey())
-      loc.addEventListener('change', () => syncKey())
-      checkRaw(auth.value)
-      content.append(kg, vg, lg, rawWarn)
-    }
-    const tip = document.createElement('p')
-    tip.className = 'muted'
-    tip.style.margin = '4px 0 0'
-    tip.textContent =
-      'Saved via # @auth directives in this .graphql file and used for both Send and Introspect.'
-    content.append(tip)
+    )
   } else if (leftTab === 'schema') {
-    if (introspecting) {
-      const loading = document.createElement('div')
-      loading.className = 'empty-state card'
-      loading.setAttribute('aria-live', 'polite')
-      loading.append(createIcon('spinner', 18))
-      const span = document.createElement('span')
-      span.textContent = 'Introspecting GraphQL schema…'
-      loading.append(span)
-      content.append(loading)
-    } else if (!schema) {
-      const empty = document.createElement('div')
-      empty.className = 'empty-state card'
-      const strong = document.createElement('strong')
-      strong.textContent = 'No schema loaded yet'
-      const span = document.createElement('span')
-      span.textContent =
-        'Click Introspect above to fetch Queries, Mutations, and Types from your endpoint.'
-      empty.append(strong, span)
-      content.append(empty)
-    } else {
-      const filterInp = document.createElement('input')
-      filterInp.type = 'search'
-      filterInp.placeholder = 'Filter queries, mutations, or types…'
-      filterInp.setAttribute('aria-label', 'Filter GraphQL schema')
-      filterInp.value = schemaFilter
-
-      const resultsBox = document.createElement('div')
-      resultsBox.className = 'stack'
-
-      const renderSchemaResults = () => {
-        resultsBox.textContent = ''
-        if (!schema) return
-        const q = schemaFilter.trim().toLowerCase()
-        let renderedAny = false
-
-        const addSection = (kind: 'query' | 'mutation', list: typeof schema.queries) => {
-          const filtered = list.filter((f) => !q || f.name.toLowerCase().includes(q))
-          if (filtered.length === 0) return
-          renderedAny = true
-          const hdr = document.createElement('strong')
-          hdr.style.fontSize = '0.75rem'
-          hdr.textContent = `${kind === 'query' ? 'Queries' : 'Mutations'} (${filtered.length})`
-          resultsBox.append(hdr)
-          for (const f of filtered.slice(0, 40)) {
-            const btn = document.createElement('button')
-            btn.type = 'button'
-            btn.className = 'list-item sm'
-            btn.disabled = isReadOnly
-            const badge = document.createElement('span')
-            badge.className = `badge ${kind === 'query' ? 'm-GET' : 'm-POST'}`
-            badge.textContent = kind === 'query' ? 'Q' : 'M'
-            const nameSpan = document.createElement('span')
-            nameSpan.className = 'mono truncate grow'
-            const args = f.args.map((a) => `${a.name}: ${a.type}`).join(', ')
-            nameSpan.textContent = args ? `${f.name}(${args})` : f.name
-            const retSpan = document.createElement('span')
-            retSpan.className = 'mono muted'
-            retSpan.textContent = f.returnType
-            btn.append(badge, nameSpan, retSpan)
-
-            btn.addEventListener('click', async () => {
-              if (isReadOnly) return
-              const currentNorm = gqlDoc.query.replace(/\s+/g, '')
-              if (currentNorm && currentNorm !== STARTER_QUERY_NORM) {
-                const ok = await confirmActionDialog({
-                  title: `Replace query with ${f.name}?`,
-                  message:
-                    'Your current GraphQL operation will be replaced. You can undo with Ctrl+Z if needed.',
-                  confirmLabel: 'Replace Query'
-                })
-                if (!ok) return
-              }
-              const opDef = f.args.length
-                ? `(${f.args.map((a) => `$${a.name}: ${a.type}`).join(', ')})`
-                : ''
-              const callArgs = f.args.length
-                ? `(${f.args.map((a) => `${a.name}: $${a.name}`).join(', ')})`
-                : ''
-              const selSet = buildSelectionSet(f.returnType)
-              let nextVars = gqlDoc.variables
-              if (f.args.length > 0) {
-                const stub: Record<string, null> = {}
-                for (const a of f.args) stub[a.name] = null
-                nextVars = JSON.stringify(stub, null, 2)
-              }
-              commit({
-                ...gqlDoc,
-                query: `${kind} ${f.name}${opDef} {\n  ${f.name}${callArgs}${selSet}\n}`,
-                variables: nextVars
-              })
-              leftTab = 'query'
-              renderLeftPane()
-            })
-            resultsBox.append(btn)
-          }
-          if (filtered.length > 40) {
-            resultsBox.append(
-              renderTruncationNotice(40, filtered.length, kind === 'query' ? 'queries' : 'mutations')
-            )
-          }
+    content.append(
+      renderSchemaExplorer({
+        schema,
+        introspecting,
+        locked: isReadOnly,
+        filterText: schemaFilter,
+        activeSection: schemaSection,
+        onFilterChange: (next) => {
+          schemaFilter = next
+        },
+        onSectionChange: (next) => {
+          schemaSection = next
+        },
+        onIntrospect: () => void runIntrospect(),
+        onInsertSnippet: (snippet, sampleVarsJson, kind, fieldName) => {
+          void insertSchemaSnippet(snippet, sampleVarsJson, kind, fieldName)
         }
-        addSection('query', schema.queries)
-        addSection('mutation', schema.mutations)
-
-        const matchingTypes = schema.types.filter(
-          (t) =>
-            !q ||
-            t.name.toLowerCase().includes(q) ||
-            t.fields.some((f) => f.toLowerCase().includes(q))
-        )
-        if (matchingTypes.length > 0) {
-          renderedAny = true
-          const tHdr = document.createElement('strong')
-          tHdr.style.fontSize = '0.75rem'
-          tHdr.textContent = `Types (${matchingTypes.length})`
-          resultsBox.append(tHdr)
-          for (const t of matchingTypes.slice(0, 30)) {
-            const card = document.createElement('div')
-            card.className = 'card'
-            card.style.padding = '7px 9px'
-            const title = document.createElement('div')
-            title.className = 'row'
-            const kBadge = document.createElement('span')
-            kBadge.className = 'badge m-PUT'
-            kBadge.textContent = t.kind
-            const nEl = document.createElement('strong')
-            nEl.className = 'mono'
-            nEl.textContent = t.name
-            title.append(kBadge, nEl)
-            const fields = document.createElement('div')
-            fields.className = 'mono muted'
-            fields.style.cssText = 'font-size:0.72rem;margin-block-start:4px;'
-            fields.textContent = t.fields.join(', ')
-            card.append(title, fields)
-            resultsBox.append(card)
-          }
-          if (matchingTypes.length > 30) {
-            resultsBox.append(renderTruncationNotice(30, matchingTypes.length, 'types'))
-          }
-        }
-
-        if (!renderedAny) {
-          const noMatch = document.createElement('div')
-          noMatch.className = 'empty-state card'
-          noMatch.textContent = `No queries, mutations, or types matching "${schemaFilter}".`
-          resultsBox.append(noMatch)
-        }
-      }
-
-      const debouncedSchemaFilter = debounce(() => {
-        schemaFilter = filterInp.value
-        renderSchemaResults()
-      }, 150)
-      filterInp.addEventListener('input', debouncedSchemaFilter)
-      renderSchemaResults()
-      content.append(filterInp, resultsBox)
-    }
+      })
+    )
   }
 
   leftPane.append(content)
@@ -1199,6 +1070,32 @@ function renderRightPane(): void {
     return
   }
   if (!lastResponse) {
+    if (
+      rightTab === 'subscriptions' ||
+      subState.activeSubId ||
+      subState.events.length > 0 ||
+      isActiveOperationSubscription()
+    ) {
+      const subWrap = document.createElement('div')
+      subWrap.className = 'scroll pane-body'
+      subWrap.append(
+        renderGraphqlSubscriptionsView({
+          state: subState,
+          onStart: () => void runSubscribe(),
+          onStop: () =>
+            void stopGraphqlSubscription(subState, () => {
+              updateTopBarControls()
+              renderRightPane()
+            }),
+          onUpdate: () => {
+            updateTopBarControls()
+            renderRightPane()
+          }
+        })
+      )
+      rightPane.append(subWrap)
+      return
+    }
     const e = document.createElement('div')
     e.className = 'empty-state'
     const strong = document.createElement('strong')
@@ -1209,7 +1106,9 @@ function renderRightPane(): void {
     kbd.textContent = 'Ctrl / Cmd + Enter'
     span.append(
       kbd,
-      document.createTextNode(' to execute, or click Introspect to browse Queries, Mutations & Types.')
+      document.createTextNode(
+        ' to execute, Subscribe for live streams, or click Introspect to browse Queries, Mutations, Subscriptions & Types.'
+      )
     )
     e.append(strong, span)
     rightPane.append(e)
@@ -1283,7 +1182,7 @@ function renderRightPane(): void {
   line1.append(stBadge, metaSpan, spacer, agentMenu.wrap)
   head.append(line1)
 
-  const opName = extractOperationName(gqlDoc.query)
+  const opName = resolveSelectedOperationName() || extractOperationName(gqlDoc.query)
   const targetUrlForKey = lastEntry?.resolvedUrl || gqlDoc.endpoint
   const key = `${endpointContractKey('POST', targetUrlForKey)}#${opName}`
   const pinnedGolden = goldens.find((g) => g.key === key)
@@ -1293,6 +1192,11 @@ function renderRightPane(): void {
   tablist.className = 'tablist'
   tablist.setAttribute('role', 'tablist')
   tablist.setAttribute('aria-label', 'GraphQL response views')
+  const subLabel = subState.activeSubId
+    ? `Subscriptions (${subState.events.length} · Live)`
+    : subState.events.length > 0
+      ? `Subscriptions (${subState.events.length})`
+      : 'Subscriptions'
   const rTabs: { id: typeof rightTab; label: string; icon?: 'check' | 'alert' }[] = [
     { id: 'body', label: 'Body' },
     { id: 'headers', label: `Headers (${Object.keys(r.headers).length})` },
@@ -1310,7 +1214,8 @@ function renderRightPane(): void {
           ? 'alert'
           : 'check'
         : undefined
-    }
+    },
+    { id: 'subscriptions', label: subLabel }
   ]
   for (const t of rTabs) {
     const btn = document.createElement('button')
@@ -1618,6 +1523,22 @@ function renderRightPane(): void {
         onFixWithAgent: (summary) => stageAgentHandoff('contract', summary)
       })
     )
+  } else if (rightTab === 'subscriptions') {
+    bodyWrap.append(
+      renderGraphqlSubscriptionsView({
+        state: subState,
+        onStart: () => void runSubscribe(),
+        onStop: () =>
+          void stopGraphqlSubscription(subState, () => {
+            updateTopBarControls()
+            renderRightPane()
+          }),
+        onUpdate: () => {
+          updateTopBarControls()
+          renderRightPane()
+        }
+      })
+    )
   }
 
   rightPane.append(head, tablist, bodyWrap)
@@ -1629,7 +1550,7 @@ window.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey
   if (mod && e.key === 'Enter') {
     e.preventDefault()
-    void sendQuery()
+    void executePrimaryAction()
   } else if (mod && e.key.toLowerCase() === 'l') {
     e.preventDefault()
     epInpEl?.focus()
@@ -1675,6 +1596,7 @@ async function boot(): Promise<void> {
   gqlDoc = session.value
   undoStack.reset(gqlDoc)
   session.onReplace((next) => {
+    cancelPendingAuthFlows('graphql-doc')
     gqlDoc = next
     undoStack.reset(next)
     renderTopBar()
@@ -1695,6 +1617,14 @@ async function boot(): Promise<void> {
   })
   orca.plugin.on('history.cleared', () => {
     history = []
+  })
+  orca.plugin.on('graphql.subEvent', (ev) => {
+    if (applyGraphqlSubEvent(subState, ev)) {
+      updateTopBarControls()
+      if (rightTab === 'subscriptions' || !lastResponse) {
+        renderRightPane()
+      }
+    }
   })
 
   const [snapRes, histRes, goldRes] = await Promise.allSettled([

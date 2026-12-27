@@ -1,5 +1,6 @@
 import { assert, mockEditorHost, test } from 'orca/testing'
 import {
+  listGraphqlOperations,
   mergeGraphqlDocuments,
   parseGraphqlDocument,
   serializeGraphqlDocument,
@@ -199,4 +200,217 @@ test('preserves colons/spaces in Basic passwords, round-trips apikey query, and 
   }
   const conflictMerged = mergeGraphqlDocuments(base, outside, mineChanged)
   assert.deepEqual(conflictMerged.auth, { type: 'bearer', token: '{{MY_TOKEN}}' })
+})
+
+test('round-trips # @auth oauth2, aws-sigv4, digest, oauth1, and none directives and 3-way merges them cleanly', async () => {
+  const oauth2Auth = {
+    type: 'oauth2' as const,
+    tokenUrl: 'https://auth.example.com/oauth/token',
+    authUrl: 'https://auth.example.com/oauth/authorize',
+    deviceAuthUrl: 'https://auth.example.com/oauth/device',
+    redirectUri: 'http://127.0.0.1:41999/cb',
+    grantType: 'device_code' as const,
+    clientId: 'gql-cli',
+    clientSecret: '{{OAUTH_SECRET}}',
+    refreshToken: '{{OAUTH_REFRESH}}',
+    scope: 'read write',
+    audience: 'https://api.example.com'
+  }
+  const sigv4Auth = {
+    type: 'aws-sigv4' as const,
+    accessKeyId: '{{AWS_KEY}}',
+    secretAccessKey: '{{AWS_SECRET}}',
+    sessionToken: '{{AWS_SESSION}}',
+    region: 'us-west-2',
+    service: 'appsync',
+    unsignedPayload: true
+  }
+  const digestAuth = {
+    type: 'digest' as const,
+    username: 'alice',
+    password: '{{DIGEST_PASS}}',
+    algorithm: 'SHA-256' as const
+  }
+  const oauth1Auth = {
+    type: 'oauth1' as const,
+    consumerKey: 'ck-1',
+    consumerSecret: '{{O1_CS}}',
+    token: 'tk-1',
+    tokenSecret: '{{O1_TS}}',
+    signatureMethod: 'HMAC-SHA256' as const
+  }
+
+  for (const auth of [oauth2Auth, sigv4Auth, digestAuth, oauth1Auth]) {
+    const serialized = serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v2',
+      headers: [{ key: 'X-Env', value: 'staging', enabled: true }],
+      auth,
+      variables: '{"limit":10}',
+      query: 'query ListItems($limit: Int) { items(limit: $limit) { id } }'
+    })
+    assert.ok(serialized.includes(`# @auth ${auth.type} {`), `Missing directive for ${auth.type}`)
+    const reparsed = parseGraphqlDocument(serialized)
+    assert.deepEqual(reparsed.auth, auth)
+    assert.equal(reparsed.endpoint, 'https://gql.test/v2')
+    assert.deepEqual(JSON.parse(reparsed.variables), { limit: 10 })
+  }
+
+  // Explicit `# @auth none` clears an earlier directive and omits `# @auth` on serialize
+  const noneDoc = parseGraphqlDocument(
+    `# @endpoint https://gql.test/v2\n# @auth bearer {{OLD}}\n# @auth none\n\nquery Ping { __typename }\n`
+  )
+  assert.equal(noneDoc.auth, undefined)
+  const noneSerialized = serializeGraphqlDocument({ ...noneDoc, auth: { type: 'none' } })
+  assert.ok(!noneSerialized.includes('# @auth'))
+
+  // 3-way merge: local oauth2 edit + external query edit via editor session
+  const host = mockEditorHost({
+    text: `# @endpoint https://gql.test/v2\n\nquery Orders { orders { id } }\n`
+  })
+  const session = await startGraphqlEditorSession()
+  const mineSession = structuredClone(session.value)
+  mineSession.auth = oauth2Auth
+  session.change(mineSession)
+  host.conflictNext(`# @endpoint https://gql.test/v2\n\nquery Orders { orders { id total } }\n`)
+  await session.flush()
+
+  const mergedText = host.text || ''
+  assert.ok(mergedText.includes('# @auth oauth2 {'))
+  assert.ok(mergedText.includes('id total'))
+  assert.deepEqual(parseGraphqlDocument(mergedText).auth, oauth2Auth)
+  session.dispose()
+  host.dispose()
+
+  // Canonical key-order merge: reordered aws-sigv4 keys in mine.auth + local query edit must NOT clobber outside digest auth
+  const base = parseGraphqlDocument(
+    serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v2',
+      headers: [],
+      auth: sigv4Auth,
+      variables: '{}',
+      query: 'query A { a }'
+    })
+  )
+  const outside = parseGraphqlDocument(
+    serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v2',
+      headers: [],
+      auth: digestAuth,
+      variables: '{}',
+      query: 'query A { a }'
+    })
+  )
+  const mineReordered = {
+    ...base,
+    query: 'query A { a b }',
+    auth: {
+      service: 'appsync',
+      region: 'us-west-2',
+      unsignedPayload: true,
+      sessionToken: '{{AWS_SESSION}}',
+      secretAccessKey: '{{AWS_SECRET}}',
+      accessKeyId: '{{AWS_KEY}}',
+      type: 'aws-sigv4' as const
+    }
+  }
+  const mergedNonConflict = mergeGraphqlDocuments(base, outside, mineReordered)
+  assert.deepEqual(mergedNonConflict.auth, digestAuth)
+  assert.equal(mergedNonConflict.query, 'query A { a b }')
+
+  // Local auth cleared to none overrides outside query edit (3-way merge omits auth; fast-path serializes without # @auth)
+  const outsideQueryEdit = { ...base, query: 'query A { a c }' }
+  const mineCleared = { ...base, auth: { type: 'none' as const } }
+  const mergedCleared = mergeGraphqlDocuments(base, outsideQueryEdit, mineCleared)
+  assert.equal(mergedCleared.auth, undefined)
+  assert.equal(mergedCleared.query, 'query A { a c }')
+  assert.ok(!serializeGraphqlDocument(mergeGraphqlDocuments(base, base, mineCleared)).includes('# @auth'))
+
+  // Conflicting auth edit (mine: oauth1 vs outside: digest) -> mine wins
+  const mineConflict = { ...base, auth: oauth1Auth }
+  const mergedConflict = mergeGraphqlDocuments(base, outside, mineConflict)
+  assert.deepEqual(mergedConflict.auth, oauth1Auth)
+})
+
+test('listGraphqlOperations extracts named queries, mutations, and subscriptions while ignoring comments, strings, SDL, and anonymous ops', () => {
+  const src = `
+# query CommentedQuery { id }
+# mutation CommentedMutation { id }
+# subscription CommentedSub { id }
+
+"""
+query InsideBlockString { id }
+mutation WithEscapedTriple \\""" subscription StillInsideBlock { id }
+"""
+
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
+
+type Query {
+  query: String
+  mutation: String
+}
+
+interface Node {
+  id: ID!
+}
+
+input FilterInput {
+  query: String
+}
+
+fragment UserFields on User {
+  id
+  name
+}
+
+query GetViewer($tag: String = "mutation FakeInString { id }") @cached {
+  viewer(tag: $tag) { ...UserFields }
+}
+
+mutation UpdateProfile($name: String!) {
+  updateProfile(name: $name) { id }
+}
+
+subscription OnOrderUpdated($orgId: ID!) @live {
+  orderUpdated(orgId: $orgId) { id status }
+}
+
+# Duplicate kind+name should be deduplicated
+query GetViewer {
+  viewer { id }
+}
+
+# Anonymous operations and shorthand queries must be ignored
+query {
+  __typename
+}
+
+query ($id: ID!) {
+  node(id: $id) { id }
+}
+
+mutation {
+  ping
+}
+
+subscription {
+  heartbeat
+}
+
+{
+  shorthand { id }
+}
+`
+  const ops = listGraphqlOperations(src)
+  assert.deepEqual(ops, [
+    { name: 'GetViewer', kind: 'query' },
+    { name: 'UpdateProfile', kind: 'mutation' },
+    { name: 'OnOrderUpdated', kind: 'subscription' }
+  ])
+
+  assert.deepEqual(listGraphqlOperations(''), [])
+  assert.deepEqual(listGraphqlOperations('{ ping }'), [])
 })

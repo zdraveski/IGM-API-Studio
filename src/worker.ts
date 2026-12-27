@@ -4,7 +4,14 @@ import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { parseHttpDocument, resolveEffectiveAuth } from './shared/http-parser'
+import {
+  appendQueryParamSafe,
+  buildEffectiveHeaders,
+  parseHttpDocument,
+  resolveEffectiveAuth,
+  type ResolveTemplateOptions
+} from './shared/http-parser'
+import type { ProtoSchema } from './shared/proto-parser'
 import { buildAgentBrief, redactBody, redactHistoryEntry } from './shared/redaction'
 import type {
   AuthConfig,
@@ -15,6 +22,7 @@ import type {
   GoldenSnapshot,
   GraphqlFieldSummary,
   GraphqlSchemaSummary,
+  GrpcTransport,
   HistoryEntry,
   HttpRequestBlock,
   JwtAlgorithm,
@@ -32,13 +40,15 @@ import {
   scanWorkspaceHttpFiles,
   scanWorkspaceProtoFiles
 } from './worker/env-loader'
-import { executeGrpcUnaryCall } from './worker/grpc-client'
+import { executeGrpcUnaryCall, GrpcStreamManager, reflectGrpcServer } from './worker/grpc-client'
 import {
   executeHttpRequest,
   loadWorkspacePemFile,
   resolveTemplateNode,
   runHttpBenchmark
 } from './worker/http-runner'
+import { loadWorkspaceProto } from './worker/proto-loader'
+import { RecordingProxyServer } from './worker/recording-proxy'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 import { StreamManager } from './worker/stream-manager'
 import { WebhookCatcherServer } from './worker/webhook-server'
@@ -57,8 +67,31 @@ const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']
 const VALID_BODY_KINDS = new Set<BodyKind>(['raw', 'form', 'multipart', 'graphql', 'binary'])
 const VALID_JWT_ALGS = new Set<JwtAlgorithm>(['HS256', 'HS384', 'HS512', 'RS256', 'ES256'])
 
+const WORKER_TEMPLATE_OPTIONS: ResolveTemplateOptions = {
+  hmac: (alg, secret, data) =>
+    crypto.createHmac(alg, secret).update(data, 'utf8').digest('hex'),
+  sha256: (data) => crypto.createHash('sha256').update(data, 'utf8').digest('hex'),
+  jwt: (alg, secret, payloadJson) => {
+    const upperAlg = alg.trim().toUpperCase()
+    if (!VALID_JWT_ALGS.has(upperAlg as JwtAlgorithm)) {
+      throw new Error(`Unsupported JWT template algorithm: ${alg}`)
+    }
+    const parsed: unknown = JSON.parse(payloadJson)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('JWT template payload must be a JSON object.')
+    }
+    return signJwtToken({
+      algorithm: upperAlg as JwtAlgorithm,
+      payload: parsed as Record<string, unknown>,
+      secret
+    }).token
+  }
+}
+
 let activeStreams: StreamManager | null = null
 let activeWebhook: WebhookCatcherServer | null = null
+let activeGrpcStreams: GrpcStreamManager | null = null
+let activeRecordingProxy: RecordingProxyServer | null = null
 let statusBarTimer: ReturnType<typeof setTimeout> | null = null
 const activePkceCleanup = new Set<() => void>()
 const activeTransientCleanup = new Set<() => void>()
@@ -70,6 +103,7 @@ const INTROSPECTION_QUERY = `query IntrospectionQuery {
   __schema {
     queryType { name }
     mutationType { name }
+    subscriptionType { name }
     types {
       kind
       name
@@ -859,17 +893,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function updateStatusBar(snapshot?: WorkspaceSnapshot | null) {
     const envLabel = snapshot?.activeEnv || 'default'
     const wh = activeWebhook?.getStatus()
+    const px = activeRecordingProxy?.getStatus()
     const activeMocks = wh ? wh.mockRoutes.filter((r) => r.enabled).length : 0
-    const text = wh?.running ? `API: ${envLabel} | Mock :${wh.port}` : `API: ${envLabel}`
-    const tone = wh?.running ? 'accent' : 'neutral'
-    const tooltip = wh?.running
-      ? `API Studio — Env: ${envLabel} | Local Mock/Webhook server at ${wh.url} (${activeMocks} routes, ${wh.hits.length} hits)`
-      : `API Studio — Env: ${envLabel} (${snapshot?.files.length ?? 0} .http files)`
+    const textParts = [`API: ${envLabel}`]
+    if (wh?.running) textParts.push(`Mock :${wh.port}`)
+    if (px?.running) textParts.push(`Proxy :${px.port}`)
+    const text = textParts.join(' | ')
+    const tone = wh?.running || px?.running ? 'accent' : 'neutral'
+    const tipParts = [`API Studio — Env: ${envLabel}`]
+    if (wh?.running) {
+      tipParts.push(
+        `Local Mock/Webhook server at ${wh.url} (${activeMocks} routes, ${wh.hits.length} hits)`
+      )
+    }
+    if (px?.running) {
+      tipParts.push(`Recording Proxy at ${px.url} (${px.totalCaptured} captured)`)
+    }
+    if (!wh?.running && !px?.running) {
+      tipParts[0] = `API Studio — Env: ${envLabel} (${snapshot?.files.length ?? 0} .http files)`
+    }
+    const tooltip = tipParts.join(' | ')
     try {
       await orca.host.call('statusBar.update', {
         id: 'env-status',
         text: text.slice(0, 64),
-        icon: wh?.running ? 'zap' : 'globe',
+        icon: wh?.running || px?.running ? 'zap' : 'globe',
         tone,
         tooltip: tooltip.slice(0, 256)
       })
@@ -928,11 +976,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return safeEntry
   }
 
-  // Initialize stream & webhook/mock managers
+  // Initialize stream, gRPC streaming, webhook/mock & recording proxy managers
   activeStreams = new StreamManager(
     (status) => orca.panels.post('stream.status', status),
     (msg) => orca.panels.post('stream.message', msg)
   )
+
+  activeGrpcStreams = new GrpcStreamManager((ev) => {
+    orca.panels.post('grpc.event', ev)
+  })
 
   activeWebhook = new WebhookCatcherServer(
     (status) => {
@@ -948,6 +1000,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   if (Array.isArray(storedMocks) && storedMocks.length > 0) {
     activeWebhook.setMockRoutes(storedMocks as MockRouteRule[])
   }
+
+  activeRecordingProxy = new RecordingProxyServer(
+    (status) => {
+      orca.panels.post('proxy.status', status)
+      scheduleStatusBarUpdate(cachedSnapshot)
+    },
+    (hit) => {
+      orca.panels.post('proxy.hit', hit)
+    }
+  )
 
   // --- Workspace & Route Scanner RPCs ---
 
@@ -1543,10 +1605,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     for (const [k, v] of Object.entries(input.headers || {})) {
       if (k.trim()) resolvedHeaders[k.trim()] = resolveTemplateNode(String(v), merged)
     }
+    const protocols = Array.isArray(input.protocols)
+      ? input.protocols
+          .filter((p): p is string => typeof p === 'string')
+          .map((p) => resolveTemplateNode(p, merged).trim())
+          .filter(Boolean)
+      : undefined
+    const lastEventId =
+      typeof input.lastEventId === 'string' && input.lastEventId.trim()
+        ? resolveTemplateNode(input.lastEventId.trim(), merged)
+        : undefined
     return activeStreams!.connect({
       kind: input.kind === 'sse' ? 'sse' : 'ws',
       url: resolvedUrl,
       headers: resolvedHeaders,
+      ...(protocols && protocols.length > 0 ? { protocols } : {}),
+      ...(lastEventId ? { lastEventId } : {}),
       allowInsecureLocalhost: netCfg.allowInsecureLocalhost
     })
   })
@@ -1602,6 +1676,61 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const status = activeWebhook!.setMockRoutes(routes)
     await orca.storage.set(STORAGE_MOCK_ROUTES, status.mockRoutes)
     return status
+  })
+
+  // --- Local Recording Proxy Handlers ---
+
+  orca.panels.handle('proxy.status', async () => activeRecordingProxy!.getStatus())
+
+  orca.panels.handle('proxy.start', async (input) => {
+    return await activeRecordingProxy!.start(
+      input?.port !== undefined ? { port: input.port } : undefined
+    )
+  })
+
+  orca.panels.handle('proxy.stop', async () => await activeRecordingProxy!.stop())
+
+  orca.panels.handle('proxy.clear', async () => activeRecordingProxy!.clear())
+
+  orca.panels.handle('proxy.exportHttp', async (input) => {
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    if (!snap.rootPath) throw new Error('No local workspace folder is focused.')
+    const exported = activeRecordingProxy!.exportHttp({
+      ...(Array.isArray(input?.entryIds) ? { entryIds: input.entryIds } : {}),
+      ...(typeof input?.excludeStatic === 'boolean'
+        ? { excludeStatic: input.excludeStatic }
+        : {})
+    })
+    if (exported.count === 0 || !exported.content) {
+      throw new Error(
+        'No captured HTTP requests matched export criteria (CONNECT tunnels and filtered static assets are excluded).'
+      )
+    }
+    const fileName =
+      typeof input?.fileName === 'string' && input.fileName.trim()
+        ? input.fileName.trim()
+        : 'recorded-proxy.http'
+    const relativePath = safeWriteWorkspaceFile(
+      snap.rootPath,
+      fileName,
+      exported.content,
+      Boolean(input?.overwrite)
+    )
+    const updated = await buildWorkspaceSnapshot()
+    orca.panels.post('workspace.updated', updated)
+    let opened = false
+    if (snap.workspaceId) {
+      try {
+        await orca.host.call('editor.open', {
+          workspaceId: snap.workspaceId,
+          path: relativePath
+        })
+        opened = true
+      } catch {
+        opened = false
+      }
+    }
+    return { relativePath, opened, count: exported.count }
   })
 
   // --- GraphQL Introspection & Agent Handoff Handlers ---
@@ -1674,6 +1803,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         __schema?: {
           queryType?: { name?: string } | null
           mutationType?: { name?: string } | null
+          subscriptionType?: { name?: string } | null
           types?: {
             kind: string
             name: string
@@ -1715,6 +1845,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const qName = schema.queryType?.name || 'Query'
     const mName = schema.mutationType?.name || 'Mutation'
+    const sName = schema.subscriptionType?.name || ''
     const allTypes = schema.types || []
 
     const toFields = (typeName: string): GraphqlFieldSummary[] => {
@@ -1733,6 +1864,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           !t.name.startsWith('__') &&
           t.name !== qName &&
           t.name !== mName &&
+          (!sName || t.name !== sName) &&
           ((t.fields?.length || 0) > 0 ||
             (t.inputFields?.length || 0) > 0 ||
             (t.enumValues?.length || 0) > 0)
@@ -1755,9 +1887,101 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       url: exec.resolvedUrl,
       queries: toFields(qName),
       mutations: toFields(mName),
+      subscriptions: sName ? toFields(sName) : [],
       types: userTypes
     }
     return summary
+  })
+
+  orca.panels.handle('graphql.subStart', async (input, ctx) => {
+    if (!input || typeof input.url !== 'string' || !input.url.trim()) {
+      throw new Error('GraphQL subscription URL is required.')
+    }
+    if (typeof input.query !== 'string' || !input.query.trim()) {
+      throw new Error('GraphQL subscription query is required.')
+    }
+    const settings = await readSettings()
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName)
+    await resolveNetworkSettings(settings, resolvedEnvName)
+
+    const headerRows: KeyValueRow[] = []
+    for (const [k, v] of Object.entries(input.headers || {})) {
+      if (k.trim()) headerRows.push({ key: k.trim(), value: String(v), enabled: true })
+    }
+
+    const subReq = await resolveRequestOAuth(
+      {
+        id: 'gql-sub',
+        name: 'GraphQL Subscription',
+        method: 'GET',
+        url: input.url.trim(),
+        headers: headerRows,
+        body: '',
+        auth: normalizeAuthConfig(input.auth, false),
+        expects: [],
+        comments: []
+      },
+      merged,
+      ctx.signal,
+      undefined,
+      resolvedEnvName
+    )
+    if (ctx.signal.aborted) {
+      throw new Error('Request cancelled.')
+    }
+
+    let resolvedUrl = resolveTemplateNode(subReq.url, merged)
+    const effectiveAuth = resolveEffectiveAuth(subReq.auth)
+    if (
+      effectiveAuth.type === 'apikey' &&
+      effectiveAuth.in === 'query' &&
+      effectiveAuth.key.trim()
+    ) {
+      resolvedUrl = appendQueryParamSafe(
+        resolvedUrl,
+        effectiveAuth.key.trim(),
+        resolveTemplateNode(effectiveAuth.value, merged)
+      )
+    }
+    const resolvedHeaders = buildEffectiveHeaders(subReq, merged, WORKER_TEMPLATE_OPTIONS)
+
+    let resolvedConnParams: Record<string, unknown> | undefined
+    if (
+      input.connectionParams &&
+      typeof input.connectionParams === 'object' &&
+      !Array.isArray(input.connectionParams)
+    ) {
+      resolvedConnParams = {}
+      for (const [k, v] of Object.entries(input.connectionParams)) {
+        if (FORBIDDEN_KEYS.has(k)) continue
+        resolvedConnParams[k] = typeof v === 'string' ? resolveTemplateNode(v, merged) : v
+      }
+    }
+
+    return activeStreams!.startGraphqlSubscription(
+      {
+        url: resolvedUrl,
+        query: input.query,
+        ...(input.variables &&
+        typeof input.variables === 'object' &&
+        !Array.isArray(input.variables)
+          ? { variables: input.variables }
+          : {}),
+        ...(typeof input.operationName === 'string' && input.operationName.trim()
+          ? { operationName: input.operationName.trim() }
+          : {}),
+        headers: resolvedHeaders,
+        ...(resolvedConnParams ? { connectionParams: resolvedConnParams } : {})
+      },
+      (ev) => orca.panels.post('graphql.subEvent', ev)
+    )
+  })
+
+  orca.panels.handle('graphql.subStop', async (input) => {
+    if (input && typeof input.subscriptionId === 'string' && input.subscriptionId.trim()) {
+      activeStreams!.stopGraphqlSubscription(input.subscriptionId.trim())
+    }
+    return { ok: true }
   })
 
   orca.panels.handle('auth.fetchOAuthToken', async (input, ctx) => {
@@ -2385,23 +2609,56 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
-  orca.panels.handle('grpc.call', async (input, ctx) => {
-    if (!input || typeof input.targetUrl !== 'string' || !input.targetUrl.trim()) {
-      throw new Error('gRPC server URL is required.')
+  // --- gRPC Pro Handlers (Workspace .proto, Reflection, Unary, Streaming & gRPC-Web) ---
+
+  function normalizeGrpcTransport(raw: unknown): GrpcTransport | undefined {
+    if (raw === 'grpc' || raw === 'grpc-web' || raw === 'grpc-web-text') return raw
+    return undefined
+  }
+
+  async function resolveGrpcSchemaInput(input: {
+    protoText?: string
+    protoSchema?: ProtoSchema
+    protoFilePath?: string
+  }): Promise<{ protoSchema?: ProtoSchema; protoText?: string }> {
+    if (input.protoSchema && typeof input.protoSchema === 'object') {
+      return { protoSchema: input.protoSchema }
     }
-    if (typeof input.protoText !== 'string' || !input.protoText.trim()) {
-      throw new Error('.proto schema text is required.')
+    if (typeof input.protoFilePath === 'string' && input.protoFilePath.trim()) {
+      const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+      if (!snap.rootPath) {
+        throw new Error('No local workspace folder is focused to load a .proto file.')
+      }
+      const loaded = loadWorkspaceProto(snap.rootPath, input.protoFilePath.trim())
+      return { protoSchema: loaded.schema }
+    }
+    if (typeof input.protoText === 'string' && input.protoText.trim()) {
+      return { protoText: input.protoText }
+    }
+    throw new Error('Provide protoSchema, protoFilePath, or .proto schema text.')
+  }
+
+  orca.panels.handle('grpc.loadWorkspaceProto', async (input) => {
+    if (!input || typeof input.relativePath !== 'string' || !input.relativePath.trim()) {
+      throw new Error('relativePath is required to load a workspace .proto file.')
+    }
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    if (!snap.rootPath) {
+      throw new Error('No local workspace folder is focused.')
+    }
+    return loadWorkspaceProto(snap.rootPath, input.relativePath.trim())
+  })
+
+  orca.panels.handle('grpc.reflect', async (input, ctx) => {
+    if (!input || typeof input.targetUrl !== 'string' || !input.targetUrl.trim()) {
+      throw new Error('gRPC server URL is required for reflection.')
     }
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const { merged, resolvedEnvName } = await resolveVariables(input.envName)
     const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
-    return await executeGrpcUnaryCall({
+    return await reflectGrpcServer({
       targetUrl: input.targetUrl,
-      protoText: input.protoText,
-      serviceName: input.serviceName || '',
-      methodName: input.methodName || '',
-      payloadJson: input.payloadJson || '{}',
       metadata: input.metadata || {},
       variables: merged,
       timeoutMs: settings.defaultTimeoutMs,
@@ -2412,6 +2669,89 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       clientKeyPath: netCfg.clientKeyPath,
       signal: ctx.signal
     })
+  })
+
+  orca.panels.handle('grpc.call', async (input, ctx) => {
+    if (!input || typeof input.targetUrl !== 'string' || !input.targetUrl.trim()) {
+      throw new Error('gRPC server URL is required.')
+    }
+    const schemaSource = await resolveGrpcSchemaInput(input)
+    const transport = normalizeGrpcTransport(input.transport)
+    const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
+    return await executeGrpcUnaryCall({
+      targetUrl: input.targetUrl,
+      ...schemaSource,
+      serviceName: input.serviceName || '',
+      methodName: input.methodName || '',
+      payloadJson: input.payloadJson || '{}',
+      metadata: input.metadata || {},
+      ...(transport ? { transport } : {}),
+      variables: merged,
+      timeoutMs: settings.defaultTimeoutMs,
+      allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
+      workspaceRoot: snap.rootPath,
+      customCaPath: netCfg.customCaPath,
+      clientCertPath: netCfg.clientCertPath,
+      clientKeyPath: netCfg.clientKeyPath,
+      signal: ctx.signal
+    })
+  })
+
+  orca.panels.handle('grpc.streamOpen', async (input) => {
+    if (!input || typeof input.targetUrl !== 'string' || !input.targetUrl.trim()) {
+      throw new Error('gRPC server URL is required.')
+    }
+    const schemaSource = await resolveGrpcSchemaInput(input)
+    const transport = normalizeGrpcTransport(input.transport)
+    const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
+    return activeGrpcStreams!.openStream({
+      targetUrl: input.targetUrl,
+      ...schemaSource,
+      serviceName: input.serviceName || '',
+      methodName: input.methodName || '',
+      ...(input.initialPayloadJson !== undefined
+        ? { initialPayloadJson: input.initialPayloadJson }
+        : {}),
+      metadata: input.metadata || {},
+      ...(transport ? { transport } : {}),
+      variables: merged,
+      timeoutMs: settings.defaultTimeoutMs,
+      allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
+      workspaceRoot: snap.rootPath,
+      customCaPath: netCfg.customCaPath,
+      clientCertPath: netCfg.clientCertPath,
+      clientKeyPath: netCfg.clientKeyPath
+    })
+  })
+
+  orca.panels.handle('grpc.streamSend', async (input) => {
+    if (!input || typeof input.streamId !== 'string' || !input.streamId.trim()) {
+      throw new Error('streamId is required.')
+    }
+    return activeGrpcStreams!.sendMessage(
+      input.streamId,
+      typeof input.payloadJson === 'string' ? input.payloadJson : '{}'
+    )
+  })
+
+  orca.panels.handle('grpc.streamHalfClose', async (input) => {
+    if (!input || typeof input.streamId !== 'string' || !input.streamId.trim()) {
+      throw new Error('streamId is required.')
+    }
+    return activeGrpcStreams!.halfClose(input.streamId)
+  })
+
+  orca.panels.handle('grpc.streamClose', async (input) => {
+    if (!input || typeof input.streamId !== 'string' || !input.streamId.trim()) {
+      throw new Error('streamId is required.')
+    }
+    return activeGrpcStreams!.closeStream(input.streamId)
   })
 
   let mcpSeq = 0
@@ -2441,11 +2781,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       headers.push({ key: k.trim(), value: resolveTemplateNode(String(v), merged), enabled: true })
     }
 
+    const methodName = input.method.trim()
+    const isNotification = methodName.startsWith('notifications/')
     const reqId = ++mcpSeq
     const rpcBody = JSON.stringify({
       jsonrpc: '2.0',
-      id: reqId,
-      method: input.method.trim(),
+      ...(isNotification ? {} : { id: reqId }),
+      method: methodName,
       params: input.params && typeof input.params === 'object' ? input.params : {}
     })
 
@@ -2453,7 +2795,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const exec = await executeHttpRequest(
       {
         id: `mcp-${reqId}`,
-        name: `MCP ${input.method}`,
+        name: `MCP ${methodName}`,
         method: 'POST',
         url: resolvedUrl,
         headers,
@@ -2493,6 +2835,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
+    const rawText = res.body.trim()
+    if (
+      res.status === 202 ||
+      res.status === 204 ||
+      (res.status >= 200 && res.status < 300 && !rawText)
+    ) {
+      return {
+        ok: true,
+        status: res.status,
+        ...(sessionHdr ? { sessionId: sessionHdr } : {}),
+        result: null,
+        latencyMs: res.timing.totalMs,
+        rawBody: res.body
+      }
+    }
+
     // Parse direct JSON-RPC response or multi-line Streamable HTTP SSE events
     type McpRpcEnvelope = {
       id?: number | string | null
@@ -2500,7 +2858,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       error?: { code?: number; message?: string; data?: unknown }
     }
     let rpcPayload: McpRpcEnvelope | null = null
-    const rawText = res.body.trim()
     const isSse =
       res.contentType.toLowerCase().includes('text/event-stream') ||
       (!rawText.startsWith('{') && /(?:^|\n)data:/m.test(rawText))
@@ -2708,8 +3065,14 @@ export async function deactivate(): Promise<void> {
   activeTransientCleanup.clear()
   activeStreams?.closeAll()
   activeStreams = null
+  activeGrpcStreams?.closeAll()
+  activeGrpcStreams = null
   if (activeWebhook) {
     await activeWebhook.stop()
     activeWebhook = null
+  }
+  if (activeRecordingProxy) {
+    await activeRecordingProxy.stop()
+    activeRecordingProxy = null
   }
 }

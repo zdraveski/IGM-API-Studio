@@ -16,6 +16,80 @@ const VARS_DIRECTIVE_RE = /^#\s*@variables\s+(.+)$/i
 const AUTH_BEARER_RE = /^#\s*@auth\s+bearer\s+(.+)$/i
 const AUTH_BASIC_RE = /^#\s*@auth\s+basic\s+(.+)$/i
 const AUTH_APIKEY_RE = /^#\s*@auth\s+apikey\s+(header|query)\s+(\S+)\s*(.*)$/i
+const AUTH_OAUTH2_RE = /^#\s*@auth\s+oauth2\s+(\{.+\})\s*$/i
+const AUTH_SIGV4_RE = /^#\s*@auth\s+aws-sigv4\s+(\{.+\})\s*$/i
+const AUTH_DIGEST_RE = /^#\s*@auth\s+digest\s+(\{.+\})\s*$/i
+const AUTH_OAUTH1_RE = /^#\s*@auth\s+oauth1\s+(\{.+\})\s*$/i
+const AUTH_NONE_RE = /^#\s*@auth\s+none\s*$/i
+
+function parseJsonAuthDirective(
+  kind: 'oauth2' | 'aws-sigv4' | 'digest' | 'oauth1',
+  jsonStr: string
+): AuthConfig | null {
+  try {
+    const p = JSON.parse(jsonStr) as Record<string, unknown>
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return null
+    if (kind === 'oauth2') {
+      const grantType =
+        p.grantType === 'refresh_token'
+          ? 'refresh_token'
+          : p.grantType === 'authorization_code'
+            ? 'authorization_code'
+            : p.grantType === 'device_code'
+              ? 'device_code'
+              : 'client_credentials'
+      return {
+        type: 'oauth2',
+        tokenUrl: String(p.tokenUrl || ''),
+        ...(p.authUrl ? { authUrl: String(p.authUrl) } : {}),
+        ...(p.deviceAuthUrl ? { deviceAuthUrl: String(p.deviceAuthUrl) } : {}),
+        ...(p.redirectUri ? { redirectUri: String(p.redirectUri) } : {}),
+        grantType,
+        clientId: String(p.clientId || ''),
+        clientSecret: String(p.clientSecret || ''),
+        ...(p.refreshToken ? { refreshToken: String(p.refreshToken) } : {}),
+        ...(p.scope ? { scope: String(p.scope) } : {}),
+        ...(p.audience ? { audience: String(p.audience) } : {})
+      }
+    }
+    if (kind === 'aws-sigv4') {
+      return {
+        type: 'aws-sigv4',
+        accessKeyId: String(p.accessKeyId || ''),
+        secretAccessKey: String(p.secretAccessKey || ''),
+        ...(p.sessionToken ? { sessionToken: String(p.sessionToken) } : {}),
+        region: String(p.region || ''),
+        service: String(p.service || ''),
+        ...(p.unsignedPayload === true ? { unsignedPayload: true } : {})
+      }
+    }
+    if (kind === 'digest') {
+      const alg = p.algorithm === 'SHA-256' ? 'SHA-256' : p.algorithm === 'MD5' ? 'MD5' : undefined
+      return {
+        type: 'digest',
+        username: String(p.username || ''),
+        password: String(p.password || ''),
+        ...(alg ? { algorithm: alg } : {})
+      }
+    }
+    const sigMethod =
+      p.signatureMethod === 'HMAC-SHA256'
+        ? 'HMAC-SHA256'
+        : p.signatureMethod === 'HMAC-SHA1'
+          ? 'HMAC-SHA1'
+          : undefined
+    return {
+      type: 'oauth1',
+      consumerKey: String(p.consumerKey || ''),
+      consumerSecret: String(p.consumerSecret || ''),
+      ...(p.token ? { token: String(p.token) } : {}),
+      ...(p.tokenSecret ? { tokenSecret: String(p.tokenSecret) } : {}),
+      ...(sigMethod ? { signatureMethod: sigMethod } : {})
+    }
+  } catch {
+    return null
+  }
+}
 
 export function parseGraphqlDocument(text: string): GraphqlDocument {
   const lines = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')
@@ -71,6 +145,34 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
         }
         continue
       }
+      const aoa2 = trimmed.match(AUTH_OAUTH2_RE)
+      if (aoa2) {
+        const parsed = parseJsonAuthDirective('oauth2', aoa2[1])
+        if (parsed) auth = parsed
+        continue
+      }
+      const asig = trimmed.match(AUTH_SIGV4_RE)
+      if (asig) {
+        const parsed = parseJsonAuthDirective('aws-sigv4', asig[1])
+        if (parsed) auth = parsed
+        continue
+      }
+      const adig = trimmed.match(AUTH_DIGEST_RE)
+      if (adig) {
+        const parsed = parseJsonAuthDirective('digest', adig[1])
+        if (parsed) auth = parsed
+        continue
+      }
+      const aoa1 = trimmed.match(AUTH_OAUTH1_RE)
+      if (aoa1) {
+        const parsed = parseJsonAuthDirective('oauth1', aoa1[1])
+        if (parsed) auth = parsed
+        continue
+      }
+      if (AUTH_NONE_RE.test(trimmed)) {
+        auth = { type: 'none' }
+        continue
+      }
       const hdr = trimmed.match(HEADER_DIRECTIVE_RE)
       if (hdr) {
         headers.push({ key: hdr[1].trim(), value: hdr[2].trim(), enabled: true })
@@ -116,7 +218,7 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
 }
 
 function serializeAuthDirective(auth?: AuthConfig): string {
-  if (!auth || auth.type === 'none') return ''
+  if (!auth || auth.type === 'none' || auth.type === 'inherit') return ''
   if (auth.type === 'bearer' && auth.token.trim()) {
     return `# @auth bearer ${auth.token.trim()}`
   }
@@ -129,7 +231,205 @@ function serializeAuthDirective(auth?: AuthConfig): string {
   if (auth.type === 'apikey' && auth.key.trim()) {
     return `# @auth apikey ${auth.in} ${auth.key.trim()} ${auth.value}`.trimEnd()
   }
+  if (auth.type === 'oauth2') {
+    const clean: Record<string, string> = {
+      tokenUrl: auth.tokenUrl,
+      grantType: auth.grantType,
+      clientId: auth.clientId,
+      clientSecret: auth.clientSecret
+    }
+    if (auth.authUrl) clean.authUrl = auth.authUrl
+    if (auth.deviceAuthUrl) clean.deviceAuthUrl = auth.deviceAuthUrl
+    if (auth.redirectUri) clean.redirectUri = auth.redirectUri
+    if (auth.refreshToken) clean.refreshToken = auth.refreshToken
+    if (auth.scope) clean.scope = auth.scope
+    if (auth.audience) clean.audience = auth.audience
+    return `# @auth oauth2 ${JSON.stringify(clean)}`
+  }
+  if (auth.type === 'aws-sigv4') {
+    const clean: Record<string, string | boolean> = {
+      accessKeyId: auth.accessKeyId,
+      secretAccessKey: auth.secretAccessKey,
+      region: auth.region,
+      service: auth.service
+    }
+    if (auth.sessionToken) clean.sessionToken = auth.sessionToken
+    if (auth.unsignedPayload) clean.unsignedPayload = true
+    return `# @auth aws-sigv4 ${JSON.stringify(clean)}`
+  }
+  if (auth.type === 'digest') {
+    const clean: Record<string, string> = {
+      username: auth.username,
+      password: auth.password
+    }
+    if (auth.algorithm) clean.algorithm = auth.algorithm
+    return `# @auth digest ${JSON.stringify(clean)}`
+  }
+  if (auth.type === 'oauth1') {
+    const clean: Record<string, string> = {
+      consumerKey: auth.consumerKey,
+      consumerSecret: auth.consumerSecret
+    }
+    if (auth.token) clean.token = auth.token
+    if (auth.tokenSecret) clean.tokenSecret = auth.tokenSecret
+    if (auth.signatureMethod) clean.signatureMethod = auth.signatureMethod
+    return `# @auth oauth1 ${JSON.stringify(clean)}`
+  }
   return ''
+}
+
+const GQL_SDL_PREV_TOKENS = new Set([
+  '@',
+  '$',
+  ':',
+  'on',
+  'type',
+  'interface',
+  'input',
+  'enum',
+  'union',
+  'scalar',
+  'fragment'
+])
+
+function isIdentStart(ch: string): boolean {
+  const c = ch.charCodeAt(0)
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95
+}
+
+function isIdentPart(ch: string): boolean {
+  const c = ch.charCodeAt(0)
+  return isIdentStart(ch) || (c >= 48 && c <= 57)
+}
+
+function skipGqlWsAndComments(src: string, start: number): number {
+  let i = start
+  while (i < src.length) {
+    const ch = src[i]
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ',' || ch === '\uFEFF') {
+      i += 1
+      continue
+    }
+    if (ch === '#') {
+      while (i < src.length && src[i] !== '\n') i += 1
+      continue
+    }
+    break
+  }
+  return i
+}
+
+function skipGqlString(src: string, start: number): number {
+  if (src.startsWith('"""', start)) {
+    let i = start + 3
+    while (i < src.length) {
+      if (src[i] === '\\' && src.startsWith('"""', i + 1)) {
+        i += 4
+        continue
+      }
+      if (src.startsWith('"""', i)) return i + 3
+      i += 1
+    }
+    return src.length
+  }
+  let i = start + 1
+  while (i < src.length) {
+    const ch = src[i]
+    if (ch === '\\') {
+      i += 2
+      continue
+    }
+    if (ch === '"' || ch === '\n' || ch === '\r') return ch === '"' ? i + 1 : i
+    i += 1
+  }
+  return src.length
+}
+
+/**
+ * Extracts top-level named GraphQL operations (`query`, `mutation`, `subscription`)
+ * for multi-operation selection in GraphQL Studio.
+ */
+export function listGraphqlOperations(
+  query: string
+): { name: string; kind: 'query' | 'mutation' | 'subscription' }[] {
+  const ops: { name: string; kind: 'query' | 'mutation' | 'subscription' }[] = []
+  const seen = new Set<string>()
+  const src = query || ''
+  let i = 0
+  let braceDepth = 0
+  let parenDepth = 0
+  let prevToken = ''
+
+  while (i < src.length) {
+    i = skipGqlWsAndComments(src, i)
+    if (i >= src.length) break
+    const ch = src[i]
+    if (ch === '"') {
+      i = skipGqlString(src, i)
+      prevToken = '""'
+      continue
+    }
+    if (ch === '{') {
+      braceDepth += 1
+      prevToken = '{'
+      i += 1
+      continue
+    }
+    if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1)
+      prevToken = '}'
+      i += 1
+      continue
+    }
+    if (ch === '(') {
+      parenDepth += 1
+      prevToken = '('
+      i += 1
+      continue
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1)
+      prevToken = ')'
+      i += 1
+      continue
+    }
+    if (isIdentStart(ch)) {
+      let end = i + 1
+      while (end < src.length && isIdentPart(src[end])) end += 1
+      const ident = src.slice(i, end)
+      i = end
+      if (
+        braceDepth === 0 &&
+        parenDepth === 0 &&
+        !GQL_SDL_PREV_TOKENS.has(prevToken) &&
+        (ident === 'query' || ident === 'mutation' || ident === 'subscription')
+      ) {
+        const np = skipGqlWsAndComments(src, i)
+        if (np < src.length && isIdentStart(src[np])) {
+          let nEnd = np + 1
+          while (nEnd < src.length && isIdentPart(src[nEnd])) nEnd += 1
+          const opName = src.slice(np, nEnd)
+          const after = skipGqlWsAndComments(src, nEnd)
+          const nextCh = src[after]
+          if (nextCh === '{' || nextCh === '(' || nextCh === '@') {
+            const key = `${ident}:${opName}`
+            if (!seen.has(key)) {
+              seen.add(key)
+              ops.push({ name: opName, kind: ident })
+            }
+            i = nEnd
+            prevToken = opName
+            continue
+          }
+        }
+      }
+      prevToken = ident
+      continue
+    }
+    prevToken = ch
+    i += 1
+  }
+  return ops
 }
 
 export function serializeGraphqlDocument(doc: GraphqlDocument): string {

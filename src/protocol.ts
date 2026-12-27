@@ -1,3 +1,4 @@
+import type { ProtoSchema } from './shared/proto-parser'
 import type {
   AgentHandoffGoal,
   AuthConfig,
@@ -8,12 +9,20 @@ import type {
   EnvNetworkOverride,
   GoldenSnapshot,
   GraphqlSchemaSummary,
+  GraphqlSubEvent,
   GrpcCallResult,
+  GrpcLoadedProto,
+  GrpcReflectResult,
+  GrpcStreamEvent,
+  GrpcStreamMode,
+  GrpcTransport,
   HistoryEntry,
   HttpRequestBlock,
   HttpResponseRecord,
   JwtAlgorithm,
   MockRouteRule,
+  ProxyRecordedEntry,
+  RecordingProxyStatus,
   RequestFocusTarget,
   StreamMessage,
   StreamStatus,
@@ -142,6 +151,8 @@ declare module 'orca' {
         kind: 'ws' | 'sse'
         url: string
         headers?: Record<string, string>
+        protocols?: string[]
+        lastEventId?: string
         envName?: string
       }
       output: StreamStatus
@@ -187,6 +198,28 @@ declare module 'orca' {
       input: { routes: MockRouteRule[] }
       output: WebhookServerStatus
     }
+    'proxy.status': {
+      output: RecordingProxyStatus
+    }
+    'proxy.start': {
+      input?: { port?: number }
+      output: RecordingProxyStatus
+    }
+    'proxy.stop': {
+      output: RecordingProxyStatus
+    }
+    'proxy.clear': {
+      output: RecordingProxyStatus
+    }
+    'proxy.exportHttp': {
+      input?: {
+        entryIds?: string[]
+        fileName?: string
+        excludeStatic?: boolean
+        overwrite?: boolean
+      }
+      output: { relativePath: string; opened: boolean; count: number }
+    }
     'agent.handoff': {
       input: {
         goal: AgentHandoffGoal
@@ -212,6 +245,27 @@ declare module 'orca' {
         fileVariables?: Record<string, string>
       }
       output: GraphqlSchemaSummary
+    }
+    'graphql.subStart': {
+      input: {
+        url: string
+        query: string
+        variables?: Record<string, unknown>
+        operationName?: string
+        headers?: Record<string, string>
+        auth?: AuthConfig
+        connectionParams?: Record<string, unknown>
+        envName?: string
+      }
+      output: {
+        subscriptionId: string
+        url: string
+        state: 'connecting'
+      }
+    }
+    'graphql.subStop': {
+      input: { subscriptionId: string }
+      output: { ok: true }
     }
     'mcp.call': {
       input: {
@@ -339,14 +393,63 @@ declare module 'orca' {
     'grpc.call': {
       input: {
         targetUrl: string
-        protoText: string
+        protoText?: string
+        protoSchema?: ProtoSchema
+        protoFilePath?: string
         serviceName: string
         methodName: string
         payloadJson: string
         metadata?: Record<string, string>
+        transport?: GrpcTransport
         envName?: string
       }
       output: GrpcCallResult
+    }
+    'grpc.loadWorkspaceProto': {
+      input: { relativePath: string }
+      output: GrpcLoadedProto
+    }
+    'grpc.reflect': {
+      input: {
+        targetUrl: string
+        metadata?: Record<string, string>
+        envName?: string
+      }
+      output: GrpcReflectResult
+    }
+    'grpc.streamOpen': {
+      input: {
+        targetUrl: string
+        protoText?: string
+        protoSchema?: ProtoSchema
+        protoFilePath?: string
+        serviceName: string
+        methodName: string
+        initialPayloadJson?: string
+        metadata?: Record<string, string>
+        transport?: GrpcTransport
+        envName?: string
+      }
+      output: {
+        streamId: string
+        mode: GrpcStreamMode
+        fullPath: string
+      }
+    }
+    'grpc.streamSend': {
+      input: {
+        streamId: string
+        payloadJson: string
+      }
+      output: { ok: true; byteLength: number }
+    }
+    'grpc.streamHalfClose': {
+      input: { streamId: string }
+      output: { ok: true }
+    }
+    'grpc.streamClose': {
+      input: { streamId: string }
+      output: { ok: true }
     }
   }
 
@@ -360,5 +463,9 @@ declare module 'orca' {
     'stream.message': StreamMessage
     'webhook.status': WebhookServerStatus
     'webhook.hit': WebhookHit
+    'grpc.event': GrpcStreamEvent
+    'graphql.subEvent': GraphqlSubEvent
+    'proxy.status': RecordingProxyStatus
+    'proxy.hit': ProxyRecordedEntry
   }
 }

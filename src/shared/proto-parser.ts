@@ -49,6 +49,74 @@ export interface ProtoSchema {
   enums: Record<string, ProtoEnum>
 }
 
+export const WELL_KNOWN_PROTO_SOURCES: Readonly<Record<string, string>> = Object.freeze({
+  'google/protobuf/timestamp.proto': `syntax = "proto3";
+package google.protobuf;
+message Timestamp {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}
+`,
+  'google/protobuf/empty.proto': `syntax = "proto3";
+package google.protobuf;
+message Empty {}
+`,
+  'google/protobuf/duration.proto': `syntax = "proto3";
+package google.protobuf;
+message Duration {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}
+`,
+  'google/protobuf/struct.proto': `syntax = "proto3";
+package google.protobuf;
+enum NullValue {
+  NULL_VALUE = 0;
+}
+message Struct {
+  map<string, Value> fields = 1;
+}
+message Value {
+  oneof kind {
+    NullValue null_value = 1;
+    double number_value = 2;
+    string string_value = 3;
+    bool bool_value = 4;
+    Struct struct_value = 5;
+    ListValue list_value = 6;
+  }
+}
+message ListValue {
+  repeated Value values = 1;
+}
+`,
+  'google/protobuf/wrappers.proto': `syntax = "proto3";
+package google.protobuf;
+message DoubleValue { double value = 1; }
+message FloatValue { float value = 1; }
+message Int64Value { int64 value = 1; }
+message UInt64Value { uint64 value = 1; }
+message Int32Value { int32 value = 1; }
+message UInt32Value { uint32 value = 1; }
+message BoolValue { bool value = 1; }
+message StringValue { string value = 1; }
+message BytesValue { bytes value = 1; }
+`,
+  'google/protobuf/field_mask.proto': `syntax = "proto3";
+package google.protobuf;
+message FieldMask {
+  repeated string paths = 1;
+}
+`,
+  'google/protobuf/any.proto': `syntax = "proto3";
+package google.protobuf;
+message Any {
+  string type_url = 1;
+  bytes value = 2;
+}
+`
+})
+
 export const SAMPLE_GRPC_PROTO = `syntax = "proto3";
 package greeter.v1;
 
@@ -112,14 +180,75 @@ function stripProtoComments(src: string): string {
 
 function findMatchingBrace(src: string, openIdx: number): number {
   let depth = 0
+  let inStr = false
+  let strChar = ''
   for (let i = openIdx; i < src.length; i++) {
-    if (src[i] === '{') depth += 1
-    else if (src[i] === '}') {
+    const ch = src[i]
+    if (inStr) {
+      if (ch === '\\') {
+        i += 1
+        continue
+      }
+      if (ch === strChar) inStr = false
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = true
+      strChar = ch
+      continue
+    }
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
       depth -= 1
       if (depth === 0) return i
     }
   }
   return -1
+}
+
+function findStatementSemicolon(src: string, startIdx: number): number {
+  let braceDepth = 0
+  let bracketDepth = 0
+  let inStr = false
+  let strChar = ''
+  for (let i = startIdx; i < src.length; i++) {
+    const ch = src[i]
+    if (inStr) {
+      if (ch === '\\') {
+        i += 1
+        continue
+      }
+      if (ch === strChar) inStr = false
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = true
+      strChar = ch
+      continue
+    }
+    if (ch === '{') braceDepth += 1
+    else if (ch === '}' && braceDepth > 0) braceDepth -= 1
+    else if (ch === '[') bracketDepth += 1
+    else if (ch === ']' && bracketDepth > 0) bracketDepth -= 1
+    else if (ch === ';' && braceDepth === 0 && bracketDepth === 0) return i
+  }
+  return -1
+}
+
+export function extractProtoImports(protoText: string): string[] {
+  const clean = stripProtoComments(protoText || '')
+  const imports: string[] = []
+  const seen = new Set<string>()
+  const re = /\bimport\s+(?:(?:public|weak)\s+)?["']([^"']+)["']\s*;/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(clean)) !== null) {
+    const target = m[1].trim()
+    if (target && !seen.has(target)) {
+      seen.add(target)
+      imports.push(target)
+    }
+  }
+  return imports
 }
 
 function qualifyName(prefix: string, name: string): string {
@@ -204,12 +333,12 @@ export function parseProtoSchema(protoText: string): ProtoSchema {
         cursor = closeIdx + 1
         continue
       }
-      // Statement up to ';'
-      const semi = body.indexOf(';', cursor)
+      // Statement up to ';' (brace/bracket/string-aware so inline options never truncate)
+      const semi = findStatementSemicolon(body, cursor)
       if (semi === -1) break
       const stmt = body.slice(cursor, semi).trim()
       cursor = semi + 1
-      if (!stmt || /^(reserved|option|extensions)\b/.test(stmt)) continue
+      if (!stmt || /^(reserved|option|extensions|extend)\b/.test(stmt)) continue
 
       const mapMatch = stmt.match(
         /^map\s*<\s*([A-Za-z0-9_]+)\s*,\s*([.A-Za-z_][.A-Za-z0-9_]*)\s*>\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)/
@@ -314,25 +443,175 @@ export function parseProtoSchema(protoText: string): ProtoSchema {
   return { syntax, pkg, services, messages, enums }
 }
 
-function lookupMessage(schema: ProtoSchema, typeName: string): ProtoMessage | undefined {
+function lookupMessage(
+  schema: ProtoSchema,
+  typeName: string,
+  enclosingScope?: string
+): ProtoMessage | undefined {
   const clean = typeName.replace(/^\./, '')
-  return (
-    schema.messages[clean] ||
-    (schema.pkg ? schema.messages[`${schema.pkg}.${clean}`] : undefined) ||
-    schema.messages[clean.split('.').pop() || clean]
-  )
+  if (schema.messages[clean]) return schema.messages[clean]
+  if (enclosingScope) {
+    let scope = enclosingScope
+    while (scope) {
+      const candidate = `${scope}.${clean}`
+      if (schema.messages[candidate]) return schema.messages[candidate]
+      const dot = scope.lastIndexOf('.')
+      scope = dot >= 0 ? scope.slice(0, dot) : ''
+    }
+  }
+  if (schema.pkg && schema.messages[`${schema.pkg}.${clean}`]) {
+    return schema.messages[`${schema.pkg}.${clean}`]
+  }
+  const shortName = clean.split('.').pop() || clean
+  return schema.messages[shortName]
 }
 
-function lookupEnum(schema: ProtoSchema, typeName: string): ProtoEnum | undefined {
+function lookupEnum(
+  schema: ProtoSchema,
+  typeName: string,
+  enclosingScope?: string
+): ProtoEnum | undefined {
   const clean = typeName.replace(/^\./, '')
-  return (
-    schema.enums[clean] ||
-    (schema.pkg ? schema.enums[`${schema.pkg}.${clean}`] : undefined) ||
-    schema.enums[clean.split('.').pop() || clean]
-  )
+  if (schema.enums[clean]) return schema.enums[clean]
+  if (enclosingScope) {
+    let scope = enclosingScope
+    while (scope) {
+      const candidate = `${scope}.${clean}`
+      if (schema.enums[candidate]) return schema.enums[candidate]
+      const dot = scope.lastIndexOf('.')
+      scope = dot >= 0 ? scope.slice(0, dot) : ''
+    }
+  }
+  if (schema.pkg && schema.enums[`${schema.pkg}.${clean}`]) {
+    return schema.enums[`${schema.pkg}.${clean}`]
+  }
+  const shortName = clean.split('.').pop() || clean
+  return schema.enums[shortName]
 }
 
-function sampleScalarValue(schema: ProtoSchema, typeName: string, depth: number): unknown {
+export function mergeProtoSchemas(schemas: ProtoSchema[]): ProtoSchema {
+  if (!schemas || schemas.length === 0) {
+    return { syntax: 'proto3', pkg: '', services: [], messages: {}, enums: {} }
+  }
+  const primary = schemas[0]
+  const messages: Record<string, ProtoMessage> = {}
+  const enums: Record<string, ProtoEnum> = {}
+  const services: ProtoService[] = []
+  const seenServices = new Set<string>()
+  const uniqueMessages: ProtoMessage[] = []
+  const seenMsgFull = new Set<string>()
+  const uniqueEnums: ProtoEnum[] = []
+  const seenEnumFull = new Set<string>()
+
+  for (const s of schemas) {
+    for (const svc of s.services || []) {
+      if (!seenServices.has(svc.fullName)) {
+        seenServices.add(svc.fullName)
+        services.push(svc)
+      }
+    }
+    for (const msg of Object.values(s.messages || {})) {
+      if (!seenMsgFull.has(msg.fullName)) {
+        seenMsgFull.add(msg.fullName)
+        uniqueMessages.push(msg)
+      }
+    }
+    for (const en of Object.values(s.enums || {})) {
+      if (!seenEnumFull.has(en.fullName)) {
+        seenEnumFull.add(en.fullName)
+        uniqueEnums.push(en)
+      }
+    }
+  }
+
+  // Register fullNames first so short aliases never overwrite qualified types
+  for (const msg of uniqueMessages) messages[msg.fullName] = msg
+  for (const msg of uniqueMessages) {
+    if (!messages[msg.name]) messages[msg.name] = msg
+  }
+  for (const en of uniqueEnums) enums[en.fullName] = en
+  for (const en of uniqueEnums) {
+    if (!enums[en.name]) enums[en.name] = en
+  }
+
+  return {
+    syntax: primary.syntax || 'proto3',
+    pkg: primary.pkg || '',
+    services,
+    messages,
+    enums
+  }
+}
+
+export function parseProtoSources(sources: string[]): ProtoSchema {
+  const parsed: ProtoSchema[] = []
+  for (const src of sources || []) {
+    if (typeof src === 'string' && src.trim()) {
+      parsed.push(parseProtoSchema(src))
+    }
+  }
+  return mergeProtoSchemas(parsed)
+}
+
+export function schemaToProtoPreview(schema: ProtoSchema): string {
+  const out: string[] = []
+  out.push(`syntax = "${schema.syntax || 'proto3'}";`)
+  if (schema.pkg) out.push(`package ${schema.pkg};`)
+  out.push('')
+
+  for (const svc of schema.services || []) {
+    out.push(`service ${svc.name} {`)
+    for (const m of svc.methods) {
+      const inPart = m.clientStreaming ? `stream ${m.inputType}` : m.inputType
+      const outPart = m.serverStreaming ? `stream ${m.outputType}` : m.outputType
+      out.push(`  rpc ${m.name} (${inPart}) returns (${outPart});`)
+    }
+    out.push('}')
+    out.push('')
+  }
+
+  const seenEnums = new Set<string>()
+  for (const en of Object.values(schema.enums || {})) {
+    if (seenEnums.has(en.fullName)) continue
+    seenEnums.add(en.fullName)
+    out.push(`// ${en.fullName}`)
+    out.push(`enum ${en.name} {`)
+    for (const [valName, num] of Object.entries(en.valuesByName)) {
+      out.push(`  ${valName} = ${num};`)
+    }
+    out.push('}')
+    out.push('')
+  }
+
+  const seenMsgs = new Set<string>()
+  for (const msg of Object.values(schema.messages || {})) {
+    if (seenMsgs.has(msg.fullName)) continue
+    seenMsgs.add(msg.fullName)
+    out.push(`// ${msg.fullName}`)
+    out.push(`message ${msg.name} {`)
+    for (const f of msg.fields) {
+      if (f.type === 'map' && f.mapKeyType && f.mapValType) {
+        out.push(`  map<${f.mapKeyType}, ${f.mapValType}> ${f.name} = ${f.number};`)
+      } else {
+        const prefix = f.repeated ? 'repeated ' : ''
+        out.push(`  ${prefix}${f.type} ${f.name} = ${f.number};`)
+      }
+    }
+    out.push('}')
+    out.push('')
+  }
+
+  return out.join('\n').trimEnd() + '\n'
+}
+
+export const protoSchemaToText = schemaToProtoPreview
+
+function sampleScalarValue(
+  schema: ProtoSchema,
+  typeName: string,
+  depth: number,
+  enclosingScope?: string
+): unknown {
   if (typeName === 'string') return 'example'
   if (typeName === 'bool') return true
   if (typeName === 'bytes') return ''
@@ -344,10 +623,10 @@ function sampleScalarValue(schema: ProtoSchema, typeName: string, depth: number)
   ) {
     return 1
   }
-  const en = lookupEnum(schema, typeName)
+  const en = lookupEnum(schema, typeName, enclosingScope)
   if (en) return Object.keys(en.valuesByName)[0] || 0
   if (depth < 4) {
-    const msg = lookupMessage(schema, typeName)
+    const msg = lookupMessage(schema, typeName, enclosingScope)
     if (msg) return buildSampleProtoPayload(schema, msg.fullName, depth + 1)
   }
   return {}
@@ -363,11 +642,11 @@ export function buildSampleProtoPayload(
   const out: Record<string, unknown> = {}
   for (const f of msg.fields) {
     if (f.type === 'map' && f.mapValType) {
-      out[f.name] = { key: sampleScalarValue(schema, f.mapValType, depth + 1) }
+      out[f.name] = { key: sampleScalarValue(schema, f.mapValType, depth + 1, msg.fullName) }
     } else if (f.repeated) {
-      out[f.name] = [sampleScalarValue(schema, f.type, depth + 1)]
+      out[f.name] = [sampleScalarValue(schema, f.type, depth + 1, msg.fullName)]
     } else {
-      out[f.name] = sampleScalarValue(schema, f.type, depth + 1)
+      out[f.name] = sampleScalarValue(schema, f.type, depth + 1, msg.fullName)
     }
   }
   return out
@@ -441,7 +720,8 @@ function encodeScalarField(
   fieldNumber: number,
   typeName: string,
   val: unknown,
-  depth: number
+  depth: number,
+  enclosingScope?: string
 ): void {
   if (val === undefined || val === null) return
   if (typeName === 'string') {
@@ -509,7 +789,7 @@ function encodeScalarField(
     for (let i = 0; i < 8; i++) out.push(b[i])
     return
   }
-  const en = lookupEnum(schema, typeName)
+  const en = lookupEnum(schema, typeName, enclosingScope)
   if (en) {
     const num =
       typeof val === 'string' && Object.prototype.hasOwnProperty.call(en.valuesByName, val)
@@ -519,7 +799,7 @@ function encodeScalarField(
     pushVarintBig(out, BigInt(num))
     return
   }
-  const subMsg = lookupMessage(schema, typeName)
+  const subMsg = lookupMessage(schema, typeName, enclosingScope)
   if (subMsg && typeof val === 'object' && !Array.isArray(val)) {
     const encoded = encodeProtoMessage(schema, subMsg.fullName, val as Record<string, unknown>, depth + 1)
     pushLengthDelimited(out, fieldNumber, encoded)
@@ -544,8 +824,8 @@ export function encodeProtoMessage(
       if (typeof val === 'object' && !Array.isArray(val)) {
         for (const [mk, mv] of Object.entries(val as Record<string, unknown>)) {
           const entryBytes: number[] = []
-          encodeScalarField(entryBytes, schema, 1, field.mapKeyType, mk, depth + 1)
-          encodeScalarField(entryBytes, schema, 2, field.mapValType, mv, depth + 1)
+          encodeScalarField(entryBytes, schema, 1, field.mapKeyType, mk, depth + 1, msg.fullName)
+          encodeScalarField(entryBytes, schema, 2, field.mapValType, mv, depth + 1, msg.fullName)
           pushLengthDelimited(out, field.number, new Uint8Array(entryBytes))
         }
       }
@@ -554,12 +834,12 @@ export function encodeProtoMessage(
     if (field.repeated) {
       if (Array.isArray(val)) {
         for (const item of val) {
-          encodeScalarField(out, schema, field.number, field.type, item, depth)
+          encodeScalarField(out, schema, field.number, field.type, item, depth, msg.fullName)
         }
       }
       continue
     }
-    encodeScalarField(out, schema, field.number, field.type, val, depth)
+    encodeScalarField(out, schema, field.number, field.type, val, depth, msg.fullName)
   }
   return new Uint8Array(out)
 }
@@ -796,11 +1076,16 @@ export function decodeProtoMessage(
         pushVal(field, fieldNumber, textDec.decode(slice))
       } else if (field?.type === 'bytes') {
         pushVal(field, fieldNumber, bytesToBase64(slice))
-      } else if (field && lookupMessage(schema, field.type)) {
-        pushVal(field, fieldNumber, decodeProtoMessage(schema, field.type, slice, depth + 1))
+      } else if (field && lookupMessage(schema, field.type, msg?.fullName)) {
+        const targetMsg = lookupMessage(schema, field.type, msg?.fullName)!
+        pushVal(field, fieldNumber, decodeProtoMessage(schema, targetMsg.fullName, slice, depth + 1))
       } else {
         pushVal(field, fieldNumber, textDec.decode(slice))
       }
+    } else if (wireType === 3) {
+      pos = skipProtoGroup(buf, pos, fieldNumber, depth + 1)
+    } else if (wireType === 4) {
+      break
     } else if (wireType === 5) {
       if (pos + 4 > buf.length) throw new Error('Truncated 32-bit Protobuf field.')
       const dv = new DataView(buf.buffer, buf.byteOffset + pos, 4)
@@ -817,4 +1102,386 @@ export function decodeProtoMessage(
     }
   }
   return out
+}
+
+function skipProtoGroup(
+  buf: Uint8Array,
+  startPos: number,
+  groupFieldNumber: number,
+  depth: number
+): number {
+  if (depth > 32) throw new Error('Protobuf group nesting exceeded maximum depth (32).')
+  let pos = startPos
+  while (pos < buf.length) {
+    const tagRes = readVarintBig(buf, pos)
+    pos = tagRes.next
+    const fn = Number(tagRes.value >> 3n)
+    const wt = Number(tagRes.value & 7n)
+    if (wt === 4) {
+      if (fn === groupFieldNumber) return pos
+      continue
+    }
+    if (wt === 0) {
+      pos = readVarintBig(buf, pos).next
+    } else if (wt === 1) {
+      if (pos + 8 > buf.length) throw new Error('Truncated 64-bit field inside group.')
+      pos += 8
+    } else if (wt === 2) {
+      const lenRes = readVarintBig(buf, pos)
+      const len = Number(lenRes.value)
+      pos = lenRes.next + len
+      if (len < 0 || pos > buf.length) throw new Error('Truncated length-delimited field inside group.')
+    } else if (wt === 3) {
+      pos = skipProtoGroup(buf, pos, fn, depth + 1)
+    } else if (wt === 5) {
+      if (pos + 4 > buf.length) throw new Error('Truncated 32-bit field inside group.')
+      pos += 4
+    } else {
+      throw new Error(`Unsupported Protobuf wire type inside group: ${wt}`)
+    }
+  }
+  throw new Error(`Unterminated Protobuf group for field ${groupFieldNumber}.`)
+}
+
+// --- Zero-dependency binary FileDescriptorProto decoder (for gRPC Server Reflection) ---
+
+const FDP_TYPE_NAMES: Readonly<Record<number, string>> = Object.freeze({
+  1: 'double',
+  2: 'float',
+  3: 'int64',
+  4: 'uint64',
+  5: 'int32',
+  6: 'fixed64',
+  7: 'fixed32',
+  8: 'bool',
+  9: 'string',
+  10: 'group',
+  11: 'message',
+  12: 'bytes',
+  13: 'uint32',
+  14: 'enum',
+  15: 'sfixed32',
+  16: 'sfixed64',
+  17: 'sint32',
+  18: 'sint64'
+})
+
+function walkRawWire(
+  buf: Uint8Array,
+  onField: (fieldNumber: number, wireType: number, varintVal: bigint, bytesVal: Uint8Array | null) => void,
+  depth = 0
+): void {
+  if (depth > 32) throw new Error('FileDescriptorProto nesting exceeded maximum depth (32).')
+  let pos = 0
+  while (pos < buf.length) {
+    const tagRes = readVarintBig(buf, pos)
+    pos = tagRes.next
+    const fieldNumber = Number(tagRes.value >> 3n)
+    const wireType = Number(tagRes.value & 7n)
+    if (wireType === 0) {
+      const vRes = readVarintBig(buf, pos)
+      pos = vRes.next
+      onField(fieldNumber, 0, vRes.value, null)
+    } else if (wireType === 1) {
+      if (pos + 8 > buf.length) throw new Error('Truncated 64-bit FileDescriptorProto field.')
+      const slice = buf.subarray(pos, pos + 8)
+      pos += 8
+      onField(fieldNumber, 1, 0n, slice)
+    } else if (wireType === 2) {
+      const lenRes = readVarintBig(buf, pos)
+      pos = lenRes.next
+      const len = Number(lenRes.value)
+      if (len < 0 || pos + len > buf.length) {
+        throw new Error('Truncated length-delimited FileDescriptorProto field.')
+      }
+      const slice = buf.subarray(pos, pos + len)
+      pos += len
+      onField(fieldNumber, 2, 0n, slice)
+    } else if (wireType === 3) {
+      pos = skipProtoGroup(buf, pos, fieldNumber, depth + 1)
+    } else if (wireType === 4) {
+      break
+    } else if (wireType === 5) {
+      if (pos + 4 > buf.length) throw new Error('Truncated 32-bit FileDescriptorProto field.')
+      const slice = buf.subarray(pos, pos + 4)
+      pos += 4
+      onField(fieldNumber, 5, 0n, slice)
+    } else {
+      throw new Error(`Unsupported FileDescriptorProto wire type: ${wireType}`)
+    }
+  }
+}
+
+function decodeEnumDescriptorProto(
+  buf: Uint8Array,
+  scope: string,
+  enums: Record<string, ProtoEnum>,
+  depth: number
+): void {
+  let name = ''
+  const valuesByName: Record<string, number> = {}
+  const namesByValue: Record<number, string> = {}
+
+  walkRawWire(
+    buf,
+    (fn, wt, _v, bytes) => {
+      if (fn === 1 && wt === 2 && bytes) {
+        name = textDec.decode(bytes)
+      } else if (fn === 2 && wt === 2 && bytes) {
+        let vName = ''
+        let vNum = 0
+        walkRawWire(
+          bytes,
+          (vfn, vwt, vv, vbytes) => {
+            if (vfn === 1 && vwt === 2 && vbytes) vName = textDec.decode(vbytes)
+            else if (vfn === 2 && vwt === 0) vNum = Number(BigInt.asIntN(32, vv))
+          },
+          depth + 1
+        )
+        if (vName) {
+          valuesByName[vName] = vNum
+          if (!(vNum in namesByValue)) namesByValue[vNum] = vName
+        }
+      }
+    },
+    depth
+  )
+
+  if (!name) return
+  const fullName = qualifyName(scope, name)
+  const en: ProtoEnum = { name, fullName, valuesByName, namesByValue }
+  enums[fullName] = en
+  if (!enums[name]) enums[name] = en
+}
+
+interface RawDescriptorField {
+  name: string
+  number: number
+  label: number
+  typeNum: number
+  typeName: string
+}
+
+interface DecodedMapEntry {
+  fullName: string
+  keyType: string
+  valType: string
+}
+
+function decodeDescriptorProto(
+  buf: Uint8Array,
+  scope: string,
+  messages: Record<string, ProtoMessage>,
+  enums: Record<string, ProtoEnum>,
+  depth: number
+): DecodedMapEntry | null {
+  let name = ''
+  const rawFields: RawDescriptorField[] = []
+  const nestedMsgBuffers: Uint8Array[] = []
+  const nestedEnumBuffers: Uint8Array[] = []
+  let isMapEntry = false
+
+  walkRawWire(
+    buf,
+    (fn, wt, _v, bytes) => {
+      if (fn === 1 && wt === 2 && bytes) {
+        name = textDec.decode(bytes)
+      } else if (fn === 2 && wt === 2 && bytes) {
+        const rf: RawDescriptorField = { name: '', number: 0, label: 1, typeNum: 9, typeName: '' }
+        walkRawWire(
+          bytes,
+          (ffn, fwt, fv, fbytes) => {
+            if (ffn === 1 && fwt === 2 && fbytes) rf.name = textDec.decode(fbytes)
+            else if (ffn === 3 && fwt === 0) rf.number = Number(BigInt.asIntN(32, fv))
+            else if (ffn === 4 && fwt === 0) rf.label = Number(fv)
+            else if (ffn === 5 && fwt === 0) rf.typeNum = Number(fv)
+            else if (ffn === 6 && fwt === 2 && fbytes) {
+              rf.typeName = textDec.decode(fbytes).replace(/^\./, '')
+            }
+          },
+          depth + 1
+        )
+        if (rf.name && rf.number > 0) rawFields.push(rf)
+      } else if (fn === 3 && wt === 2 && bytes) {
+        nestedMsgBuffers.push(bytes)
+      } else if (fn === 4 && wt === 2 && bytes) {
+        nestedEnumBuffers.push(bytes)
+      } else if (fn === 7 && wt === 2 && bytes) {
+        // MessageOptions: field 7 is map_entry (bool)
+        walkRawWire(
+          bytes,
+          (ofn, owt, ov) => {
+            if (ofn === 7 && owt === 0 && ov !== 0n) isMapEntry = true
+          },
+          depth + 1
+        )
+      }
+    },
+    depth
+  )
+
+  if (!name) return null
+  const fullName = qualifyName(scope, name)
+
+  // Decode nested enums and messages first so map_entry synthetic messages can be resolved
+  for (const eb of nestedEnumBuffers) {
+    decodeEnumDescriptorProto(eb, fullName, enums, depth + 1)
+  }
+  const nestedMapEntries = new Map<string, DecodedMapEntry>()
+  for (const nb of nestedMsgBuffers) {
+    const me = decodeDescriptorProto(nb, fullName, messages, enums, depth + 1)
+    if (me) nestedMapEntries.set(me.fullName, me)
+  }
+
+  const resolveFieldType = (rf: RawDescriptorField): string => {
+    if (rf.typeNum === 11 || rf.typeNum === 14) {
+      return rf.typeName || (rf.typeNum === 14 ? 'int32' : 'message')
+    }
+    return FDP_TYPE_NAMES[rf.typeNum] || 'string'
+  }
+
+  if (isMapEntry) {
+    const keyField = rawFields.find((f) => f.number === 1)
+    const valField = rawFields.find((f) => f.number === 2)
+    return {
+      fullName,
+      keyType: keyField ? resolveFieldType(keyField) : 'string',
+      valType: valField ? resolveFieldType(valField) : 'string'
+    }
+  }
+
+  const fields: ProtoField[] = []
+  for (const rf of rawFields) {
+    const resolvedType = resolveFieldType(rf)
+    const mapEntry =
+      rf.label === 3 && rf.typeNum === 11
+        ? nestedMapEntries.get(resolvedType) ||
+          nestedMapEntries.get(qualifyName(fullName, resolvedType))
+        : undefined
+    if (mapEntry) {
+      fields.push({
+        name: rf.name,
+        type: 'map',
+        number: rf.number,
+        repeated: false,
+        mapKeyType: mapEntry.keyType,
+        mapValType: mapEntry.valType
+      })
+    } else {
+      fields.push({
+        name: rf.name,
+        type: resolvedType,
+        number: rf.number,
+        repeated: rf.label === 3
+      })
+    }
+  }
+
+  const msg: ProtoMessage = { name, fullName, fields }
+  messages[fullName] = msg
+  if (!messages[name]) messages[name] = msg
+  return null
+}
+
+function decodeServiceDescriptorProto(
+  buf: Uint8Array,
+  pkg: string,
+  depth: number
+): ProtoService | null {
+  let name = ''
+  const methods: ProtoMethod[] = []
+  const methodBuffers: Uint8Array[] = []
+
+  walkRawWire(
+    buf,
+    (fn, wt, _v, bytes) => {
+      if (fn === 1 && wt === 2 && bytes) name = textDec.decode(bytes)
+      else if (fn === 2 && wt === 2 && bytes) methodBuffers.push(bytes)
+    },
+    depth
+  )
+
+  if (!name) return null
+  const fullName = qualifyName(pkg, name)
+  for (const mb of methodBuffers) {
+    let mName = ''
+    let inputType = ''
+    let outputType = ''
+    let clientStreaming = false
+    let serverStreaming = false
+    walkRawWire(
+      mb,
+      (mfn, mwt, mv, mbytes) => {
+        if (mfn === 1 && mwt === 2 && mbytes) mName = textDec.decode(mbytes)
+        else if (mfn === 2 && mwt === 2 && mbytes) inputType = textDec.decode(mbytes).replace(/^\./, '')
+        else if (mfn === 3 && mwt === 2 && mbytes) outputType = textDec.decode(mbytes).replace(/^\./, '')
+        else if (mfn === 5 && mwt === 0) clientStreaming = mv !== 0n
+        else if (mfn === 6 && mwt === 0) serverStreaming = mv !== 0n
+      },
+      depth + 1
+    )
+    if (mName) {
+      methods.push({
+        name: mName,
+        serviceName: fullName,
+        fullPath: `/${fullName}/${mName}`,
+        inputType,
+        outputType,
+        clientStreaming,
+        serverStreaming
+      })
+    }
+  }
+
+  return { name, fullName, methods }
+}
+
+export function decodeFileDescriptorProtoWithDeps(bytes: Uint8Array): {
+  schema: ProtoSchema
+  name: string
+  dependencies: string[]
+} {
+  let name = ''
+  let pkg = ''
+  let syntax = 'proto3'
+  const dependencies: string[] = []
+  const msgBuffers: Uint8Array[] = []
+  const enumBuffers: Uint8Array[] = []
+  const svcBuffers: Uint8Array[] = []
+
+  walkRawWire(
+    bytes,
+    (fn, wt, _v, valBytes) => {
+      if (!valBytes || wt !== 2) return
+      if (fn === 1) name = textDec.decode(valBytes)
+      else if (fn === 2) pkg = textDec.decode(valBytes)
+      else if (fn === 3) dependencies.push(textDec.decode(valBytes))
+      else if (fn === 4) msgBuffers.push(valBytes)
+      else if (fn === 5) enumBuffers.push(valBytes)
+      else if (fn === 6) svcBuffers.push(valBytes)
+      else if (fn === 12) syntax = textDec.decode(valBytes) || 'proto3'
+    },
+    0
+  )
+
+  const messages: Record<string, ProtoMessage> = {}
+  const enums: Record<string, ProtoEnum> = {}
+  const services: ProtoService[] = []
+
+  for (const eb of enumBuffers) decodeEnumDescriptorProto(eb, pkg, enums, 1)
+  for (const mb of msgBuffers) decodeDescriptorProto(mb, pkg, messages, enums, 1)
+  for (const sb of svcBuffers) {
+    const svc = decodeServiceDescriptorProto(sb, pkg, 1)
+    if (svc) services.push(svc)
+  }
+
+  return {
+    schema: { syntax, pkg, services, messages, enums },
+    name,
+    dependencies
+  }
+}
+
+export function decodeFileDescriptorProtoBytes(bytes: Uint8Array): ProtoSchema {
+  return decodeFileDescriptorProtoWithDeps(bytes).schema
 }

@@ -9,12 +9,6 @@ import {
 } from '../shared/json-highlight'
 import { extractLlmDelta } from '../shared/llm-stream'
 import {
-  buildSampleProtoPayload,
-  parseProtoSchema,
-  type ProtoSchema,
-  SAMPLE_GRPC_PROTO
-} from '../shared/proto-parser'
-import {
   copyText,
   formatBytes,
   formatTimeAgo,
@@ -26,7 +20,6 @@ import type {
   CookieEntry,
   DiscoveredRoute,
   EnvNetworkOverride,
-  GrpcCallResult,
   HistoryEntry,
   HttpMethod,
   MockRouteRule,
@@ -53,12 +46,30 @@ import {
   renderTruncationNotice,
   truncateCodePoints
 } from '../shared/ui-components'
+import {
+  applyGrpcStreamEvent,
+  createGrpcStudioState,
+  renderGrpcStudio
+} from './views/grpc-studio'
+import {
+  createMcpStudioState,
+  discoverMcpStudio,
+  renderMcpStudio
+} from './views/mcp-studio'
+import {
+  applyProxyHit,
+  applyProxyStatus,
+  createProxyViewState,
+  renderProxyView
+} from './views/proxy-view'
 
 mountStudioStyles('API Studio')
 
 type PanelTab = 'files' | 'history' | 'streams' | 'webhooks' | 'import'
+type ServerSubTab = 'webhooks' | 'mocks' | 'proxy'
 
 let activeTab: PanelTab = 'files'
+let serverSubTab: ServerSubTab = 'mocks'
 let workspace: WorkspaceSnapshot | null = null
 let refreshingWorkspace = false
 let discoveredRoutes: DiscoveredRoute[] = []
@@ -92,6 +103,33 @@ let streamMessages: StreamMessage[] = []
 let streamNewestFirst = true
 let streamDraft = '{"type":"ping"}'
 
+// WebSocket polish state: Subprotocols, Saved Message Presets, Auto-Reconnect
+interface WsMessagePreset {
+  id: string
+  label: string
+  payload: string
+}
+const WS_MAX_RECONNECT_ATTEMPTS = 5
+let wsProtocolsRaw = ''
+let wsAutoReconnect = false
+let wsManualDisconnect = false
+let wsReconnectAttempt = 0
+let wsReconnectTimer: number | null = null
+let wsPresets: WsMessagePreset[] = [
+  { id: 'ws-preset-ping', label: 'ping', payload: '{"type":"ping"}' },
+  {
+    id: 'ws-preset-sub',
+    label: 'subscribe',
+    payload: '{"type":"subscribe","channel":"updates"}'
+  }
+]
+
+// SSE polish state: event: type filter & Last-Event-ID resume
+let sseEventFilter = ''
+let sseLastEventId = ''
+let sseLastEventIdInputEl: HTMLInputElement | null = null
+let sseEventPillsEl: HTMLDivElement | null = null
+
 // Live AI / LLM SSE stream reassembly state
 const MAX_LLM_ASSEMBLED_CHARS = 200_000
 let llmProvider = ''
@@ -108,40 +146,10 @@ let llmPreEl: HTMLPreElement | null = null
 let llmRafId: number | null = null
 let streamClearBtnEl: HTMLButtonElement | null = null
 
-// MCP Server Inspector state
-interface McpToolDef {
-  name: string
-  description?: string
-  inputSchema?: Record<string, unknown>
-}
-let mcpDiscoveredUrl = ''
-let mcpSessionId = ''
-let mcpServerInfo = ''
-let mcpTools: McpToolDef[] = []
-let mcpResources: { uri: string; name?: string }[] = []
-let mcpSelectedTool = ''
-let mcpArgsJson = '{}'
-let mcpBusy = false
-let mcpLastOutput = ''
-let mcpLastLatencyMs = 0
-
-// gRPC / Protobuf Unary Inspector state
-let grpcProtoText = SAMPLE_GRPC_PROTO
-let grpcLastParsedProto = SAMPLE_GRPC_PROTO
-let grpcSchema: ProtoSchema = parseProtoSchema(SAMPLE_GRPC_PROTO)
-let grpcSelectedKey = grpcSchema.services[0]?.methods[0]
-  ? `${grpcSchema.services[0].fullName}/${grpcSchema.services[0].methods[0].name}`
-  : ''
-let grpcPayloadJson = grpcSchema.services[0]?.methods[0]
-  ? JSON.stringify(
-      buildSampleProtoPayload(grpcSchema, grpcSchema.services[0].methods[0].inputType),
-      null,
-      2
-    )
-  : '{}'
-let grpcBusy = false
-let grpcAbort: AbortController | null = null
-let grpcResult: GrpcCallResult | null = null
+// Modular Milestone B View States
+const mcpState = createMcpStudioState()
+const grpcState = createGrpcStudioState()
+const proxyState = createProxyViewState()
 
 let showAllMockRoutes = false
 let webhookStatus: WebhookServerStatus = {
@@ -463,13 +471,25 @@ function renderHeader(): void {
 
   const mockPill = document.createElement('button')
   mockPill.type = 'button'
-  mockPill.className = `pill-status${webhookStatus.running ? ' ok' : ''}`
-  mockPill.textContent = webhookStatus.running ? `Mock :${webhookStatus.port}` : 'Mock Off'
-  mockPill.title = webhookStatus.running
-    ? `Mock & Webhook Server running at ${webhookStatus.url}`
-    : 'Open Mock & Webhook tab'
+  const proxyRunning = proxyState.status.running && proxyState.status.port !== null
+  const anyServerRunning = webhookStatus.running || proxyRunning
+  mockPill.className = `pill-status${anyServerRunning ? ' ok' : ''}`
+  if (webhookStatus.running && proxyRunning) {
+    mockPill.textContent = `Mock :${webhookStatus.port} · Proxy :${proxyState.status.port}`
+    mockPill.title = `Mock Server (${webhookStatus.url}) and Recording Proxy (${proxyState.status.url}) active`
+  } else if (webhookStatus.running) {
+    mockPill.textContent = `Mock :${webhookStatus.port}`
+    mockPill.title = `Mock & Webhook Server running at ${webhookStatus.url}`
+  } else if (proxyRunning) {
+    mockPill.textContent = `Proxy :${proxyState.status.port}`
+    mockPill.title = `Recording Proxy running at ${proxyState.status.url}`
+  } else {
+    mockPill.textContent = 'Mock Off'
+    mockPill.title = 'Open Mock, Webhook & Proxy tab'
+  }
   mockPill.addEventListener('click', () => {
     activeTab = 'webhooks'
+    if (proxyRunning && !webhookStatus.running) serverSubTab = 'proxy'
     renderTabs()
     renderBody()
   })
@@ -480,13 +500,14 @@ function renderHeader(): void {
 
 function renderTabs(): void {
   tabBar.textContent = ''
+  const serverBadgeCount = webhookStatus.hits.length + proxyState.status.entries.length
   const tabs: { id: PanelTab; label: string }[] = [
     { id: 'files', label: `Files (${workspace?.files.length ?? 0})` },
     { id: 'history', label: `History (${history.length})` },
-    { id: 'streams', label: 'WS/SSE' },
+    { id: 'streams', label: 'Streams' },
     {
       id: 'webhooks',
-      label: `Mock${webhookStatus.hits.length ? ` (${webhookStatus.hits.length})` : ''}`
+      label: `Mock/Proxy${serverBadgeCount ? ` (${serverBadgeCount})` : ''}`
     },
     { id: 'import', label: 'Env/Import' }
   ]
@@ -1308,11 +1329,12 @@ function renderHistoryTab(): void {
   body.append(detail)
 }
 
-function buildStreamMessageNode(m: StreamMessage): HTMLDivElement {
+function buildStreamMessageNode(m: StreamMessage, deferred = false): HTMLDivElement {
   const row = document.createElement('div')
+  row.className = deferred ? 'cv-row' : ''
   row.style.cssText = 'border-block-end:1px solid var(--as-border);padding-block-end:5px;'
   const meta = document.createElement('div')
-  meta.className = 'row'
+  meta.className = 'row wrap'
   const dir = document.createElement('span')
   dir.className = `badge ${m.direction === 'in' ? 'st-2xx' : m.direction === 'out' ? 'st-3xx' : 'm-HEAD'}`
   dir.textContent =
@@ -1326,12 +1348,28 @@ function buildStreamMessageNode(m: StreamMessage): HTMLDivElement {
   t.style.fontSize = '0.72rem'
   t.textContent = new Date(m.timestamp).toLocaleTimeString()
   meta.append(dir, t)
+  if (m.eventId) {
+    const idPill = document.createElement('span')
+    idPill.className = 'badge m-HEAD'
+    idPill.textContent = `id:${truncateCodePoints(m.eventId, 24)}`
+    idPill.title = `SSE Event ID: ${m.eventId}`
+    meta.append(idPill)
+  }
   const data = document.createElement('pre')
   data.className = 'mono'
   data.style.cssText = 'margin:3px 0 0;white-space:pre-wrap;word-break:break-word;'
   data.textContent = m.data
   row.append(meta, data)
   return row
+}
+
+function matchesSseEventFilter(m: StreamMessage): boolean {
+  if (streamKind !== 'sse') return true
+  const q = sseEventFilter.trim().toLowerCase()
+  if (!q) return true
+  if (m.direction !== 'in') return true
+  const evType = (m.eventType || 'message').toLowerCase()
+  return evType.includes(q)
 }
 
 function getActiveStreamConn(): StreamStatus | undefined {
@@ -1341,12 +1379,42 @@ function getActiveStreamConn(): StreamStatus | undefined {
   )
 }
 
+function cancelWsReconnect(): void {
+  if (wsReconnectTimer !== null) {
+    window.clearTimeout(wsReconnectTimer)
+    wsReconnectTimer = null
+  }
+  wsReconnectAttempt = 0
+}
+
+function inferWsPresetLabel(payload: string): string {
+  const trimmed = payload.trim()
+  if (!trimmed) return 'frame'
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>
+      for (const key of ['type', 'action', 'event', 'method', 'op']) {
+        if (typeof obj[key] === 'string' && obj[key].trim()) {
+          return truncateCodePoints(obj[key].trim(), 18)
+        }
+      }
+    }
+  } catch {
+    // fallback to raw snippet
+  }
+  return truncateCodePoints(trimmed.replace(/\s+/g, ' '), 18)
+}
+
 function updateStreamStatusText(): void {
   if (!streamStatusLabelEl) return
   const activeConn = getActiveStreamConn()
   const latest = streamConnections.find((c) => c.connectionId === activeStreamId)
   if (activeConn) {
-    streamStatusLabelEl.textContent = `${activeConn.kind.toUpperCase()} ${activeConn.state} · ${plural(streamMessages.length, 'frame')}`
+    const protoSuffix = activeConn.protocol ? ` · proto ${activeConn.protocol}` : ''
+    streamStatusLabelEl.textContent = `${activeConn.kind.toUpperCase()} ${activeConn.state}${protoSuffix} · ${plural(streamMessages.length, 'frame')}`
+  } else if (wsReconnectTimer !== null) {
+    streamStatusLabelEl.textContent = `Reconnecting (${wsReconnectAttempt}/${WS_MAX_RECONNECT_ATTEMPTS})… · ${plural(streamMessages.length, 'frame')}`
   } else if (latest?.state === 'error' && latest.error) {
     streamStatusLabelEl.textContent = `${latest.kind.toUpperCase()} error: ${latest.error}`
   } else {
@@ -1362,18 +1430,6 @@ function resetLlmMetrics(startNow = false): void {
   llmStreamStartMs = startNow ? Date.now() : 0
   llmFirstTokenMs = 0
   llmLastTokenMs = 0
-}
-
-function resetMcpState(): void {
-  mcpDiscoveredUrl = ''
-  mcpSessionId = ''
-  mcpServerInfo = ''
-  mcpTools = []
-  mcpResources = []
-  mcpSelectedTool = ''
-  mcpArgsJson = '{}'
-  mcpLastOutput = ''
-  mcpLastLatencyMs = 0
 }
 
 function updateLlmInspectorBox(): void {
@@ -1451,227 +1507,147 @@ function parseRawHeaders(raw: string): Record<string, string> {
   return headers
 }
 
-async function discoverMcpServer(): Promise<void> {
-  const targetUrl = streamUrl.trim()
-  if (mcpBusy || !targetUrl) return
-  resetMcpState()
-  mcpBusy = true
-  if (activeTab === 'streams') renderBody()
-  const hdrs = parseRawHeaders(streamHeadersRaw)
-  const envName = workspace?.activeEnv
-  try {
-    const initRes = await orca.plugin.request('mcp.call', {
-      url: targetUrl,
-      method: 'initialize',
-      params: {
-        protocolVersion: '2025-03-26',
-        capabilities: {},
-        clientInfo: { name: 'orca-api-studio', version: '1.1.0' }
-      },
-      headers: hdrs,
-      ...(envName ? { envName } : {})
-    })
-    if (!initRes.ok) {
-      mcpLastOutput = initRes.error?.message || `HTTP ${initRes.status}: ${initRes.rawBody}`
-      showToast(mcpLastOutput, 'err')
-      return
-    }
-    mcpDiscoveredUrl = targetUrl
-    mcpSessionId = initRes.sessionId || ''
-    const srv = (initRes.result as { serverInfo?: { name?: string; version?: string } } | undefined)
-      ?.serverInfo
-    mcpServerInfo = srv?.name ? `${srv.name}${srv.version ? ` v${srv.version}` : ''}` : 'MCP Server'
-
-    const [toolsRes, resRes] = await Promise.allSettled([
-      orca.plugin.request('mcp.call', {
-        url: targetUrl,
-        method: 'tools/list',
-        params: {},
-        headers: hdrs,
-        ...(mcpSessionId ? { sessionId: mcpSessionId } : {}),
-        ...(envName ? { envName } : {})
-      }),
-      orca.plugin.request('mcp.call', {
-        url: targetUrl,
-        method: 'resources/list',
-        params: {},
-        headers: hdrs,
-        ...(mcpSessionId ? { sessionId: mcpSessionId } : {}),
-        ...(envName ? { envName } : {})
-      })
-    ])
-
-    if (toolsRes.status === 'fulfilled' && toolsRes.value.ok) {
-      const rawTools = (toolsRes.value.result as { tools?: McpToolDef[] } | undefined)?.tools
-      mcpTools = Array.isArray(rawTools) ? rawTools : []
-      if (mcpTools[0]) {
-        mcpSelectedTool = mcpTools[0].name
-        mcpArgsJson = buildMcpSampleArgs(mcpTools[0].inputSchema)
-      }
-    }
-    if (resRes.status === 'fulfilled' && resRes.value.ok) {
-      const rawR = (resRes.value.result as { resources?: { uri: string; name?: string }[] } | undefined)
-        ?.resources
-      mcpResources = Array.isArray(rawR) ? rawR : []
-    }
-    mcpLastLatencyMs = initRes.latencyMs
-    mcpLastOutput = JSON.stringify(initRes.result ?? {}, null, 2)
-    showToast(
-      `Connected to ${mcpServerInfo}: ${plural(mcpTools.length, 'tool')}, ${plural(mcpResources.length, 'resource')}`,
-      'ok'
-    )
-  } catch (err) {
-    showToast(err instanceof Error ? err.message : 'MCP connection failed', 'err')
-  } finally {
-    mcpBusy = false
-    if (activeTab === 'streams' && streamKind === 'mcp') renderBody()
-  }
-}
-
-function buildMcpSampleArgs(schema?: Record<string, unknown>): string {
-  const props = schema?.properties as Record<string, { type?: string }> | undefined
-  if (!props || typeof props !== 'object') return '{}'
-  const out: Record<string, unknown> = {}
-  for (const [k, def] of Object.entries(props)) {
-    const t = def?.type
-    if (t === 'number' || t === 'integer') out[k] = 0
-    else if (t === 'boolean') out[k] = false
-    else if (t === 'array') out[k] = []
-    else if (t === 'object') out[k] = {}
-    else out[k] = ''
-  }
-  return JSON.stringify(out, null, 2)
-}
-
-async function invokeMcpTool(): Promise<void> {
-  const targetUrl = streamUrl.trim()
-  if (mcpBusy || !mcpSelectedTool || !targetUrl) return
-  let parsedArgs: Record<string, unknown> = {}
-  try {
-    const raw = mcpArgsJson.trim()
-    parsedArgs = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
-  } catch {
-    showToast('MCP tool arguments must be valid JSON.', 'err')
-    return
-  }
-  const sessionToSend = mcpDiscoveredUrl === targetUrl ? mcpSessionId : ''
-  mcpBusy = true
-  if (activeTab === 'streams') renderBody()
-  try {
-    const res = await orca.plugin.request('mcp.call', {
-      url: targetUrl,
-      method: 'tools/call',
-      params: { name: mcpSelectedTool, arguments: parsedArgs },
-      headers: parseRawHeaders(streamHeadersRaw),
-      ...(sessionToSend ? { sessionId: sessionToSend } : {}),
-      ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-    })
-    mcpLastLatencyMs = res.latencyMs
-    if (res.ok) {
-      mcpLastOutput = JSON.stringify(res.result ?? {}, null, 2)
-      showToast(`${mcpSelectedTool} completed in ${res.latencyMs} ms`, 'ok')
-    } else {
-      mcpLastOutput = JSON.stringify(res.error || { status: res.status, body: res.rawBody }, null, 2)
-      showToast(res.error?.message || `MCP error (${res.status})`, 'err')
-    }
-  } catch (err) {
-    showToast(err instanceof Error ? err.message : 'MCP tool call failed', 'err')
-  } finally {
-    mcpBusy = false
-    if (activeTab === 'streams' && streamKind === 'mcp') renderBody()
-  }
-}
-
-function listUnaryGrpcMethods(schema: ProtoSchema) {
-  const out: { key: string; serviceName: string; methodName: string; inputType: string; outputType: string; streaming: boolean }[] = []
-  for (const s of schema.services) {
-    for (const m of s.methods) {
-      out.push({
-        key: `${s.fullName}/${m.name}`,
-        serviceName: s.fullName,
-        methodName: m.name,
-        inputType: m.inputType,
-        outputType: m.outputType,
-        streaming: m.clientStreaming || m.serverStreaming
-      })
-    }
-  }
-  return out
-}
-
-async function invokeGrpcCall(): Promise<void> {
-  if (grpcBusy) {
-    grpcAbort?.abort()
-    return
-  }
+async function connectActiveStream(isReconnect = false): Promise<void> {
+  if (streamKind !== 'ws' && streamKind !== 'sse') return
   const targetUrl = streamUrl.trim()
   if (!targetUrl) {
-    showToast('Enter a gRPC server URL first (e.g. http://127.0.0.1:50051).', 'warn')
+    showToast('Enter a WebSocket or SSE endpoint URL first.', 'warn')
     return
   }
-  if (grpcProtoText !== grpcLastParsedProto) {
-    try {
-      grpcSchema = parseProtoSchema(grpcProtoText)
-      grpcLastParsedProto = grpcProtoText
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to parse .proto schema.', 'err')
+  if (!isReconnect) {
+    wsManualDisconnect = false
+    cancelWsReconnect()
+  }
+  const headers = parseRawHeaders(streamHeadersRaw)
+  const protocols =
+    streamKind === 'ws'
+      ? wsProtocolsRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : []
+  const lastEventId = streamKind === 'sse' ? sseLastEventId.trim() : ''
+  const status = await orca.plugin.request('stream.connect', {
+    kind: streamKind === 'sse' ? 'sse' : 'ws',
+    url: targetUrl,
+    headers,
+    ...(protocols.length > 0 ? { protocols } : {}),
+    ...(lastEventId ? { lastEventId } : {}),
+    ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+  })
+  resetLlmMetrics(true)
+  activeStreamId = status.connectionId
+  streamConnections = [
+    status,
+    ...streamConnections.filter((c) => c.connectionId !== status.connectionId)
+  ]
+  if (activeTab === 'streams') renderBody()
+}
+
+function scheduleWsReconnect(): void {
+  if (
+    streamKind !== 'ws' ||
+    !wsAutoReconnect ||
+    wsManualDisconnect ||
+    wsReconnectTimer !== null ||
+    getActiveStreamConn()
+  ) {
+    return
+  }
+  if (wsReconnectAttempt >= WS_MAX_RECONNECT_ATTEMPTS) {
+    showToast(`WebSocket auto-reconnect stopped after ${WS_MAX_RECONNECT_ATTEMPTS} attempts.`, 'warn')
+    updateStreamStatusText()
+    return
+  }
+  const delayMs = Math.min(16_000, 1000 * 2 ** wsReconnectAttempt)
+  wsReconnectAttempt += 1
+  updateStreamStatusText()
+  wsReconnectTimer = window.setTimeout(async () => {
+    wsReconnectTimer = null
+    if (!wsAutoReconnect || wsManualDisconnect || streamKind !== 'ws' || getActiveStreamConn()) {
+      updateStreamStatusText()
       return
     }
-  }
-  const methods = listUnaryGrpcMethods(grpcSchema)
-  const chosen = methods.find((m) => m.key === grpcSelectedKey) || methods[0]
-  if (!chosen) {
-    showToast('Paste a .proto schema with at least one service rpc and click Parse.', 'warn')
-    return
-  }
-  grpcSelectedKey = chosen.key
-  if (chosen.streaming) {
-    showToast('Streaming RPCs are not supported yet — choose a unary RPC method.', 'warn')
-    return
-  }
-  const trimmedPay = grpcPayloadJson.trim()
-  if (trimmedPay) {
     try {
-      const parsed = JSON.parse(trimmedPay)
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        showToast('gRPC request payload must be a JSON object.', 'err')
-        return
-      }
+      await connectActiveStream(true)
     } catch {
-      showToast('gRPC request payload must be valid JSON.', 'err')
-      return
+      scheduleWsReconnect()
     }
+  }, delayMs)
+}
+
+function renderSseEventPills(): void {
+  const host = sseEventPillsEl
+  if (!host) return
+  host.textContent = ''
+  if (streamKind !== 'sse') return
+
+  const types = new Set<string>()
+  for (const m of streamMessages) {
+    if (m.direction === 'in') types.add(m.eventType || 'message')
   }
-  grpcBusy = true
-  grpcAbort = new AbortController()
-  if (activeTab === 'streams' && streamKind === 'grpc') renderBody()
-  try {
-    const res = await orca.plugin.request(
-      'grpc.call',
-      {
-        targetUrl,
-        protoText: grpcProtoText,
-        serviceName: chosen.serviceName,
-        methodName: chosen.methodName,
-        payloadJson: grpcPayloadJson,
-        metadata: parseRawHeaders(streamHeadersRaw),
-        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-      },
-      { signal: grpcAbort.signal }
-    )
-    grpcResult = res
-    showToast(
-      res.ok
-        ? `gRPC ${res.grpcStatusName} in ${res.latencyMs} ms`
-        : res.error || `gRPC ${res.grpcStatusName} (${res.grpcStatus})`,
-      res.ok ? 'ok' : 'err'
-    )
-  } catch (err) {
-    showToast(err instanceof Error ? err.message : 'gRPC invocation failed', 'err')
-  } finally {
-    grpcBusy = false
-    grpcAbort = null
-    if (activeTab === 'streams' && streamKind === 'grpc') renderBody()
+  if (types.size === 0) return
+
+  const makePill = (label: string, value: string) => {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'sm ghost'
+    const isActive = sseEventFilter.trim().toLowerCase() === value.toLowerCase()
+    b.setAttribute('aria-pressed', String(isActive))
+    if (isActive) {
+      b.style.borderColor = 'var(--as-primary)'
+      b.style.color = 'var(--as-primary)'
+    }
+    b.textContent = label
+    b.addEventListener('click', () => {
+      sseEventFilter = value
+      const filterInp = body.querySelector<HTMLInputElement>('[data-sse-filter="true"]')
+      if (filterInp) filterInp.value = value
+      renderSseEventPills()
+      renderStreamLogBox()
+    })
+    return b
+  }
+
+  host.append(makePill('All', ''))
+  for (const t of [...types].slice(0, 8)) {
+    host.append(makePill(t, t))
+  }
+}
+
+function renderStreamLogBox(): void {
+  const logBox = streamLogBoxEl
+  if (!logBox) return
+  logBox.textContent = ''
+  const activeConn = getActiveStreamConn()
+  const filtered = streamMessages.filter(matchesSseEventFilter)
+
+  if (filtered.length === 0) {
+    const e = document.createElement('div')
+    e.className = 'empty-state'
+    if (streamMessages.length > 0 && sseEventFilter.trim()) {
+      e.textContent = `No SSE events matching "${sseEventFilter}".`
+    } else if (activeConn?.state === 'connecting') {
+      e.append(createIcon('spinner', 16))
+      const t = document.createElement('span')
+      t.textContent = `Connecting to ${activeConn.url}…`
+      e.append(t)
+    } else if (activeConn?.state === 'open') {
+      e.textContent = `Connected (${activeConn.kind.toUpperCase()}) — waiting for live messages…`
+    } else {
+      e.textContent = 'Connect to a WebSocket or SSE endpoint to stream live messages here.'
+    }
+    logBox.append(e)
+    return
+  }
+
+  const slice = filtered.slice(0, 150)
+  const ordered = streamNewestFirst ? slice : [...slice].reverse()
+  ordered.forEach((m, idx) => {
+    logBox.append(buildStreamMessageNode(m, idx >= 40))
+  })
+  if (filtered.length > 150) {
+    logBox.append(renderTruncationNotice(150, filtered.length, 'messages'))
   }
 }
 
@@ -1684,7 +1660,9 @@ function renderStreamsTab(): void {
   row1.className = 'row wrap'
   const kindSel = document.createElement('select')
   kindSel.setAttribute('aria-label', 'Stream, MCP, or gRPC protocol')
-  kindSel.disabled = Boolean(activeConn || grpcBusy || mcpBusy)
+  kindSel.disabled = Boolean(
+    activeConn || grpcState.busy || grpcState.activeStreamId || mcpState.busy
+  )
   for (const [val, txt] of [
     ['ws', 'WebSocket'],
     ['sse', 'SSE / AI Stream'],
@@ -1698,12 +1676,19 @@ function renderStreamsTab(): void {
     kindSel.append(opt)
   }
   kindSel.addEventListener('change', () => {
+    cancelWsReconnect()
     const next = kindSel.value
     streamKind =
       next === 'sse' ? 'sse' : next === 'mcp' ? 'mcp' : next === 'grpc' ? 'grpc' : 'ws'
-    if (streamKind === 'grpc' && (streamUrl.startsWith('ws') || streamUrl.endsWith('/mcp') || streamUrl.endsWith('/events'))) {
+    if (
+      streamKind === 'grpc' &&
+      (streamUrl.startsWith('ws') || streamUrl.endsWith('/mcp') || streamUrl.endsWith('/events'))
+    ) {
       streamUrl = 'http://127.0.0.1:50051'
-    } else if (streamKind === 'mcp' && (streamUrl.startsWith('ws') || streamUrl.endsWith('/events') || streamUrl.includes(':50051'))) {
+    } else if (
+      streamKind === 'mcp' &&
+      (streamUrl.startsWith('ws') || streamUrl.endsWith('/events') || streamUrl.includes(':50051'))
+    ) {
       streamUrl = 'http://localhost:3000/mcp'
     } else if (streamKind === 'sse' && streamUrl.startsWith('ws')) {
       streamUrl = streamUrl.replace(/^ws/, 'http')
@@ -1736,202 +1721,60 @@ function renderStreamsTab(): void {
   )
   urlInp.addEventListener('input', () => {
     streamUrl = urlInp.value
-    if (streamKind === 'mcp' && mcpDiscoveredUrl && streamUrl.trim() !== mcpDiscoveredUrl) {
-      resetMcpState()
-    }
   })
 
   if (streamKind === 'grpc') {
-    const callBtn = document.createElement('button')
-    callBtn.type = 'button'
-    callBtn.className = grpcBusy ? 'sm danger' : 'sm primary'
-    callBtn.textContent = grpcBusy ? 'Cancel' : 'Invoke RPC'
-    callBtn.addEventListener('click', () => void invokeGrpcCall())
-    urlInp.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !grpcBusy) {
-        e.preventDefault()
-        void invokeGrpcCall()
+    row1.append(kindSel, urlInp)
+    const grpcOpts = {
+      state: grpcState,
+      get url() {
+        return streamUrl
+      },
+      get headersRaw() {
+        return streamHeadersRaw
+      },
+      get workspace() {
+        return workspace
+      },
+      activeEnv: () => workspace?.activeEnv,
+      onRequestRerender: () => {
+        if (activeTab === 'streams' && streamKind === 'grpc') renderBody()
       }
-    })
-    row1.append(kindSel, urlInp, callBtn)
-    form.append(row1)
-
-    const protoHead = document.createElement('div')
-    protoHead.className = 'row wrap'
-    const protoLbl = document.createElement('span')
-    protoLbl.className = 'field-label grow'
-    protoLbl.style.margin = '0'
-    protoLbl.textContent = '.proto Schema (Unary HTTP/2)'
-    const sampleBtn = document.createElement('button')
-    sampleBtn.type = 'button'
-    sampleBtn.className = 'sm ghost'
-    sampleBtn.textContent = 'Sample'
-    sampleBtn.addEventListener('click', () => {
-      grpcProtoText = SAMPLE_GRPC_PROTO
-      grpcLastParsedProto = SAMPLE_GRPC_PROTO
-      grpcSchema = parseProtoSchema(grpcProtoText)
-      const methods = listUnaryGrpcMethods(grpcSchema)
-      grpcSelectedKey = methods[0]?.key || ''
-      grpcPayloadJson = methods[0]
-        ? JSON.stringify(buildSampleProtoPayload(grpcSchema, methods[0].inputType), null, 2)
-        : '{}'
-      renderBody()
-    })
-    const parseBtn = document.createElement('button')
-    parseBtn.type = 'button'
-    parseBtn.className = 'sm'
-    parseBtn.textContent = 'Parse .proto'
-    parseBtn.addEventListener('click', () => {
-      try {
-        grpcSchema = parseProtoSchema(grpcProtoText)
-        grpcLastParsedProto = grpcProtoText
-        const methods = listUnaryGrpcMethods(grpcSchema)
-        if (methods.length === 0) {
-          showToast('No service RPC definitions found in .proto schema.', 'warn')
-        } else {
-          if (!methods.some((m) => m.key === grpcSelectedKey)) {
-            grpcSelectedKey = methods[0].key
-            grpcPayloadJson = JSON.stringify(
-              buildSampleProtoPayload(grpcSchema, methods[0].inputType),
-              null,
-              2
-            )
-          }
-          showToast(`Parsed ${plural(methods.length, 'RPC method')}`, 'ok')
-        }
-        renderBody()
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to parse .proto schema.', 'err')
-      }
-    })
-    protoHead.append(protoLbl, sampleBtn, parseBtn)
-
-    const protoTa = document.createElement('textarea')
-    protoTa.className = 'code'
-    protoTa.rows = 5
-    protoTa.value = grpcProtoText
-    protoTa.setAttribute('aria-label', 'Protobuf .proto schema definition')
-    protoTa.addEventListener('input', () => {
-      grpcProtoText = protoTa.value
-    })
-    form.append(protoHead, protoTa)
-
-    const methods = listUnaryGrpcMethods(grpcSchema)
-    if (methods.length > 0) {
-      const mSel = document.createElement('select')
-      mSel.className = 'mono'
-      mSel.setAttribute('aria-label', 'gRPC RPC method')
-      for (const m of methods) {
-        const o = document.createElement('option')
-        o.value = m.key
-        o.textContent = `${m.serviceName}/${m.methodName}${m.streaming ? ' (stream)' : ''}`
-        o.selected = m.key === grpcSelectedKey
-        mSel.append(o)
-      }
-      mSel.addEventListener('change', () => {
-        grpcSelectedKey = mSel.value
-        const chosen = methods.find((x) => x.key === grpcSelectedKey)
-        if (chosen) {
-          grpcPayloadJson = JSON.stringify(
-            buildSampleProtoPayload(grpcSchema, chosen.inputType),
-            null,
-            2
-          )
-        }
-        renderBody()
-      })
-      form.append(mSel)
     }
-
-    const payLbl = document.createElement('label')
-    const payId = nextUid('grpc-payload')
-    payLbl.htmlFor = payId
-    payLbl.className = 'field-label'
-    payLbl.textContent = 'Request Payload (JSON → Protobuf)'
-    const payTa = document.createElement('textarea')
-    payTa.id = payId
-    payTa.className = 'code'
-    payTa.rows = 4
-    payTa.value = grpcPayloadJson
-    payTa.addEventListener('input', () => {
-      grpcPayloadJson = payTa.value
-    })
-
-    const mdTa = document.createElement('textarea')
-    mdTa.className = 'code'
-    mdTa.rows = 2
-    mdTa.value = streamHeadersRaw
-    mdTa.setAttribute('aria-label', 'Optional gRPC metadata headers')
-    mdTa.placeholder = 'Optional metadata (one per line), e.g. authorization: Bearer {{API_TOKEN}}'
-    mdTa.addEventListener('input', () => {
-      streamHeadersRaw = mdTa.value
-    })
-    form.append(payLbl, payTa, mdTa)
+    form.append(row1, renderGrpcStudio(grpcOpts))
     body.append(form)
-
-    if (grpcResult) {
-      const resCard = document.createElement('div')
-      resCard.className = 'card stack-sm'
-      const rHead = document.createElement('div')
-      rHead.className = 'row wrap'
-      const stB = document.createElement('span')
-      stB.className = `badge ${grpcResult.ok ? 'st-2xx' : 'st-5xx'}`
-      stB.textContent = `gRPC ${grpcResult.grpcStatus} ${grpcResult.grpcStatusName}`
-      const lat = document.createElement('span')
-      lat.className = 'mono muted grow'
-      lat.textContent = `${grpcResult.latencyMs} ms`
-      const cpRes = document.createElement('button')
-      cpRes.type = 'button'
-      cpRes.className = 'sm ghost'
-      cpRes.textContent = 'Copy JSON'
-      const resText =
-        grpcResult.responseJson !== undefined
-          ? JSON.stringify(grpcResult.responseJson, null, 2)
-          : grpcResult.error || ''
-      cpRes.addEventListener('click', async () => {
-        await copyText(resText)
-        showToast('gRPC response copied', 'ok')
-      })
-      rHead.append(stB, lat, cpRes)
-      resCard.append(rHead)
-
-      if (grpcResult.error) {
-        const errEl = document.createElement('div')
-        errEl.className = 'field-error'
-        errEl.textContent = grpcResult.error
-        resCard.append(errEl)
-      }
-      if (grpcResult.responseJson !== undefined) {
-        const pre = document.createElement('pre')
-        pre.className = 'code-view'
-        pre.style.maxBlockSize = '220px'
-        renderHighlightedJson(pre, resText)
-        resCard.append(pre)
-      }
-      const trEntries = Object.entries(grpcResult.trailers || {})
-      if (trEntries.length > 0) {
-        const trPre = document.createElement('pre')
-        trPre.className = 'code-view'
-        trPre.style.maxBlockSize = '90px'
-        trPre.textContent = trEntries.map(([k, v]) => `${k}: ${v}`).join('\n')
-        resCard.append(trPre)
-      }
-      body.append(resCard)
-    }
     return
   }
 
   if (streamKind === 'mcp') {
+    const mcpOpts = {
+      state: mcpState,
+      get url() {
+        return streamUrl
+      },
+      get headersRaw() {
+        return streamHeadersRaw
+      },
+      activeEnv: () => workspace?.activeEnv,
+      onWorkspaceChanged: () => void refreshWorkspace(true),
+      onRequestRerender: () => {
+        if (activeTab === 'streams' && streamKind === 'mcp') renderBody()
+      }
+    }
     const discBtn = document.createElement('button')
     discBtn.type = 'button'
-    discBtn.className = 'sm primary'
-    discBtn.disabled = mcpBusy
-    discBtn.textContent = mcpBusy ? 'Connecting…' : 'Discover'
-    discBtn.addEventListener('click', () => void discoverMcpServer())
+    discBtn.className = mcpState.discoveredUrl ? 'sm' : 'sm ghost'
+    discBtn.disabled = mcpState.busy
+    discBtn.textContent = mcpState.busy
+      ? 'Connecting…'
+      : mcpState.discoveredUrl
+        ? 'Re-discover'
+        : 'Discover'
+    discBtn.addEventListener('click', () => void discoverMcpStudio(mcpOpts))
     urlInp.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault()
-        void discoverMcpServer()
+        void discoverMcpStudio(mcpOpts)
       }
     })
     row1.append(kindSel, urlInp, discBtn)
@@ -1947,114 +1790,7 @@ function renderStreamsTab(): void {
       streamHeadersRaw = hdrTa.value
     })
     form.append(hdrTa)
-    body.append(form)
-
-    if (mcpTools.length === 0) {
-      const empty = document.createElement('div')
-      empty.className = 'empty-state card'
-      const strong = document.createElement('strong')
-      strong.textContent = 'MCP Streamable HTTP Inspector'
-      const span = document.createElement('span')
-      span.textContent =
-        'Connect to any JSON-RPC 2.0 MCP HTTP endpoint to inspect tools/list, resources/list, and invoke tools live.'
-      empty.append(strong, span)
-      body.append(empty)
-    } else {
-      const toolCard = document.createElement('div')
-      toolCard.className = 'card stack-sm'
-      const tHead = document.createElement('div')
-      tHead.className = 'row wrap'
-      const srvBadge = document.createElement('span')
-      srvBadge.className = 'badge st-2xx'
-      srvBadge.textContent = mcpServerInfo || 'Connected'
-      const cnt = document.createElement('span')
-      cnt.className = 'muted mono grow'
-      cnt.textContent = `${plural(mcpTools.length, 'tool')} · ${plural(mcpResources.length, 'resource')}`
-      tHead.append(srvBadge, cnt)
-      toolCard.append(tHead)
-
-      const tSelId = nextUid('mcp-tool')
-      const tLbl = document.createElement('label')
-      tLbl.htmlFor = tSelId
-      tLbl.className = 'field-label'
-      tLbl.textContent = 'Tool'
-      const tSel = document.createElement('select')
-      tSel.id = tSelId
-      tSel.className = 'mono'
-      for (const tool of mcpTools) {
-        const o = document.createElement('option')
-        o.value = tool.name
-        o.textContent = tool.name
-        o.selected = tool.name === mcpSelectedTool
-        tSel.append(o)
-      }
-      tSel.addEventListener('change', () => {
-        mcpSelectedTool = tSel.value
-        const def = mcpTools.find((x) => x.name === mcpSelectedTool)
-        mcpArgsJson = buildMcpSampleArgs(def?.inputSchema)
-        renderBody()
-      })
-      toolCard.append(tLbl, tSel)
-
-      const activeDef = mcpTools.find((x) => x.name === mcpSelectedTool)
-      if (activeDef?.description) {
-        const desc = document.createElement('div')
-        desc.className = 'muted'
-        desc.style.fontSize = '0.75rem'
-        desc.textContent = activeDef.description
-        toolCard.append(desc)
-      }
-
-      const aId = nextUid('mcp-args')
-      const aLbl = document.createElement('label')
-      aLbl.htmlFor = aId
-      aLbl.className = 'field-label'
-      aLbl.textContent = 'Arguments (JSON)'
-      const aTa = document.createElement('textarea')
-      aTa.id = aId
-      aTa.className = 'code'
-      aTa.rows = 4
-      aTa.value = mcpArgsJson
-      aTa.addEventListener('input', () => {
-        mcpArgsJson = aTa.value
-      })
-
-      const callBtn = document.createElement('button')
-      callBtn.type = 'button'
-      callBtn.className = 'sm primary'
-      callBtn.style.alignSelf = 'flex-start'
-      callBtn.disabled = mcpBusy
-      callBtn.textContent = mcpBusy ? 'Calling…' : `Call ${mcpSelectedTool}`
-      callBtn.addEventListener('click', () => void invokeMcpTool())
-
-      toolCard.append(aLbl, aTa, callBtn)
-      body.append(toolCard)
-    }
-
-    if (mcpLastOutput) {
-      const outCard = document.createElement('div')
-      outCard.className = 'card stack-sm'
-      const oHead = document.createElement('div')
-      oHead.className = 'row'
-      const oTitle = document.createElement('strong')
-      oTitle.className = 'grow'
-      oTitle.textContent = `MCP Result (${mcpLastLatencyMs} ms)`
-      const cpOut = document.createElement('button')
-      cpOut.type = 'button'
-      cpOut.className = 'sm ghost'
-      cpOut.textContent = 'Copy'
-      cpOut.addEventListener('click', async () => {
-        await copyText(mcpLastOutput)
-        showToast('MCP output copied', 'ok')
-      })
-      oHead.append(oTitle, cpOut)
-      const pre = document.createElement('pre')
-      pre.className = 'code-view'
-      pre.style.maxBlockSize = '240px'
-      renderHighlightedJson(pre, mcpLastOutput)
-      outCard.append(oHead, pre)
-      body.append(outCard)
-    }
+    body.append(form, renderMcpStudio(mcpOpts))
     return
   }
 
@@ -2062,23 +1798,12 @@ function renderStreamsTab(): void {
     connBtn.disabled = true
     try {
       if (activeConn) {
+        wsManualDisconnect = true
+        cancelWsReconnect()
         await orca.plugin.request('stream.disconnect', { connectionId: activeConn.connectionId })
         return
       }
-      const headers = parseRawHeaders(streamHeadersRaw)
-      const status = await orca.plugin.request('stream.connect', {
-        kind: streamKind === 'sse' ? 'sse' : 'ws',
-        url: streamUrl,
-        headers,
-        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-      })
-      resetLlmMetrics(true)
-      activeStreamId = status.connectionId
-      streamConnections = [
-        status,
-        ...streamConnections.filter((c) => c.connectionId !== status.connectionId)
-      ]
-      renderBody()
+      await connectActiveStream(false)
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Connection failed', 'err')
       connBtn.disabled = false
@@ -2112,20 +1837,70 @@ function renderStreamsTab(): void {
   })
   form.append(hdrTa)
 
-  if (activeConn && activeConn.kind === 'ws' && activeConn.state === 'open') {
+  if (streamKind === 'ws') {
+    // WebSocket Subprotocols + Auto-Reconnect controls
+    const wsOptRow = document.createElement('div')
+    wsOptRow.className = 'row wrap'
+
+    const protoId = nextUid('ws-proto')
+    const protoLbl = document.createElement('label')
+    protoLbl.htmlFor = protoId
+    protoLbl.className = 'muted'
+    protoLbl.style.fontSize = '0.73rem'
+    protoLbl.textContent = 'Subprotocols'
+    const protoInp = document.createElement('input')
+    protoInp.id = protoId
+    protoInp.type = 'text'
+    protoInp.className = 'mono grow'
+    protoInp.style.minInlineSize = '120px'
+    protoInp.placeholder = 'graphql-transport-ws, chat.v2'
+    protoInp.value = wsProtocolsRaw
+    protoInp.disabled = Boolean(activeConn)
+    protoInp.addEventListener('input', () => {
+      wsProtocolsRaw = protoInp.value
+    })
+
+    const reconCb = document.createElement('input')
+    reconCb.type = 'checkbox'
+    reconCb.checked = wsAutoReconnect
+    reconCb.addEventListener('change', () => {
+      wsAutoReconnect = reconCb.checked
+      if (!wsAutoReconnect) {
+        cancelWsReconnect()
+        updateStreamStatusText()
+      }
+    })
+    const reconLbl = document.createElement('label')
+    reconLbl.className = 'row'
+    reconLbl.style.cursor = 'pointer'
+    reconLbl.style.fontSize = '0.74rem'
+    const reconTxt = document.createElement('span')
+    reconTxt.textContent = 'Auto-reconnect'
+    reconLbl.append(
+      createCheckboxHitbox(reconCb, 'Auto-reconnect WebSocket on unexpected disconnect'),
+      reconTxt
+    )
+
+    wsOptRow.append(protoLbl, protoInp, reconLbl)
+    form.append(wsOptRow)
+
+    // Message composer & Saved Message Presets
     const sendRow = document.createElement('div')
     sendRow.className = 'row wrap'
     const draftInp = document.createElement('input')
     draftInp.type = 'text'
     draftInp.className = 'mono'
-    draftInp.style.flex = '1 1 150px'
+    draftInp.style.flex = '1 1 140px'
     draftInp.value = streamDraft
-    draftInp.placeholder = 'Message to send…'
+    draftInp.placeholder = 'WebSocket message payload…'
     draftInp.setAttribute('aria-label', 'WebSocket message payload')
     draftInp.addEventListener('input', () => {
       streamDraft = draftInp.value
     })
+
+    const isWsOpen = Boolean(activeConn && activeConn.kind === 'ws' && activeConn.state === 'open')
     const doSendFrame = async () => {
+      if (!activeConn || activeConn.kind !== 'ws' || activeConn.state !== 'open') return
       sendBtn.disabled = true
       try {
         await orca.plugin.request('stream.send', {
@@ -2135,22 +1910,133 @@ function renderStreamsTab(): void {
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Send failed', 'err')
       } finally {
-        sendBtn.disabled = false
+        if (sendBtn.isConnected) sendBtn.disabled = false
       }
     }
     draftInp.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && isWsOpen) {
         e.preventDefault()
         void doSendFrame()
       }
     })
+
     const sendBtn = document.createElement('button')
     sendBtn.type = 'button'
-    sendBtn.className = 'sm primary'
+    sendBtn.className = isWsOpen ? 'sm primary' : 'sm'
+    sendBtn.disabled = !isWsOpen
     sendBtn.textContent = 'Send Frame'
     sendBtn.addEventListener('click', () => void doSendFrame())
-    sendRow.append(draftInp, sendBtn)
+
+    const savePresetBtn = document.createElement('button')
+    savePresetBtn.type = 'button'
+    savePresetBtn.className = 'sm ghost'
+    savePresetBtn.title = 'Save current payload as a quick WebSocket message preset'
+    savePresetBtn.append(createIcon('plus', 12))
+    const spTxt = document.createElement('span')
+    spTxt.textContent = 'Preset'
+    savePresetBtn.append(spTxt)
+    savePresetBtn.addEventListener('click', () => {
+      const payload = streamDraft.trim()
+      if (!payload) {
+        showToast('Enter a WebSocket payload before saving a preset.', 'warn')
+        return
+      }
+      if (wsPresets.some((p) => p.payload === payload)) {
+        showToast('That payload is already saved as a preset.', 'info')
+        return
+      }
+      wsPresets = [
+        ...wsPresets,
+        { id: nextUid('ws-preset'), label: inferWsPresetLabel(payload), payload }
+      ].slice(-12)
+      showToast('Saved WebSocket message preset', 'ok')
+      renderBody()
+    })
+
+    sendRow.append(draftInp, sendBtn, savePresetBtn)
     form.append(sendRow)
+
+    if (wsPresets.length > 0) {
+      const presetRow = document.createElement('div')
+      presetRow.className = 'row wrap'
+      presetRow.setAttribute('aria-label', 'Saved WebSocket message presets')
+      const pLbl = document.createElement('span')
+      pLbl.className = 'muted'
+      pLbl.style.fontSize = '0.72rem'
+      pLbl.textContent = 'Presets:'
+      presetRow.append(pLbl)
+
+      for (const preset of wsPresets) {
+        const chip = document.createElement('div')
+        chip.className = 'row'
+        chip.style.gap = '2px'
+
+        const loadBtn = document.createElement('button')
+        loadBtn.type = 'button'
+        loadBtn.className = 'sm ghost mono'
+        loadBtn.textContent = preset.label
+        loadBtn.title = isWsOpen
+          ? `Click to load (Shift+Click to send): ${preset.payload}`
+          : `Click to load payload: ${preset.payload}`
+        loadBtn.addEventListener('click', (e) => {
+          streamDraft = preset.payload
+          draftInp.value = preset.payload
+          draftInp.focus()
+          if (e.shiftKey && isWsOpen) void doSendFrame()
+        })
+
+        const delBtn = createIconButton({
+          icon: 'close',
+          label: `Delete preset ${preset.label}`,
+          onClick: () => {
+            wsPresets = wsPresets.filter((p) => p.id !== preset.id)
+            renderBody()
+          }
+        })
+
+        chip.append(loadBtn, delBtn)
+        presetRow.append(chip)
+      }
+      form.append(presetRow)
+    }
+  } else if (streamKind === 'sse') {
+    // SSE Last-Event-ID resume input (auto-populated from stream id: fields)
+    const sseRow = document.createElement('div')
+    sseRow.className = 'row wrap'
+
+    const leidId = nextUid('sse-last-id')
+    const leidLbl = document.createElement('label')
+    leidLbl.htmlFor = leidId
+    leidLbl.className = 'muted'
+    leidLbl.style.fontSize = '0.73rem'
+    leidLbl.textContent = 'Last-Event-ID'
+
+    const leidInp = document.createElement('input')
+    leidInp.id = leidId
+    leidInp.type = 'text'
+    leidInp.className = 'mono grow'
+    leidInp.style.minInlineSize = '120px'
+    leidInp.placeholder = 'Auto-filled from SSE id: field'
+    leidInp.value = sseLastEventId
+    leidInp.disabled = Boolean(activeConn)
+    sseLastEventIdInputEl = leidInp
+    leidInp.addEventListener('input', () => {
+      sseLastEventId = leidInp.value
+    })
+
+    const clrIdBtn = document.createElement('button')
+    clrIdBtn.type = 'button'
+    clrIdBtn.className = 'sm ghost'
+    clrIdBtn.textContent = 'Reset ID'
+    clrIdBtn.disabled = Boolean(activeConn) || !sseLastEventId
+    clrIdBtn.addEventListener('click', () => {
+      sseLastEventId = ''
+      leidInp.value = ''
+      clrIdBtn.disabled = true
+    })
+
+    sseRow.append(leidLbl, leidInp, clrIdBtn)
+    form.append(sseRow)
   }
 
   body.append(form)
@@ -2187,6 +2073,33 @@ function renderStreamsTab(): void {
   logHead.append(statusLabel, orderBtn, clearBtn)
   body.append(logHead)
 
+  if (streamKind === 'sse') {
+    const sseFilterBar = document.createElement('div')
+    sseFilterBar.className = 'filter-bar'
+
+    const filterInp = document.createElement('input')
+    filterInp.type = 'search'
+    filterInp.className = 'grow'
+    filterInp.dataset.sseFilter = 'true'
+    filterInp.placeholder = 'Filter SSE event: type (e.g. message, token, done)…'
+    filterInp.setAttribute('aria-label', 'Filter SSE event types')
+    filterInp.value = sseEventFilter
+    const debouncedSseFilter = debounce(() => {
+      sseEventFilter = filterInp.value
+      renderSseEventPills()
+      renderStreamLogBox()
+    }, 120)
+    filterInp.addEventListener('input', debouncedSseFilter)
+
+    const pillsWrap = document.createElement('div')
+    pillsWrap.className = 'row wrap'
+    sseEventPillsEl = pillsWrap
+    renderSseEventPills()
+
+    sseFilterBar.append(filterInp, pillsWrap)
+    body.append(sseFilterBar)
+  }
+
   // Live AI / LLM Stream Inspector card (auto-appears when OpenAI/Anthropic/Gemini chunks stream)
   const llmCard = document.createElement('div')
   llmCard.className = 'card stack-sm'
@@ -2198,35 +2111,67 @@ function renderStreamsTab(): void {
   logBox.className = 'card scroll stack-sm'
   logBox.style.cssText = 'flex:1 1 auto;min-block-size:180px;'
   streamLogBoxEl = logBox
-  if (streamMessages.length === 0) {
-    const e = document.createElement('div')
-    e.className = 'empty-state'
-    if (activeConn?.state === 'connecting') {
-      e.append(createIcon('spinner', 16))
-      const t = document.createElement('span')
-      t.textContent = `Connecting to ${activeConn.url}…`
-      e.append(t)
-    } else if (activeConn?.state === 'open') {
-      e.textContent = `Connected (${activeConn.kind.toUpperCase()}) — waiting for live messages…`
-    } else {
-      e.textContent = 'Connect to a WebSocket or SSE endpoint to stream live messages here.'
-    }
-    logBox.append(e)
-  } else {
-    const ordered = streamNewestFirst
-      ? streamMessages.slice(0, 150)
-      : [...streamMessages.slice(0, 150)].reverse()
-    for (const m of ordered) {
-      logBox.append(buildStreamMessageNode(m))
-    }
-    if (streamMessages.length > 150) {
-      logBox.append(renderTruncationNotice(150, streamMessages.length, 'messages'))
-    }
-  }
+  renderStreamLogBox()
   body.append(logBox)
 }
 
 function renderWebhooksTab(): void {
+  const modeSeg = document.createElement('div')
+  modeSeg.className = 'segmented'
+  modeSeg.setAttribute('role', 'group')
+  modeSeg.setAttribute('aria-label', 'Local server & proxy mode')
+
+  const subModes: { id: ServerSubTab; label: string }[] = [
+    {
+      id: 'webhooks',
+      label: webhookStatus.hits.length
+        ? `Webhooks (${webhookStatus.hits.length})`
+        : 'Webhooks'
+    },
+    {
+      id: 'mocks',
+      label: webhookStatus.mockRoutes.length
+        ? `Mock Routes (${webhookStatus.mockRoutes.length})`
+        : 'Mock Routes'
+    },
+    {
+      id: 'proxy',
+      label: proxyState.status.entries.length
+        ? `Proxy (${proxyState.status.entries.length})`
+        : 'Proxy'
+    }
+  ]
+
+  for (const m of subModes) {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'grow'
+    b.setAttribute('aria-pressed', String(serverSubTab === m.id))
+    b.textContent = m.label
+    b.addEventListener('click', () => {
+      if (serverSubTab === m.id) return
+      serverSubTab = m.id
+      renderBody()
+    })
+    modeSeg.append(b)
+  }
+  body.append(modeSeg)
+
+  if (serverSubTab === 'proxy') {
+    body.append(
+      renderProxyView({
+        state: proxyState,
+        onWorkspaceChanged: () => void refreshWorkspace(true),
+        onRequestRerender: () => {
+          renderHeader()
+          renderTabs()
+          if (activeTab === 'webhooks' && serverSubTab === 'proxy') renderBody()
+        }
+      })
+    )
+    return
+  }
+
   const ctrl = document.createElement('div')
   ctrl.className = 'card stack'
 
@@ -2386,6 +2331,7 @@ function renderWebhooksTab(): void {
   ctrl.append(top, replyDetails)
   body.append(ctrl)
 
+  if (serverSubTab === 'mocks') {
   // Multi-Route Local Mock API Rules (2-row layout + divider separators — zero nested cards & zero 300px overflow!)
   const mockCard = document.createElement('div')
   mockCard.className = 'card stack'
@@ -2623,12 +2569,15 @@ function renderWebhooksTab(): void {
     }
   }
   body.append(mockCard)
+  }
 
-  const hitsSection = document.createElement('div')
-  hitsSection.className = 'stack'
-  webhookHitsContainerEl = hitsSection
-  renderWebhookHitsSection()
-  body.append(hitsSection)
+  if (serverSubTab === 'webhooks') {
+    const hitsSection = document.createElement('div')
+    hitsSection.className = 'stack'
+    webhookHitsContainerEl = hitsSection
+    renderWebhookHitsSection()
+    body.append(hitsSection)
+  }
 }
 
 function renderWebhookHitsSection(): void {
@@ -3559,6 +3508,8 @@ function renderBody(): void {
   streamLogBoxEl = null
   streamStatusLabelEl = null
   streamClearBtnEl = null
+  sseLastEventIdInputEl = null
+  sseEventPillsEl = null
   llmBoxEl = null
   llmBadgeEl = null
   llmMetaEl = null
@@ -3619,7 +3570,26 @@ async function boot(): Promise<void> {
         status,
         ...streamConnections.filter((c) => c.connectionId !== status.connectionId)
       ]
-      if (status.state === 'open') activeStreamId = status.connectionId
+      if (status.lastEventId) {
+        sseLastEventId = status.lastEventId
+        if (sseLastEventIdInputEl) sseLastEventIdInputEl.value = sseLastEventId
+      }
+      if (status.state === 'open') {
+        activeStreamId = status.connectionId
+        wsReconnectAttempt = 0
+        if (wsReconnectTimer !== null) {
+          window.clearTimeout(wsReconnectTimer)
+          wsReconnectTimer = null
+        }
+      } else if (
+        status.connectionId === activeStreamId &&
+        status.kind === 'ws' &&
+        (status.state === 'closed' || status.state === 'error')
+      ) {
+        if (!wsManualDisconnect && wsAutoReconnect) {
+          scheduleWsReconnect()
+        }
+      }
       if (activeTab === 'streams' && !isEditingPanelInput()) renderBody()
       else updateStreamStatusText()
     })
@@ -3627,6 +3597,10 @@ async function boot(): Promise<void> {
     orca.plugin.on('stream.message', (msg) => {
       if (activeStreamId && msg.connectionId !== activeStreamId) return
       streamMessages = [msg, ...streamMessages].slice(0, 200)
+      if (msg.eventId) {
+        sseLastEventId = msg.eventId
+        if (sseLastEventIdInputEl) sseLastEventIdInputEl.value = sseLastEventId
+      }
       if (streamClearBtnEl) streamClearBtnEl.disabled = false
       if (msg.direction === 'in') {
         const delta = extractLlmDelta(msg.data)
@@ -3652,10 +3626,13 @@ async function boot(): Promise<void> {
           if (activeTab === 'streams') scheduleLlmInspectorUpdate()
         }
       }
-      if (activeTab === 'streams' && streamLogBoxEl) {
+      if (activeTab === 'streams' && streamKind === 'sse') {
+        renderSseEventPills()
+      }
+      if (activeTab === 'streams' && streamLogBoxEl && matchesSseEventFilter(msg)) {
         const empty = streamLogBoxEl.querySelector('.empty-state')
         if (empty) empty.remove()
-        const node = buildStreamMessageNode(msg)
+        const node = buildStreamMessageNode(msg, streamLogBoxEl.children.length >= 40)
         if (streamNewestFirst) {
           streamLogBoxEl.prepend(node)
           while (streamLogBoxEl.children.length > 150) {
@@ -3672,6 +3649,32 @@ async function boot(): Promise<void> {
       }
     })
 
+    orca.plugin.on('grpc.event', (ev) => {
+      if (applyGrpcStreamEvent(grpcState, ev)) {
+        if (activeTab === 'streams' && streamKind === 'grpc' && !isEditingPanelInput()) {
+          renderBody()
+        }
+      }
+    })
+
+    orca.plugin.on('proxy.status', (status) => {
+      applyProxyStatus(proxyState, status)
+      renderHeader()
+      renderTabs()
+      if (activeTab === 'webhooks' && serverSubTab === 'proxy' && !isEditingPanelInput()) {
+        renderBody()
+      }
+    })
+
+    orca.plugin.on('proxy.hit', (entry) => {
+      applyProxyHit(proxyState, entry)
+      renderHeader()
+      renderTabs()
+      if (activeTab === 'webhooks' && serverSubTab === 'proxy' && !isEditingPanelInput()) {
+        renderBody()
+      }
+    })
+
     orca.plugin.on('webhook.status', (status) => {
       webhookStatus = status
       if (!selectedWebhookId && webhookStatus.hits[0]) {
@@ -3681,12 +3684,15 @@ async function boot(): Promise<void> {
       renderTabs()
       if (ignoreNextWebhookStatusRender) {
         ignoreNextWebhookStatusRender = false
-        if (activeTab === 'webhooks') renderWebhookHitsSection()
+        if (activeTab === 'webhooks' && serverSubTab === 'webhooks') renderWebhookHitsSection()
         return
       }
-      if ((activeTab === 'webhooks' || activeTab === 'files') && !isEditingPanelInput()) {
+      if (
+        ((activeTab === 'webhooks' && serverSubTab !== 'proxy') || activeTab === 'files') &&
+        !isEditingPanelInput()
+      ) {
         renderBody()
-      } else if (activeTab === 'webhooks') {
+      } else if (activeTab === 'webhooks' && serverSubTab === 'webhooks') {
         renderWebhookHitsSection()
       }
     })
@@ -3699,15 +3705,16 @@ async function boot(): Promise<void> {
       if (!selectedWebhookId) selectedWebhookId = hit.id
       renderHeader()
       renderTabs()
-      if (activeTab === 'webhooks') renderWebhookHitsSection()
+      if (activeTab === 'webhooks' && serverSubTab === 'webhooks') renderWebhookHitsSection()
     })
 
-    const [snapRes, histRes, whRes, stRes, ckRes] = await Promise.allSettled([
+    const [snapRes, histRes, whRes, stRes, ckRes, pxRes] = await Promise.allSettled([
       orca.plugin.request('workspace.snapshot', {}),
       orca.plugin.request('history.list', { limit: 50 }),
       orca.plugin.request('webhook.status', undefined),
       orca.plugin.request('stream.status', undefined),
-      orca.plugin.request('cookies.list', undefined)
+      orca.plugin.request('cookies.list', undefined),
+      orca.plugin.request('proxy.status', undefined)
     ])
     if (snapRes.status === 'fulfilled') workspace = snapRes.value
     if (histRes.status === 'fulfilled') {
@@ -3725,10 +3732,14 @@ async function boot(): Promise<void> {
       if (!activeStreamId && streamConnections[0]) {
         activeStreamId = streamConnections[0].connectionId
       }
+      if (streamConnections[0]?.lastEventId && !sseLastEventId) {
+        sseLastEventId = streamConnections[0].lastEventId
+      }
     }
     if (ckRes.status === 'fulfilled') cookies = ckRes.value.cookies
+    if (pxRes.status === 'fulfilled') applyProxyStatus(proxyState, pxRes.value)
 
-    if ([snapRes, histRes, whRes, stRes, ckRes].some((r) => r.status === 'rejected')) {
+    if ([snapRes, histRes, whRes, stRes, ckRes, pxRes].some((r) => r.status === 'rejected')) {
       showToast('Some panel services failed to initialize. Click Refresh to retry.', 'warn')
     }
 
