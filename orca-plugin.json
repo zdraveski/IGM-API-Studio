@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "api-studio",
   "name": "API Studio",
-  "version": "1.0.0",
-  "description": "Full API Studio for Orca: visual .http/.rest & .graphql editors, repo route auto-scanner + OpenAPI YAML/JSON Try-It, GraphQL schema introspection, form/multipart uploads & cookie jar, multi-route local mock & webhook server, 6-lang codegen, p95 load benchmark, golden contract diff, WebSocket/SSE, and 1-click Agent handoff.",
+  "version": "1.1.0",
+  "description": "Zero-dependency API Studio for Orca: visual .http/.rest & .graphql editors (dark + light), click-to-assert/capture JSON, OAuth 2.0 & Proxy/mTLS, AI/LLM SSE stream reassembler, MCP HTTP server inspector, CI .mjs contract exporter, OpenAPI mock server, repo route auto-scanner, 6-lang codegen, p95 benchmark, and 1-click Agent handoff.",
   "icon": "images/icon.png",
   "author": {
     "name": "zdraveski"
@@ -181,6 +181,34 @@
         "default": 0,
         "minimum": 0,
         "maximum": 65535
+      },
+      {
+        "key": "proxyUrl",
+        "title": "HTTP / HTTPS proxy URL",
+        "description": "Optional outbound proxy URL (e.g. http://127.0.0.1:8888) for corporate or debugging proxies.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "customCaPath",
+        "title": "Custom CA certificate path (PEM)",
+        "description": "Optional workspace-relative path to a custom CA bundle PEM file for internal HTTPS servers.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "clientCertPath",
+        "title": "Client mTLS certificate path (PEM)",
+        "description": "Optional workspace-relative path to a client certificate PEM file for mutual TLS.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "clientKeyPath",
+        "title": "Client mTLS private key path (PEM)",
+        "description": "Optional workspace-relative path to a client private key PEM file for mutual TLS.",
+        "type": "string",
+        "default": ""
       }
     ]
   },

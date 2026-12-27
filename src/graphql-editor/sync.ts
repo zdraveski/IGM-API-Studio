@@ -1,8 +1,10 @@
-import type { KeyValueRow } from '../shared/types'
+import { decodeBase64Utf8, encodeBase64Utf8 } from '../shared/http-parser'
+import type { AuthConfig, KeyValueRow } from '../shared/types'
 
 export interface GraphqlDocument {
   endpoint: string
   headers: KeyValueRow[]
+  auth?: AuthConfig
   variables: string
   query: string
 }
@@ -11,11 +13,15 @@ const ENDPOINT_RE = /^#\s*@endpoint\s+(.+)$/i
 const HEADER_DIRECTIVE_RE = /^#\s*@header\s+([^:]+):\s*(.*)$/i
 const DISABLED_HEADER_DIRECTIVE_RE = /^#\s*@header-disabled\s+([^:]+):\s*(.*)$/i
 const VARS_DIRECTIVE_RE = /^#\s*@variables\s+(.+)$/i
+const AUTH_BEARER_RE = /^#\s*@auth\s+bearer\s+(.+)$/i
+const AUTH_BASIC_RE = /^#\s*@auth\s+basic\s+(.+)$/i
+const AUTH_APIKEY_RE = /^#\s*@auth\s+apikey\s+(header|query)\s+(\S+)\s*(.*)$/i
 
 export function parseGraphqlDocument(text: string): GraphqlDocument {
   const lines = text.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n')
   let endpoint = 'http://localhost:4000/graphql'
   const headers: KeyValueRow[] = []
+  let auth: AuthConfig = { type: 'none' }
   let variables = '{}'
   const leadingComments: string[] = []
   const queryLines: string[] = []
@@ -27,6 +33,42 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
       const ep = trimmed.match(ENDPOINT_RE)
       if (ep) {
         endpoint = ep[1].trim()
+        continue
+      }
+      const ab = trimmed.match(AUTH_BEARER_RE)
+      if (ab) {
+        auth = { type: 'bearer', token: ab[1].trim() }
+        continue
+      }
+      const abas = trimmed.match(AUTH_BASIC_RE)
+      if (abas) {
+        const raw = abas[1].trim()
+        if (raw.includes(':')) {
+          const sep = raw.indexOf(':')
+          auth = { type: 'basic', username: raw.slice(0, sep), password: raw.slice(sep + 1) }
+        } else {
+          try {
+            const dec = decodeBase64Utf8(raw)
+            const sep = dec.indexOf(':')
+            auth = {
+              type: 'basic',
+              username: sep >= 0 ? dec.slice(0, sep) : dec,
+              password: sep >= 0 ? dec.slice(sep + 1) : ''
+            }
+          } catch {
+            auth = { type: 'basic', username: raw, password: '' }
+          }
+        }
+        continue
+      }
+      const aak = trimmed.match(AUTH_APIKEY_RE)
+      if (aak) {
+        auth = {
+          type: 'apikey',
+          in: aak[1].toLowerCase() === 'query' ? 'query' : 'header',
+          key: aak[2].trim(),
+          value: (aak[3] || '').trim()
+        }
         continue
       }
       const hdr = trimmed.match(HEADER_DIRECTIVE_RE)
@@ -52,7 +94,6 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
       if (trimmed === '' && queryLines.length === 0) {
         continue
       }
-      // Keep scanning past normal leading `#` comments so directives below them still parse
       if (trimmed.startsWith('#')) {
         leadingComments.push(line)
         continue
@@ -68,6 +109,7 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
   return {
     endpoint,
     headers,
+    ...(auth.type !== 'none' ? { auth } : {}),
     variables,
     query: allQueryLines.join('\n').trimEnd()
   }
@@ -77,6 +119,18 @@ export function serializeGraphqlDocument(doc: GraphqlDocument): string {
   const out: string[] = []
   if (doc.endpoint.trim()) {
     out.push(`# @endpoint ${doc.endpoint.trim()}`)
+  }
+  const auth = doc.auth
+  if (auth && auth.type === 'bearer' && auth.token.trim()) {
+    out.push(`# @auth bearer ${auth.token.trim()}`)
+  } else if (auth && auth.type === 'basic' && (auth.username || auth.password)) {
+    if (auth.username.includes('{{') || auth.password.includes('{{')) {
+      out.push(`# @auth basic ${auth.username}:${auth.password}`)
+    } else {
+      out.push(`# @auth basic ${encodeBase64Utf8(`${auth.username}:${auth.password}`)}`)
+    }
+  } else if (auth && auth.type === 'apikey' && auth.key.trim()) {
+    out.push(`# @auth apikey ${auth.in} ${auth.key.trim()} ${auth.value}`.trimEnd())
   }
   for (const h of doc.headers) {
     if (!h.key.trim()) continue
@@ -160,9 +214,13 @@ export function mergeGraphqlDocuments(
   const myText = serializeGraphqlDocument(mine)
   if (myText === baseText) return outside
   if (outText === baseText) return mine
+  const baseAuth = JSON.stringify(base.auth || { type: 'none' })
+  const mineAuth = JSON.stringify(mine.auth || { type: 'none' })
+  const resolvedAuth = mineAuth !== baseAuth ? mine.auth : outside.auth
   return {
     endpoint: mine.endpoint !== base.endpoint ? mine.endpoint : outside.endpoint,
     headers: mergeHeadersByKey(base.headers, outside.headers, mine.headers),
+    ...(resolvedAuth && resolvedAuth.type !== 'none' ? { auth: resolvedAuth } : {}),
     variables: mine.variables !== base.variables ? mine.variables : outside.variables,
     query: mine.query !== base.query ? mine.query : outside.query
   }

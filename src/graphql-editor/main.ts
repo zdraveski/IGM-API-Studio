@@ -1,10 +1,12 @@
 import '../protocol'
+import { generateCodeSnippet } from '../shared/codegen'
 import { compareAgainstGolden, endpointContractKey } from '../shared/contract-diff'
 import { tryFormatJson } from '../shared/diff'
 import { createUndoHistory, resolveTemplate } from '../shared/http-parser'
 import { createIcon } from '../shared/icons'
 import {
   enableTablistKeyboard,
+  type JsonPathLeaf,
   renderHighlightedJson,
   syncTablistRoving
 } from '../shared/json-highlight'
@@ -17,9 +19,12 @@ import {
 } from '../shared/styles'
 import type {
   AgentHandoffGoal,
+  AuthConfig,
+  CodegenTarget,
   GoldenSnapshot,
   GraphqlSchemaSummary,
   HistoryEntry,
+  HttpRequestBlock,
   HttpResponseRecord,
   WorkspaceSnapshot
 } from '../shared/types'
@@ -27,7 +32,9 @@ import {
   confirmActionDialog,
   createCheckboxHitbox,
   createIconButton,
+  createPasswordInput,
   createPopupMenu,
+  createSplitResizer,
   debounce,
   detectGraphqlErrors,
   formatStatusBadge,
@@ -53,16 +60,19 @@ const STARTER_QUERY_NORM = 'query{__typename}'
 let gqlDoc: GraphqlDocument = {
   endpoint: 'http://localhost:4000/graphql',
   headers: [],
+  auth: { type: 'none' },
   variables: '{}',
   query: 'query {\n  __typename\n}'
 }
 let undoStack = createUndoHistory(gqlDoc)
-let leftTab: 'query' | 'headers' | 'schema' = 'query'
+let leftTab: 'query' | 'headers' | 'auth' | 'schema' = 'query'
 let rightTab: 'body' | 'headers' | 'timing' | 'diff' | 'contract' = 'body'
 let narrowPane: 'request' | 'response' = 'request'
 let prettyJson = true
 let responseSearch = ''
 let schemaFilter = ''
+let codegenLang: CodegenTarget = 'fetch'
+let pickedGqlLeaf: JsonPathLeaf | null = null
 let workspace: WorkspaceSnapshot | null = null
 let history: HistoryEntry[] = []
 let goldens: GoldenSnapshot[] = []
@@ -105,10 +115,132 @@ const leftPane = document.createElement('section')
 leftPane.className = 'ed-pane ed-pane-req'
 leftPane.setAttribute('aria-label', 'GraphQL query and schema')
 
+const gqlSplitter = createSplitResizer({
+  container: split,
+  cssVar: '--as-split-left',
+  storageKey: 'api-studio.gqlSplitPct',
+  unit: '%',
+  min: 25,
+  max: 75,
+  defaultValue: 50,
+  ariaLabel: 'Resize GraphQL query and response panes'
+})
+
 const rightPane = document.createElement('section')
 rightPane.className = 'ed-pane ed-pane-res'
 rightPane.setAttribute('aria-label', 'GraphQL response inspector')
-split.append(leftPane, rightPane)
+split.append(leftPane, gqlSplitter, rightPane)
+
+function buildGraphqlRequestBlock(): HttpRequestBlock {
+  let variables: unknown = undefined
+  const trimmed = (gqlDoc.variables || '').trim()
+  if (trimmed && trimmed !== '{}') {
+    try {
+      variables = JSON.parse(trimmed)
+    } catch {
+      variables = undefined
+    }
+  }
+  const userHeaders = gqlDoc.headers.filter((h) => h.enabled && h.key.trim())
+  const hasCt = userHeaders.some((h) => h.key.trim().toLowerCase() === 'content-type')
+  const hasAccept = userHeaders.some((h) => h.key.trim().toLowerCase() === 'accept')
+  const headers = [
+    ...(hasCt ? [] : [{ key: 'Content-Type', value: 'application/json', enabled: true }]),
+    ...(hasAccept ? [] : [{ key: 'Accept', value: 'application/json', enabled: true }]),
+    ...userHeaders
+  ]
+  const opName = extractOperationName(gqlDoc.query)
+  const displayName = opName !== 'anonymous' ? `GQL ${opName}` : 'GraphQL Query'
+  const payload =
+    variables !== undefined ? { query: gqlDoc.query, variables } : { query: gqlDoc.query }
+  return {
+    id: 'graphql-doc',
+    name: displayName,
+    method: 'POST',
+    url: gqlDoc.endpoint,
+    headers,
+    body: JSON.stringify(payload, null, 2),
+    bodyKind: 'graphql',
+    auth: gqlDoc.auth || { type: 'none' },
+    expects: [],
+    comments: []
+  }
+}
+
+function openGqlCodegenDialog(): void {
+  const dlg = document.createElement('dialog')
+  const titleId = nextUid('gql-code-title')
+  dlg.setAttribute('aria-labelledby', titleId)
+
+  const form = document.createElement('form')
+  form.method = 'dialog'
+  form.className = 'dialog-body'
+
+  const head = document.createElement('div')
+  head.className = 'row wrap'
+  const h1 = document.createElement('h1')
+  h1.id = titleId
+  h1.className = 'dialog-title grow'
+  h1.textContent = 'Generate GraphQL Client Code'
+
+  const sel = document.createElement('select')
+  sel.setAttribute('aria-label', 'Target language')
+  for (const [v, t] of [
+    ['fetch', 'JavaScript / TS (fetch)'],
+    ['axios', 'Axios'],
+    ['curl', 'cURL'],
+    ['python', 'Python (requests)'],
+    ['go', 'Go (net/http)'],
+    ['powershell', 'PowerShell (Invoke-RestMethod)']
+  ]) {
+    const opt = document.createElement('option')
+    opt.value = v
+    opt.textContent = t
+    opt.selected = v === codegenLang
+    sel.append(opt)
+  }
+  head.append(h1, sel)
+
+  const out = document.createElement('pre')
+  out.className = 'code-view'
+  out.style.maxBlockSize = '320px'
+
+  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const vars = envProfile?.variables || {}
+  const reqBlock = buildGraphqlRequestBlock()
+  const update = () => {
+    codegenLang = sel.value as CodegenTarget
+    out.textContent = generateCodeSnippet(codegenLang, reqBlock, vars)
+  }
+  sel.addEventListener('change', update)
+  update()
+
+  const footer = document.createElement('div')
+  footer.className = 'row'
+  footer.style.justifyContent = 'flex-end'
+  const cp = document.createElement('button')
+  cp.type = 'button'
+  cp.className = 'primary'
+  cp.textContent = 'Copy Code'
+  cp.addEventListener('click', async () => {
+    await copyText(out.textContent || '')
+    showToast(`Copied ${codegenLang} snippet`, 'ok')
+  })
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'submit'
+  closeBtn.value = 'close'
+  closeBtn.textContent = 'Close'
+  footer.append(cp, closeBtn)
+
+  form.append(head, out, footer)
+  dlg.append(form)
+  document.body.append(dlg)
+  dlg.addEventListener('close', () => {
+    dlg.returnValue = ''
+    dlg.remove()
+  })
+  dlg.showModal()
+}
 
 function isTextInputFocused(): boolean {
   const el = document.activeElement
@@ -247,6 +379,7 @@ async function runIntrospect(): Promise<void> {
       {
         url: ep,
         headers: headersMap(),
+        ...(gqlDoc.auth && gqlDoc.auth.type !== 'none' ? { auth: gqlDoc.auth } : {}),
         ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
       },
       { signal: introspectAbort.signal }
@@ -299,33 +432,10 @@ async function sendQuery(): Promise<void> {
   renderTopBar()
   renderRightPane()
   try {
-    const userHeaders = gqlDoc.headers.filter((h) => h.enabled && h.key.trim())
-    const hasCt = userHeaders.some((h) => h.key.trim().toLowerCase() === 'content-type')
-    const hasAccept = userHeaders.some((h) => h.key.trim().toLowerCase() === 'accept')
-    const headers = [
-      ...(hasCt ? [] : [{ key: 'Content-Type', value: 'application/json', enabled: true }]),
-      ...(hasAccept ? [] : [{ key: 'Accept', value: 'application/json', enabled: true }]),
-      ...userHeaders
-    ]
-    const opName = extractOperationName(gqlDoc.query)
-    const displayName = opName !== 'anonymous' ? `GQL ${opName}` : 'GraphQL Query'
-    const payload =
-      variables !== undefined ? { query: gqlDoc.query, variables } : { query: gqlDoc.query }
     const res = await orca.plugin.request(
       'http.send',
       {
-        request: {
-          id: 'graphql-doc',
-          name: displayName,
-          method: 'POST',
-          url: gqlDoc.endpoint,
-          headers,
-          body: JSON.stringify(payload, null, 2),
-          bodyKind: 'graphql',
-          auth: { type: 'none' },
-          expects: [],
-          comments: []
-        },
+        request: buildGraphqlRequestBlock(),
         ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
       },
       { signal: activeAbort.signal }
@@ -471,6 +581,13 @@ function renderTopBar(): void {
   })
   redoBtnEl = redoBtn
 
+  const codeBtn = document.createElement('button')
+  codeBtn.type = 'button'
+  codeBtn.className = 'sm ghost'
+  codeBtn.textContent = 'Code'
+  codeBtn.title = 'Generate 6-language GraphQL client snippet'
+  codeBtn.addEventListener('click', () => openGqlCodegenDialog())
+
   const helpBtn = createIconButton({
     icon: 'help',
     label: 'Keyboard shortcuts and help',
@@ -487,7 +604,7 @@ function renderTopBar(): void {
   sendBtnEl = sendBtn
   sendBtn.addEventListener('click', () => void sendQuery())
 
-  row.append(epInp, envSel, undoBtn, redoBtn, helpBtn, introBtn, sendBtn)
+  row.append(epInp, envSel, undoBtn, redoBtn, codeBtn, helpBtn, introBtn, sendBtn)
 
   const previewEl = document.createElement('div')
   previewEl.className = 'url-preview'
@@ -528,9 +645,11 @@ function renderLeftPane(): void {
   tablist.setAttribute('aria-label', 'GraphQL sections')
   const headersTabBtnRef: { el: HTMLButtonElement | null } = { el: null }
 
+  const authCfg: AuthConfig = gqlDoc.auth || { type: 'none' }
   const tabs: { id: typeof leftTab; label: string }[] = [
     { id: 'query', label: 'Query & Variables' },
     { id: 'headers', label: `Headers (${gqlDoc.headers.filter((h) => h.enabled).length})` },
+    { id: 'auth', label: `Auth${authCfg.type !== 'none' ? ` · ${authCfg.type}` : ''}` },
     {
       id: 'schema',
       label: schema ? `Schema (${schema.queries.length + schema.mutations.length})` : 'Schema'
@@ -697,6 +816,209 @@ function renderLeftPane(): void {
       renderLeftPane()
     })
     content.append(grid, add)
+  } else if (leftTab === 'auth') {
+    const auth = gqlDoc.auth || { type: 'none' }
+    const authTypeId = nextUid('gql-auth-type')
+    const grp = document.createElement('div')
+    grp.className = 'field-group'
+    const lbl = document.createElement('label')
+    lbl.htmlFor = authTypeId
+    lbl.className = 'field-label'
+    lbl.textContent = 'Auth Type'
+    const sel = document.createElement('select')
+    sel.id = authTypeId
+    sel.disabled = isReadOnly
+    for (const [val, txt] of [
+      ['none', 'No Auth'],
+      ['bearer', 'Bearer Token'],
+      ['basic', 'Basic Auth'],
+      ['apikey', 'API Key']
+    ]) {
+      const o = document.createElement('option')
+      o.value = val
+      o.textContent = txt
+      o.selected = auth.type === val
+      sel.append(o)
+    }
+    sel.addEventListener('change', () => {
+      const t = sel.value
+      const nextAuth: AuthConfig =
+        t === 'bearer'
+          ? { type: 'bearer', token: '{{API_TOKEN}}' }
+          : t === 'basic'
+            ? { type: 'basic', username: '', password: '' }
+            : t === 'apikey'
+              ? { type: 'apikey', key: 'X-API-Key', value: '{{API_KEY}}', in: 'header' }
+              : { type: 'none' }
+      commit({ ...gqlDoc, auth: nextAuth })
+      renderLeftPane()
+    })
+    grp.append(lbl, sel)
+    content.append(grp)
+
+    const rawWarn = document.createElement('div')
+    rawWarn.className = 'field-warn'
+    rawWarn.append(createIcon('alert', 14))
+    const rwTxt = document.createElement('span')
+    rwTxt.textContent =
+      'Literal secret detected. Store tokens as {{SECRET_KEY}} in API Studio sidebar → Env/Import.'
+    rawWarn.append(rwTxt)
+    const checkRaw = (v: string) => {
+      const t = v.trim()
+      rawWarn.style.display = t.length >= 6 && !t.includes('{{') ? '' : 'none'
+    }
+
+    if (auth.type === 'bearer') {
+      const id = nextUid('gql-bearer')
+      const g = document.createElement('div')
+      g.className = 'field-group'
+      const l = document.createElement('label')
+      l.htmlFor = id
+      l.className = 'field-label'
+      l.textContent = 'Bearer Token'
+      const pw = createPasswordInput({
+        id,
+        value: auth.token,
+        placeholder: '{{API_TOKEN}}',
+        ariaLabel: 'Bearer token',
+        disabled: isReadOnly,
+        onInput: (val) => {
+          commit({ ...gqlDoc, auth: { type: 'bearer', token: val } }, true, 450)
+          checkRaw(val)
+        }
+      })
+      checkRaw(auth.token)
+      g.append(l, pw.root)
+      content.append(g, rawWarn)
+    } else if (auth.type === 'basic') {
+      const uid = nextUid('gql-basic-u')
+      const pid = nextUid('gql-basic-p')
+      const ug = document.createElement('div')
+      ug.className = 'field-group'
+      const ul = document.createElement('label')
+      ul.htmlFor = uid
+      ul.className = 'field-label'
+      ul.textContent = 'Username'
+      const u = document.createElement('input')
+      u.id = uid
+      u.type = 'text'
+      u.value = auth.username
+      u.disabled = isReadOnly
+      ug.append(ul, u)
+
+      const pg = document.createElement('div')
+      pg.className = 'field-group'
+      const pl = document.createElement('label')
+      pl.htmlFor = pid
+      pl.className = 'field-label'
+      pl.textContent = 'Password'
+      const pw = createPasswordInput({
+        id: pid,
+        value: auth.password,
+        placeholder: '{{PASSWORD}}',
+        ariaLabel: 'Basic auth password',
+        disabled: isReadOnly,
+        onInput: (val) => {
+          commit(
+            { ...gqlDoc, auth: { type: 'basic', username: u.value, password: val } },
+            true,
+            450
+          )
+          checkRaw(val)
+        }
+      })
+      u.addEventListener('input', () =>
+        commit(
+          { ...gqlDoc, auth: { type: 'basic', username: u.value, password: pw.input.value } },
+          true,
+          450
+        )
+      )
+      checkRaw(auth.password)
+      pg.append(pl, pw.root)
+      content.append(ug, pg, rawWarn)
+    } else if (auth.type === 'apikey') {
+      const kid = nextUid('gql-ak-k')
+      const vid = nextUid('gql-ak-v')
+      const lid = nextUid('gql-ak-l')
+      const kg = document.createElement('div')
+      kg.className = 'field-group'
+      const kl = document.createElement('label')
+      kl.htmlFor = kid
+      kl.className = 'field-label'
+      kl.textContent = 'Key Name'
+      const k = document.createElement('input')
+      k.id = kid
+      k.type = 'text'
+      k.value = auth.key
+      k.disabled = isReadOnly
+      kg.append(kl, k)
+
+      const vg = document.createElement('div')
+      vg.className = 'field-group'
+      const vl = document.createElement('label')
+      vl.htmlFor = vid
+      vl.className = 'field-label'
+      vl.textContent = 'Key Value'
+      const pw = createPasswordInput({
+        id: vid,
+        value: auth.value,
+        placeholder: '{{API_KEY}}',
+        ariaLabel: 'API key value',
+        disabled: isReadOnly,
+        onInput: (val) => {
+          syncKey(val)
+          checkRaw(val)
+        }
+      })
+      vg.append(vl, pw.root)
+
+      const lg = document.createElement('div')
+      lg.className = 'field-group'
+      const ll = document.createElement('label')
+      ll.htmlFor = lid
+      ll.className = 'field-label'
+      ll.textContent = 'Add To'
+      const loc = document.createElement('select')
+      loc.id = lid
+      loc.disabled = isReadOnly
+      for (const [val, txt] of [
+        ['header', 'Header'],
+        ['query', 'Query Parameter']
+      ]) {
+        const o = document.createElement('option')
+        o.value = val
+        o.textContent = txt
+        o.selected = auth.in === val
+        loc.append(o)
+      }
+      lg.append(ll, loc)
+
+      const syncKey = (valOverride?: string) =>
+        commit(
+          {
+            ...gqlDoc,
+            auth: {
+              type: 'apikey',
+              key: k.value,
+              value: valOverride ?? pw.input.value,
+              in: loc.value === 'query' ? 'query' : 'header'
+            }
+          },
+          true,
+          450
+        )
+      k.addEventListener('input', () => syncKey())
+      loc.addEventListener('change', () => syncKey())
+      checkRaw(auth.value)
+      content.append(kg, vg, lg, rawWarn)
+    }
+    const tip = document.createElement('p')
+    tip.className = 'muted'
+    tip.style.margin = '4px 0 0'
+    tip.textContent =
+      'Saved via # @auth directives in this .graphql file and used for both Send and Introspect.'
+    content.append(tip)
   } else if (leftTab === 'schema') {
     if (introspecting) {
       const loading = document.createElement('div')
@@ -1124,16 +1446,66 @@ function renderRightPane(): void {
     tools.append(fmtSeg, copyBtn, saveBtn, searchInp)
     bodyWrap.append(tools)
 
+    const fullText = prettyJson ? tryFormatJson(r.body).formatted : r.body
+    const cachedLines = fullText.split('\n')
+
+    const pickSlot = document.createElement('div')
+    const renderPickBar = () => {
+      pickSlot.textContent = ''
+      if (!pickedGqlLeaf) return
+      const leaf = pickedGqlLeaf
+      const bar = document.createElement('div')
+      bar.className = 'json-action-bar'
+      const code = document.createElement('code')
+      code.className = 'mono truncate grow'
+      code.textContent = `${leaf.path} = ${leaf.displayValue.slice(0, 32)}`
+      const cpPath = document.createElement('button')
+      cpPath.type = 'button'
+      cpPath.className = 'sm'
+      cpPath.textContent = 'Copy Path'
+      cpPath.addEventListener('click', async () => {
+        await copyText(leaf.path)
+        showToast(`Copied ${leaf.path}`, 'ok')
+      })
+      const cpVal = document.createElement('button')
+      cpVal.type = 'button'
+      cpVal.className = 'sm ghost'
+      cpVal.textContent = 'Copy Value'
+      cpVal.addEventListener('click', async () => {
+        await copyText(leaf.displayValue)
+        showToast('Copied field value', 'ok')
+      })
+      const closeBtn = createIconButton({
+        icon: 'close',
+        label: 'Close selected JSON field',
+        onClick: () => {
+          pickedGqlLeaf = null
+          renderPickBar()
+        }
+      })
+      bar.append(code, cpPath, cpVal, closeBtn)
+      pickSlot.append(bar)
+    }
+    renderPickBar()
+    bodyWrap.append(pickSlot)
+
     const pre = document.createElement('pre')
     pre.className = 'code-view'
     pre.style.flex = '1 1 auto'
-    const fullText = prettyJson ? tryFormatJson(r.body).formatted : r.body
-    const cachedLines = fullText.split('\n')
 
     const renderBodyPre = () => {
       const q = responseSearch.trim().toLowerCase()
       if (!q) {
-        renderHighlightedJson(pre, fullText)
+        renderHighlightedJson(
+          pre,
+          fullText,
+          prettyJson
+            ? (leaf) => {
+                pickedGqlLeaf = leaf
+                renderPickBar()
+              }
+            : undefined
+        )
         return
       }
       const matching = cachedLines.filter((line) => line.toLowerCase().includes(q)).join('\n')

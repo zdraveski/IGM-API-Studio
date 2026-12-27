@@ -285,10 +285,10 @@ export function safeWriteWorkspaceFile(
     .replace(/^\/+/, '')
     .trim()
   const lower = cleanName.toLowerCase()
-  const finalName =
-    lower.endsWith('.http') || lower.endsWith('.rest')
-      ? cleanName
-      : `${cleanName || 'requests'}.http`
+  const allowedExts = ['.http', '.rest', '.mjs', '.yml', '.yaml']
+  const finalName = allowedExts.some((ext) => lower.endsWith(ext))
+    ? cleanName
+    : `${cleanName || 'requests'}.http`
 
   const realRoot = fs.realpathSync(rootPath)
   let target = path.resolve(realRoot, finalName)

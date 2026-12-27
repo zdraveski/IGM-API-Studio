@@ -970,16 +970,79 @@ dialog::backdrop {
 .toast.toast-warn { border-color: var(--as-warn); }
 .toast.toast-err { border-color: var(--as-err); }
 
-/* Editor Shell (fluid rail + narrow pane collapse without text-occlusion) */
+/* Interactive JSON leaf pickers */
+button.json-pick {
+  display: inline;
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  margin: 0 -2px;
+  min-block-size: auto;
+  min-inline-size: auto;
+  border-radius: 3px;
+  font: inherit;
+  line-height: inherit;
+  white-space: inherit;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+
+button.json-pick:hover {
+  background: var(--as-selection-bg);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+.json-action-bar {
+  background: var(--as-surface-inset);
+  border: 1px solid var(--as-primary);
+  border-radius: var(--as-radius);
+  padding: 6px 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Draggable Splitters (keyboard & pointer-capture accessible) */
+.splitter {
+  position: relative;
+  inline-size: 6px;
+  block-size: 100%;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+  flex: none;
+  z-index: 2;
+}
+
+.splitter::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 2px;
+  inline-size: 1px;
+  background: var(--as-border);
+  transition: background-color 120ms ease, inline-size 120ms ease;
+}
+
+.splitter:hover::after,
+.splitter:focus-visible::after,
+.splitter[data-dragging="true"]::after {
+  background: var(--as-primary);
+  inline-size: 2px;
+}
+
+/* Editor Shell (resizable fluid rail + narrow pane collapse without text-occlusion) */
 .ed-shell {
+  --as-rail-w: clamp(200px, 24cqi, 256px);
   display: grid;
-  grid-template-columns: clamp(196px, 24cqi, 256px) minmax(0, 1fr);
+  grid-template-columns: var(--as-rail-w) 6px minmax(0, 1fr);
   block-size: 100%;
   inline-size: 100%;
 }
 
 .ed-rail {
-  border-inline-end: 1px solid var(--as-border);
   background: var(--as-card);
   display: flex;
   flex-direction: column;
@@ -996,8 +1059,9 @@ dialog::backdrop {
 }
 
 .ed-split {
+  --as-split-left: 50%;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(220px, var(--as-split-left)) 6px minmax(220px, 1fr);
   min-inline-size: 0;
   min-block-size: 0;
 }
@@ -1009,10 +1073,6 @@ dialog::backdrop {
   min-block-size: 0;
 }
 
-.ed-pane:first-child {
-  border-inline-end: 1px solid var(--as-border);
-}
-
 .narrow-only {
   display: none;
 }
@@ -1022,8 +1082,10 @@ dialog::backdrop {
     grid-template-columns: 1fr;
     grid-template-rows: auto minmax(0, 1fr);
   }
+  .splitter {
+    display: none;
+  }
   .ed-rail {
-    border-inline-end: 0;
     border-block-end: 1px solid var(--as-border);
     max-block-size: 196px;
     overflow: auto;
@@ -1048,9 +1110,6 @@ dialog::backdrop {
   .ed-split {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(0, 1fr);
-  }
-  .ed-pane:first-child {
-    border-inline-end: 0;
   }
   .ed-split[data-narrow-pane="request"] .ed-pane-res,
   .ed-split[data-narrow-pane="response"] .ed-pane-req {

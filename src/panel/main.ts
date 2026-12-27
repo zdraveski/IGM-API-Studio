@@ -1,12 +1,13 @@
 import '../protocol'
 import { tryFormatJson } from '../shared/diff'
 import { createIcon } from '../shared/icons'
-import { importAnyToHttpText } from '../shared/importers'
+import { importAnyToHttpText, importOpenApiToMockRoutes } from '../shared/importers'
 import {
   enableTablistKeyboard,
   renderHighlightedJson,
   syncTablistRoving
 } from '../shared/json-highlight'
+import { extractLlmDelta } from '../shared/llm-stream'
 import {
   copyText,
   formatBytes,
@@ -74,7 +75,7 @@ let cookies: CookieEntry[] = []
 let history: HistoryEntry[] = []
 let selectedHistoryId = ''
 let diffRightId = ''
-let streamKind: 'ws' | 'sse' = 'ws'
+let streamKind: 'ws' | 'sse' | 'mcp' = 'ws'
 let streamUrl = 'ws://localhost:3000'
 let streamHeadersRaw = ''
 let streamConnections: StreamStatus[] = []
@@ -82,6 +83,31 @@ let activeStreamId = ''
 let streamMessages: StreamMessage[] = []
 let streamNewestFirst = true
 let streamDraft = '{"type":"ping"}'
+
+// Live AI / LLM SSE stream reassembly state
+let llmProvider = ''
+let llmAssembled = ''
+let llmChunkCount = 0
+let llmStreamStartMs = 0
+let llmFirstTokenMs = 0
+let llmLastTokenMs = 0
+let llmBoxEl: HTMLDivElement | null = null
+
+// MCP Server Inspector state
+interface McpToolDef {
+  name: string
+  description?: string
+  inputSchema?: Record<string, unknown>
+}
+let mcpSessionId = ''
+let mcpServerInfo = ''
+let mcpTools: McpToolDef[] = []
+let mcpResources: { uri: string; name?: string }[] = []
+let mcpSelectedTool = ''
+let mcpArgsJson = '{}'
+let mcpBusy = false
+let mcpLastOutput = ''
+let mcpLastLatencyMs = 0
 let webhookStatus: WebhookServerStatus = {
   running: false,
   port: null,
@@ -1138,6 +1164,191 @@ function updateStreamStatusText(): void {
   }
 }
 
+function resetLlmMetrics(): void {
+  llmProvider = ''
+  llmAssembled = ''
+  llmChunkCount = 0
+  llmStreamStartMs = Date.now()
+  llmFirstTokenMs = 0
+  llmLastTokenMs = 0
+}
+
+function updateLlmInspectorBox(): void {
+  if (!llmBoxEl) return
+  llmBoxEl.textContent = ''
+  if (!llmAssembled && llmChunkCount === 0) {
+    llmBoxEl.style.display = 'none'
+    return
+  }
+  llmBoxEl.style.display = ''
+  const head = document.createElement('div')
+  head.className = 'row wrap'
+  const badge = document.createElement('span')
+  badge.className = 'badge m-PATCH'
+  badge.textContent = `AI Stream · ${llmProvider || 'LLM'}`
+  const ttft = llmFirstTokenMs && llmStreamStartMs ? Math.max(0, llmFirstTokenMs - llmStreamStartMs) : 0
+  const spanSec =
+    llmFirstTokenMs && llmLastTokenMs > llmFirstTokenMs
+      ? (llmLastTokenMs - llmFirstTokenMs) / 1000
+      : 0
+  const rate = spanSec > 0.05 ? `${(llmChunkCount / spanSec).toFixed(1)} chunks/s` : `${llmChunkCount} chunks`
+  const meta = document.createElement('span')
+  meta.className = 'mono muted grow'
+  meta.textContent = `TTFT ${ttft} ms · ${llmChunkCount} chunks · ${rate}`
+  const cpBtn = document.createElement('button')
+  cpBtn.type = 'button'
+  cpBtn.className = 'sm ghost'
+  cpBtn.textContent = 'Copy Text'
+  cpBtn.addEventListener('click', async () => {
+    await copyText(llmAssembled)
+    showToast('Assembled AI stream text copied', 'ok')
+  })
+  head.append(badge, meta, cpBtn)
+
+  const pre = document.createElement('pre')
+  pre.className = 'code-view'
+  pre.style.maxBlockSize = '160px'
+  pre.textContent = llmAssembled || '(streaming…)'
+  llmBoxEl.append(head, pre)
+}
+
+function parseRawHeaders(raw: string): Record<string, string> {
+  const headers: Record<string, string> = {}
+  for (const line of raw.split('\n')) {
+    const sep = line.indexOf(':')
+    if (sep > 0) {
+      const k = line.slice(0, sep).trim()
+      if (k) headers[k] = line.slice(sep + 1).trim()
+    }
+  }
+  return headers
+}
+
+async function discoverMcpServer(): Promise<void> {
+  if (mcpBusy || !streamUrl.trim()) return
+  mcpBusy = true
+  renderBody()
+  const hdrs = parseRawHeaders(streamHeadersRaw)
+  try {
+    const initRes = await orca.plugin.request('mcp.call', {
+      url: streamUrl.trim(),
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'orca-api-studio', version: '1.1.0' }
+      },
+      headers: hdrs,
+      ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+    })
+    if (!initRes.ok) {
+      mcpLastOutput = initRes.error?.message || `HTTP ${initRes.status}: ${initRes.rawBody}`
+      showToast(mcpLastOutput, 'err')
+      return
+    }
+    mcpSessionId = initRes.sessionId || ''
+    const srv = (initRes.result as { serverInfo?: { name?: string; version?: string } } | undefined)
+      ?.serverInfo
+    mcpServerInfo = srv?.name ? `${srv.name}${srv.version ? ` v${srv.version}` : ''}` : 'MCP Server'
+
+    const [toolsRes, resRes] = await Promise.allSettled([
+      orca.plugin.request('mcp.call', {
+        url: streamUrl.trim(),
+        method: 'tools/list',
+        params: {},
+        headers: hdrs,
+        ...(mcpSessionId ? { sessionId: mcpSessionId } : {}),
+        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+      }),
+      orca.plugin.request('mcp.call', {
+        url: streamUrl.trim(),
+        method: 'resources/list',
+        params: {},
+        headers: hdrs,
+        ...(mcpSessionId ? { sessionId: mcpSessionId } : {}),
+        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+      })
+    ])
+
+    if (toolsRes.status === 'fulfilled' && toolsRes.value.ok) {
+      const rawTools = (toolsRes.value.result as { tools?: McpToolDef[] } | undefined)?.tools
+      mcpTools = Array.isArray(rawTools) ? rawTools : []
+      if (mcpTools[0] && !mcpTools.some((t) => t.name === mcpSelectedTool)) {
+        mcpSelectedTool = mcpTools[0].name
+        mcpArgsJson = buildMcpSampleArgs(mcpTools[0].inputSchema)
+      }
+    }
+    if (resRes.status === 'fulfilled' && resRes.value.ok) {
+      const rawR = (resRes.value.result as { resources?: { uri: string; name?: string }[] } | undefined)
+        ?.resources
+      mcpResources = Array.isArray(rawR) ? rawR : []
+    }
+    mcpLastLatencyMs = initRes.latencyMs
+    mcpLastOutput = JSON.stringify(initRes.result ?? {}, null, 2)
+    showToast(
+      `Connected to ${mcpServerInfo}: ${plural(mcpTools.length, 'tool')}, ${plural(mcpResources.length, 'resource')}`,
+      'ok'
+    )
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'MCP connection failed', 'err')
+  } finally {
+    mcpBusy = false
+    renderBody()
+  }
+}
+
+function buildMcpSampleArgs(schema?: Record<string, unknown>): string {
+  const props = schema?.properties as Record<string, { type?: string }> | undefined
+  if (!props || typeof props !== 'object') return '{}'
+  const out: Record<string, unknown> = {}
+  for (const [k, def] of Object.entries(props)) {
+    const t = def?.type
+    if (t === 'number' || t === 'integer') out[k] = 0
+    else if (t === 'boolean') out[k] = false
+    else if (t === 'array') out[k] = []
+    else if (t === 'object') out[k] = {}
+    else out[k] = ''
+  }
+  return JSON.stringify(out, null, 2)
+}
+
+async function invokeMcpTool(): Promise<void> {
+  if (mcpBusy || !mcpSelectedTool) return
+  let parsedArgs: Record<string, unknown> = {}
+  try {
+    const raw = mcpArgsJson.trim()
+    parsedArgs = raw ? (JSON.parse(raw) as Record<string, unknown>) : {}
+  } catch {
+    showToast('MCP tool arguments must be valid JSON.', 'err')
+    return
+  }
+  mcpBusy = true
+  renderBody()
+  try {
+    const res = await orca.plugin.request('mcp.call', {
+      url: streamUrl.trim(),
+      method: 'tools/call',
+      params: { name: mcpSelectedTool, arguments: parsedArgs },
+      headers: parseRawHeaders(streamHeadersRaw),
+      ...(mcpSessionId ? { sessionId: mcpSessionId } : {}),
+      ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+    })
+    mcpLastLatencyMs = res.latencyMs
+    if (res.ok) {
+      mcpLastOutput = JSON.stringify(res.result ?? {}, null, 2)
+      showToast(`${mcpSelectedTool} completed in ${res.latencyMs} ms`, 'ok')
+    } else {
+      mcpLastOutput = JSON.stringify(res.error || { status: res.status, body: res.rawBody }, null, 2)
+      showToast(res.error?.message || `MCP error (${res.status})`, 'err')
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'MCP tool call failed', 'err')
+  } finally {
+    mcpBusy = false
+    renderBody()
+  }
+}
+
 function renderStreamsTab(): void {
   const activeConn = getActiveStreamConn()
   const form = document.createElement('div')
@@ -1146,11 +1357,12 @@ function renderStreamsTab(): void {
   const row1 = document.createElement('div')
   row1.className = 'row wrap'
   const kindSel = document.createElement('select')
-  kindSel.setAttribute('aria-label', 'Stream protocol')
+  kindSel.setAttribute('aria-label', 'Stream or MCP protocol')
   kindSel.disabled = Boolean(activeConn)
   for (const [val, txt] of [
     ['ws', 'WebSocket'],
-    ['sse', 'SSE']
+    ['sse', 'SSE / AI Stream'],
+    ['mcp', 'MCP Server']
   ]) {
     const opt = document.createElement('option')
     opt.value = val
@@ -1159,8 +1371,11 @@ function renderStreamsTab(): void {
     kindSel.append(opt)
   }
   kindSel.addEventListener('change', () => {
-    streamKind = kindSel.value === 'sse' ? 'sse' : 'ws'
-    if (streamKind === 'sse' && streamUrl.startsWith('ws')) {
+    const next = kindSel.value
+    streamKind = next === 'sse' ? 'sse' : next === 'mcp' ? 'mcp' : 'ws'
+    if (streamKind === 'mcp' && (streamUrl.startsWith('ws') || streamUrl.endsWith('/events'))) {
+      streamUrl = 'http://localhost:3000/mcp'
+    } else if (streamKind === 'sse' && streamUrl.startsWith('ws')) {
       streamUrl = streamUrl.replace(/^ws/, 'http')
     } else if (streamKind === 'ws' && streamUrl.startsWith('http')) {
       streamUrl = streamUrl.replace(/^http/, 'ws')
@@ -1173,11 +1388,153 @@ function renderStreamsTab(): void {
   urlInp.className = 'mono'
   urlInp.style.flex = '1 1 150px'
   urlInp.value = streamUrl
-  urlInp.placeholder = streamKind === 'ws' ? 'ws://localhost:3000/ws' : 'http://localhost:3000/events'
-  urlInp.setAttribute('aria-label', 'Stream endpoint URL')
+  urlInp.placeholder =
+    streamKind === 'ws'
+      ? 'ws://localhost:3000/ws'
+      : streamKind === 'mcp'
+        ? 'http://localhost:3000/mcp'
+        : 'http://localhost:3000/events'
+  urlInp.setAttribute('aria-label', streamKind === 'mcp' ? 'MCP server URL' : 'Stream endpoint URL')
   urlInp.addEventListener('input', () => {
     streamUrl = urlInp.value
   })
+
+  if (streamKind === 'mcp') {
+    const discBtn = document.createElement('button')
+    discBtn.type = 'button'
+    discBtn.className = 'sm primary'
+    discBtn.disabled = mcpBusy
+    discBtn.textContent = mcpBusy ? 'Connecting…' : 'Discover'
+    discBtn.addEventListener('click', () => void discoverMcpServer())
+    urlInp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault()
+        void discoverMcpServer()
+      }
+    })
+    row1.append(kindSel, urlInp, discBtn)
+    form.append(row1)
+
+    const hdrTa = document.createElement('textarea')
+    hdrTa.className = 'code'
+    hdrTa.rows = 2
+    hdrTa.setAttribute('aria-label', 'Optional MCP headers')
+    hdrTa.placeholder = 'Optional headers (one per line), e.g. Authorization: Bearer {{MCP_TOKEN}}'
+    hdrTa.value = streamHeadersRaw
+    hdrTa.addEventListener('input', () => {
+      streamHeadersRaw = hdrTa.value
+    })
+    form.append(hdrTa)
+    body.append(form)
+
+    if (mcpTools.length === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'empty-state card'
+      const strong = document.createElement('strong')
+      strong.textContent = 'MCP Streamable HTTP Inspector'
+      const span = document.createElement('span')
+      span.textContent =
+        'Connect to any JSON-RPC 2.0 MCP HTTP endpoint to inspect tools/list, resources/list, and invoke tools live.'
+      empty.append(strong, span)
+      body.append(empty)
+    } else {
+      const toolCard = document.createElement('div')
+      toolCard.className = 'card stack-sm'
+      const tHead = document.createElement('div')
+      tHead.className = 'row wrap'
+      const srvBadge = document.createElement('span')
+      srvBadge.className = 'badge st-2xx'
+      srvBadge.textContent = mcpServerInfo || 'Connected'
+      const cnt = document.createElement('span')
+      cnt.className = 'muted mono grow'
+      cnt.textContent = `${plural(mcpTools.length, 'tool')} · ${plural(mcpResources.length, 'resource')}`
+      tHead.append(srvBadge, cnt)
+      toolCard.append(tHead)
+
+      const tSelId = nextUid('mcp-tool')
+      const tLbl = document.createElement('label')
+      tLbl.htmlFor = tSelId
+      tLbl.className = 'field-label'
+      tLbl.textContent = 'Tool'
+      const tSel = document.createElement('select')
+      tSel.id = tSelId
+      tSel.className = 'mono'
+      for (const tool of mcpTools) {
+        const o = document.createElement('option')
+        o.value = tool.name
+        o.textContent = tool.name
+        o.selected = tool.name === mcpSelectedTool
+        tSel.append(o)
+      }
+      tSel.addEventListener('change', () => {
+        mcpSelectedTool = tSel.value
+        const def = mcpTools.find((x) => x.name === mcpSelectedTool)
+        mcpArgsJson = buildMcpSampleArgs(def?.inputSchema)
+        renderBody()
+      })
+      toolCard.append(tLbl, tSel)
+
+      const activeDef = mcpTools.find((x) => x.name === mcpSelectedTool)
+      if (activeDef?.description) {
+        const desc = document.createElement('div')
+        desc.className = 'muted'
+        desc.style.fontSize = '0.75rem'
+        desc.textContent = activeDef.description
+        toolCard.append(desc)
+      }
+
+      const aId = nextUid('mcp-args')
+      const aLbl = document.createElement('label')
+      aLbl.htmlFor = aId
+      aLbl.className = 'field-label'
+      aLbl.textContent = 'Arguments (JSON)'
+      const aTa = document.createElement('textarea')
+      aTa.id = aId
+      aTa.className = 'code'
+      aTa.rows = 4
+      aTa.value = mcpArgsJson
+      aTa.addEventListener('input', () => {
+        mcpArgsJson = aTa.value
+      })
+
+      const callBtn = document.createElement('button')
+      callBtn.type = 'button'
+      callBtn.className = 'sm primary'
+      callBtn.style.alignSelf = 'flex-start'
+      callBtn.disabled = mcpBusy
+      callBtn.textContent = mcpBusy ? 'Calling…' : `Call ${mcpSelectedTool}`
+      callBtn.addEventListener('click', () => void invokeMcpTool())
+
+      toolCard.append(aLbl, aTa, callBtn)
+      body.append(toolCard)
+    }
+
+    if (mcpLastOutput) {
+      const outCard = document.createElement('div')
+      outCard.className = 'card stack-sm'
+      const oHead = document.createElement('div')
+      oHead.className = 'row'
+      const oTitle = document.createElement('strong')
+      oTitle.className = 'grow'
+      oTitle.textContent = `MCP Result (${mcpLastLatencyMs} ms)`
+      const cpOut = document.createElement('button')
+      cpOut.type = 'button'
+      cpOut.className = 'sm ghost'
+      cpOut.textContent = 'Copy'
+      cpOut.addEventListener('click', async () => {
+        await copyText(mcpLastOutput)
+        showToast('MCP output copied', 'ok')
+      })
+      oHead.append(oTitle, cpOut)
+      const pre = document.createElement('pre')
+      pre.className = 'code-view'
+      pre.style.maxBlockSize = '240px'
+      renderHighlightedJson(pre, mcpLastOutput)
+      outCard.append(oHead, pre)
+      body.append(outCard)
+    }
+    return
+  }
 
   const triggerConnect = async () => {
     connBtn.disabled = true
@@ -1186,16 +1543,10 @@ function renderStreamsTab(): void {
         await orca.plugin.request('stream.disconnect', { connectionId: activeConn.connectionId })
         return
       }
-      const headers: Record<string, string> = {}
-      for (const line of streamHeadersRaw.split('\n')) {
-        const sep = line.indexOf(':')
-        if (sep > 0) {
-          const k = line.slice(0, sep).trim()
-          if (k) headers[k] = line.slice(sep + 1).trim()
-        }
-      }
+      resetLlmMetrics()
+      const headers = parseRawHeaders(streamHeadersRaw)
       const status = await orca.plugin.request('stream.connect', {
-        kind: streamKind,
+        kind: streamKind === 'sse' ? 'sse' : 'ws',
         url: streamUrl,
         headers,
         ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
@@ -1304,13 +1655,21 @@ function renderStreamsTab(): void {
   clearBtn.type = 'button'
   clearBtn.className = 'sm ghost'
   clearBtn.textContent = 'Clear'
-  clearBtn.disabled = streamMessages.length === 0
+  clearBtn.disabled = streamMessages.length === 0 && llmChunkCount === 0
   clearBtn.addEventListener('click', () => {
     streamMessages = []
+    resetLlmMetrics()
     renderBody()
   })
   logHead.append(statusLabel, orderBtn, clearBtn)
   body.append(logHead)
+
+  // Live AI / LLM Stream Inspector card (auto-appears when OpenAI/Anthropic/Gemini chunks stream)
+  const llmCard = document.createElement('div')
+  llmCard.className = 'card stack-sm'
+  llmBoxEl = llmCard
+  updateLlmInspectorBox()
+  body.append(llmCard)
 
   const logBox = document.createElement('div')
   logBox.className = 'card scroll stack-sm'
@@ -1508,11 +1867,19 @@ function renderWebhooksTab(): void {
   const mockCard = document.createElement('div')
   mockCard.className = 'card stack'
   const mHead = document.createElement('div')
-  mHead.className = 'row'
+  mHead.className = 'row wrap'
   const mTitle = document.createElement('h2')
   mTitle.className = 'grow'
   mTitle.style.cssText = 'margin:0;font-size:0.78rem;font-weight:600;'
   mTitle.textContent = `Mock Routes (${webhookStatus.mockRoutes.length})`
+
+  const oaMockBtn = document.createElement('button')
+  oaMockBtn.type = 'button'
+  oaMockBtn.className = 'sm ghost'
+  oaMockBtn.textContent = 'From OpenAPI'
+  oaMockBtn.title = 'Generate mock routes automatically from OpenAPI 3 / Swagger 2 YAML or JSON'
+  oaMockBtn.addEventListener('click', () => openOpenApiMockDialog())
+
   const addMockBtn = document.createElement('button')
   addMockBtn.type = 'button'
   addMockBtn.className = 'sm'
@@ -1543,7 +1910,7 @@ function renderWebhooksTab(): void {
       addMockBtn.disabled = false
     }
   })
-  mHead.append(mTitle, addMockBtn)
+  mHead.append(mTitle, oaMockBtn, addMockBtn)
   mockCard.append(mHead)
 
   if (webhookStatus.mockRoutes.length === 0) {
@@ -2337,9 +2704,89 @@ function renderImportAndEnvTab(): void {
   body.append(ckSec.details)
 }
 
+function openOpenApiMockDialog(): void {
+  const dlg = document.createElement('dialog')
+  const titleId = nextUid('oa-mock-title')
+  dlg.setAttribute('aria-labelledby', titleId)
+
+  const form = document.createElement('form')
+  form.method = 'dialog'
+  form.className = 'dialog-body'
+
+  const h1 = document.createElement('h1')
+  h1.id = titleId
+  h1.className = 'dialog-title'
+  h1.textContent = 'Generate Mock Routes from OpenAPI'
+
+  const hint = document.createElement('p')
+  hint.className = 'dialog-hint'
+  hint.textContent =
+    'Paste OpenAPI 3.x or Swagger 2.0 YAML/JSON. Path parameters ({id}) become :id routes with realistic sample JSON responses.'
+
+  const taId = nextUid('oa-mock-ta')
+  const lbl = document.createElement('label')
+  lbl.htmlFor = taId
+  lbl.className = 'field-label'
+  lbl.textContent = 'OpenAPI YAML or JSON'
+  const ta = document.createElement('textarea')
+  ta.id = taId
+  ta.className = 'code'
+  ta.rows = 7
+  ta.placeholder = 'openapi: 3.0.3\npaths:\n  /users/{id}:\n    get:\n      responses:\n        "200": ...'
+  ta.autofocus = true
+
+  const errEl = document.createElement('div')
+  errEl.className = 'field-error'
+  errEl.setAttribute('role', 'alert')
+  errEl.style.display = 'none'
+
+  const footer = document.createElement('div')
+  footer.className = 'row wrap'
+  footer.style.justifyContent = 'flex-end'
+
+  const cancelBtn = document.createElement('button')
+  cancelBtn.type = 'submit'
+  cancelBtn.value = 'cancel'
+  cancelBtn.textContent = 'Cancel'
+
+  const applyBtn = document.createElement('button')
+  applyBtn.type = 'button'
+  applyBtn.className = 'primary'
+  applyBtn.textContent = 'Add Mock Routes'
+  applyBtn.addEventListener('click', async () => {
+    try {
+      const generated = importOpenApiToMockRoutes(ta.value)
+      errEl.style.display = 'none'
+      applyBtn.disabled = true
+      webhookStatus = await orca.plugin.request('mock.setRoutes', {
+        routes: [...webhookStatus.mockRoutes, ...generated]
+      })
+      dlg.close('applied')
+      renderHeader()
+      renderBody()
+      showToast(`Generated ${plural(generated.length, 'mock route')} from OpenAPI`, 'ok')
+    } catch (err) {
+      errEl.style.display = ''
+      errEl.textContent = err instanceof Error ? err.message : 'Failed to parse OpenAPI spec'
+      applyBtn.disabled = false
+    }
+  })
+
+  footer.append(cancelBtn, applyBtn)
+  form.append(h1, hint, lbl, ta, errEl, footer)
+  dlg.append(form)
+  document.body.append(dlg)
+  dlg.addEventListener('close', () => {
+    dlg.returnValue = ''
+    dlg.remove()
+  })
+  dlg.showModal()
+}
+
 function renderBody(): void {
   streamLogBoxEl = null
   streamStatusLabelEl = null
+  llmBoxEl = null
   webhookHitsContainerEl = null
   quickUrlInputEl = null
   body.textContent = ''
@@ -2403,6 +2850,20 @@ async function boot(): Promise<void> {
 
     orca.plugin.on('stream.message', (msg) => {
       streamMessages = [msg, ...streamMessages].slice(0, 200)
+      if (msg.direction === 'in') {
+        const delta = extractLlmDelta(msg.data)
+        if (delta) {
+          if (!llmProvider) llmProvider = delta.provider
+          if (delta.text) {
+            const now = Date.now()
+            if (!llmFirstTokenMs) llmFirstTokenMs = now
+            llmLastTokenMs = now
+            llmChunkCount += 1
+            llmAssembled += delta.text
+          }
+          if (activeTab === 'streams') updateLlmInspectorBox()
+        }
+      }
       if (activeTab === 'streams' && streamLogBoxEl) {
         const empty = streamLogBoxEl.querySelector('.empty-state')
         if (empty) empty.remove()

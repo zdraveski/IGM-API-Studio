@@ -1,9 +1,13 @@
+import { execFile } from 'node:child_process'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { generateCiTestScript, generateGithubActionsWorkflow } from './shared/ci-export'
 import { generateCodeSnippet } from './shared/codegen'
 import { compareAgainstGolden, endpointContractKey } from './shared/contract-diff'
 import { diffLines } from './shared/diff'
@@ -16,17 +20,22 @@ import {
 import {
   importCurl,
   importOpenApiSpec,
+  importOpenApiToMockRoutes,
   importPostmanCollection
 } from './shared/importers'
+import { extractJsonPaths } from './shared/json-highlight'
+import { extractLlmDelta } from './shared/llm-stream'
 import { buildAgentBrief, redactBody, redactHeaders, redactHistoryEntry, redactUrl } from './shared/redaction'
 import { parseSimpleYaml } from './shared/yaml-parser'
 import * as workerModule from './worker'
 import { CookieJar } from './worker/cookie-jar'
 import { loadWorkspaceEnvironments, parseDotEnv, safeWriteWorkspaceFile } from './worker/env-loader'
-import { executeHttpRequest } from './worker/http-runner'
+import { executeHttpRequest, resolveTemplateNode } from './worker/http-runner'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 import { StreamManager } from './worker/stream-manager'
 import { WebhookCatcherServer } from './worker/webhook-server'
+
+const execFileAsync = promisify(execFile)
 
 test('parses and round-trips multi-request .http files with @vars, auth, and @expect rules', () => {
   const src = `
@@ -1537,5 +1546,468 @@ test('hardens redaction, YAML |- / BOM, OpenAPI 3.1, cURL -F, Python/Form codege
     assert.equal(routes[0].path, '/real/path')
   } finally {
     fs.rmSync(scanTmp, { recursive: true, force: true })
+  }
+})
+
+test('extracts interactive JSONPaths, parses multi-provider LLM SSE deltas, and generates OpenAPI mock routes', async () => {
+  // 1. extractJsonPaths
+  const leaves = extractJsonPaths(
+    JSON.stringify({
+      user: { id: 42, 'first-name': 'Ada' },
+      items: [{ sku: 'A-1', active: true }]
+    })
+  )
+  assert.ok(leaves.some((l) => l.path === '$.user.id' && l.suggestedVar === 'id' && l.displayValue === '42'))
+  assert.ok(leaves.some((l) => l.path === '$.user["first-name"]' && l.displayValue === 'Ada'))
+  assert.ok(leaves.some((l) => l.path === '$.items[0].sku' && l.suggestedVar === 'sku'))
+  assert.equal(extractJsonPaths('not json').length, 0)
+
+  // 2. extractLlmDelta across OpenAI Chat, OpenAI Responses, Anthropic, Gemini, [DONE]
+  assert.deepEqual(extractLlmDelta('[DONE]'), { provider: 'openai', text: '', done: true })
+  assert.deepEqual(
+    extractLlmDelta(JSON.stringify({ choices: [{ delta: { content: 'Hello' }, finish_reason: null }] })),
+    { provider: 'openai', text: 'Hello', done: false }
+  )
+  assert.deepEqual(
+    extractLlmDelta(JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })),
+    { provider: 'openai', text: '', done: true }
+  )
+  assert.deepEqual(
+    extractLlmDelta(JSON.stringify({ type: 'response.output_text.delta', delta: ' world' })),
+    { provider: 'openai', text: ' world' }
+  )
+  assert.deepEqual(
+    extractLlmDelta(
+      JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'Claude' } })
+    ),
+    { provider: 'anthropic', text: 'Claude' }
+  )
+  assert.deepEqual(
+    extractLlmDelta(JSON.stringify({ type: 'message_stop' })),
+    { provider: 'anthropic', text: '', done: true }
+  )
+  assert.deepEqual(
+    extractLlmDelta(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'Gemini!' }] }, finishReason: 'STOP' }]
+      })
+    ),
+    { provider: 'gemini', text: 'Gemini!', done: true }
+  )
+  assert.equal(extractLlmDelta('{"unrelated":true}'), null)
+
+  // 3. importOpenApiToMockRoutes + live WebhookCatcherServer playback
+  const oaYaml = `openapi: 3.0.3
+info:
+  title: Books
+  version: 1.0.0
+components:
+  schemas:
+    Book:
+      type: object
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+paths:
+  /api/books/{id}:
+    get:
+      responses:
+        '200':
+          description: ok
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Book'
+    delete:
+      responses:
+        '204':
+          description: deleted
+`
+  const mockRoutes = importOpenApiToMockRoutes(oaYaml)
+  assert.equal(mockRoutes.length, 2)
+  const getRoute = mockRoutes.find((r) => r.method === 'GET')!
+  assert.equal(getRoute.pathPattern, '/api/books/:id')
+  assert.equal(JSON.parse(getRoute.body).id, '{{params.id}}')
+  const delRoute = mockRoutes.find((r) => r.method === 'DELETE')!
+  assert.equal(delRoute.status, 204)
+  assert.equal(delRoute.body, '')
+
+  const wh = new WebhookCatcherServer(
+    () => undefined,
+    () => undefined
+  )
+  wh.setMockRoutes(mockRoutes)
+  const st = await wh.start({ port: 0 })
+  try {
+    const res = await fetch(`${st.url}/api/books/bk-99`)
+    assert.equal(res.status, 200)
+    const body = (await res.json()) as { id: string; title: string }
+    assert.equal(body.id, 'bk-99')
+
+    const delRes = await fetch(`${st.url}/api/books/bk-99`, { method: 'DELETE' })
+    assert.equal(delRes.status, 204)
+  } finally {
+    await wh.stop()
+  }
+})
+
+test('generates runnable zero-dependency CI .mjs test suites with # @set, # @expect, HMAC, Golden checks, and secret stripping', async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/login') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'X-Csrf-Token': 'csrf-abc',
+        'Set-Cookie': 'sid=cookie-999; Path=/; HttpOnly'
+      })
+      res.end(JSON.stringify({ token: 'tok-live', user: { id: 7 } }))
+      return
+    }
+    if (req.url === '/profile') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          csrf: req.headers['x-csrf-token'],
+          sid: req.headers['x-sid'],
+          sig: req.headers['x-sig'],
+          statusWas: req.headers['x-prev-status'],
+          auth: req.headers['authorization']
+        })
+      )
+      return
+    }
+    res.writeHead(404)
+    res.end('not found')
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-ci-'))
+
+  try {
+    const httpSrc = `@baseUrl = http://127.0.0.1:${port}
+@API_SECRET = DO_NOT_EMBED_ME
+
+### Login
+# @expect status 200
+# @set authToken = $.token
+# @set csrf = header.x-csrf-token
+# @set sid = cookie.sid
+# @set prevStatus = status
+POST {{baseUrl}}/login
+
+### Profile
+# @expect status 200
+# @expect json $.csrf == csrf-abc
+# @expect json $.sid == cookie-999
+# @expect json $.statusWas == 200
+GET {{baseUrl}}/profile
+Authorization: Bearer {{authToken}}
+X-Csrf-Token: {{csrf}}
+X-Sid: {{sid}}
+X-Prev-Status: {{prevStatus}}
+X-Sig: {{$hmac sha256 SIGN_KEY hello}}
+`
+    const doc = parseHttpDocument(httpSrc)
+    const golden = {
+      key: endpointContractKey('GET', '{{baseUrl}}/profile'),
+      name: 'Profile',
+      method: 'GET' as const,
+      url: '{{baseUrl}}/profile',
+      status: 200,
+      body: JSON.stringify({ csrf: 'x', sid: 'y', sig: 'z', statusWas: '200', auth: 'Bearer x' }),
+      savedAt: Date.now()
+    }
+    const script = generateCiTestScript(doc, [golden], { API_TOKEN: 'SHOULD_STRIP' })
+    assert.ok(!script.includes('DO_NOT_EMBED_ME'))
+    assert.ok(!script.includes('SHOULD_STRIP'))
+
+    const wf = generateGithubActionsWorkflow('tests/api.test.mjs')
+    assert.ok(wf.includes('node --test tests/api.test.mjs'))
+
+    const scriptPath = path.join(tmpDir, 'api-studio.test.mjs')
+    fs.writeFileSync(scriptPath, script, 'utf8')
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, SIGN_KEY: 'my-hmac-key' }
+    delete cleanEnv.NODE_TEST_CONTEXT
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      ['--test', '--test-reporter=tap', scriptPath],
+      { env: cleanEnv, timeout: 15000 }
+    )
+    const combined = `${stdout}\n${stderr}`
+    assert.ok(combined.includes('ok ') && combined.includes('Login'), combined)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+    await new Promise<void>((r) => srv.close(() => r()))
+  }
+})
+
+test('supports header/cookie/status # @set captures, dynamic $base64/$env/$hmac/$randomInt helpers, HTTP proxy, and CA path containment', async () => {
+  // 1. Dynamic template helpers
+  const expectedHmac = crypto.createHmac('sha256', 's3cr3t').update('msg-1', 'utf8').digest('hex')
+  const resolved = resolveTemplateNode(
+    '{{$base64 user:pass}}|{{$env STAGE}}|{{$hmac sha256 SECRET msg-1}}|{{$randomInt 10 20}}',
+    { STAGE: 'prod', SECRET: 's3cr3t' }
+  )
+  const parts = resolved.split('|')
+  assert.equal(parts[0], Buffer.from('user:pass', 'utf8').toString('base64'))
+  assert.equal(parts[1], 'prod')
+  assert.equal(parts[2], expectedHmac)
+  const rnd = Number(parts[3])
+  assert.ok(rnd >= 10 && rnd <= 20)
+
+  // 2. Header/Cookie/Status captures + HTTP forward proxy server
+  const proxyLog: { url?: string; proxyAuth?: string; host?: string }[] = []
+  const proxySrv = http.createServer((req, res) => {
+    proxyLog.push({
+      url: req.url,
+      proxyAuth: typeof req.headers['proxy-authorization'] === 'string' ? req.headers['proxy-authorization'] : undefined,
+      host: req.headers.host
+    })
+    res.writeHead(201, {
+      'Content-Type': 'application/json',
+      'X-Trace-Id': 'trace-42',
+      'Set-Cookie': ['session=abc123; Path=/', 'session=xyz789; Path=/']
+    })
+    res.end(JSON.stringify({ ok: true, id: 55 }))
+  })
+  await new Promise<void>((r) => proxySrv.listen(0, '127.0.0.1', r))
+  const proxyPort = (proxySrv.address() as { port: number }).port
+
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-ca-'))
+  try {
+    const exec = await executeHttpRequest(
+      {
+        id: 'cap-1',
+        name: 'Capture via Proxy',
+        method: 'POST',
+        url: 'http://upstream.example.test/v1/orders',
+        headers: [{ key: 'X-Sig', value: '{{$hmac sha256 API_SEC payload}}', enabled: true }],
+        body: '',
+        auth: { type: 'none' },
+        expects: [{ raw: 'status 201', kind: 'status', operator: '==', expected: '201' }],
+        captures: [
+          { varName: 'traceId', jsonPath: 'header.x-trace-id' },
+          { varName: 'sess', jsonPath: 'cookie.session' },
+          { varName: 'code', jsonPath: 'status' },
+          { varName: 'orderId', jsonPath: '$.id' }
+        ],
+        comments: []
+      },
+      {
+        variables: { API_SEC: 'k1' },
+        timeoutMs: 3000,
+        followRedirects: true,
+        allowInsecureLocalhost: true,
+        proxyUrl: `http://puser:ppass@127.0.0.1:${proxyPort}`
+      }
+    )
+    assert.equal(exec.response.status, 201)
+    assert.equal(proxyLog.length, 1)
+    assert.equal(proxyLog[0].url, 'http://upstream.example.test/v1/orders')
+    assert.equal(
+      proxyLog[0].proxyAuth,
+      `Basic ${Buffer.from('puser:ppass', 'utf8').toString('base64')}`
+    )
+    assert.equal(exec.response.capturedVars?.traceId, 'trace-42')
+    assert.equal(exec.response.capturedVars?.sess, 'xyz789')
+    assert.equal(exec.response.capturedVars?.code, '201')
+    assert.equal(exec.response.capturedVars?.orderId, '55')
+
+    // 3. Workspace containment blocks CA file traversal outside workspace
+    const outsideFile = path.join(os.tmpdir(), `outside-ca-${Date.now()}.pem`)
+    fs.writeFileSync(outsideFile, '-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n')
+    try {
+      const escaped = await executeHttpRequest(
+        {
+          id: 'ca-esc',
+          name: 'CA Escape',
+          method: 'GET',
+          url: `http://127.0.0.1:${proxyPort}/x`,
+          headers: [],
+          body: '',
+          auth: { type: 'none' },
+          expects: [],
+          comments: []
+        },
+        {
+          variables: {},
+          timeoutMs: 2000,
+          followRedirects: true,
+          allowInsecureLocalhost: true,
+          workspaceRoot: wsDir,
+          customCaPath: path.relative(wsDir, outsideFile)
+        }
+      )
+      assert.ok(
+        (escaped.response.error || '').includes('path must stay inside the active workspace')
+      )
+    } finally {
+      fs.rmSync(outsideFile, { force: true })
+    }
+  } finally {
+    fs.rmSync(wsDir, { recursive: true, force: true })
+    await new Promise<void>((r) => proxySrv.close(() => r()))
+  }
+})
+
+test('worker executes OAuth 2.0 token caching/refresh, .http # @auth oauth2 round-trip, and MCP Streamable HTTP RPCs', async () => {
+  let tokenFetches = 0
+  let lastSeenAuth = ''
+  let lastMcpSession = ''
+
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(c as Buffer))
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8')
+
+      if (req.url === '/oauth/token') {
+        tokenFetches += 1
+        const params = new URLSearchParams(bodyStr)
+        const grant = params.get('grant_type')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            access_token: grant === 'refresh_token' ? `refreshed-${tokenFetches}` : `cc-tok-${tokenFetches}`,
+            token_type: 'Bearer',
+            expires_in: 3600,
+            scope: params.get('scope') || 'read'
+          })
+        )
+        return
+      }
+
+      if (req.url === '/protected') {
+        lastSeenAuth = String(req.headers.authorization || '')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ auth: lastSeenAuth }))
+        return
+      }
+
+      if (req.url === '/mcp') {
+        lastMcpSession = String(req.headers['mcp-session-id'] || '')
+        const rpc = JSON.parse(bodyStr) as { id: number; method: string; params?: Record<string, unknown> }
+        if (rpc.method === 'initialize') {
+          res.writeHead(200, {
+            'Content-Type': 'application/json',
+            'Mcp-Session-Id': 'mcp-sess-1'
+          })
+          res.end(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id,
+              result: { protocolVersion: '2025-03-26', serverInfo: { name: 'demo-mcp', version: '1.0' } }
+            })
+          )
+          return
+        }
+        if (rpc.method === 'tools/call') {
+          // Respond using Streamable HTTP text/event-stream envelope
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Mcp-Session-Id': 'mcp-sess-1'
+          })
+          res.end(
+            `event: message\ndata: ${JSON.stringify({
+              jsonrpc: '2.0',
+              id: rpc.id,
+              result: { content: [{ type: 'text', text: `ran ${(rpc.params as { name?: string })?.name}` }] }
+            })}\n\n`
+          )
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: rpc.id,
+            error: { code: -32601, message: 'Method not found' }
+          })
+        )
+        return
+      }
+
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  // Verify # @auth oauth2 round-trip in .http parser & codegen placeholder
+  const oauthDoc = parseHttpDocument(`### Protected API
+# @auth oauth2 {"tokenUrl":"http://127.0.0.1:${port}/oauth/token","grantType":"client_credentials","clientId":"cid","clientSecret":"csec","scope":"api.read"}
+GET http://127.0.0.1:${port}/protected
+`)
+  assert.equal(oauthDoc.requests[0].auth.type, 'oauth2')
+  const reserialized = serializeHttpDocument(oauthDoc)
+  assert.ok(reserialized.includes('# @auth oauth2'))
+  const curlOauth = toCurlCommand(oauthDoc.requests[0], {})
+  assert.ok(curlOauth.includes('Bearer <OAUTH2_ACCESS_TOKEN>'))
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-t3', branch: 'main', displayName: 't3', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. Two http.send calls with same oauth2 config must cache token (only 1 token endpoint hit)
+    const r1 = await worker.request('http.send', { request: oauthDoc.requests[0] })
+    const r2 = await worker.request('http.send', { request: oauthDoc.requests[0] })
+    assert.equal(r1.response.status, 200)
+    assert.equal(r2.response.status, 200)
+    assert.equal(lastSeenAuth, 'Bearer cc-tok-1')
+    assert.equal(tokenFetches, 1)
+
+    // 2. Explicit auth.fetchOAuthToken forces refresh and supports refresh_token grant
+    const refreshed = await worker.request('auth.fetchOAuthToken', {
+      tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+      grantType: 'refresh_token',
+      clientId: 'cid',
+      refreshToken: 'rt-1'
+    })
+    assert.equal(refreshed.accessToken, 'refreshed-2')
+    assert.equal(tokenFetches, 2)
+
+    // 3. MCP initialize (JSON) + tools/call (Streamable HTTP SSE) + session propagation + error
+    const initRes = await worker.request('mcp.call', {
+      url: `http://127.0.0.1:${port}/mcp`,
+      method: 'initialize',
+      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1' } }
+    })
+    assert.equal(initRes.ok, true)
+    assert.equal(initRes.sessionId, 'mcp-sess-1')
+    assert.equal((initRes.result as { serverInfo: { name: string } }).serverInfo.name, 'demo-mcp')
+
+    const callRes = await worker.request('mcp.call', {
+      url: `http://127.0.0.1:${port}/mcp`,
+      method: 'tools/call',
+      sessionId: initRes.sessionId,
+      params: { name: 'search_docs', arguments: { q: 'orca' } }
+    })
+    assert.equal(callRes.ok, true)
+    assert.equal(lastMcpSession, 'mcp-sess-1')
+    assert.equal(
+      (callRes.result as { content: { text: string }[] }).content[0].text,
+      'ran search_docs'
+    )
+
+    const errRes = await worker.request('mcp.call', {
+      url: `http://127.0.0.1:${port}/mcp`,
+      method: 'unknown/method'
+    })
+    assert.equal(errRes.ok, false)
+    assert.equal(errRes.error?.code, -32601)
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((r) => srv.close(() => r()))
   }
 })

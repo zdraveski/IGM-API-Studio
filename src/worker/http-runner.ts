@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as https from 'node:https'
@@ -25,10 +26,107 @@ export interface ExecuteOptions {
   followRedirects: boolean
   allowInsecureLocalhost: boolean
   workspaceRoot?: string | null
+  proxyUrl?: string | null
+  customCaPath?: string | null
+  clientCertPath?: string | null
+  clientKeyPath?: string | null
   cookieHeader?: string | null
   getCookieHeader?: (url: string) => string | null
   storeSetCookies?: (url: string, setCookies: string[]) => void
   signal?: AbortSignal
+}
+
+const MAX_PEM_FILE_BYTES = 1024 * 1024
+
+function nodeHmac(alg: string, secret: string, data: string): string {
+  return crypto.createHmac(alg, secret).update(data, 'utf8').digest('hex')
+}
+
+export function resolveTemplateNode(input: string, variables: Record<string, string>): string {
+  return resolveTemplate(input, variables, { hmac: nodeHmac })
+}
+
+function loadWorkspacePemFile(
+  relPath: string | null | undefined,
+  workspaceRoot?: string | null,
+  label = 'PEM file'
+): Buffer | undefined {
+  const clean = (relPath || '').trim()
+  if (!clean) return undefined
+  if (!workspaceRoot) {
+    throw new Error(`${label} requires an active local workspace.`)
+  }
+  const realRoot = fs.realpathSync(workspaceRoot)
+  if (path.isAbsolute(clean)) {
+    throw new Error(`${label} path must be relative to the active workspace.`)
+  }
+  const candidate = path.resolve(realRoot, clean)
+  if (!fs.existsSync(candidate)) {
+    throw new Error(`${label} not found: ${clean}`)
+  }
+  const realTarget = fs.realpathSync(candidate)
+  const rel = path.relative(realRoot, realTarget)
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`${label} path must stay inside the active workspace.`)
+  }
+  const stat = fs.statSync(realTarget)
+  if (!stat.isFile() || stat.size > MAX_PEM_FILE_BYTES) {
+    throw new Error(`${label} must be a regular file under 1 MB.`)
+  }
+  return fs.readFileSync(realTarget)
+}
+
+async function openProxyConnectTunnel(
+  proxyParsed: URL,
+  targetHost: string,
+  targetPort: number,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<import('node:net').Socket> {
+  return await new Promise((resolve, reject) => {
+    const headers: Record<string, string> = {
+      Host: `${targetHost}:${targetPort}`
+    }
+    if (proxyParsed.username || proxyParsed.password) {
+      const cred = Buffer.from(
+        `${decodeURIComponent(proxyParsed.username)}:${decodeURIComponent(proxyParsed.password)}`,
+        'utf8'
+      ).toString('base64')
+      headers['Proxy-Authorization'] = `Basic ${cred}`
+    }
+    const proxyTransport = proxyParsed.protocol === 'https:' ? https : http
+    const proxyReq = proxyTransport.request({
+      host: proxyParsed.hostname,
+      port: proxyParsed.port ? Number(proxyParsed.port) : proxyParsed.protocol === 'https:' ? 443 : 80,
+      method: 'CONNECT',
+      path: `${targetHost}:${targetPort}`,
+      headers,
+      timeout: timeoutMs
+    })
+    const onAbort = () => {
+      proxyReq.destroy(new Error('Request cancelled'))
+      reject(new Error('Request cancelled'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    proxyReq.once('connect', (res, socket) => {
+      signal?.removeEventListener('abort', onAbort)
+      if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+        resolve(socket)
+      } else {
+        socket.destroy()
+        reject(new Error(`Proxy CONNECT failed: HTTP ${res.statusCode || 0}`))
+      }
+    })
+    proxyReq.once('timeout', () => {
+      signal?.removeEventListener('abort', onAbort)
+      proxyReq.destroy(new Error(`Proxy tunnel timed out after ${timeoutMs}ms`))
+    })
+    proxyReq.once('error', (err) => {
+      signal?.removeEventListener('abort', onAbort)
+      reject(err)
+    })
+    proxyReq.end()
+  })
 }
 
 const MAX_BODY_CAPTURE_BYTES = 512 * 1024
@@ -358,6 +456,10 @@ async function performSingleRequest(params: {
   bodyBuffer: Buffer | null
   timeoutMs: number
   allowInsecureLocalhost: boolean
+  proxyUrl?: string | null
+  ca?: Buffer
+  cert?: Buffer
+  key?: Buffer
   signal?: AbortSignal
 }): Promise<{
   status: number
@@ -380,15 +482,47 @@ async function performSingleRequest(params: {
     throw new Error(`Unsupported URL protocol: ${parsedUrl.protocol}`)
   }
   const isHttps = parsedUrl.protocol === 'https:'
-  const transport = isHttps ? https : http
+  const proxyRaw = (params.proxyUrl || '').trim()
+  let proxyParsed: URL | null = null
+  if (proxyRaw) {
+    proxyParsed = new URL(proxyRaw)
+    if (proxyParsed.protocol !== 'http:' && proxyParsed.protocol !== 'https:') {
+      throw new Error(`Unsupported proxy protocol: ${proxyParsed.protocol}`)
+    }
+  }
+
+  let tunneledSocket: import('node:net').Socket | undefined
+  if (proxyParsed && isHttps) {
+    const targetPort = parsedUrl.port ? Number(parsedUrl.port) : 443
+    tunneledSocket = await openProxyConnectTunnel(
+      proxyParsed,
+      parsedUrl.hostname,
+      targetPort,
+      params.timeoutMs,
+      params.signal
+    )
+  }
+
+  const transport =
+    proxyParsed && !isHttps
+      ? proxyParsed.protocol === 'https:'
+        ? https
+        : http
+      : isHttps
+        ? https
+        : http
 
   return await new Promise((resolve, reject) => {
     let settled = false
     const done = (err: unknown, val?: Awaited<ReturnType<typeof performSingleRequest>>) => {
       if (settled) return
       settled = true
-      if (err) reject(err)
-      else resolve(val!)
+      if (err) {
+        tunneledSocket?.destroy()
+        reject(err)
+      } else {
+        resolve(val!)
+      }
     }
 
     const t0 = performance.now()
@@ -399,7 +533,7 @@ async function performSingleRequest(params: {
 
     const reqHeaders: Record<string, string> = {
       'Accept-Encoding': 'gzip, deflate, br',
-      'User-Agent': 'Orca-API-Studio/1.0.0',
+      'User-Agent': 'Orca-API-Studio/1.1.0',
       ...params.headers
     }
 
@@ -411,16 +545,55 @@ async function performSingleRequest(params: {
       reqHeaders['Content-Length'] = String(bodyBuf.byteLength)
     }
 
-    const reqOptions: https.RequestOptions = {
-      method: params.method,
-      headers: reqHeaders,
-      timeout: params.timeoutMs
-    }
-    if (isHttps && params.allowInsecureLocalhost && isLocalHostname(parsedUrl.hostname)) {
-      reqOptions.rejectUnauthorized = false
+    let reqOptions: https.RequestOptions
+    if (proxyParsed && !isHttps) {
+      if (proxyParsed.username || proxyParsed.password) {
+        const cred = Buffer.from(
+          `${decodeURIComponent(proxyParsed.username)}:${decodeURIComponent(proxyParsed.password)}`,
+          'utf8'
+        ).toString('base64')
+        reqHeaders['Proxy-Authorization'] = `Basic ${cred}`
+      }
+      if (!Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'host')) {
+        reqHeaders['Host'] = parsedUrl.host
+      }
+      reqOptions = {
+        hostname: proxyParsed.hostname,
+        port: proxyParsed.port ? Number(proxyParsed.port) : proxyParsed.protocol === 'https:' ? 443 : 80,
+        method: params.method,
+        path: parsedUrl.toString(),
+        headers: reqHeaders,
+        timeout: params.timeoutMs
+      }
+    } else if (tunneledSocket && isHttps) {
+      reqOptions = {
+        host: parsedUrl.hostname,
+        port: parsedUrl.port ? Number(parsedUrl.port) : 443,
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method: params.method,
+        headers: reqHeaders,
+        timeout: params.timeoutMs,
+        createConnection: () => tunneledSocket!,
+        servername: parsedUrl.hostname
+      }
+    } else {
+      reqOptions = {
+        method: params.method,
+        headers: reqHeaders,
+        timeout: params.timeoutMs
+      }
     }
 
-    const req = transport.request(parsedUrl, reqOptions, (res) => {
+    if (isHttps) {
+      if (params.ca) reqOptions.ca = params.ca
+      if (params.cert) reqOptions.cert = params.cert
+      if (params.key) reqOptions.key = params.key
+      if (params.allowInsecureLocalhost && isLocalHostname(parsedUrl.hostname)) {
+        reqOptions.rejectUnauthorized = false
+      }
+    }
+
+    const onResponse = (res: http.IncomingMessage) => {
       tFirstByte = performance.now()
       const headers: Record<string, string> = {}
       const rawSetCookies: string[] = []
@@ -580,7 +753,11 @@ async function performSingleRequest(params: {
           if (!stoppedEarly) done(err)
         })
       }
-    })
+    }
+
+    const req = proxyParsed
+      ? transport.request(reqOptions, onResponse)
+      : transport.request(parsedUrl, reqOptions, onResponse)
 
     // Prevent EventEmitter listener leak on reused keep-alive sockets
     req.on('socket', (socket) => {
@@ -637,7 +814,7 @@ export async function executeHttpRequest(
   setCookies: string[]
   response: HttpResponseRecord
 }> {
-  let resolvedUrl = resolveTemplate(request.url.trim(), options.variables)
+  let resolvedUrl = resolveTemplateNode(request.url.trim(), options.variables)
   if (!/^https?:\/\//i.test(resolvedUrl)) {
     resolvedUrl = `http://${resolvedUrl}`
   }
@@ -646,11 +823,14 @@ export async function executeHttpRequest(
     resolvedUrl = appendQueryParamSafe(
       resolvedUrl,
       auth.key.trim(),
-      resolveTemplate(auth.value, options.variables)
+      resolveTemplateNode(auth.value, options.variables)
     )
   }
 
   const initialHeaders = buildEffectiveHeaders(request, options.variables)
+  for (const [hk, hv] of Object.entries(initialHeaders)) {
+    if (hv.includes('{{')) initialHeaders[hk] = resolveTemplateNode(hv, options.variables)
+  }
   const userProvidedCookie = Object.keys(initialHeaders).some(
     (k) => k.toLowerCase() === 'cookie'
   )
@@ -690,6 +870,18 @@ export async function executeHttpRequest(
   }
 
   try {
+    const caBuf = loadWorkspacePemFile(options.customCaPath, options.workspaceRoot, 'Custom CA file')
+    const certBuf = loadWorkspacePemFile(
+      options.clientCertPath,
+      options.workspaceRoot,
+      'Client certificate file'
+    )
+    const keyBuf = loadWorkspacePemFile(
+      options.clientKeyPath,
+      options.workspaceRoot,
+      'Client key file'
+    )
+
     if (request.bodyKind === 'multipart') {
       const fields = request.formFields || []
       const mp = buildMultipartBody(fields, options.variables, options.workspaceRoot)
@@ -705,7 +897,7 @@ export async function executeHttpRequest(
         .filter((f) => f.enabled && f.key.trim())
         .map(
           (f) =>
-            `${encodeURIComponent(resolveTemplate(f.key.trim(), options.variables))}=${encodeURIComponent(resolveTemplate(f.value, options.variables))}`
+            `${encodeURIComponent(resolveTemplateNode(f.key.trim(), options.variables))}=${encodeURIComponent(resolveTemplateNode(f.value, options.variables))}`
         )
         .join('&')
       bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null
@@ -714,7 +906,7 @@ export async function executeHttpRequest(
       hopHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
       resolvedHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
     } else {
-      resolvedBody = resolveTemplate(request.body || '', options.variables)
+      resolvedBody = resolveTemplateNode(request.body || '', options.variables)
       bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null
     }
 
@@ -728,6 +920,10 @@ export async function executeHttpRequest(
       bodyBuffer: currentBuf,
       timeoutMs: options.timeoutMs,
       allowInsecureLocalhost: options.allowInsecureLocalhost,
+      proxyUrl: options.proxyUrl,
+      ca: caBuf,
+      cert: certBuf,
+      key: keyBuf,
       signal: deadlineAc.signal
     })
     if (lastResult.setCookies.length > 0) {
@@ -800,6 +996,10 @@ export async function executeHttpRequest(
         bodyBuffer: currentBuf,
         timeoutMs: remainingMs,
         allowInsecureLocalhost: options.allowInsecureLocalhost,
+        proxyUrl: options.proxyUrl,
+        ca: caBuf,
+        cert: certBuf,
+        key: keyBuf,
         signal: deadlineAc.signal
       })
       if (lastResult.setCookies.length > 0) {
@@ -837,17 +1037,49 @@ export async function executeHttpRequest(
 
     const assertions = evaluateAssertions(request.expects || [], baseResponse)
     const capturedVars: Record<string, string> = {}
-    if (request.captures && request.captures.length > 0 && baseResponse.body) {
-      try {
-        const parsedBody = JSON.parse(baseResponse.body)
-        for (const cap of request.captures) {
-          const { found, value } = resolveJsonPath(parsedBody, cap.jsonPath)
-          if (found && value !== undefined && value !== null) {
-            capturedVars[cap.varName] = safeActualString(value)
+    if (request.captures && request.captures.length > 0) {
+      let parsedBody: unknown = undefined
+      let bodyParsed = false
+      const getParsedBody = () => {
+        if (!bodyParsed) {
+          bodyParsed = true
+          try {
+            parsedBody = baseResponse.body ? JSON.parse(baseResponse.body) : undefined
+          } catch {
+            parsedBody = undefined
           }
         }
-      } catch {
-        // Non-JSON response
+        return parsedBody
+      }
+      for (const cap of request.captures) {
+        const expr = (cap.jsonPath || '').trim()
+        if (!cap.varName.trim() || !expr) continue
+        if (expr.toLowerCase() === 'status') {
+          capturedVars[cap.varName] = String(baseResponse.status)
+        } else if (expr.toLowerCase().startsWith('header.')) {
+          const targetHdr = expr.slice(7).trim().toLowerCase()
+          const hit = Object.entries(baseResponse.headers).find(
+            ([k]) => k.toLowerCase() === targetHdr
+          )
+          if (hit) capturedVars[cap.varName] = hit[1]
+        } else if (expr.toLowerCase().startsWith('cookie.')) {
+          const targetCk = expr.slice(7).trim()
+          for (const sc of allSetCookies) {
+            const firstPair = sc.split(';')[0] || ''
+            const eq = firstPair.indexOf('=')
+            if (eq > 0 && firstPair.slice(0, eq).trim() === targetCk) {
+              capturedVars[cap.varName] = firstPair.slice(eq + 1).trim()
+            }
+          }
+        } else {
+          const json = getParsedBody()
+          if (json !== undefined) {
+            const { found, value } = resolveJsonPath(json, expr)
+            if (found && value !== undefined && value !== null) {
+              capturedVars[cap.varName] = safeActualString(value)
+            }
+          }
+        }
       }
     }
 

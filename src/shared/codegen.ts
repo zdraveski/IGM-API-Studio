@@ -63,6 +63,12 @@ export function generateCodeSnippet(
   }
 
   const headers = buildEffectiveHeaders(request, variables)
+  if (
+    request.auth.type === 'oauth2' &&
+    !Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')
+  ) {
+    headers['Authorization'] = 'Bearer <OAUTH2_ACCESS_TOKEN>'
+  }
   const canHaveBody = !['GET', 'HEAD'].includes(request.method)
   const activeFields = (request.formFields || [])
     .filter((f) => f.enabled && f.key.trim())

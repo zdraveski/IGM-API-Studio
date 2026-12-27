@@ -12,7 +12,8 @@ import type {
   HttpDocument,
   HttpMethod,
   HttpRequestBlock,
-  KeyValueRow
+  KeyValueRow,
+  MockRouteRule
 } from './types'
 
 const VALID_METHODS = new Set<HttpMethod>([
@@ -809,6 +810,114 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
     ? `# Imported from OpenAPI: ${info.title}${info.version ? ` v${info.version}` : ''}`
     : '# Imported from OpenAPI'
   return { preamble: [title], variables, requests }
+}
+
+export function importOpenApiToMockRoutes(jsonOrYamlText: string): MockRouteRule[] {
+  let spec: Record<string, unknown>
+  try {
+    const parsed = parseSimpleYaml(jsonOrYamlText)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Root must be an object')
+    }
+    spec = parsed as Record<string, unknown>
+  } catch {
+    throw new Error('Provide valid OpenAPI 3.x or Swagger 2.0 YAML or JSON.')
+  }
+
+  const paths = spec.paths as Record<string, Record<string, unknown>> | undefined
+  if (!paths || typeof paths !== 'object') {
+    throw new Error('OpenAPI spec is missing "paths".')
+  }
+
+  const components = (spec.components || {}) as {
+    schemas?: Record<string, Record<string, unknown>>
+  }
+  const definitions = (spec.definitions || {}) as Record<string, Record<string, unknown>>
+  const schemas = components.schemas || definitions
+
+  const routes: MockRouteRule[] = []
+  let idx = 0
+
+  for (const [rawPath, pathItem] of Object.entries(paths)) {
+    if (!pathItem || typeof pathItem !== 'object') continue
+    const paramNames: string[] = []
+    const pattern = rawPath.replace(/\{([^}]+)\}/g, (_, p: string) => {
+      paramNames.push(p)
+      return `:${p}`
+    })
+
+    for (const [mKey, opRaw] of Object.entries(pathItem)) {
+      const method = mKey.toUpperCase() as HttpMethod
+      if (!VALID_METHODS.has(method) || !opRaw || typeof opRaw !== 'object') continue
+      const op = opRaw as Record<string, unknown>
+      const responses = (op.responses || {}) as Record<string, Record<string, unknown>>
+
+      // Pick first 2xx status code (prefer 200/201), fallback to 200
+      const codes = Object.keys(responses)
+      const chosenCode =
+        codes.find((c) => c === '200') ||
+        codes.find((c) => c === '201') ||
+        codes.find((c) => /^2\d\d$/.test(c)) ||
+        codes[0] ||
+        '200'
+      const status = /^\d{3}$/.test(chosenCode) ? Number(chosenCode) : 200
+
+      let respObj = responses[chosenCode]
+      if (respObj && typeof respObj.$ref === 'string') {
+        const resolved = resolvePointer(spec, respObj.$ref)
+        if (resolved && typeof resolved === 'object') {
+          respObj = resolved as Record<string, unknown>
+        }
+      }
+
+      let sample: unknown = { ok: true, mocked: true }
+      let contentType = 'application/json'
+      const contentMap = (respObj?.content || {}) as Record<
+        string,
+        { schema?: Record<string, unknown>; example?: unknown }
+      >
+      const jsonMime = Object.keys(contentMap).find(
+        (k) => k === 'application/json' || /^application\/.+\+json$/i.test(k)
+      )
+      if (jsonMime && contentMap[jsonMime]) {
+        contentType = jsonMime
+        const entry = contentMap[jsonMime]
+        sample =
+          entry.example !== undefined
+            ? entry.example
+            : sampleFromSchema(entry.schema, spec, schemas)
+      } else if (respObj && typeof respObj.schema === 'object' && respObj.schema) {
+        sample = sampleFromSchema(respObj.schema as Record<string, unknown>, spec, schemas)
+      }
+
+      // Inject {{params.id}} echo into matching top-level fields
+      if (sample && typeof sample === 'object' && !Array.isArray(sample) && paramNames.length > 0) {
+        const rec = sample as Record<string, unknown>
+        for (const pn of paramNames) {
+          if (Object.prototype.hasOwnProperty.call(rec, pn)) {
+            rec[pn] = `{{params.${pn}}}`
+          }
+        }
+      }
+
+      idx += 1
+      routes.push({
+        id: `oa-mock-${Date.now().toString(36)}-${idx}`,
+        enabled: true,
+        method,
+        pathPattern: pattern.startsWith('/') ? pattern : `/${pattern}`,
+        status,
+        delayMs: 0,
+        contentType,
+        body: status === 204 ? '' : JSON.stringify(sample, null, 2)
+      })
+    }
+  }
+
+  if (routes.length === 0) {
+    throw new Error('No HTTP operations found in OpenAPI spec.')
+  }
+  return routes
 }
 
 export function importAnyToHttpText(

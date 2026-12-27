@@ -955,3 +955,124 @@ export function openShortcutsHelpDialog(): void {
   })
   dlg.showModal()
 }
+
+/**
+ * Pointer-capture + keyboard-accessible vertical split-pane resizer with localStorage persistence.
+ */
+export function createSplitResizer(opts: {
+  container: HTMLElement
+  cssVar: string
+  storageKey: string
+  unit: 'px' | '%'
+  min: number
+  max: number
+  defaultValue: number
+  ariaLabel: string
+}): HTMLDivElement {
+  const sep = document.createElement('div')
+  sep.className = 'splitter'
+  sep.setAttribute('role', 'separator')
+  sep.setAttribute('aria-orientation', 'vertical')
+  sep.setAttribute('aria-label', opts.ariaLabel)
+  sep.setAttribute('aria-valuemin', String(opts.min))
+  sep.setAttribute('aria-valuemax', String(opts.max))
+  sep.tabIndex = 0
+
+  let current = opts.defaultValue
+  try {
+    const saved = Number(localStorage.getItem(opts.storageKey))
+    if (Number.isFinite(saved) && saved >= opts.min && saved <= opts.max) {
+      current = saved
+    }
+  } catch {
+    // ignore storage restriction
+  }
+
+  const apply = (val: number, persist = false) => {
+    const clamped = Math.min(opts.max, Math.max(opts.min, Math.round(val)))
+    current = clamped
+    opts.container.style.setProperty(opts.cssVar, `${clamped}${opts.unit}`)
+    sep.setAttribute('aria-valuenow', String(clamped))
+    if (persist) {
+      try {
+        localStorage.setItem(opts.storageKey, String(clamped))
+      } catch {
+        // ignore
+      }
+    }
+  }
+  apply(current, false)
+
+  let dragging = false
+  let activePointerId: number | null = null
+
+  const stopDrag = () => {
+    if (!dragging) return
+    dragging = false
+    sep.dataset.dragging = 'false'
+    if (activePointerId !== null) {
+      try {
+        sep.releasePointerCapture(activePointerId)
+      } catch {
+        // ignore
+      }
+      activePointerId = null
+    }
+    apply(current, true)
+  }
+
+  sep.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    dragging = true
+    activePointerId = e.pointerId
+    sep.dataset.dragging = 'true'
+    try {
+      sep.setPointerCapture(e.pointerId)
+    } catch {
+      // ignore
+    }
+  })
+
+  sep.addEventListener('pointermove', (e) => {
+    if (!dragging) return
+    const rect = opts.container.getBoundingClientRect()
+    if (rect.width <= 0) return
+    const offsetPx = e.clientX - rect.left
+    if (opts.unit === 'px') {
+      apply(offsetPx, false)
+    } else {
+      apply((offsetPx / rect.width) * 100, false)
+    }
+  })
+
+  sep.addEventListener('pointerup', stopDrag)
+  sep.addEventListener('pointercancel', stopDrag)
+  sep.addEventListener('lostpointercapture', stopDrag)
+  sep.addEventListener('blur', stopDrag)
+
+  sep.addEventListener('dblclick', () => apply(opts.defaultValue, true))
+
+  sep.addEventListener('keydown', (e) => {
+    const step = opts.unit === 'px' ? 16 : 3
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault()
+      apply(current - step, true)
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault()
+      apply(current + step, true)
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      apply(opts.min, true)
+    } else if (e.key === 'End') {
+      e.preventDefault()
+      apply(opts.max, true)
+    } else if (e.key === 'Enter') {
+      e.preventDefault()
+      apply(opts.defaultValue, true)
+    }
+  })
+
+  return sep
+}
+

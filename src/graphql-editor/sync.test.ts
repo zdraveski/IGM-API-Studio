@@ -73,3 +73,57 @@ test('parses directives after leading comments and preserves disabled headers lo
   assert.ok(serialized.includes('# @header-disabled X-Debug: 1'))
   assert.ok(!serialized.includes('# @variables'))
 })
+
+test('round-trips # @auth bearer, basic, and apikey directives and 3-way merges auth changes', async () => {
+  const bearerDoc = parseGraphqlDocument(
+    `# @endpoint https://gql.test/v1\n# @auth bearer {{GQL_TOKEN}}\n\nquery Me { me { id } }\n`
+  )
+  assert.deepEqual(bearerDoc.auth, { type: 'bearer', token: '{{GQL_TOKEN}}' })
+  assert.ok(serializeGraphqlDocument(bearerDoc).includes('# @auth bearer {{GQL_TOKEN}}'))
+
+  const basicDoc = parseGraphqlDocument(
+    serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v1',
+      headers: [],
+      auth: { type: 'basic', username: 'alice', password: 'secret' },
+      variables: '{}',
+      query: 'query Ping { __typename }'
+    })
+  )
+  assert.deepEqual(basicDoc.auth, { type: 'basic', username: 'alice', password: 'secret' })
+
+  const apiKeyDoc = parseGraphqlDocument(
+    serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v1',
+      headers: [],
+      auth: { type: 'apikey', in: 'header', key: 'X-Api-Key', value: '{{KEY}}' },
+      variables: '{}',
+      query: 'query Ping { __typename }'
+    })
+  )
+  assert.deepEqual(apiKeyDoc.auth, {
+    type: 'apikey',
+    in: 'header',
+    key: 'X-Api-Key',
+    value: '{{KEY}}'
+  })
+
+  // 3-way merge: local auth edit + external query edit
+  const host = mockEditorHost({
+    text: `# @endpoint https://gql.test/v1\n\nquery Items { items { id } }\n`
+  })
+  const session = await startGraphqlEditorSession()
+  const mine = structuredClone(session.value)
+  mine.auth = { type: 'bearer', token: '{{NEW_TOKEN}}' }
+  session.change(mine)
+
+  host.conflictNext(`# @endpoint https://gql.test/v1\n\nquery Items { items { id title } }\n`)
+  await session.flush()
+
+  const merged = host.text || ''
+  assert.ok(merged.includes('# @auth bearer {{NEW_TOKEN}}'))
+  assert.ok(merged.includes('id title'))
+
+  session.dispose()
+  host.dispose()
+})

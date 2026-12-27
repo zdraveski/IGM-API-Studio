@@ -28,6 +28,7 @@ const DISABLED_VAR_LINE_RE = /^#\s*@var-disabled\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*
 const EXPECT_RE = /^#\s*@expect\s+(.+)$/i
 const SET_CAPTURE_RE = /^#\s*@set\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(\S+)\s*$/i
 const AUTH_APIKEY_RE = /^#\s*@auth\s+apikey\s+(header|query)\s+(\S+)\s*$/i
+const AUTH_OAUTH2_RE = /^#\s*@auth\s+oauth2\s+(\{.+\})\s*$/i
 const NAME_TAG_RE = /^#\s*@name\s+(.+)$/i
 const HEADER_RE = /^([A-Za-z0-9!#$%&'*+.^_`|~-]+)\s*:\s*(.*)$/
 const DEFAULT_MULTIPART_BOUNDARY = '----ApiStudioFormBoundary'
@@ -406,6 +407,7 @@ export function parseHttpDocument(text: string): HttpDocument {
           EXPECT_RE.test(trimmed) ||
           SET_CAPTURE_RE.test(trimmed) ||
           AUTH_APIKEY_RE.test(trimmed) ||
+          AUTH_OAUTH2_RE.test(trimmed) ||
           NAME_TAG_RE.test(trimmed)
         ) {
           seenRequestOrDivider = true
@@ -445,6 +447,7 @@ export function parseHttpDocument(text: string): HttpDocument {
     const captures: CaptureRule[] = []
     const comments: string[] = []
     let apiKeyHint: { in: 'header' | 'query'; key: string } | undefined
+    let oauth2Hint: Extract<AuthConfig, { type: 'oauth2' }> | undefined
     let method: HttpMethod | null = null
     let url = ''
     const rawHeaders: KeyValueRow[] = []
@@ -470,6 +473,25 @@ export function parseHttpDocument(text: string): HttpDocument {
         const ak = trimmed.match(AUTH_APIKEY_RE)
         if (ak) {
           apiKeyHint = { in: ak[1].toLowerCase() as 'header' | 'query', key: ak[2].trim() }
+          continue
+        }
+        const oa = trimmed.match(AUTH_OAUTH2_RE)
+        if (oa) {
+          try {
+            const p = JSON.parse(oa[1]) as Partial<Extract<AuthConfig, { type: 'oauth2' }>>
+            oauth2Hint = {
+              type: 'oauth2',
+              tokenUrl: String(p.tokenUrl || ''),
+              grantType: p.grantType === 'refresh_token' ? 'refresh_token' : 'client_credentials',
+              clientId: String(p.clientId || ''),
+              clientSecret: String(p.clientSecret || ''),
+              ...(p.refreshToken ? { refreshToken: String(p.refreshToken) } : {}),
+              ...(p.scope ? { scope: String(p.scope) } : {}),
+              ...(p.audience ? { audience: String(p.audience) } : {})
+            }
+          } catch {
+            // ignore malformed directive
+          }
           continue
         }
         const nameTag = trimmed.match(NAME_TAG_RE)
@@ -562,7 +584,9 @@ export function parseHttpDocument(text: string): HttpDocument {
     reqIdx += 1
     const resolvedMethod: HttpMethod = method || 'GET'
     const resolvedName = name || `${resolvedMethod} ${shortenUrlForName(url || '/')}`
-    const extracted = extractAuthFromHeaders(rawHeaders, url || '', apiKeyHint)
+    const extracted = oauth2Hint
+      ? { auth: oauth2Hint as AuthConfig, headers: rawHeaders, url: url || '' }
+      : extractAuthFromHeaders(rawHeaders, url || '', apiKeyHint)
     const body = bodyLines.join('\n').replace(/\n+$/, '')
     const { bodyKind, formFields } = detectBodyKindAndFields(body, extracted.headers)
 
@@ -646,6 +670,17 @@ export function serializeHttpDocument(doc: HttpDocument): string {
     }
     if (req.auth.type === 'apikey' && req.auth.key.trim()) {
       out.push(`# @auth apikey ${req.auth.in} ${req.auth.key.trim()}`)
+    } else if (req.auth.type === 'oauth2') {
+      const cleanOauth: Record<string, string> = {
+        tokenUrl: req.auth.tokenUrl,
+        grantType: req.auth.grantType,
+        clientId: req.auth.clientId,
+        clientSecret: req.auth.clientSecret
+      }
+      if (req.auth.refreshToken) cleanOauth.refreshToken = req.auth.refreshToken
+      if (req.auth.scope) cleanOauth.scope = req.auth.scope
+      if (req.auth.audience) cleanOauth.audience = req.auth.audience
+      out.push(`# @auth oauth2 ${JSON.stringify(cleanOauth)}`)
     }
 
     let finalUrl = req.url.trim()
@@ -728,9 +763,14 @@ function randomUuid(): string {
   })
 }
 
+export interface ResolveTemplateOptions {
+  hmac?: (alg: string, secret: string, data: string) => string
+}
+
 export function resolveTemplate(
   input: string,
-  variables: Record<string, string>
+  variables: Record<string, string>,
+  options?: ResolveTemplateOptions
 ): string {
   if (!input || !input.includes('{{')) return input
   return input.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (full, expr: string) => {
@@ -746,6 +786,29 @@ export function resolveTemplate(
         return String(Math.floor(Math.random() * (max - min + 1)) + min)
       }
       return String(Math.floor(Math.random() * 1000))
+    }
+    if (trimmed.startsWith('$base64 ')) {
+      const payload = resolveTemplate(trimmed.slice(8), variables, options)
+      return encodeBase64Utf8(payload)
+    }
+    if (trimmed.startsWith('$env ')) {
+      const envKey = trimmed.slice(5).trim()
+      if (Object.prototype.hasOwnProperty.call(variables, envKey)) {
+        return variables[envKey]
+      }
+      return full
+    }
+    if (trimmed.startsWith('$hmac ') && options?.hmac) {
+      const m = trimmed.match(/^\$hmac\s+(sha256|sha512|sha1)\s+(\S+)\s+([\s\S]+)$/i)
+      if (m) {
+        const alg = m[1].toLowerCase()
+        const secretKey = m[2].trim()
+        const secretVal = Object.prototype.hasOwnProperty.call(variables, secretKey)
+          ? variables[secretKey]
+          : secretKey
+        const dataVal = resolveTemplate(m[3].trim(), variables, options)
+        return options.hmac(alg, secretVal, dataVal)
+      }
     }
     if (Object.prototype.hasOwnProperty.call(variables, trimmed)) {
       return variables[trimmed]
@@ -863,6 +926,12 @@ export function toCurlCommand(
     )
   }
   const headers = buildEffectiveHeaders(req, variables)
+  if (
+    req.auth.type === 'oauth2' &&
+    !Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')
+  ) {
+    headers['Authorization'] = 'Bearer <OAUTH2_ACCESS_TOKEN>'
+  }
   const parts = [`curl -X ${req.method} '${escShellSingle(url)}'`]
   for (const [k, v] of Object.entries(headers)) {
     if (req.bodyKind === 'multipart' && k.toLowerCase() === 'content-type') continue

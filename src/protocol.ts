@@ -191,6 +191,46 @@ declare module 'orca' {
       }
       output: GraphqlSchemaSummary
     }
+    'mcp.call': {
+      input: {
+        url: string
+        method: string
+        params?: Record<string, unknown>
+        headers?: Record<string, string>
+        sessionId?: string
+        envName?: string
+      }
+      output: {
+        ok: boolean
+        status: number
+        sessionId?: string
+        result?: unknown
+        error?: { code?: number; message: string; data?: unknown }
+        latencyMs: number
+        rawBody: string
+      }
+    }
+    'auth.fetchOAuthToken': {
+      input: {
+        tokenUrl: string
+        grantType: 'client_credentials' | 'refresh_token'
+        clientId: string
+        clientSecret?: string
+        refreshToken?: string
+        scope?: string
+        audience?: string
+        envName?: string
+        fileVariables?: Record<string, string>
+      }
+      output: {
+        accessToken: string
+        tokenType: string
+        expiresIn?: number
+        expiresAt?: number
+        refreshToken?: string
+        scope?: string
+      }
+    }
   }
 
   interface PluginPanelEvents {

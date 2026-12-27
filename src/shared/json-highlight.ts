@@ -1,20 +1,164 @@
 /**
- * Safe DOM-based JSON syntax highlighter (never injects raw HTML).
+ * Safe DOM-based JSON syntax highlighter & interactive JSONPath picker (never injects raw HTML).
  * Falls back to plain text node for non-JSON or very large payloads (>150 KB).
  */
-export function renderHighlightedJson(container: HTMLElement, text: string): void {
+
+export interface JsonPathLeaf {
+  path: string
+  value: unknown
+  suggestedVar: string
+  displayValue: string
+}
+
+function suggestVarName(pathExpr: string): string {
+  const segs = pathExpr
+    .replace(/^\$\.?/, '')
+    .replace(/\[\d+\]/g, '')
+    .split('.')
+    .filter(Boolean)
+  const raw = segs[segs.length - 1] || 'value'
+  const clean = raw.replace(/[^A-Za-z0-9_]/g, '_')
+  return /^[A-Za-z_]/.test(clean) ? clean : `v_${clean}`
+}
+
+function formatLeafValue(val: unknown): string {
+  if (typeof val === 'string') return val
+  if (val === null) return 'null'
+  return String(val)
+}
+
+export function extractJsonPaths(text: string, maxPaths = 200): JsonPathLeaf[] {
+  const trimmed = text.trim()
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[') || text.length > 200_000) return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return []
+  }
+  const out: JsonPathLeaf[] = []
+  const walk = (node: unknown, curPath: string, depth: number) => {
+    if (out.length >= maxPaths || depth > 6) return
+    if (node === null || typeof node !== 'object') {
+      if (curPath !== '$') {
+        out.push({
+          path: curPath,
+          value: node,
+          suggestedVar: suggestVarName(curPath),
+          displayValue: formatLeafValue(node)
+        })
+      }
+      return
+    }
+    if (Array.isArray(node)) {
+      const cap = Math.min(node.length, 20)
+      for (let i = 0; i < cap; i++) {
+        walk(node[i], `${curPath}[${i}]`, depth + 1)
+      }
+      return
+    }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      const nextPath = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
+        ? `${curPath}.${k}`
+        : `${curPath}[${JSON.stringify(k)}]`
+      walk(v, nextPath, depth + 1)
+    }
+  }
+  walk(parsed, '$', 0)
+  return out
+}
+
+export function renderHighlightedJson(
+  container: HTMLElement,
+  text: string,
+  onPickLeaf?: (leaf: JsonPathLeaf) => void
+): void {
   container.textContent = ''
   if (!text) {
     container.textContent = '(empty body)'
     return
   }
   const trimmed = text.trim()
-  if (
-    text.length > 150_000 ||
-    (trimmed[0] !== '{' && trimmed[0] !== '[')
-  ) {
+  if (text.length > 150_000 || (trimmed[0] !== '{' && trimmed[0] !== '[')) {
     container.textContent = text
     return
+  }
+
+  // Interactive recursive DOM rendering when click-to-assert/capture is requested on valid JSON
+  if (onPickLeaf && text.length <= 80_000) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      const frag = document.createDocumentFragment()
+      const indent = (lvl: number) => '  '.repeat(lvl)
+
+      const renderNode = (node: unknown, curPath: string, level: number) => {
+        if (node === null || typeof node !== 'object') {
+          const btn = document.createElement('button')
+          btn.type = 'button'
+          btn.className = `json-pick ${
+            typeof node === 'string'
+              ? 'tok-str'
+              : typeof node === 'number'
+                ? 'tok-num'
+                : typeof node === 'boolean'
+                  ? 'tok-bool'
+                  : 'tok-null'
+          }`
+          btn.textContent = JSON.stringify(node)
+          btn.title = `Click to assert or capture ${curPath}`
+          btn.setAttribute('aria-label', `Select ${curPath} (${formatLeafValue(node)})`)
+          btn.addEventListener('click', () => {
+            onPickLeaf({
+              path: curPath,
+              value: node,
+              suggestedVar: suggestVarName(curPath),
+              displayValue: formatLeafValue(node)
+            })
+          })
+          frag.append(btn)
+          return
+        }
+        if (Array.isArray(node)) {
+          if (node.length === 0) {
+            frag.append(document.createTextNode('[]'))
+            return
+          }
+          frag.append(document.createTextNode('[\n'))
+          node.forEach((item, i) => {
+            frag.append(document.createTextNode(indent(level + 1)))
+            renderNode(item, `${curPath}[${i}]`, level + 1)
+            frag.append(document.createTextNode(i < node.length - 1 ? ',\n' : '\n'))
+          })
+          frag.append(document.createTextNode(`${indent(level)}]`))
+          return
+        }
+        const entries = Object.entries(node as Record<string, unknown>)
+        if (entries.length === 0) {
+          frag.append(document.createTextNode('{}'))
+          return
+        }
+        frag.append(document.createTextNode('{\n'))
+        entries.forEach(([k, v], i) => {
+          frag.append(document.createTextNode(indent(level + 1)))
+          const kSpan = document.createElement('span')
+          kSpan.className = 'tok-key'
+          kSpan.textContent = `${JSON.stringify(k)}:`
+          frag.append(kSpan, document.createTextNode(' '))
+          const nextPath = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
+            ? `${curPath}.${k}`
+            : `${curPath}[${JSON.stringify(k)}]`
+          renderNode(v, nextPath, level + 1)
+          frag.append(document.createTextNode(i < entries.length - 1 ? ',\n' : '\n'))
+        })
+        frag.append(document.createTextNode(`${indent(level)}}`))
+      }
+
+      renderNode(parsed, '$', 0)
+      container.append(frag)
+      return
+    } catch {
+      // fall through to tokenizer
+    }
   }
 
   const tokenRe =
@@ -90,7 +234,6 @@ export function enableTablistKeyboard(tablist: HTMLElement): void {
       e.preventDefault()
       const parent = tablist.parentElement
       tabs[nextIdx].click()
-      // Click handlers often rebuild the tablist DOM; restore focus to the newly selected tab
       const liveTablist = tablist.isConnected
         ? tablist
         : parent?.querySelector<HTMLElement>('[role="tablist"]') || null

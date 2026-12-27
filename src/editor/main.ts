@@ -1,4 +1,5 @@
 import '../protocol'
+import { generateCiTestScript, generateGithubActionsWorkflow } from '../shared/ci-export'
 import { generateCodeSnippet } from '../shared/codegen'
 import { compareAgainstGolden, endpointContractKey } from '../shared/contract-diff'
 import { tryFormatJson } from '../shared/diff'
@@ -14,6 +15,8 @@ import { createIcon } from '../shared/icons'
 import { importCurl } from '../shared/importers'
 import {
   enableTablistKeyboard,
+  extractJsonPaths,
+  type JsonPathLeaf,
   renderHighlightedJson,
   syncTablistRoving
 } from '../shared/json-highlight'
@@ -43,6 +46,7 @@ import {
   createIconButton,
   createPasswordInput,
   createPopupMenu,
+  createSplitResizer,
   debounce,
   formatStatusBadge,
   humanizeAgent,
@@ -94,11 +98,30 @@ let runResults = new Map<string, { status: number; totalMs: number; ok: boolean 
 let chainedVars: Record<string, string> = {}
 let gqlSchemaByReqId = new Map<string, GraphqlSchemaSummary>()
 let gqlVarsDraftByReqId = new Map<string, string>()
+let oauthStatusByReqId = new Map<string, { expiresAt?: number; scope?: string }>()
 let introspectingReqId: string | null = null
 let introspectAbort: AbortController | null = null
 let introspectGen = 0
 let diffCompareId = ''
 let isReadOnly = false
+let pickedJsonLeaf: JsonPathLeaf | null = null
+
+interface CollectionRunSummary {
+  startedAt: number
+  totalDurationMs: number
+  items: {
+    id: string
+    name: string
+    method: HttpMethod
+    url: string
+    status: number
+    totalMs: number
+    ok: boolean
+    failedAssertions: string[]
+    error?: string
+  }[]
+}
+let lastCollectionRun: CollectionRunSummary | null = null
 
 let envSelEl: HTMLSelectElement | null = null
 let undoBtnEl: HTMLButtonElement | null = null
@@ -122,7 +145,18 @@ rail.setAttribute('aria-label', 'Request list and file variables')
 const main = document.createElement('main')
 main.className = 'ed-main'
 main.setAttribute('aria-label', 'HTTP request editor')
-shell.append(rail, main)
+
+const railSplitter = createSplitResizer({
+  container: shell,
+  cssVar: '--as-rail-w',
+  storageKey: 'api-studio.railWidthPx',
+  unit: 'px',
+  min: 180,
+  max: 420,
+  defaultValue: 244,
+  ariaLabel: 'Resize requests sidebar'
+})
+shell.append(rail, railSplitter, main)
 
 const topBar = document.createElement('header')
 topBar.className = 'pane-head'
@@ -136,10 +170,21 @@ const reqPane = document.createElement('section')
 reqPane.className = 'ed-pane ed-pane-req'
 reqPane.setAttribute('aria-label', 'Request configuration')
 
+const paneSplitter = createSplitResizer({
+  container: split,
+  cssVar: '--as-split-left',
+  storageKey: 'api-studio.httpSplitPct',
+  unit: '%',
+  min: 25,
+  max: 75,
+  defaultValue: 50,
+  ariaLabel: 'Resize request and response panes'
+})
+
 const resPane = document.createElement('section')
 resPane.className = 'ed-pane ed-pane-res'
 resPane.setAttribute('aria-label', 'HTTP response inspector')
-split.append(reqPane, resPane)
+split.append(reqPane, paneSplitter, resPane)
 
 // Import cURL modal dialog (keeps text intact & displays inline error on invalid cURL)
 const curlDialog = document.createElement('dialog')
@@ -279,6 +324,131 @@ function openCodegenDialog(): void {
   }
   update()
   codeDialog.showModal()
+}
+
+function openCiExportDialog(): void {
+  const dlg = document.createElement('dialog')
+  const titleId = nextUid('ci-dlg-title')
+  dlg.setAttribute('aria-labelledby', titleId)
+
+  const form = document.createElement('form')
+  form.method = 'dialog'
+  form.className = 'dialog-body'
+
+  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const scriptText = generateCiTestScript(httpDoc, goldens, envProfile?.variables || {})
+  let activeView: 'script' | 'workflow' = 'script'
+  let filePath = 'tests/api-studio.test.mjs'
+
+  const head = document.createElement('div')
+  head.className = 'row wrap'
+  const h1 = document.createElement('h1')
+  h1.id = titleId
+  h1.className = 'dialog-title grow'
+  h1.textContent = 'Export Zero-Dep CI Contract Tests'
+
+  const seg = document.createElement('div')
+  seg.className = 'segmented'
+  const bScript = document.createElement('button')
+  bScript.type = 'button'
+  bScript.setAttribute('aria-pressed', 'true')
+  bScript.textContent = 'api-studio.test.mjs'
+  const bWf = document.createElement('button')
+  bWf.type = 'button'
+  bWf.setAttribute('aria-pressed', 'false')
+  bWf.textContent = 'GitHub Actions'
+  seg.append(bScript, bWf)
+  head.append(h1, seg)
+
+  const hint = document.createElement('p')
+  hint.className = 'dialog-hint'
+  hint.textContent =
+    'Runs every request, # @set variable chain, # @expect assertion, and pinned Golden Contract with `node --test` and zero npm packages.'
+
+  const pre = document.createElement('pre')
+  pre.className = 'code-view'
+  pre.style.maxBlockSize = '280px'
+  pre.textContent = scriptText
+
+  const refreshView = () => {
+    bScript.setAttribute('aria-pressed', String(activeView === 'script'))
+    bWf.setAttribute('aria-pressed', String(activeView === 'workflow'))
+    pre.textContent =
+      activeView === 'script' ? scriptText : generateGithubActionsWorkflow(filePath)
+  }
+  bScript.addEventListener('click', () => {
+    activeView = 'script'
+    refreshView()
+  })
+  bWf.addEventListener('click', () => {
+    activeView = 'workflow'
+    refreshView()
+  })
+
+  const saveRow = document.createElement('div')
+  saveRow.className = 'row wrap'
+  const fpInp = document.createElement('input')
+  fpInp.type = 'text'
+  fpInp.className = 'mono grow'
+  fpInp.value = filePath
+  fpInp.setAttribute('aria-label', 'CI test file path')
+  fpInp.addEventListener('input', () => {
+    filePath = fpInp.value.trim() || 'tests/api-studio.test.mjs'
+    if (activeView === 'workflow') refreshView()
+  })
+
+  const saveFileBtn = document.createElement('button')
+  saveFileBtn.type = 'button'
+  saveFileBtn.className = 'sm'
+  saveFileBtn.textContent = 'Save to Workspace'
+  saveFileBtn.addEventListener('click', async () => {
+    saveFileBtn.disabled = true
+    try {
+      const targetName =
+        activeView === 'script' ? filePath : '.github/workflows/api-tests.yml'
+      const res = await orca.plugin.request('workspace.createHttpFile', {
+        fileName: targetName,
+        content: pre.textContent || '',
+        open: true,
+        overwrite: true
+      })
+      showToast(`Saved ${res.relativePath}`, 'ok')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save CI file', 'err')
+    } finally {
+      saveFileBtn.disabled = false
+    }
+  })
+  saveRow.append(fpInp, saveFileBtn)
+
+  const footer = document.createElement('div')
+  footer.className = 'row wrap'
+  footer.style.justifyContent = 'flex-end'
+  const copyBtn = document.createElement('button')
+  copyBtn.type = 'button'
+  copyBtn.className = 'primary'
+  copyBtn.textContent = 'Copy'
+  copyBtn.addEventListener('click', async () => {
+    await copyText(pre.textContent || '')
+    showToast(
+      activeView === 'script' ? 'CI test script copied' : 'GitHub Actions workflow copied',
+      'ok'
+    )
+  })
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'submit'
+  closeBtn.value = 'close'
+  closeBtn.textContent = 'Close'
+  footer.append(copyBtn, closeBtn)
+
+  form.append(head, hint, pre, saveRow, footer)
+  dlg.append(form)
+  document.body.append(dlg)
+  dlg.addEventListener('close', () => {
+    dlg.returnValue = ''
+    dlg.remove()
+  })
+  dlg.showModal()
 }
 
 let session: Awaited<ReturnType<typeof startHttpEditorSession>> | null = null
@@ -598,6 +768,8 @@ async function runAllRequests(): Promise<void> {
   render()
   let passed = 0
   let ran = 0
+  const runStartedAt = Date.now()
+  const reportItems: CollectionRunSummary['items'] = []
   try {
     for (let i = 0; i < runnable.length; i++) {
       if (activeSendAbort.signal.aborted) break
@@ -610,10 +782,31 @@ async function runAllRequests(): Promise<void> {
       await runSingleRequest(req, activeSendAbort.signal)
       ran += 1
       const outcome = runResults.get(req.id)
+      const fullRes = responseByReqId.get(req.id)?.response
       if (outcome?.ok) passed += 1
+      reportItems.push({
+        id: req.id,
+        name: req.name || req.url,
+        method: req.method,
+        url: req.url,
+        status: outcome?.status ?? 0,
+        totalMs: outcome?.totalMs ?? 0,
+        ok: Boolean(outcome?.ok),
+        failedAssertions: (fullRes?.assertions || [])
+          .filter((a) => !a.passed)
+          .map((a) => `${a.rule} (got: ${a.actual})`),
+        ...(fullRes?.error ? { error: fullRes.error } : {})
+      })
       renderRail()
       if (reqTab === 'tests') renderRequestPane()
       renderResponsePane()
+    }
+    if (reportItems.length > 0) {
+      lastCollectionRun = {
+        startedAt: runStartedAt,
+        totalDurationMs: Math.max(1, Date.now() - runStartedAt),
+        items: reportItems
+      }
     }
     showToast(
       `Ran ${plural(ran, 'request')}: ${passed}/${ran} passed`,
@@ -626,7 +819,135 @@ async function runAllRequests(): Promise<void> {
     runAllProgress = ''
     activeSendAbort = null
     render()
+    if (reportItems.length > 1) {
+      openCollectionReportDialog()
+    }
   }
+}
+
+function openCollectionReportDialog(): void {
+  if (!lastCollectionRun) return
+  const summary = lastCollectionRun
+  const passed = summary.items.filter((x) => x.ok).length
+  const failed = summary.items.filter((x) => !x.ok)
+  const slowest = [...summary.items].sort((a, b) => b.totalMs - a.totalMs)[0]
+
+  const dlg = document.createElement('dialog')
+  const titleId = nextUid('col-report-title')
+  dlg.setAttribute('aria-labelledby', titleId)
+
+  const form = document.createElement('form')
+  form.method = 'dialog'
+  form.className = 'dialog-body'
+
+  const h1 = document.createElement('h1')
+  h1.id = titleId
+  h1.className = 'dialog-title'
+  h1.textContent = `Collection Run Report (${passed}/${summary.items.length} passed)`
+
+  const statsRow = document.createElement('div')
+  statsRow.className = 'row wrap'
+  const passB = document.createElement('span')
+  passB.className = `badge ${failed.length === 0 ? 'st-2xx' : 'st-5xx'}`
+  passB.textContent = `${passed} passed · ${failed.length} failed`
+  const durB = document.createElement('span')
+  durB.className = 'mono muted'
+  durB.textContent = `Total ${summary.totalDurationMs} ms${slowest ? ` · Slowest: ${slowest.name} (${slowest.totalMs} ms)` : ''}`
+  statsRow.append(passB, durB)
+
+  const list = document.createElement('div')
+  list.className = 'stack-sm scroll'
+  list.style.maxBlockSize = '260px'
+  for (const item of summary.items) {
+    const card = document.createElement('div')
+    card.className = 'card stack-sm'
+    card.style.padding = '7px 9px'
+    if (!item.ok) card.style.borderColor = 'var(--as-err)'
+
+    const row = document.createElement('div')
+    row.className = 'row'
+    const mb = document.createElement('span')
+    mb.className = `badge m-fixed m-${item.method}`
+    mb.textContent = item.method
+    const nm = document.createElement('span')
+    nm.className = 'truncate grow'
+    nm.textContent = item.name
+    const sb = document.createElement('span')
+    sb.className = `badge ${item.ok ? 'st-2xx' : 'st-5xx'}`
+    sb.textContent = item.status ? String(item.status) : 'ERR'
+    const tm = document.createElement('span')
+    tm.className = 'mono muted'
+    tm.textContent = `${item.totalMs} ms`
+    row.append(mb, nm, sb, tm)
+    card.append(row)
+
+    if (item.error) {
+      const e = document.createElement('div')
+      e.className = 'field-error'
+      e.textContent = item.error
+      card.append(e)
+    }
+    for (const fa of item.failedAssertions) {
+      const fEl = document.createElement('div')
+      fEl.className = 'mono'
+      fEl.style.color = 'var(--as-err)'
+      fEl.textContent = `FAIL: ${fa}`
+      card.append(fEl)
+    }
+    list.append(card)
+  }
+
+  const footer = document.createElement('div')
+  footer.className = 'row wrap'
+  footer.style.justifyContent = 'flex-end'
+
+  if (failed.length > 0) {
+    const fixBtn = document.createElement('button')
+    fixBtn.type = 'button'
+    fixBtn.className = 'primary'
+    fixBtn.append(createIcon('sparkle', 14))
+    const ft = document.createElement('span')
+    ft.textContent = `Fix ${plural(failed.length, 'Failed Request')} with Agent`
+    fixBtn.append(ft)
+    fixBtn.addEventListener('click', () => {
+      const firstFailedRun = responseByReqId.get(failed[0].id)
+      const combined = failed
+        .map(
+          (f, i) =>
+            `${i + 1}. ${f.method} ${f.name} (${f.url}) → status ${f.status || 'ERR'}${f.error ? ` — ${f.error}` : ''}${f.failedAssertions.length ? `\n   Failed assertions: ${f.failedAssertions.join('; ')}` : ''}`
+        )
+        .join('\n')
+      dlg.close()
+      if (firstFailedRun) {
+        const idx = httpDoc.requests.findIndex((r) => r.id === failed[0].id)
+        if (idx >= 0) {
+          selectedReqIdx = idx
+          render()
+        }
+        stageAgentHandoff(
+          'debug',
+          `Collection run had ${failed.length}/${summary.items.length} failing requests:\n${combined}\n\nDiagnose and fix all failing endpoints.`
+        )
+      }
+    })
+    footer.append(fixBtn)
+  }
+
+  const closeBtn = document.createElement('button')
+  closeBtn.type = 'submit'
+  closeBtn.value = 'close'
+  closeBtn.textContent = 'Close'
+  closeBtn.autofocus = failed.length === 0
+  footer.append(closeBtn)
+
+  form.append(h1, statsRow, list, footer)
+  dlg.append(form)
+  document.body.append(dlg)
+  dlg.addEventListener('close', () => {
+    dlg.returnValue = ''
+    dlg.remove()
+  })
+  dlg.showModal()
 }
 
 async function launchAgentDirect(goal: AgentHandoffGoal, extraInstruction?: string): Promise<void> {
@@ -758,6 +1079,23 @@ function renderRail(): void {
   })
   headActions.append(runAllBtn, curlBtn)
   head.append(headTop, headActions)
+
+  if (lastCollectionRun && !runningAll) {
+    const passN = lastCollectionRun.items.filter((x) => x.ok).length
+    const totalN = lastCollectionRun.items.length
+    const repBtn = document.createElement('button')
+    repBtn.type = 'button'
+    repBtn.className = 'sm ghost'
+    repBtn.style.cssText = 'inline-size:100%;justify-content:space-between;'
+    const rLeft = document.createElement('span')
+    rLeft.textContent = 'Last Run Report'
+    const rBadge = document.createElement('span')
+    rBadge.className = `badge ${passN === totalN ? 'st-2xx' : 'st-5xx'}`
+    rBadge.textContent = `${passN}/${totalN}`
+    repBtn.append(rLeft, rBadge)
+    repBtn.addEventListener('click', () => openCollectionReportDialog())
+    head.append(repBtn)
+  }
 
   if (httpDoc.requests.length > 4) {
     const filterInp = document.createElement('input')
@@ -1070,6 +1408,10 @@ function renderTopBar(): void {
       {
         label: 'Generate Code…',
         onSelect: () => openCodegenDialog()
+      },
+      {
+        label: 'Export CI Test (.mjs)…',
+        onSelect: () => openCiExportDialog()
       },
       {
         label: 'Duplicate Request',
@@ -1440,7 +1782,8 @@ function renderRequestPane(): void {
       ['none', 'No Auth'],
       ['bearer', 'Bearer Token'],
       ['basic', 'Basic Auth'],
-      ['apikey', 'API Key']
+      ['apikey', 'API Key'],
+      ['oauth2', 'OAuth 2.0 (Token)']
     ]) {
       const opt = document.createElement('option')
       opt.value = val
@@ -1462,7 +1805,16 @@ function renderRequestPane(): void {
                   value: '{{API_KEY}}',
                   in: 'header' as const
                 }
-              : { type: 'none' as const }
+              : t === 'oauth2'
+                ? {
+                    type: 'oauth2' as const,
+                    tokenUrl: 'https://auth.example.com/oauth/token',
+                    grantType: 'client_credentials' as const,
+                    clientId: '{{OAUTH_CLIENT_ID}}',
+                    clientSecret: '{{OAUTH_CLIENT_SECRET}}',
+                    scope: ''
+                  }
+                : { type: 'none' as const }
       updateActiveRequest((r) => ({ ...r, auth: nextAuth }))
       renderRequestPane()
     })
@@ -1628,6 +1980,206 @@ function renderRequestPane(): void {
       loc.addEventListener('change', () => syncApiKey())
       updateRawWarn(req.auth.value)
       content.append(kg, vg, lg, rawWarn)
+    } else if (req.auth.type === 'oauth2') {
+      const oa = req.auth
+      const gtId = nextUid('oa-grant')
+      const gtGrp = document.createElement('div')
+      gtGrp.className = 'field-group'
+      const gtLbl = document.createElement('label')
+      gtLbl.htmlFor = gtId
+      gtLbl.className = 'field-label'
+      gtLbl.textContent = 'Grant Type'
+      const gtSel = document.createElement('select')
+      gtSel.id = gtId
+      gtSel.disabled = locked
+      for (const [v, t] of [
+        ['client_credentials', 'Client Credentials'],
+        ['refresh_token', 'Refresh Token']
+      ]) {
+        const o = document.createElement('option')
+        o.value = v
+        o.textContent = t
+        o.selected = oa.grantType === v
+        gtSel.append(o)
+      }
+      gtGrp.append(gtLbl, gtSel)
+
+      const urlId = nextUid('oa-url')
+      const urlGrp = document.createElement('div')
+      urlGrp.className = 'field-group'
+      const urlLbl = document.createElement('label')
+      urlLbl.htmlFor = urlId
+      urlLbl.className = 'field-label'
+      urlLbl.textContent = 'Token URL'
+      const urlInp = document.createElement('input')
+      urlInp.id = urlId
+      urlInp.type = 'text'
+      urlInp.className = 'mono'
+      urlInp.value = oa.tokenUrl
+      urlInp.placeholder = 'https://auth.example.com/oauth/token'
+      urlInp.disabled = locked
+      urlGrp.append(urlLbl, urlInp)
+
+      const cidId = nextUid('oa-cid')
+      const cidGrp = document.createElement('div')
+      cidGrp.className = 'field-group'
+      const cidLbl = document.createElement('label')
+      cidLbl.htmlFor = cidId
+      cidLbl.className = 'field-label'
+      cidLbl.textContent = 'Client ID'
+      const cidInp = document.createElement('input')
+      cidInp.id = cidId
+      cidInp.type = 'text'
+      cidInp.className = 'mono'
+      cidInp.value = oa.clientId
+      cidInp.placeholder = '{{OAUTH_CLIENT_ID}}'
+      cidInp.disabled = locked
+      cidGrp.append(cidLbl, cidInp)
+
+      const csecId = nextUid('oa-csec')
+      const csecGrp = document.createElement('div')
+      csecGrp.className = 'field-group'
+      const csecLbl = document.createElement('label')
+      csecLbl.htmlFor = csecId
+      csecLbl.className = 'field-label'
+      csecLbl.textContent = 'Client Secret'
+      const csecPw = createPasswordInput({
+        id: csecId,
+        value: oa.clientSecret,
+        placeholder: '{{OAUTH_CLIENT_SECRET}}',
+        ariaLabel: 'OAuth client secret',
+        disabled: locked,
+        onInput: (val) => {
+          syncOAuth({ clientSecret: val })
+          updateRawWarn(val)
+        }
+      })
+      csecGrp.append(csecLbl, csecPw.root)
+
+      let rtPw: { root: HTMLDivElement; input: HTMLInputElement } | null = null
+      let rtGrp: HTMLDivElement | null = null
+      if (oa.grantType === 'refresh_token') {
+        const rtId = nextUid('oa-rt')
+        rtGrp = document.createElement('div')
+        rtGrp.className = 'field-group'
+        const rtLbl = document.createElement('label')
+        rtLbl.htmlFor = rtId
+        rtLbl.className = 'field-label'
+        rtLbl.textContent = 'Refresh Token'
+        rtPw = createPasswordInput({
+          id: rtId,
+          value: oa.refreshToken || '',
+          placeholder: '{{OAUTH_REFRESH_TOKEN}}',
+          ariaLabel: 'OAuth refresh token',
+          disabled: locked,
+          onInput: (val) => syncOAuth({ refreshToken: val })
+        })
+        rtGrp.append(rtLbl, rtPw.root)
+      }
+
+      const scId = nextUid('oa-scope')
+      const scGrp = document.createElement('div')
+      scGrp.className = 'field-group'
+      const scLbl = document.createElement('label')
+      scLbl.htmlFor = scId
+      scLbl.className = 'field-label'
+      scLbl.textContent = 'Scope (optional)'
+      const scInp = document.createElement('input')
+      scInp.id = scId
+      scInp.type = 'text'
+      scInp.className = 'mono'
+      scInp.value = oa.scope || ''
+      scInp.placeholder = 'read:items write:items'
+      scInp.disabled = locked
+      scGrp.append(scLbl, scInp)
+
+      const syncOAuth = (
+        patch: Partial<Extract<typeof oa, { type: 'oauth2' }>>,
+        rerender = false
+      ) => {
+        updateActiveRequest(
+          (r) => {
+            const base = r.auth.type === 'oauth2' ? r.auth : oa
+            return {
+              ...r,
+              auth: {
+                ...base,
+                ...patch
+              }
+            }
+          },
+          false,
+          rerender ? 0 : 450
+        )
+        if (rerender) renderRequestPane()
+      }
+
+      gtSel.addEventListener('change', () =>
+        syncOAuth(
+          {
+            grantType:
+              gtSel.value === 'refresh_token' ? 'refresh_token' : 'client_credentials'
+          },
+          true
+        )
+      )
+      urlInp.addEventListener('input', () => syncOAuth({ tokenUrl: urlInp.value }))
+      cidInp.addEventListener('input', () => syncOAuth({ clientId: cidInp.value }))
+      scInp.addEventListener('input', () => syncOAuth({ scope: scInp.value }))
+
+      const fetchRow = document.createElement('div')
+      fetchRow.className = 'row wrap'
+      const fetchBtn = document.createElement('button')
+      fetchBtn.type = 'button'
+      fetchBtn.className = 'sm'
+      fetchBtn.textContent = 'Fetch Token Now'
+      fetchBtn.disabled = locked
+      fetchBtn.addEventListener('click', async () => {
+        fetchBtn.disabled = true
+        try {
+          const curAuth = activeRequest().auth
+          if (curAuth.type !== 'oauth2') return
+          const tok = await orca.plugin.request('auth.fetchOAuthToken', {
+            tokenUrl: curAuth.tokenUrl,
+            grantType: curAuth.grantType,
+            clientId: curAuth.clientId,
+            clientSecret: curAuth.clientSecret,
+            ...(curAuth.refreshToken ? { refreshToken: curAuth.refreshToken } : {}),
+            ...(curAuth.scope ? { scope: curAuth.scope } : {}),
+            ...(curAuth.audience ? { audience: curAuth.audience } : {}),
+            fileVariables: fileVarsMap(),
+            ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+          })
+          oauthStatusByReqId.set(activeRequest().id, {
+            expiresAt: tok.expiresAt,
+            scope: tok.scope
+          })
+          showToast(
+            `OAuth token cached${tok.expiresIn ? ` (expires in ${Math.round(tok.expiresIn / 60)}m)` : ''}`,
+            'ok'
+          )
+          renderRequestPane()
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : 'OAuth token fetch failed', 'err')
+          fetchBtn.disabled = false
+        }
+      })
+
+      const tokInfo = oauthStatusByReqId.get(req.id)
+      if (tokInfo?.expiresAt) {
+        const remMin = Math.max(0, Math.round((tokInfo.expiresAt - Date.now()) / 60_000))
+        const statusB = document.createElement('span')
+        statusB.className = `badge ${remMin > 0 ? 'st-2xx' : 'st-4xx'}`
+        statusB.textContent = remMin > 0 ? `Token cached · ${remMin}m left` : 'Token expired'
+        fetchRow.append(fetchBtn, statusB)
+      } else {
+        fetchRow.append(fetchBtn)
+      }
+
+      updateRawWarn(oa.clientSecret)
+      content.append(gtGrp, urlGrp, cidGrp, csecGrp)
+      if (rtGrp) content.append(rtGrp)
+      content.append(scGrp, fetchRow, rawWarn)
     }
 
     const hint = document.createElement('p')
@@ -2087,7 +2639,7 @@ function renderRequestPane(): void {
     note.className = 'muted grow'
     note.style.margin = '0'
     note.textContent =
-      'Assertions saved as # @expect directives: "status 200", "time < 500", "json $.ok == true", "header content-type contains json".'
+      'Assertions saved as # @expect directives. Click any JSON value in the response to add assertions or captures in 1 click.'
     const helpBtn = createIconButton({
       icon: 'help',
       label: 'View directive and shortcut reference',
@@ -2096,25 +2648,124 @@ function renderRequestPane(): void {
     noteRow.append(note, helpBtn)
     content.append(noteRow)
 
+    // Autocomplete JSONPath datalist populated from latest JSON response
+    const jpListId = 'as-jsonpath-list'
+    const jpList = document.createElement('datalist')
+    jpList.id = jpListId
+    const latestBody = activeRun()?.response.body || ''
+    for (const leaf of extractJsonPaths(latestBody, 80)) {
+      const opt = document.createElement('option')
+      opt.value = leaf.path
+      opt.label = leaf.displayValue.slice(0, 40)
+      jpList.append(opt)
+    }
+    content.append(jpList)
+
+    const formatExpectRuleRaw = (
+      kind: 'status' | 'time' | 'header' | 'json' | 'contains',
+      target: string,
+      op: string,
+      expected: string
+    ): string => {
+      if (kind === 'status') return op === '==' ? `status ${expected}` : `status ${op} ${expected}`
+      if (kind === 'time') return `time ${op} ${expected}`
+      if (kind === 'header') {
+        return op === 'exists'
+          ? `header ${target || 'content-type'} exists`
+          : `header ${target || 'content-type'} ${op} ${expected}`
+      }
+      if (kind === 'json') {
+        return op === 'exists'
+          ? `json ${target || '$.id'} exists`
+          : `json ${target || '$.ok'} ${op} ${expected}`
+      }
+      return `contains ${expected}`
+    }
+
+    const opsByKind: Record<string, string[]> = {
+      status: ['==', '!=', '<', '<=', '>', '>='],
+      time: ['<', '<=', '>', '>='],
+      header: ['contains', '==', '!=', 'exists'],
+      json: ['==', '!=', 'contains', 'exists', '<', '<=', '>', '>='],
+      contains: ['contains']
+    }
+
     req.expects.forEach((exp, idx) => {
       const r = document.createElement('div')
-      r.className = 'row'
-      const inp = document.createElement('input')
-      inp.type = 'text'
-      inp.className = 'mono grow'
-      inp.value = exp.raw
-      inp.setAttribute('aria-label', `Assertion rule ${idx + 1}`)
-      inp.disabled = locked
-      inp.addEventListener('input', () => {
+      r.className = 'row wrap'
+
+      const kindSel = document.createElement('select')
+      kindSel.setAttribute('aria-label', `Assertion ${idx + 1} type`)
+      kindSel.className = 'mono'
+      for (const [v, lbl] of [
+        ['status', 'status'],
+        ['time', 'time (ms)'],
+        ['header', 'header'],
+        ['json', 'json'],
+        ['contains', 'body']
+      ]) {
+        const o = document.createElement('option')
+        o.value = v
+        o.textContent = lbl
+        o.selected = exp.kind === v
+        kindSel.append(o)
+      }
+      kindSel.disabled = locked
+
+      const targetInp = document.createElement('input')
+      targetInp.type = 'text'
+      targetInp.className = 'mono'
+      targetInp.style.flex = '1 1 110px'
+      targetInp.value = exp.target || ''
+      targetInp.placeholder = exp.kind === 'header' ? 'content-type' : '$.data.id'
+      targetInp.setAttribute('aria-label', `Assertion ${idx + 1} target`)
+      if (exp.kind === 'json') targetInp.setAttribute('list', jpListId)
+      targetInp.disabled = locked
+
+      const validOps = opsByKind[exp.kind] || ['==']
+      const curOp = validOps.includes(exp.operator || '') ? exp.operator! : validOps[0]
+      const opSel = document.createElement('select')
+      opSel.setAttribute('aria-label', `Assertion ${idx + 1} operator`)
+      opSel.className = 'mono'
+      for (const op of validOps) {
+        const o = document.createElement('option')
+        o.value = op
+        o.textContent = op
+        o.selected = curOp === op
+        opSel.append(o)
+      }
+      opSel.disabled = locked
+
+      const expInp = document.createElement('input')
+      expInp.type = 'text'
+      expInp.className = 'mono'
+      expInp.style.flex = '1 1 80px'
+      expInp.value = exp.expected
+      expInp.placeholder = exp.kind === 'status' ? '200' : exp.kind === 'time' ? '500' : 'value'
+      expInp.setAttribute('aria-label', `Assertion ${idx + 1} expected value`)
+      expInp.disabled = locked
+
+      const commitRule = (rerender = false, coalesce = 450) => {
+        const k = kindSel.value as 'status' | 'time' | 'header' | 'json' | 'contains'
+        const allowed = opsByKind[k] || ['==']
+        const nextOp = allowed.includes(opSel.value) ? opSel.value : allowed[0]
+        const nextRaw = formatExpectRuleRaw(k, targetInp.value.trim(), nextOp, expInp.value.trim())
         updateActiveRequest(
           (item) => ({
             ...item,
-            expects: item.expects.map((x, j) => (j === idx ? parseExpectRule(inp.value) : x))
+            expects: item.expects.map((x, j) => (j === idx ? parseExpectRule(nextRaw) : x))
           }),
           false,
-          450
+          coalesce
         )
-      })
+        if (rerender) renderRequestPane()
+      }
+
+      kindSel.addEventListener('change', () => commitRule(true, 0))
+      opSel.addEventListener('change', () => commitRule(true, 0))
+      targetInp.addEventListener('input', () => commitRule(false, 450))
+      expInp.addEventListener('input', () => commitRule(false, 450))
+
       const del = createIconButton({
         icon: 'close',
         label: `Remove assertion ${idx + 1}`,
@@ -2128,7 +2779,12 @@ function renderRequestPane(): void {
           reqPane.querySelector<HTMLElement>('.preset-btn')?.focus()
         }
       })
-      r.append(inp, del)
+
+      r.append(kindSel)
+      if (exp.kind === 'header' || exp.kind === 'json') r.append(targetInp)
+      if (exp.kind !== 'contains') r.append(opSel)
+      if (curOp !== 'exists') r.append(expInp)
+      r.append(del)
       content.append(r)
     })
 
@@ -2179,7 +2835,7 @@ function renderRequestPane(): void {
       pInp.className = 'mono'
       pInp.style.flex = '1.4 1 0'
       pInp.value = cap.jsonPath
-      pInp.placeholder = '$.access_token'
+      pInp.placeholder = '$.access_token | header.x-csrf-token | cookie.sid'
       pInp.setAttribute('aria-label', `Captured variable ${cap.varName || idx + 1} JSONPath`)
       pInp.disabled = locked
 
@@ -2799,11 +3455,105 @@ function renderResponsePane(): void {
       tools.append(fmtSeg, copyBtn, saveBtn, searchInp)
       content.append(tools)
 
+      const fullText = prettyJson ? tryFormatJson(r.body).formatted : r.body
+      const cachedLines = fullText.split('\n')
+
+      // Click-to-Assert & Click-to-Capture action bar for selected JSON leaf
+      const pickBarSlot = document.createElement('div')
+      const renderPickBar = () => {
+        pickBarSlot.textContent = ''
+        if (!pickedJsonLeaf) return
+        const leaf = pickedJsonLeaf
+        const bar = document.createElement('div')
+        bar.className = 'json-action-bar'
+
+        const pathCode = document.createElement('code')
+        pathCode.className = 'mono truncate'
+        pathCode.style.maxInlineSize = '240px'
+        pathCode.title = `${leaf.path} = ${leaf.displayValue}`
+        pathCode.textContent = `${leaf.path} = ${leaf.displayValue.slice(0, 28)}`
+
+        const assertEqBtn = document.createElement('button')
+        assertEqBtn.type = 'button'
+        assertEqBtn.className = 'sm'
+        assertEqBtn.textContent = '+ Assert =='
+        assertEqBtn.disabled = isReadOnly || runningAll
+        assertEqBtn.addEventListener('click', () => {
+          const valLiteral = /\s/.test(leaf.displayValue)
+            ? JSON.stringify(leaf.displayValue)
+            : leaf.displayValue
+          const ruleRaw = `json ${leaf.path} == ${valLiteral}`
+          updateActiveRequest((item) => ({
+            ...item,
+            expects: [...item.expects, parseExpectRule(ruleRaw)]
+          }))
+          reqTab = 'tests'
+          renderRequestPane()
+          showToast(`Added # @expect ${ruleRaw}`, 'ok')
+        })
+
+        const assertExBtn = document.createElement('button')
+        assertExBtn.type = 'button'
+        assertExBtn.className = 'sm ghost'
+        assertExBtn.textContent = '+ Exists'
+        assertExBtn.disabled = isReadOnly || runningAll
+        assertExBtn.addEventListener('click', () => {
+          const ruleRaw = `json ${leaf.path} exists`
+          updateActiveRequest((item) => ({
+            ...item,
+            expects: [...item.expects, parseExpectRule(ruleRaw)]
+          }))
+          reqTab = 'tests'
+          renderRequestPane()
+          showToast(`Added # @expect ${ruleRaw}`, 'ok')
+        })
+
+        const capBtn = document.createElement('button')
+        capBtn.type = 'button'
+        capBtn.className = 'sm'
+        capBtn.textContent = `+ Capture {{${leaf.suggestedVar}}}`
+        capBtn.disabled = isReadOnly || runningAll
+        capBtn.addEventListener('click', () => {
+          const capRaw = `${leaf.suggestedVar} = ${leaf.path}`
+          updateActiveRequest((item) => ({
+            ...item,
+            captures: [
+              ...(item.captures || []),
+              { raw: capRaw, varName: leaf.suggestedVar, jsonPath: leaf.path }
+            ]
+          }))
+          reqTab = 'tests'
+          renderRequestPane()
+          showToast(`Added # @set ${capRaw}`, 'ok')
+        })
+
+        const cpBtn = document.createElement('button')
+        cpBtn.type = 'button'
+        cpBtn.className = 'sm ghost'
+        cpBtn.textContent = 'Copy Path'
+        cpBtn.addEventListener('click', async () => {
+          await copyText(leaf.path)
+          showToast(`Copied ${leaf.path}`, 'ok')
+        })
+
+        const closePick = createIconButton({
+          icon: 'close',
+          label: 'Close JSON field actions',
+          onClick: () => {
+            pickedJsonLeaf = null
+            renderPickBar()
+          }
+        })
+
+        bar.append(pathCode, assertEqBtn, assertExBtn, capBtn, cpBtn, closePick)
+        pickBarSlot.append(bar)
+      }
+      renderPickBar()
+      content.append(pickBarSlot)
+
       const pre = document.createElement('pre')
       pre.className = 'code-view'
       pre.style.flex = '1 1 auto'
-      const fullText = prettyJson ? tryFormatJson(r.body).formatted : r.body
-      const cachedLines = fullText.split('\n')
 
       const renderBodyPre = () => {
         const q = responseSearch.trim().toLowerCase()
@@ -2811,7 +3561,16 @@ function renderResponsePane(): void {
           if (!fullText && r.status === 204) {
             pre.textContent = '(204 No Content)'
           } else {
-            renderHighlightedJson(pre, fullText)
+            renderHighlightedJson(
+              pre,
+              fullText,
+              prettyJson
+                ? (leaf) => {
+                    pickedJsonLeaf = leaf
+                    renderPickBar()
+                  }
+                : undefined
+            )
           }
           return
         }

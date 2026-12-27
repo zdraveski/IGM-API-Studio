@@ -12,6 +12,16 @@ export type AuthConfig =
   | { type: 'bearer'; token: string }
   | { type: 'basic'; username: string; password: string }
   | { type: 'apikey'; key: string; value: string; in: 'header' | 'query' }
+  | {
+      type: 'oauth2'
+      tokenUrl: string
+      grantType: 'client_credentials' | 'refresh_token'
+      clientId: string
+      clientSecret: string
+      refreshToken?: string
+      scope?: string
+      audience?: string
+    }
 
 export interface KeyValueRow {
   key: string

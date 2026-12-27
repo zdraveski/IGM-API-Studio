@@ -20,7 +20,7 @@ import {
   safeWriteWorkspaceFile,
   scanWorkspaceHttpFiles
 } from './worker/env-loader'
-import { executeHttpRequest, runHttpBenchmark } from './worker/http-runner'
+import { executeHttpRequest, resolveTemplateNode, runHttpBenchmark } from './worker/http-runner'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 import { StreamManager } from './worker/stream-manager'
 import { WebhookCatcherServer } from './worker/webhook-server'
@@ -118,7 +118,7 @@ function resolveVariablesMultiPass(raw: Record<string, string>): Record<string, 
       // Prevent direct self-reference amplification (@a = x{{a}})
       const lookup: Record<string, string> = { ...cur }
       delete lookup[k]
-      const next = resolveTemplate(v, lookup)
+      const next = resolveTemplateNode(v, lookup)
       if (next !== v && next.length <= MAX_VAL_LEN) {
         cur[k] = next
         changed = true
@@ -166,7 +166,169 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       defaultAgent:
         typeof raw.defaultAgent === 'string' && raw.defaultAgent ? raw.defaultAgent : 'claude',
       maxHistory: clampInt(raw.maxHistory, 50, 10, 200),
-      webhookPort: clampInt(raw.webhookPort, 0, 0, 65535)
+      webhookPort: clampInt(raw.webhookPort, 0, 0, 65535),
+      proxyUrl: typeof raw.proxyUrl === 'string' ? raw.proxyUrl.trim() : '',
+      customCaPath: typeof raw.customCaPath === 'string' ? raw.customCaPath.trim() : '',
+      clientCertPath: typeof raw.clientCertPath === 'string' ? raw.clientCertPath.trim() : '',
+      clientKeyPath: typeof raw.clientKeyPath === 'string' ? raw.clientKeyPath.trim() : ''
+    }
+  }
+
+  interface CachedOAuthToken {
+    accessToken: string
+    tokenType: string
+    expiresAt: number
+    refreshToken?: string
+    scope?: string
+  }
+  const oauthCache = new Map<string, CachedOAuthToken>()
+
+  async function fetchOAuth2Token(
+    params: {
+      tokenUrl: string
+      grantType: 'client_credentials' | 'refresh_token'
+      clientId: string
+      clientSecret?: string
+      refreshToken?: string
+      scope?: string
+      audience?: string
+    },
+    variables: Record<string, string>,
+    forceRefresh = false,
+    signal?: AbortSignal
+  ): Promise<{
+    accessToken: string
+    tokenType: string
+    expiresIn?: number
+    expiresAt?: number
+    refreshToken?: string
+    scope?: string
+  }> {
+    const tokenUrl = resolveTemplateNode(params.tokenUrl.trim(), variables)
+    if (!tokenUrl) throw new Error('OAuth 2.0 Token URL is required.')
+    const clientId = resolveTemplateNode(params.clientId.trim(), variables)
+    const clientSecret = resolveTemplateNode((params.clientSecret || '').trim(), variables)
+    const refreshToken = resolveTemplateNode((params.refreshToken || '').trim(), variables)
+    const scope = resolveTemplateNode((params.scope || '').trim(), variables)
+    const audience = resolveTemplateNode((params.audience || '').trim(), variables)
+
+    const cacheKey = `${tokenUrl}|${params.grantType}|${clientId}|${scope}|${audience}`
+    const cached = oauthCache.get(cacheKey)
+    if (!forceRefresh && cached && cached.expiresAt > Date.now() + 30_000) {
+      return {
+        accessToken: cached.accessToken,
+        tokenType: cached.tokenType,
+        expiresAt: cached.expiresAt,
+        expiresIn: Math.max(1, Math.round((cached.expiresAt - Date.now()) / 1000)),
+        ...(cached.refreshToken ? { refreshToken: cached.refreshToken } : {}),
+        ...(cached.scope ? { scope: cached.scope } : {})
+      }
+    }
+
+    const formPairs: [string, string][] = [['grant_type', params.grantType]]
+    if (clientId) formPairs.push(['client_id', clientId])
+    if (clientSecret) formPairs.push(['client_secret', clientSecret])
+    if (params.grantType === 'refresh_token' && refreshToken) {
+      formPairs.push(['refresh_token', refreshToken])
+    }
+    if (scope) formPairs.push(['scope', scope])
+    if (audience) formPairs.push(['audience', audience])
+
+    const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const exec = await executeHttpRequest(
+      {
+        id: 'oauth2-token',
+        name: 'OAuth 2.0 Token',
+        method: 'POST',
+        url: tokenUrl,
+        headers: [
+          { key: 'Accept', value: 'application/json', enabled: true },
+          { key: 'Content-Type', value: 'application/x-www-form-urlencoded', enabled: true }
+        ],
+        body: '',
+        bodyKind: 'form',
+        formFields: formPairs.map(([key, value]) => ({
+          key,
+          value,
+          kind: 'text' as const,
+          enabled: true
+        })),
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: {},
+        timeoutMs: settings.defaultTimeoutMs,
+        followRedirects: settings.followRedirects,
+        allowInsecureLocalhost: settings.allowInsecureLocalhost,
+        workspaceRoot: snap.rootPath,
+        proxyUrl: settings.proxyUrl,
+        customCaPath: settings.customCaPath,
+        clientCertPath: settings.clientCertPath,
+        clientKeyPath: settings.clientKeyPath,
+        signal
+      }
+    )
+
+    if (exec.response.error) throw new Error(`OAuth token error: ${exec.response.error}`)
+    if (exec.response.status >= 400) {
+      throw new Error(
+        `OAuth token request failed (HTTP ${exec.response.status}): ${exec.response.body.slice(0, 240)}`
+      )
+    }
+
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(exec.response.body) as Record<string, unknown>
+    } catch {
+      throw new Error('OAuth token endpoint returned non-JSON response.')
+    }
+    const accessToken = typeof parsed.access_token === 'string' ? parsed.access_token : ''
+    if (!accessToken) {
+      throw new Error(
+        typeof parsed.error_description === 'string'
+          ? parsed.error_description
+          : typeof parsed.error === 'string'
+            ? `OAuth error: ${parsed.error}`
+            : 'OAuth response missing access_token.'
+      )
+    }
+    const tokenType = typeof parsed.token_type === 'string' && parsed.token_type ? parsed.token_type : 'Bearer'
+    const expiresInNum = Number(parsed.expires_in)
+    const expiresIn = Number.isFinite(expiresInNum) && expiresInNum > 0 ? Math.round(expiresInNum) : 3600
+    const expiresAt = Date.now() + expiresIn * 1000
+    const nextRefresh = typeof parsed.refresh_token === 'string' ? parsed.refresh_token : undefined
+    const nextScope = typeof parsed.scope === 'string' ? parsed.scope : undefined
+
+    oauthCache.set(cacheKey, {
+      accessToken,
+      tokenType,
+      expiresAt,
+      ...(nextRefresh ? { refreshToken: nextRefresh } : {}),
+      ...(nextScope ? { scope: nextScope } : {})
+    })
+    return {
+      accessToken,
+      tokenType,
+      expiresIn,
+      expiresAt,
+      ...(nextRefresh ? { refreshToken: nextRefresh } : {}),
+      ...(nextScope ? { scope: nextScope } : {})
+    }
+  }
+
+  async function resolveRequestOAuth(
+    req: HttpRequestBlock,
+    variables: Record<string, string>,
+    signal?: AbortSignal
+  ): Promise<HttpRequestBlock> {
+    if (req.auth.type !== 'oauth2') return req
+    const tok = await fetchOAuth2Token(req.auth, variables, false, signal)
+    return {
+      ...req,
+      auth: { type: 'bearer', token: tok.accessToken }
     }
   }
 
@@ -564,13 +726,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!input || typeof input !== 'object') {
       throw new Error('http.send requires an input object with request.')
     }
-    const req = normalizeRequestInput(input.request)
+    const reqRaw = normalizeRequestInput(input.request)
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const { merged, resolvedEnvName } = await resolveVariables(
       input.envName,
       input.fileVariables
     )
+    const req = await resolveRequestOAuth(reqRaw, merged, ctx.signal)
 
     let cookiesChanged = false
     const exec = await executeHttpRequest(req, {
@@ -579,6 +742,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       followRedirects: settings.followRedirects,
       allowInsecureLocalhost: settings.allowInsecureLocalhost,
       workspaceRoot: snap.rootPath,
+      proxyUrl: settings.proxyUrl,
+      customCaPath: settings.customCaPath,
+      clientCertPath: settings.clientCertPath,
+      clientKeyPath: settings.clientKeyPath,
       getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
       storeSetCookies: settings.useCookieJar
         ? (u, setCookies) => {
@@ -652,14 +819,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const settings = await readSettings()
     const { merged, resolvedEnvName } = await resolveVariables(input.envName, fileVars)
+    const resolvedReq = await resolveRequestOAuth(req, merged, ctx.signal)
 
     let cookiesChanged = false
-    const exec = await executeHttpRequest(req, {
+    const exec = await executeHttpRequest(resolvedReq, {
       variables: merged,
       timeoutMs: settings.defaultTimeoutMs,
       followRedirects: settings.followRedirects,
       allowInsecureLocalhost: settings.allowInsecureLocalhost,
       workspaceRoot: snap.rootPath,
+      proxyUrl: settings.proxyUrl,
+      customCaPath: settings.customCaPath,
+      clientCertPath: settings.clientCertPath,
+      clientKeyPath: settings.clientKeyPath,
       getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
       storeSetCookies: settings.useCookieJar
         ? (u, setCookies) => {
@@ -698,10 +870,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!input || typeof input !== 'object') {
       throw new Error('http.benchmark requires an input object with request.')
     }
-    const req = normalizeRequestInput(input.request)
+    const reqRaw = normalizeRequestInput(input.request)
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const { merged } = await resolveVariables(input.envName, input.fileVariables)
+    const req = await resolveRequestOAuth(reqRaw, merged, ctx.signal)
 
     return await runHttpBenchmark(
       req,
@@ -711,6 +884,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         followRedirects: settings.followRedirects,
         allowInsecureLocalhost: settings.allowInsecureLocalhost,
         workspaceRoot: snap.rootPath,
+        proxyUrl: settings.proxyUrl,
+        customCaPath: settings.customCaPath,
+        clientCertPath: settings.clientCertPath,
+        clientKeyPath: settings.clientKeyPath,
         getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
         signal: ctx.signal
       },
@@ -791,10 +968,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const settings = await readSettings()
     const { merged } = await resolveVariables(input.envName)
-    const resolvedUrl = resolveTemplate(input.url.trim(), merged)
+    const resolvedUrl = resolveTemplateNode(input.url.trim(), merged)
     const resolvedHeaders: Record<string, string> = {}
     for (const [k, v] of Object.entries(input.headers || {})) {
-      if (k.trim()) resolvedHeaders[k.trim()] = resolveTemplate(String(v), merged)
+      if (k.trim()) resolvedHeaders[k.trim()] = resolveTemplateNode(String(v), merged)
     }
     return activeStreams!.connect({
       kind: input.kind === 'sse' ? 'sse' : 'ws',
@@ -864,6 +1041,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       throw new Error('GraphQL endpoint URL is required.')
     }
     const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const { merged } = await resolveVariables(input.envName, input.fileVariables)
     const userHeaders = Object.entries(input.headers || {}).filter(([k]) => k.trim())
     const hasAccept = userHeaders.some(([k]) => k.trim().toLowerCase() === 'accept')
@@ -876,8 +1054,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       headers.push({ key: k.trim(), value: String(v), enabled: true })
     }
 
-    let cookiesChanged = false
-    const exec = await executeHttpRequest(
+    const introspectReq = await resolveRequestOAuth(
       {
         id: 'gql-introspect',
         name: 'GraphQL Introspection',
@@ -889,20 +1066,29 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         expects: [],
         comments: []
       },
-      {
-        variables: merged,
-        timeoutMs: settings.defaultTimeoutMs,
-        followRedirects: settings.followRedirects,
-        allowInsecureLocalhost: settings.allowInsecureLocalhost,
-        getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
-        storeSetCookies: settings.useCookieJar
-          ? (u, setCookies) => {
-              if (cookieJar.storeFromSetCookie(u, setCookies)) cookiesChanged = true
-            }
-          : undefined,
-        signal: ctx.signal
-      }
+      merged,
+      ctx.signal
     )
+
+    let cookiesChanged = false
+    const exec = await executeHttpRequest(introspectReq, {
+      variables: merged,
+      timeoutMs: settings.defaultTimeoutMs,
+      followRedirects: settings.followRedirects,
+      allowInsecureLocalhost: settings.allowInsecureLocalhost,
+      workspaceRoot: snap.rootPath,
+      proxyUrl: settings.proxyUrl,
+      customCaPath: settings.customCaPath,
+      clientCertPath: settings.clientCertPath,
+      clientKeyPath: settings.clientKeyPath,
+      getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
+      storeSetCookies: settings.useCookieJar
+        ? (u, setCookies) => {
+            if (cookieJar.storeFromSetCookie(u, setCookies)) cookiesChanged = true
+          }
+        : undefined,
+      signal: ctx.signal
+    })
     if (!ctx.signal.aborted && cookiesChanged) await persistCookies()
     if (exec.response.error) throw new Error(exec.response.error)
     if (exec.response.status >= 400) {
@@ -999,6 +1185,156 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       types: userTypes
     }
     return summary
+  })
+
+  orca.panels.handle('auth.fetchOAuthToken', async (input, ctx) => {
+    if (!input || typeof input.tokenUrl !== 'string') {
+      throw new Error('tokenUrl and grantType are required.')
+    }
+    const { merged } = await resolveVariables(input.envName, input.fileVariables)
+    return await fetchOAuth2Token(
+      {
+        tokenUrl: input.tokenUrl,
+        grantType: input.grantType === 'refresh_token' ? 'refresh_token' : 'client_credentials',
+        clientId: input.clientId || '',
+        clientSecret: input.clientSecret,
+        refreshToken: input.refreshToken,
+        scope: input.scope,
+        audience: input.audience
+      },
+      merged,
+      true,
+      ctx.signal
+    )
+  })
+
+  let mcpSeq = 0
+  orca.panels.handle('mcp.call', async (input, ctx) => {
+    if (!input || typeof input.url !== 'string' || !input.url.trim()) {
+      throw new Error('MCP server URL is required.')
+    }
+    if (typeof input.method !== 'string' || !input.method.trim()) {
+      throw new Error('MCP JSON-RPC method is required.')
+    }
+    const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const { merged } = await resolveVariables(input.envName)
+
+    const headers: { key: string; value: string; enabled: boolean }[] = [
+      { key: 'Content-Type', value: 'application/json', enabled: true },
+      { key: 'Accept', value: 'application/json, text/event-stream', enabled: true }
+    ]
+    if (input.sessionId) {
+      headers.push({ key: 'Mcp-Session-Id', value: input.sessionId, enabled: true })
+    }
+    for (const [k, v] of Object.entries(input.headers || {})) {
+      const low = k.trim().toLowerCase()
+      if (!low || low === 'content-type' || low === 'accept' || low === 'mcp-session-id') continue
+      headers.push({ key: k.trim(), value: String(v), enabled: true })
+    }
+
+    const rpcBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: ++mcpSeq,
+      method: input.method.trim(),
+      params: input.params && typeof input.params === 'object' ? input.params : {}
+    })
+
+    const exec = await executeHttpRequest(
+      {
+        id: `mcp-${mcpSeq}`,
+        name: `MCP ${input.method}`,
+        method: 'POST',
+        url: input.url.trim(),
+        headers,
+        body: rpcBody,
+        bodyKind: 'raw',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: merged,
+        timeoutMs: settings.defaultTimeoutMs,
+        followRedirects: settings.followRedirects,
+        allowInsecureLocalhost: settings.allowInsecureLocalhost,
+        workspaceRoot: snap.rootPath,
+        proxyUrl: settings.proxyUrl,
+        customCaPath: settings.customCaPath,
+        clientCertPath: settings.clientCertPath,
+        clientKeyPath: settings.clientKeyPath,
+        signal: ctx.signal
+      }
+    )
+
+    const res = exec.response
+    const sessionHdr = Object.entries(res.headers).find(
+      ([k]) => k.toLowerCase() === 'mcp-session-id'
+    )?.[1]
+
+    if (res.error) {
+      return {
+        ok: false,
+        status: 0,
+        error: { message: res.error },
+        latencyMs: res.timing.totalMs,
+        rawBody: ''
+      }
+    }
+
+    // Parse either direct JSON-RPC response or Streamable HTTP SSE `data:` envelope
+    let rpcPayload: { result?: unknown; error?: { code?: number; message?: string; data?: unknown } } | null = null
+    const rawText = res.body.trim()
+    if (rawText.startsWith('{')) {
+      try {
+        rpcPayload = JSON.parse(rawText) as typeof rpcPayload
+      } catch {
+        rpcPayload = null
+      }
+    } else if (rawText.includes('data:')) {
+      const dataLines = rawText
+        .split(/\r?\n/)
+        .filter((l) => l.startsWith('data:'))
+        .map((l) => l.slice(5).trim())
+        .filter((l) => l && l !== '[DONE]')
+      for (let i = dataLines.length - 1; i >= 0; i--) {
+        try {
+          const parsed = JSON.parse(dataLines[i]) as typeof rpcPayload
+          if (parsed && (parsed.result !== undefined || parsed.error !== undefined)) {
+            rpcPayload = parsed
+            break
+          }
+        } catch {
+          // keep scanning
+        }
+      }
+    }
+
+    if (res.status >= 400 || rpcPayload?.error) {
+      return {
+        ok: false,
+        status: res.status,
+        ...(sessionHdr ? { sessionId: sessionHdr } : {}),
+        error: rpcPayload?.error
+          ? {
+              ...(rpcPayload.error.code !== undefined ? { code: rpcPayload.error.code } : {}),
+              message: rpcPayload.error.message || 'MCP RPC error',
+              ...(rpcPayload.error.data !== undefined ? { data: rpcPayload.error.data } : {})
+            }
+          : { message: `HTTP ${res.status} ${res.statusText}` },
+        latencyMs: res.timing.totalMs,
+        rawBody: res.body
+      }
+    }
+
+    return {
+      ok: true,
+      status: res.status,
+      ...(sessionHdr ? { sessionId: sessionHdr } : {}),
+      ...(rpcPayload && rpcPayload.result !== undefined ? { result: rpcPayload.result } : {}),
+      latencyMs: res.timing.totalMs,
+      rawBody: res.body
+    }
   })
 
   orca.panels.handle('agent.buildBrief', async (input) => {
