@@ -49,7 +49,7 @@ export function resolveTemplateNode(input: string, variables: Record<string, str
   return resolveTemplate(input, variables, { hmac: nodeHmac })
 }
 
-function loadWorkspacePemFile(
+export function loadWorkspacePemFile(
   relPath: string | null | undefined,
   workspaceRoot?: string | null,
   label = 'PEM file'
@@ -871,7 +871,107 @@ function deleteHeaderCaseInsensitive(headers: Record<string, string>, nameLower:
   }
 }
 
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  if (signal?.aborted) return Promise.reject(new Error('Request cancelled'))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error('Request cancelled'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 export async function executeHttpRequest(
+  request: HttpRequestBlock,
+  options: ExecuteOptions
+): Promise<{
+  resolvedUrl: string
+  resolvedHeaders: Record<string, string>
+  resolvedBody: string
+  setCookies: string[]
+  response: HttpResponseRecord
+}> {
+  const sleepMs = Math.min(60_000, Math.max(0, Math.round(request.sleepMs || 0)))
+  const maxRetries = Math.min(10, Math.max(0, Math.round(request.retryCount || 0)))
+  const baseDelayMs = Math.min(30_000, Math.max(50, Math.round(request.retryDelayMs || 500)))
+
+  if (sleepMs > 0) {
+    try {
+      await abortableSleep(sleepMs, options.signal)
+    } catch (err) {
+      const msg = formatNetError(err)
+      return {
+        resolvedUrl: request.url,
+        resolvedHeaders: {},
+        resolvedBody: '',
+        setCookies: [],
+        response: {
+          ok: false,
+          status: 0,
+          statusText: 'Cancelled',
+          url: request.url,
+          method: request.method,
+          headers: {},
+          body: '',
+          bodyTruncated: false,
+          contentType: '',
+          sizeBytes: 0,
+          timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 0, downloadMs: 0, totalMs: 0 },
+          redirects: [],
+          assertions: (request.expects || []).map((rule) => ({
+            rule: rule.raw,
+            passed: false,
+            actual: msg
+          })),
+          error: msg,
+          errorHint: diagnoseNetworkError(msg, request.url),
+          timestamp: Date.now()
+        }
+      }
+    }
+  }
+
+  let attempt = 0
+  while (true) {
+    attempt += 1
+    const result = await executeHttpRequestOnce(request, options)
+    if (attempt > 1) {
+      result.response.attempts = attempt
+    }
+    if (attempt > maxRetries || options.signal?.aborted) {
+      return result
+    }
+    const r = result.response
+    const hasFailedAssertion = r.assertions.some((a) => !a.passed)
+    const shouldRetry =
+      Boolean(r.error && !/cancel|abort/i.test(r.error)) ||
+      r.status === 429 ||
+      r.status >= 500 ||
+      hasFailedAssertion
+    if (!shouldRetry) {
+      return result
+    }
+    const retryAfterRaw = r.headers['retry-after']
+    const retryAfterSec = retryAfterRaw && /^\d+$/.test(retryAfterRaw.trim()) ? Number(retryAfterRaw.trim()) : 0
+    const delayMs =
+      retryAfterSec > 0
+        ? Math.min(10_000, retryAfterSec * 1000)
+        : Math.min(30_000, baseDelayMs * attempt)
+    try {
+      await abortableSleep(delayMs, options.signal)
+    } catch {
+      return result
+    }
+  }
+}
+
+async function executeHttpRequestOnce(
   request: HttpRequestBlock,
   options: ExecuteOptions
 ): Promise<{

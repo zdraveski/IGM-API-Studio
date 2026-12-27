@@ -11,7 +11,7 @@ Zero-dependency TypeScript API studio built natively for **Orca** — visual `.h
 | ![API Studio Editor Dark](images/screenshot-dark.png) | ![API Studio Editor Light](images/screenshot-light.png) |
 | ![GraphQL Studio Dark](images/screenshot-graphql-dark.png) | ![GraphQL Studio Light](images/screenshot-graphql-light.png) |
 
-## What's Inside (v1.1.0)
+## What's Inside (v1.2.0)
 
 ### 1. Visual `.http` & `.rest` Custom Editor
 Opens beside Orca's `Source` tab with lossless bidirectional sync, Undo/Redo (`Ctrl+Z` / `Ctrl+Shift+Z`), resizable keyboard-accessible split panes, and 3-way conflict merge when coding agents edit the same `.http` file:
@@ -19,7 +19,8 @@ Opens beside Orca's `Source` tab with lossless bidirectional sync, Undo/Redo (`C
 - **Click-to-Assert & Click-to-Capture JSON**: Click any JSON leaf value in the response viewer to inspect its exact JSONPath and immediately insert `# @expect json <path> == <value>`, `# @set <var> = <path>`, or copy the path.
 - **Structured `# @expect` Rule Builder**: Build `status`, `time`, `header`, `json`, and `contains` assertions with JSONPath `<datalist>` autocomplete populated from the live response.
 - **4 Lossless Body Modes**: `Raw / JSON` (with formatter), `Form` (`application/x-www-form-urlencoded`), `Multipart` (`multipart/form-data` with text + `< ./file` workspace uploads), and `GraphQL` (Query + Variables + Schema Introspection).
-- **Auth Helpers & OAuth 2.0**: `Bearer`, `Basic`, `API Key` (header/query), and **OAuth 2.0** (`client_credentials` & `refresh_token`) with worker-side token caching, auto-refresh, and `Fetch Token Now` preview.
+- **Auth Helpers & OAuth 2.0 (incl. PKCE):** `Bearer`, `Basic`, `API Key` (header/query), and **OAuth 2.0** (`client_credentials`, `refresh_token`, and browser **Authorization Code + PKCE (`S256`)** via one-shot `127.0.0.1` loopback callback with constant-time `state` verification) with worker-side token caching and auto-refresh.
+- **Flow Control (`# @sleep` & `# @retry`):** Add pre-request delays (`# @sleep 500ms`) and automatic retry with backoff (`# @retry 3 500ms`, honoring `Retry-After` and `AbortSignal`), persisted in `.http` and mirrored in exported CI `.mjs` suites.
 - **Zero-Dependency CI Export**: Export any `.http` suite + pinned Golden Contracts as a standalone `node --test api-studio.test.mjs` script (with secrets stripped to `process.env`) and a matching GitHub Actions YAML workflow.
 - **6-Language Codegen**: Copy any request as `cURL`, `JS/TS fetch`, `Axios`, `Python requests`, `Go net/http`, or `PowerShell Invoke-RestMethod`.
 - **Deep Response Inspector**: Syntax-highlighted Pretty/Raw JSON, inline search, inline **Image Preview** & **Binary File Download**, actionable network error diagnostics (`ECONNREFUSED`, DNS, TLS, timeout), **DNS/TCP/TLS/TTFB/Download Timing Waterfall**, **Response Diff**, **Golden Contract Diff** (flags breaking field removals/type changes/status regressions), and **Mini Load Benchmark** (`p50/p95/p99`, `req/s`, concurrency `1..10`).
@@ -31,8 +32,9 @@ Opens beside Orca's `Source` tab with lossless bidirectional sync, Undo/Redo (`C
 ### 3. Orca-Native Sidebar Studio (`Files`, `History`, `Streams`, `Mock`, `Import & Env`)
 - **AI / LLM SSE Stream Reassembler**: Automatically detects streamed deltas from **OpenAI Chat Completions**, **OpenAI Responses API**, **Anthropic Messages**, and **Google Gemini**, reporting **TTFT**, chunk count, `chunks/s`, live assembled text, and 1-click **Copy Text**.
 - **MCP Streamable HTTP Server Inspector**: Connect to any Model Context Protocol HTTP server (`initialize` → `tools/list` + `resources/list` with automatic `Mcp-Session-Id` propagation, both JSON-RPC and SSE `text/event-stream` responses), generate sample argument JSON from tool schemas, and run `tools/call` live.
-- **OpenAPI → Local Mock Routes**: Generate live `127.0.0.1` mock routes (`:param` path matching, `{{params.id}}` echo, 2xx schema samples, configurable delay) directly from OpenAPI 3.x / Swagger 2.0 YAML or JSON, alongside the built-in **Webhook Catcher** (`Mod+Shift+W`) with 1-click **Replay Hit**.
-- **Repo Route Auto-Scanner & Importers**: Auto-discovers endpoints across **Next.js**, **Express/Fastify/Hono**, **FastAPI/Flask**, **Go**, **ASP.NET Core**, and **OpenAPI 3.x / Swagger 2.0**, plus imports **cURL** and **Postman v2.1** collections.
+- **Zero-Dependency gRPC / Protobuf Unary Inspector**: Paste any `.proto` schema (proto2/proto3 messages, nested types, enums, `repeated`, `map<K,V>`, `oneof`), pick any unary RPC, edit JSON payloads, send over native Node `http2` (`h2c` or TLS with custom CA/mTLS), and inspect decoded JSON responses, `grpc-status`, and trailers.
+- **OpenAPI → Local Mock Routes & 1-Click Demo Mock**: Generate live `127.0.0.1` mock routes (`:param` path matching, `{{params.id}}` echo, 2xx schema samples, configurable delay) directly from OpenAPI 3.x / Swagger 2.0 YAML or JSON, or click **Demo Mock** for instant starter routes alongside the built-in **Webhook Catcher** (`Mod+Shift+W`) with 1-click **Replay Hit**.
+- **Repo Route Auto-Scanner & 5-Format Importers**: Auto-discovers endpoints across **Next.js**, **Express/Fastify/Hono**, **FastAPI/Flask**, **Go**, **ASP.NET Core**, and **OpenAPI 3.x / Swagger 2.0**, plus imports **cURL**, **Postman v2.1**, **HAR 1.2 (DevTools)** (auto-stripping static assets & cookies), and **Insomnia v4 (JSON/YAML)**.
 - **Worktree-Aware Environments, Encrypted Secrets & Cookie Jar**: Auto-loads `.env`, `.env.local`, `.env.<stage>`, `http-client.env.json` (`$shared` inheritance), and `http-client.private.env.json` per worktree, plus Custom Environments CRUD, OS-keyring encrypted `secrets:own` tokens (auto-redacted from History and Agent briefs), and an RFC 6265 domain Cookie Jar.
 
 ## `.http` & `.graphql` Directives Reference
@@ -42,7 +44,9 @@ Opens beside Orca's `Source` tab with lossless bidirectional sync, Undo/Redo (`C
 | `@var = value` | `@baseUrl = http://localhost:3000` | File-level variable (`.http`) |
 | `# @expect` | `# @expect status 200` / `# @expect json $.data.id exists` | Inline assertion (`status`, `time`, `header`, `json`, `contains`) |
 | `# @set` | `# @set token = $.access_token` | Capture response JSONPath, `header.<name>`, `cookie.<name>`, or `status` into runtime variables |
-| `# @auth` | `# @auth oauth2 {"tokenUrl":"...","grantType":"client_credentials","clientId":"...","clientSecret":"{{SEC}}"}` | Structured auth helper (`.http` supports `apikey` & `oauth2`; `.graphql` supports `bearer`, `basic`, `apikey`) |
+| `# @sleep` | `# @sleep 500ms` / `# @sleep 2s` | Delay before sending a request (abort-aware; max `60s`) |
+| `# @retry` | `# @retry 3 500ms` | Retry on network error, HTTP `429`/`5xx`, or failed assertions with backoff (`0..10` retries) |
+| `# @auth` | `# @auth oauth2 {"tokenUrl":"...","grantType":"client_credentials","clientId":"...","clientSecret":"{{SEC}}"}` | Structured auth helper (`.http` supports `apikey` & `oauth2` incl. `authorization_code` PKCE; `.graphql` supports `bearer`, `basic`, `apikey`) |
 | `# @endpoint` | `# @endpoint http://localhost:4000/graphql` | Target GraphQL endpoint (`.graphql`) |
 | `# @variables` | `# @variables {"id":"42"}` | Persisted GraphQL variables JSON (`.graphql`) |
 

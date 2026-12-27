@@ -6,6 +6,7 @@ import type {
   DiscoveredRoute,
   GoldenSnapshot,
   GraphqlSchemaSummary,
+  GrpcCallResult,
   HistoryEntry,
   HttpRequestBlock,
   HttpResponseRecord,
@@ -230,6 +231,49 @@ declare module 'orca' {
         scope?: string
         tokenPreview?: string
       }
+    }
+    'auth.startOAuthPkce': {
+      input: {
+        authUrl: string
+        tokenUrl: string
+        clientId: string
+        clientSecret?: string
+        redirectUri?: string
+        scope?: string
+        audience?: string
+        envName?: string
+        fileVariables?: Record<string, string>
+      }
+      output: {
+        sessionId: string
+        authorizeUrl: string
+        callbackUrl: string
+      }
+    }
+    'auth.awaitOAuthPkce': {
+      input: {
+        sessionId: string
+      }
+      output: {
+        ok: boolean
+        tokenType: string
+        expiresIn?: number
+        expiresAt?: number
+        scope?: string
+        tokenPreview?: string
+      }
+    }
+    'grpc.call': {
+      input: {
+        targetUrl: string
+        protoText: string
+        serviceName: string
+        methodName: string
+        payloadJson: string
+        metadata?: Record<string, string>
+        envName?: string
+      }
+      output: GrpcCallResult
     }
   }
 

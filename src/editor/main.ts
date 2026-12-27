@@ -100,6 +100,10 @@ let chainedVars: Record<string, string> = {}
 let gqlSchemaByReqId = new Map<string, GraphqlSchemaSummary>()
 let gqlVarsDraftByReqId = new Map<string, string>()
 let oauthStatusByReqId = new Map<string, { expiresAt?: number; scope?: string }>()
+let pkcePendingByReqId = new Map<
+  string,
+  { authorizeUrl: string; callbackUrl: string; abort: AbortController }
+>()
 let introspectingReqId: string | null = null
 let introspectAbort: AbortController | null = null
 let introspectGen = 0
@@ -2049,7 +2053,8 @@ function renderRequestPane(): void {
       gtSel.disabled = locked
       for (const [v, t] of [
         ['client_credentials', 'Client Credentials'],
-        ['refresh_token', 'Refresh Token']
+        ['refresh_token', 'Refresh Token'],
+        ['authorization_code', 'Authorization Code (PKCE)']
       ]) {
         const o = document.createElement('option')
         o.value = v
@@ -2058,6 +2063,44 @@ function renderRequestPane(): void {
         gtSel.append(o)
       }
       gtGrp.append(gtLbl, gtSel)
+
+      let authUrlGrp: HTMLDivElement | null = null
+      let redirGrp: HTMLDivElement | null = null
+      if (oa.grantType === 'authorization_code') {
+        const auId = nextUid('oa-aurl')
+        authUrlGrp = document.createElement('div')
+        authUrlGrp.className = 'field-group'
+        const auLbl = document.createElement('label')
+        auLbl.htmlFor = auId
+        auLbl.className = 'field-label'
+        auLbl.textContent = 'Authorize URL'
+        const auInp = document.createElement('input')
+        auInp.id = auId
+        auInp.type = 'text'
+        auInp.className = 'mono'
+        auInp.value = oa.authUrl || ''
+        auInp.placeholder = 'https://auth.example.com/oauth/authorize'
+        auInp.disabled = locked
+        auInp.addEventListener('input', () => syncOAuth({ authUrl: auInp.value }))
+        authUrlGrp.append(auLbl, auInp)
+
+        const rdId = nextUid('oa-redir')
+        redirGrp = document.createElement('div')
+        redirGrp.className = 'field-group'
+        const rdLbl = document.createElement('label')
+        rdLbl.htmlFor = rdId
+        rdLbl.className = 'field-label'
+        rdLbl.textContent = 'Redirect URI (optional; blank = auto 127.0.0.1)'
+        const rdInp = document.createElement('input')
+        rdInp.id = rdId
+        rdInp.type = 'text'
+        rdInp.className = 'mono'
+        rdInp.value = oa.redirectUri || ''
+        rdInp.placeholder = 'http://127.0.0.1:8787/callback'
+        rdInp.disabled = locked
+        rdInp.addEventListener('input', () => syncOAuth({ redirectUri: rdInp.value }))
+        redirGrp.append(rdLbl, rdInp)
+      }
 
       const urlId = nextUid('oa-url')
       const urlGrp = document.createElement('div')
@@ -2173,7 +2216,11 @@ function renderRequestPane(): void {
         syncOAuth(
           {
             grantType:
-              gtSel.value === 'refresh_token' ? 'refresh_token' : 'client_credentials'
+              gtSel.value === 'refresh_token'
+                ? 'refresh_token'
+                : gtSel.value === 'authorization_code'
+                  ? 'authorization_code'
+                  : 'client_credentials'
           },
           true
         )
@@ -2184,43 +2231,137 @@ function renderRequestPane(): void {
 
       const fetchRow = document.createElement('div')
       fetchRow.className = 'row wrap'
-      const fetchBtn = document.createElement('button')
-      fetchBtn.type = 'button'
-      fetchBtn.className = 'sm'
-      fetchBtn.textContent = 'Fetch Token Now'
-      fetchBtn.disabled = locked
-      fetchBtn.addEventListener('click', async () => {
-        const targetReq = activeRequest()
-        const reqId = targetReq.id
-        const curAuth = targetReq.auth
-        if (curAuth.type !== 'oauth2') return
-        fetchBtn.disabled = true
-        try {
-          const tok = await orca.plugin.request('auth.fetchOAuthToken', {
-            tokenUrl: curAuth.tokenUrl,
-            grantType: curAuth.grantType,
-            clientId: curAuth.clientId,
-            clientSecret: curAuth.clientSecret,
-            ...(curAuth.refreshToken ? { refreshToken: curAuth.refreshToken } : {}),
-            ...(curAuth.scope ? { scope: curAuth.scope } : {}),
-            ...(curAuth.audience ? { audience: curAuth.audience } : {}),
-            fileVariables: fileVarsMap(),
-            ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+      const pendingPkce = pkcePendingByReqId.get(req.id)
+
+      if (oa.grantType === 'authorization_code') {
+        const pkceBtn = document.createElement('button')
+        pkceBtn.type = 'button'
+        pkceBtn.className = pendingPkce ? 'sm danger' : 'sm primary'
+        pkceBtn.textContent = pendingPkce ? 'Cancel Sign-In' : 'Sign In (Browser PKCE)'
+        pkceBtn.disabled = locked
+        pkceBtn.addEventListener('click', async () => {
+          const targetReq = activeRequest()
+          const reqId = targetReq.id
+          const existing = pkcePendingByReqId.get(reqId)
+          if (existing) {
+            existing.abort.abort()
+            pkcePendingByReqId.delete(reqId)
+            renderRequestPane()
+            return
+          }
+          const curAuth = targetReq.auth
+          if (curAuth.type !== 'oauth2') return
+          pkceBtn.disabled = true
+          try {
+            const started = await orca.plugin.request('auth.startOAuthPkce', {
+              authUrl: curAuth.authUrl || '',
+              tokenUrl: curAuth.tokenUrl,
+              clientId: curAuth.clientId,
+              clientSecret: curAuth.clientSecret,
+              ...(curAuth.redirectUri ? { redirectUri: curAuth.redirectUri } : {}),
+              ...(curAuth.scope ? { scope: curAuth.scope } : {}),
+              ...(curAuth.audience ? { audience: curAuth.audience } : {}),
+              fileVariables: fileVarsMap(),
+              ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+            })
+            const abort = new AbortController()
+            pkcePendingByReqId.set(reqId, {
+              authorizeUrl: started.authorizeUrl,
+              callbackUrl: started.callbackUrl,
+              abort
+            })
+            if (activeRequest().id === reqId) renderRequestPane()
+            try {
+              await orca.host.call('shell.openExternal', { url: started.authorizeUrl })
+            } catch {
+              await copyText(started.authorizeUrl)
+              showToast('Authorize URL copied — open it in your browser to finish sign-in.', 'info')
+            }
+            const tok = await orca.plugin.request(
+              'auth.awaitOAuthPkce',
+              { sessionId: started.sessionId },
+              { signal: abort.signal }
+            )
+            oauthStatusByReqId.set(reqId, {
+              expiresAt: tok.expiresAt,
+              scope: tok.scope
+            })
+            showToast(
+              `PKCE sign-in complete${tok.expiresIn ? ` (expires in ${Math.round(tok.expiresIn / 60)}m)` : ''}`,
+              'ok'
+            )
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'PKCE sign-in failed', 'err')
+          } finally {
+            pkcePendingByReqId.delete(reqId)
+            if (activeRequest().id === reqId) renderRequestPane()
+          }
+        })
+        fetchRow.append(pkceBtn)
+
+        if (pendingPkce) {
+          const openBtn = document.createElement('button')
+          openBtn.type = 'button'
+          openBtn.className = 'sm ghost'
+          openBtn.textContent = 'Open URL'
+          openBtn.addEventListener('click', async () => {
+            try {
+              await orca.host.call('shell.openExternal', { url: pendingPkce.authorizeUrl })
+            } catch {
+              await copyText(pendingPkce.authorizeUrl)
+              showToast('Authorize URL copied to clipboard', 'ok')
+            }
           })
-          oauthStatusByReqId.set(reqId, {
-            expiresAt: tok.expiresAt,
-            scope: tok.scope
+          const cpBtn = document.createElement('button')
+          cpBtn.type = 'button'
+          cpBtn.className = 'sm ghost'
+          cpBtn.textContent = 'Copy URL'
+          cpBtn.addEventListener('click', async () => {
+            await copyText(pendingPkce.authorizeUrl)
+            showToast('Authorize URL copied to clipboard', 'ok')
           })
-          showToast(
-            `OAuth token cached${tok.expiresIn ? ` (expires in ${Math.round(tok.expiresIn / 60)}m)` : ''}`,
-            'ok'
-          )
-          if (activeRequest().id === reqId) renderRequestPane()
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : 'OAuth token fetch failed', 'err')
-          if (fetchBtn.isConnected) fetchBtn.disabled = false
+          fetchRow.append(openBtn, cpBtn)
         }
-      })
+      } else {
+        const fetchBtn = document.createElement('button')
+        fetchBtn.type = 'button'
+        fetchBtn.className = 'sm'
+        fetchBtn.textContent = 'Fetch Token Now'
+        fetchBtn.disabled = locked
+        fetchBtn.addEventListener('click', async () => {
+          const targetReq = activeRequest()
+          const reqId = targetReq.id
+          const curAuth = targetReq.auth
+          if (curAuth.type !== 'oauth2') return
+          fetchBtn.disabled = true
+          try {
+            const tok = await orca.plugin.request('auth.fetchOAuthToken', {
+              tokenUrl: curAuth.tokenUrl,
+              grantType: curAuth.grantType === 'refresh_token' ? 'refresh_token' : 'client_credentials',
+              clientId: curAuth.clientId,
+              clientSecret: curAuth.clientSecret,
+              ...(curAuth.refreshToken ? { refreshToken: curAuth.refreshToken } : {}),
+              ...(curAuth.scope ? { scope: curAuth.scope } : {}),
+              ...(curAuth.audience ? { audience: curAuth.audience } : {}),
+              fileVariables: fileVarsMap(),
+              ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+            })
+            oauthStatusByReqId.set(reqId, {
+              expiresAt: tok.expiresAt,
+              scope: tok.scope
+            })
+            showToast(
+              `OAuth token cached${tok.expiresIn ? ` (expires in ${Math.round(tok.expiresIn / 60)}m)` : ''}`,
+              'ok'
+            )
+            if (activeRequest().id === reqId) renderRequestPane()
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'OAuth token fetch failed', 'err')
+            if (fetchBtn.isConnected) fetchBtn.disabled = false
+          }
+        })
+        fetchRow.append(fetchBtn)
+      }
 
       const tokInfo = oauthStatusByReqId.get(req.id)
       if (tokInfo?.expiresAt) {
@@ -2228,13 +2369,14 @@ function renderRequestPane(): void {
         const statusB = document.createElement('span')
         statusB.className = `badge ${remMin > 0 ? 'st-2xx' : 'st-4xx'}`
         statusB.textContent = remMin > 0 ? `Token cached · ${remMin}m left` : 'Token expired'
-        fetchRow.append(fetchBtn, statusB)
-      } else {
-        fetchRow.append(fetchBtn)
+        fetchRow.append(statusB)
       }
 
       updateRawWarn(oa.clientSecret)
-      content.append(gtGrp, urlGrp, cidGrp, csecGrp)
+      content.append(gtGrp)
+      if (authUrlGrp) content.append(authUrlGrp)
+      content.append(urlGrp, cidGrp, csecGrp)
+      if (redirGrp) content.append(redirGrp)
       if (rtGrp) content.append(rtGrp)
       content.append(scGrp, fetchRow, rawWarn)
     }
@@ -2975,6 +3117,101 @@ function renderRequestPane(): void {
     })
     content.append(addCap)
 
+    // Flow Control directives (# @sleep & # @retry)
+    const flowTitle = document.createElement('strong')
+    flowTitle.style.cssText = 'font-size:0.75rem;margin-block-start:10px;'
+    flowTitle.textContent = 'Flow Control (# @sleep & # @retry)'
+    content.append(flowTitle)
+
+    const flowRow = document.createElement('div')
+    flowRow.className = 'row wrap'
+
+    const slpId = nextUid('flow-sleep')
+    const slpGrp = document.createElement('div')
+    slpGrp.className = 'field-group'
+    slpGrp.style.flex = '1 1 110px'
+    const slpLbl = document.createElement('label')
+    slpLbl.htmlFor = slpId
+    slpLbl.className = 'field-label'
+    slpLbl.textContent = 'Delay before send (ms)'
+    const slpInp = document.createElement('input')
+    slpInp.id = slpId
+    slpInp.type = 'number'
+    slpInp.min = '0'
+    slpInp.max = '60000'
+    slpInp.step = '100'
+    slpInp.inputMode = 'numeric'
+    slpInp.value = String(req.sleepMs || 0)
+    slpInp.disabled = locked
+    slpGrp.append(slpLbl, slpInp)
+
+    const rtyId = nextUid('flow-retry')
+    const rtyGrp = document.createElement('div')
+    rtyGrp.className = 'field-group'
+    rtyGrp.style.flex = '1 1 95px'
+    const rtyLbl = document.createElement('label')
+    rtyLbl.htmlFor = rtyId
+    rtyLbl.className = 'field-label'
+    rtyLbl.textContent = 'Retries (0–10)'
+    const rtyInp = document.createElement('input')
+    rtyInp.id = rtyId
+    rtyInp.type = 'number'
+    rtyInp.min = '0'
+    rtyInp.max = '10'
+    rtyInp.step = '1'
+    rtyInp.inputMode = 'numeric'
+    rtyInp.value = String(req.retryCount || 0)
+    rtyInp.disabled = locked
+    rtyGrp.append(rtyLbl, rtyInp)
+
+    const bkfId = nextUid('flow-backoff')
+    const bkfGrp = document.createElement('div')
+    bkfGrp.className = 'field-group'
+    bkfGrp.style.flex = '1 1 105px'
+    const bkfLbl = document.createElement('label')
+    bkfLbl.htmlFor = bkfId
+    bkfLbl.className = 'field-label'
+    bkfLbl.textContent = 'Backoff (ms)'
+    const bkfInp = document.createElement('input')
+    bkfInp.id = bkfId
+    bkfInp.type = 'number'
+    bkfInp.min = '50'
+    bkfInp.max = '30000'
+    bkfInp.step = '100'
+    bkfInp.inputMode = 'numeric'
+    bkfInp.value = String(req.retryDelayMs || 500)
+    bkfInp.disabled = locked
+    bkfGrp.append(bkfLbl, bkfInp)
+
+    const syncFlow = () => {
+      const s = Math.min(60_000, Math.max(0, Math.round(Number(slpInp.value) || 0)))
+      const rc = Math.min(10, Math.max(0, Math.round(Number(rtyInp.value) || 0)))
+      const rd = Math.min(30_000, Math.max(50, Math.round(Number(bkfInp.value) || 500)))
+      updateActiveRequest(
+        (item) => {
+          const next = { ...item }
+          if (s > 0) next.sleepMs = s
+          else delete next.sleepMs
+          if (rc > 0) {
+            next.retryCount = rc
+            next.retryDelayMs = rd
+          } else {
+            delete next.retryCount
+            delete next.retryDelayMs
+          }
+          return next
+        },
+        false,
+        450
+      )
+    }
+    slpInp.addEventListener('input', syncFlow)
+    rtyInp.addEventListener('input', syncFlow)
+    bkfInp.addEventListener('input', syncFlow)
+
+    flowRow.append(slpGrp, rtyGrp, bkfGrp)
+    content.append(flowRow)
+
     const liveEntries = Object.entries(chainedVars)
     if (liveEntries.length > 0) {
       const liveCard = document.createElement('div')
@@ -3265,6 +3502,13 @@ function renderResponsePane(): void {
   metaTxt.className = 'mono muted'
   metaTxt.textContent = `${r.timing.totalMs} ms · ${formatBytes(r.sizeBytes)}`
   line1.append(st, metaTxt)
+
+  if (r.attempts && r.attempts > 1) {
+    const attB = document.createElement('span')
+    attB.className = 'badge m-HEAD'
+    attB.textContent = `Attempt ${r.attempts}`
+    line1.append(attB)
+  }
 
   const hasFailedAssertions = r.assertions.some((a) => !a.passed)
   if (r.assertions.length > 0) {

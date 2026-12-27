@@ -1,6 +1,7 @@
 import './protocol'
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
+import * as http from 'node:http'
 import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { parseHttpDocument } from './shared/http-parser'
@@ -21,6 +22,7 @@ import {
   safeWriteWorkspaceFile,
   scanWorkspaceHttpFiles
 } from './worker/env-loader'
+import { executeGrpcUnaryCall } from './worker/grpc-client'
 import { executeHttpRequest, resolveTemplateNode, runHttpBenchmark } from './worker/http-runner'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 import { StreamManager } from './worker/stream-manager'
@@ -37,6 +39,7 @@ const STORAGE_GOLDENS = 'goldens.v1'
 let activeStreams: StreamManager | null = null
 let activeWebhook: WebhookCatcherServer | null = null
 let statusBarTimer: ReturnType<typeof setTimeout> | null = null
+const activePkceCleanup = new Set<() => void>()
 
 const TYPE_REF_FRAGMENT =
   'kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }'
@@ -184,68 +187,50 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   }
   const oauthCache = new Map<string, CachedOAuthToken>()
 
-  async function fetchOAuth2Token(
-    params: {
-      tokenUrl: string
-      grantType: 'client_credentials' | 'refresh_token'
-      clientId: string
-      clientSecret?: string
-      refreshToken?: string
-      scope?: string
-      audience?: string
-    },
-    variables: Record<string, string>,
-    forceRefresh = false,
+  function buildOAuthCacheKey(p: {
+    tokenUrl: string
+    grantType: string
+    clientId: string
+    scope: string
+    audience: string
+    clientSecret: string
+    refreshToken: string
+  }): string {
+    const secretHash = crypto.createHash('sha256').update(p.clientSecret, 'utf8').digest('hex')
+    const refreshHash = crypto.createHash('sha256').update(p.refreshToken, 'utf8').digest('hex')
+    return JSON.stringify([
+      p.tokenUrl,
+      p.grantType,
+      p.clientId,
+      p.scope,
+      p.audience,
+      secretHash,
+      refreshHash
+    ])
+  }
+
+  function maskTokenPreview(accessToken: string): string {
+    return accessToken.length > 8
+      ? `${accessToken.slice(0, 4)}…${accessToken.slice(-4)}`
+      : '••••'
+  }
+
+  async function exchangeOAuthForm(
+    tokenUrl: string,
+    formPairs: [string, string][],
     signal?: AbortSignal
   ): Promise<{
     accessToken: string
     tokenType: string
-    expiresIn?: number
-    expiresAt?: number
+    expiresIn: number
+    expiresAt: number
     refreshToken?: string
     scope?: string
   }> {
-    const tokenUrl = resolveTemplateNode(params.tokenUrl.trim(), variables)
-    if (!tokenUrl) throw new Error('OAuth 2.0 Token URL is required.')
-    const clientId = resolveTemplateNode(params.clientId.trim(), variables)
-    const clientSecret = resolveTemplateNode((params.clientSecret || '').trim(), variables)
-    const refreshToken = resolveTemplateNode((params.refreshToken || '').trim(), variables)
-    const scope = resolveTemplateNode((params.scope || '').trim(), variables)
-    const audience = resolveTemplateNode((params.audience || '').trim(), variables)
-
-    const secretHash = crypto.createHash('sha256').update(clientSecret, 'utf8').digest('hex')
-    const refreshHash = crypto.createHash('sha256').update(refreshToken, 'utf8').digest('hex')
-    const cacheKey = JSON.stringify([
-      tokenUrl,
-      params.grantType,
-      clientId,
-      scope,
-      audience,
-      secretHash,
-      refreshHash
-    ])
-    const cached = oauthCache.get(cacheKey)
-    if (!forceRefresh && cached && cached.expiresAt > Date.now() + 30_000) {
-      return {
-        accessToken: cached.accessToken,
-        tokenType: cached.tokenType,
-        expiresAt: cached.expiresAt,
-        expiresIn: Math.max(1, Math.round((cached.expiresAt - Date.now()) / 1000)),
-        ...(cached.refreshToken ? { refreshToken: cached.refreshToken } : {}),
-        ...(cached.scope ? { scope: cached.scope } : {})
-      }
+    const parsedTokUrl = new URL(tokenUrl)
+    if (parsedTokUrl.protocol !== 'http:' && parsedTokUrl.protocol !== 'https:') {
+      throw new Error(`Unsupported OAuth token URL protocol: ${parsedTokUrl.protocol}`)
     }
-
-    const effectiveRefreshToken = cached?.refreshToken || refreshToken
-    const formPairs: [string, string][] = [['grant_type', params.grantType]]
-    if (clientId) formPairs.push(['client_id', clientId])
-    if (clientSecret) formPairs.push(['client_secret', clientSecret])
-    if (params.grantType === 'refresh_token' && effectiveRefreshToken) {
-      formPairs.push(['refresh_token', effectiveRefreshToken])
-    }
-    if (scope) formPairs.push(['scope', scope])
-    if (audience) formPairs.push(['audience', audience])
-
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const exec = await executeHttpRequest(
@@ -308,20 +293,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             : 'OAuth response missing access_token.'
       )
     }
-    const tokenType = typeof parsed.token_type === 'string' && parsed.token_type ? parsed.token_type : 'Bearer'
+    const tokenType =
+      typeof parsed.token_type === 'string' && parsed.token_type ? parsed.token_type : 'Bearer'
     const expiresInNum = Number(parsed.expires_in)
-    const expiresIn = Number.isFinite(expiresInNum) && expiresInNum > 0 ? Math.round(expiresInNum) : 3600
+    const expiresIn =
+      Number.isFinite(expiresInNum) && expiresInNum > 0 ? Math.round(expiresInNum) : 3600
     const expiresAt = Date.now() + expiresIn * 1000
     const nextRefresh = typeof parsed.refresh_token === 'string' ? parsed.refresh_token : undefined
     const nextScope = typeof parsed.scope === 'string' ? parsed.scope : undefined
-
-    oauthCache.set(cacheKey, {
-      accessToken,
-      tokenType,
-      expiresAt,
-      ...(nextRefresh ? { refreshToken: nextRefresh } : {}),
-      ...(nextScope ? { scope: nextScope } : {})
-    })
     return {
       accessToken,
       tokenType,
@@ -331,6 +310,116 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ...(nextScope ? { scope: nextScope } : {})
     }
   }
+
+  async function fetchOAuth2Token(
+    params: {
+      tokenUrl: string
+      grantType: 'client_credentials' | 'refresh_token' | 'authorization_code'
+      clientId: string
+      clientSecret?: string
+      refreshToken?: string
+      scope?: string
+      audience?: string
+    },
+    variables: Record<string, string>,
+    forceRefresh = false,
+    signal?: AbortSignal
+  ): Promise<{
+    accessToken: string
+    tokenType: string
+    expiresIn?: number
+    expiresAt?: number
+    refreshToken?: string
+    scope?: string
+  }> {
+    const tokenUrl = resolveTemplateNode(params.tokenUrl.trim(), variables)
+    if (!tokenUrl) throw new Error('OAuth 2.0 Token URL is required.')
+    const clientId = resolveTemplateNode(params.clientId.trim(), variables)
+    const clientSecret = resolveTemplateNode((params.clientSecret || '').trim(), variables)
+    const refreshToken = resolveTemplateNode((params.refreshToken || '').trim(), variables)
+    const scope = resolveTemplateNode((params.scope || '').trim(), variables)
+    const audience = resolveTemplateNode((params.audience || '').trim(), variables)
+
+    const cacheKey = buildOAuthCacheKey({
+      tokenUrl,
+      grantType: params.grantType,
+      clientId,
+      scope,
+      audience,
+      clientSecret,
+      refreshToken: params.grantType === 'authorization_code' ? '' : refreshToken
+    })
+    const cached = oauthCache.get(cacheKey)
+    if (!forceRefresh && cached && cached.expiresAt > Date.now() + 30_000) {
+      return {
+        accessToken: cached.accessToken,
+        tokenType: cached.tokenType,
+        expiresAt: cached.expiresAt,
+        expiresIn: Math.max(1, Math.round((cached.expiresAt - Date.now()) / 1000)),
+        ...(cached.refreshToken ? { refreshToken: cached.refreshToken } : {}),
+        ...(cached.scope ? { scope: cached.scope } : {})
+      }
+    }
+
+    if (params.grantType === 'authorization_code') {
+      const rt = cached?.refreshToken || refreshToken
+      if (!rt) {
+        throw new Error(
+          'No cached OAuth 2.0 PKCE token. Click "Sign In (Browser PKCE)" in the Auth tab first.'
+        )
+      }
+      const pairs: [string, string][] = [
+        ['grant_type', 'refresh_token'],
+        ['refresh_token', rt]
+      ]
+      if (clientId) pairs.push(['client_id', clientId])
+      if (clientSecret) pairs.push(['client_secret', clientSecret])
+      if (scope) pairs.push(['scope', scope])
+      const exchanged = await exchangeOAuthForm(tokenUrl, pairs, signal)
+      oauthCache.set(cacheKey, {
+        accessToken: exchanged.accessToken,
+        tokenType: exchanged.tokenType,
+        expiresAt: exchanged.expiresAt,
+        refreshToken: exchanged.refreshToken || rt,
+        ...(exchanged.scope ? { scope: exchanged.scope } : {})
+      })
+      return exchanged
+    }
+
+    const effectiveRefreshToken = cached?.refreshToken || refreshToken
+    const formPairs: [string, string][] = [['grant_type', params.grantType]]
+    if (clientId) formPairs.push(['client_id', clientId])
+    if (clientSecret) formPairs.push(['client_secret', clientSecret])
+    if (params.grantType === 'refresh_token' && effectiveRefreshToken) {
+      formPairs.push(['refresh_token', effectiveRefreshToken])
+    }
+    if (scope) formPairs.push(['scope', scope])
+    if (audience) formPairs.push(['audience', audience])
+
+    const exchanged = await exchangeOAuthForm(tokenUrl, formPairs, signal)
+    oauthCache.set(cacheKey, {
+      accessToken: exchanged.accessToken,
+      tokenType: exchanged.tokenType,
+      expiresAt: exchanged.expiresAt,
+      ...(exchanged.refreshToken ? { refreshToken: exchanged.refreshToken } : {}),
+      ...(exchanged.scope ? { scope: exchanged.scope } : {})
+    })
+    return exchanged
+  }
+
+  interface PkceSession {
+    id: string
+    promise: Promise<{
+      ok: boolean
+      tokenType: string
+      expiresIn?: number
+      expiresAt?: number
+      scope?: string
+      tokenPreview?: string
+    }>
+    cancel: () => void
+  }
+  const pkceSessions = new Map<string, PkceSession>()
 
   async function resolveRequestOAuth(
     req: HttpRequestBlock,
@@ -1221,18 +1310,261 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       true,
       ctx.signal
     )
-    const preview =
-      tok.accessToken.length > 8
-        ? `${tok.accessToken.slice(0, 4)}…${tok.accessToken.slice(-4)}`
-        : '••••'
     return {
       ok: true,
       tokenType: tok.tokenType,
       ...(tok.expiresIn !== undefined ? { expiresIn: tok.expiresIn } : {}),
       ...(tok.expiresAt !== undefined ? { expiresAt: tok.expiresAt } : {}),
       ...(tok.scope ? { scope: tok.scope } : {}),
-      tokenPreview: preview
+      tokenPreview: maskTokenPreview(tok.accessToken)
     }
+  })
+
+  orca.panels.handle('auth.startOAuthPkce', async (input) => {
+    if (!input || typeof input.authUrl !== 'string' || typeof input.tokenUrl !== 'string') {
+      throw new Error('OAuth 2.0 Authorize URL and Token URL are required.')
+    }
+    const { merged } = await resolveVariables(input.envName, input.fileVariables)
+    const authUrlStr = resolveTemplateNode(input.authUrl.trim(), merged)
+    const tokenUrlStr = resolveTemplateNode(input.tokenUrl.trim(), merged)
+    const clientId = resolveTemplateNode((input.clientId || '').trim(), merged)
+    const clientSecret = resolveTemplateNode((input.clientSecret || '').trim(), merged)
+    const scope = resolveTemplateNode((input.scope || '').trim(), merged)
+    const audience = resolveTemplateNode((input.audience || '').trim(), merged)
+    if (!authUrlStr || !tokenUrlStr || !clientId) {
+      throw new Error('Authorize URL, Token URL, and Client ID are required for PKCE.')
+    }
+
+    const parsedAuth = new URL(authUrlStr)
+    if (parsedAuth.protocol !== 'http:' && parsedAuth.protocol !== 'https:') {
+      throw new Error(`Unsupported OAuth Authorize URL protocol: ${parsedAuth.protocol}`)
+    }
+    const parsedTok = new URL(tokenUrlStr)
+    if (parsedTok.protocol !== 'http:' && parsedTok.protocol !== 'https:') {
+      throw new Error(`Unsupported OAuth Token URL protocol: ${parsedTok.protocol}`)
+    }
+
+    let listenPort = 0
+    let callbackPath = '/callback'
+    let customRedirectHost = '127.0.0.1'
+    const customRedirectRaw = resolveTemplateNode((input.redirectUri || '').trim(), merged)
+    if (customRedirectRaw) {
+      const parsedRedir = new URL(customRedirectRaw)
+      if (
+        parsedRedir.protocol !== 'http:' ||
+        (parsedRedir.hostname !== '127.0.0.1' && parsedRedir.hostname !== 'localhost')
+      ) {
+        throw new Error('PKCE Redirect URI must use http://127.0.0.1 or http://localhost.')
+      }
+      listenPort = parsedRedir.port ? Number(parsedRedir.port) : 80
+      callbackPath = parsedRedir.pathname || '/callback'
+      customRedirectHost = parsedRedir.hostname
+    }
+
+    // Cap concurrent pending PKCE sessions to 3 by cancelling the oldest
+    while (pkceSessions.size >= 3) {
+      const oldest = pkceSessions.values().next().value as PkceSession | undefined
+      if (!oldest) break
+      oldest.cancel()
+      pkceSessions.delete(oldest.id)
+    }
+
+    const codeVerifier = crypto.randomBytes(32).toString('base64url')
+    const codeChallenge = crypto.createHash('sha256').update(codeVerifier, 'ascii').digest('base64url')
+    const expectedState = crypto.randomBytes(16).toString('hex')
+    const sessionId = `pkce-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`
+
+    let settled = false
+    let resolveCb!: (code: string) => void
+    let rejectCb!: (err: Error) => void
+    const codePromise = new Promise<string>((res, rej) => {
+      resolveCb = res
+      rejectCb = rej
+    })
+
+    const srv = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1')
+      if (reqUrl.pathname !== callbackPath) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Not found')
+        return
+      }
+      const errParam = reqUrl.searchParams.get('error')
+      const errDesc = reqUrl.searchParams.get('error_description')
+      const stateParam = reqUrl.searchParams.get('state') || ''
+      const codeParam = reqUrl.searchParams.get('code') || ''
+
+      if (errParam) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end(`OAuth authorization failed: ${errParam}. You can close this tab and return to Orca.`)
+        if (!settled) {
+          settled = true
+          rejectCb(new Error(`OAuth authorization failed: ${errDesc || errParam}`))
+        }
+        return
+      }
+
+      const aBuf = Buffer.from(stateParam, 'utf8')
+      const bBuf = Buffer.from(expectedState, 'utf8')
+      const stateOk = aBuf.length === bBuf.length && crypto.timingSafeEqual(aBuf, bBuf)
+      if (!stateOk || !codeParam) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+        res.end('Invalid or mismatched OAuth state/code. You can close this tab.')
+        if (!settled) {
+          settled = true
+          rejectCb(new Error('OAuth callback state mismatch or missing authorization code.'))
+        }
+        return
+      }
+
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('API Studio sign-in complete! You can close this browser tab and return to Orca.')
+      if (!settled) {
+        settled = true
+        resolveCb(codeParam)
+      }
+    })
+
+    await new Promise<void>((res, rej) => {
+      srv.once('error', rej)
+      srv.listen(listenPort, '127.0.0.1', () => {
+        srv.off('error', rej)
+        res()
+      })
+    })
+    const boundPort = (srv.address() as { port: number }).port
+    const callbackUrl = `http://${customRedirectHost}:${boundPort}${callbackPath}`
+
+    parsedAuth.searchParams.set('response_type', 'code')
+    parsedAuth.searchParams.set('client_id', clientId)
+    parsedAuth.searchParams.set('redirect_uri', callbackUrl)
+    parsedAuth.searchParams.set('code_challenge', codeChallenge)
+    parsedAuth.searchParams.set('code_challenge_method', 'S256')
+    parsedAuth.searchParams.set('state', expectedState)
+    if (scope) parsedAuth.searchParams.set('scope', scope)
+    if (audience) parsedAuth.searchParams.set('audience', audience)
+
+    const closeServer = () => {
+      clearTimeout(timeoutTimer)
+      activePkceCleanup.delete(cancel)
+      srv.closeAllConnections?.()
+      try {
+        srv.close()
+      } catch {
+        // ignore
+      }
+    }
+    const cancel = () => {
+      if (!settled) {
+        settled = true
+        rejectCb(new Error('OAuth 2.0 PKCE sign-in cancelled.'))
+      }
+      closeServer()
+    }
+    const timeoutTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true
+        rejectCb(new Error('OAuth 2.0 PKCE sign-in timed out waiting for browser callback (120s).'))
+      }
+      closeServer()
+    }, 120_000)
+    activePkceCleanup.add(cancel)
+
+    const exchangePromise = codePromise
+      .then(async (code) => {
+        closeServer()
+        const formPairs: [string, string][] = [
+          ['grant_type', 'authorization_code'],
+          ['code', code],
+          ['redirect_uri', callbackUrl],
+          ['client_id', clientId],
+          ['code_verifier', codeVerifier]
+        ]
+        if (clientSecret) formPairs.push(['client_secret', clientSecret])
+        const exchanged = await exchangeOAuthForm(tokenUrlStr, formPairs)
+        const cacheKey = buildOAuthCacheKey({
+          tokenUrl: tokenUrlStr,
+          grantType: 'authorization_code',
+          clientId,
+          scope,
+          audience,
+          clientSecret,
+          refreshToken: ''
+        })
+        oauthCache.set(cacheKey, {
+          accessToken: exchanged.accessToken,
+          tokenType: exchanged.tokenType,
+          expiresAt: exchanged.expiresAt,
+          ...(exchanged.refreshToken ? { refreshToken: exchanged.refreshToken } : {}),
+          ...(exchanged.scope ? { scope: exchanged.scope } : {})
+        })
+        return {
+          ok: true,
+          tokenType: exchanged.tokenType,
+          expiresIn: exchanged.expiresIn,
+          expiresAt: exchanged.expiresAt,
+          ...(exchanged.scope ? { scope: exchanged.scope } : {}),
+          tokenPreview: maskTokenPreview(exchanged.accessToken)
+        }
+      })
+      .finally(() => {
+        closeServer()
+        pkceSessions.delete(sessionId)
+      })
+    // Prevent unhandled rejection if caller cancels before awaiting
+    exchangePromise.catch(() => undefined)
+
+    pkceSessions.set(sessionId, { id: sessionId, promise: exchangePromise, cancel })
+    return {
+      sessionId,
+      authorizeUrl: parsedAuth.toString(),
+      callbackUrl
+    }
+  })
+
+  orca.panels.handle('auth.awaitOAuthPkce', async (input, ctx) => {
+    const sid = typeof input?.sessionId === 'string' ? input.sessionId : ''
+    const sess = pkceSessions.get(sid)
+    if (!sess) throw new Error('PKCE sign-in session not found or expired.')
+    const onAbort = () => sess.cancel()
+    if (ctx.signal.aborted) {
+      sess.cancel()
+      throw new Error('OAuth 2.0 PKCE sign-in cancelled.')
+    }
+    ctx.signal.addEventListener('abort', onAbort, { once: true })
+    try {
+      return await sess.promise
+    } finally {
+      ctx.signal.removeEventListener('abort', onAbort)
+    }
+  })
+
+  orca.panels.handle('grpc.call', async (input, ctx) => {
+    if (!input || typeof input.targetUrl !== 'string' || !input.targetUrl.trim()) {
+      throw new Error('gRPC server URL is required.')
+    }
+    if (typeof input.protoText !== 'string' || !input.protoText.trim()) {
+      throw new Error('.proto schema text is required.')
+    }
+    const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const { merged } = await resolveVariables(input.envName)
+    return await executeGrpcUnaryCall({
+      targetUrl: input.targetUrl,
+      protoText: input.protoText,
+      serviceName: input.serviceName || '',
+      methodName: input.methodName || '',
+      payloadJson: input.payloadJson || '{}',
+      metadata: input.metadata || {},
+      variables: merged,
+      timeoutMs: settings.defaultTimeoutMs,
+      allowInsecureLocalhost: settings.allowInsecureLocalhost,
+      workspaceRoot: snap.rootPath,
+      customCaPath: settings.customCaPath,
+      clientCertPath: settings.clientCertPath,
+      clientKeyPath: settings.clientKeyPath,
+      signal: ctx.signal
+    })
   })
 
   let mcpSeq = 0
@@ -1510,6 +1842,14 @@ export async function deactivate(): Promise<void> {
     clearTimeout(statusBarTimer)
     statusBarTimer = null
   }
+  for (const cleanup of Array.from(activePkceCleanup)) {
+    try {
+      cleanup()
+    } catch {
+      // ignore
+    }
+  }
+  activePkceCleanup.clear()
   activeStreams?.closeAll()
   activeStreams = null
   if (activeWebhook) {

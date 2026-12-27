@@ -27,6 +27,8 @@ const VAR_LINE_RE = /^@([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$/
 const DISABLED_VAR_LINE_RE = /^#\s*@var-disabled\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.*)$/i
 const EXPECT_RE = /^#\s*@expect\s+(.+)$/i
 const SET_CAPTURE_RE = /^#\s*@set\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.+?)\s*$/i
+const SLEEP_RE = /^#\s*@sleep\s+(\d+)\s*(ms|s)?\s*$/i
+const RETRY_RE = /^#\s*@retry\s+(\d+)(?:\s+(\d+)\s*(ms|s)?)?\s*$/i
 const AUTH_APIKEY_RE = /^#\s*@auth\s+apikey\s+(header|query)\s+(\S+)\s*$/i
 const AUTH_OAUTH2_RE = /^#\s*@auth\s+oauth2\s+(\{.+\})\s*$/i
 const NAME_TAG_RE = /^#\s*@name\s+(.+)$/i
@@ -448,6 +450,9 @@ export function parseHttpDocument(text: string): HttpDocument {
     const expects: ExpectRule[] = []
     const captures: CaptureRule[] = []
     const comments: string[] = []
+    let sleepMs: number | undefined
+    let retryCount: number | undefined
+    let retryDelayMs: number | undefined
     let apiKeyHint: { in: 'header' | 'query'; key: string } | undefined
     let oauth2Hint: Extract<AuthConfig, { type: 'oauth2' }> | undefined
     let method: HttpMethod | null = null
@@ -470,6 +475,21 @@ export function parseHttpDocument(text: string): HttpDocument {
         const cap = trimmed.match(SET_CAPTURE_RE)
         if (cap) {
           captures.push({ raw: `${cap[1]} = ${cap[2]}`, varName: cap[1], jsonPath: cap[2] })
+          continue
+        }
+        const slp = trimmed.match(SLEEP_RE)
+        if (slp) {
+          const val = Number(slp[1]) * ((slp[2] || '').toLowerCase() === 's' ? 1000 : 1)
+          sleepMs = Math.min(60_000, Math.max(0, Math.round(val)))
+          continue
+        }
+        const rty = trimmed.match(RETRY_RE)
+        if (rty) {
+          retryCount = Math.min(10, Math.max(0, Math.round(Number(rty[1]))))
+          if (rty[2]) {
+            const dVal = Number(rty[2]) * ((rty[3] || '').toLowerCase() === 's' ? 1000 : 1)
+            retryDelayMs = Math.min(30_000, Math.max(50, Math.round(dVal)))
+          }
           continue
         }
         const ak = trimmed.match(AUTH_APIKEY_RE)
@@ -532,6 +552,21 @@ export function parseHttpDocument(text: string): HttpDocument {
           const cap = trimmed.match(SET_CAPTURE_RE)
           if (cap) {
             captures.push({ raw: `${cap[1]} = ${cap[2]}`, varName: cap[1], jsonPath: cap[2] })
+            continue
+          }
+          const slp = trimmed.match(SLEEP_RE)
+          if (slp) {
+            const val = Number(slp[1]) * ((slp[2] || '').toLowerCase() === 's' ? 1000 : 1)
+            sleepMs = Math.min(60_000, Math.max(0, Math.round(val)))
+            continue
+          }
+          const rty = trimmed.match(RETRY_RE)
+          if (rty) {
+            retryCount = Math.min(10, Math.max(0, Math.round(Number(rty[1]))))
+            if (rty[2]) {
+              const dVal = Number(rty[2]) * ((rty[3] || '').toLowerCase() === 's' ? 1000 : 1)
+              retryDelayMs = Math.min(30_000, Math.max(50, Math.round(dVal)))
+            }
             continue
           }
           const ak = trimmed.match(AUTH_APIKEY_RE)
@@ -597,6 +632,9 @@ export function parseHttpDocument(text: string): HttpDocument {
       auth: extracted.auth,
       expects,
       captures,
+      ...(sleepMs ? { sleepMs } : {}),
+      ...(retryCount ? { retryCount } : {}),
+      ...(retryDelayMs && retryCount ? { retryDelayMs } : {}),
       comments
     })
   }
@@ -663,6 +701,17 @@ export function serializeHttpDocument(doc: HttpDocument): string {
         out.push(`# @set ${cap.varName.trim()} = ${cap.jsonPath.trim()}`)
       }
     }
+    if (req.sleepMs && req.sleepMs > 0) {
+      out.push(`# @sleep ${Math.min(60_000, Math.round(req.sleepMs))}ms`)
+    }
+    if (req.retryCount && req.retryCount > 0) {
+      const cnt = Math.min(10, Math.round(req.retryCount))
+      const dly =
+        req.retryDelayMs && req.retryDelayMs > 0
+          ? ` ${Math.min(30_000, Math.max(50, Math.round(req.retryDelayMs)))}ms`
+          : ''
+      out.push(`# @retry ${cnt}${dly}`)
+    }
     if (req.auth.type === 'apikey' && req.auth.key.trim()) {
       out.push(`# @auth apikey ${req.auth.in} ${req.auth.key.trim()}`)
     } else if (req.auth.type === 'oauth2') {
@@ -672,6 +721,8 @@ export function serializeHttpDocument(doc: HttpDocument): string {
         clientId: req.auth.clientId,
         clientSecret: req.auth.clientSecret
       }
+      if (req.auth.authUrl) cleanOauth.authUrl = req.auth.authUrl
+      if (req.auth.redirectUri) cleanOauth.redirectUri = req.auth.redirectUri
       if (req.auth.refreshToken) cleanOauth.refreshToken = req.auth.refreshToken
       if (req.auth.scope) cleanOauth.scope = req.auth.scope
       if (req.auth.audience) cleanOauth.audience = req.auth.audience
@@ -761,10 +812,18 @@ function randomUuid(): string {
 function parseOAuth2Directive(jsonStr: string): Extract<AuthConfig, { type: 'oauth2' }> | null {
   try {
     const p = JSON.parse(jsonStr) as Partial<Extract<AuthConfig, { type: 'oauth2' }>>
+    const grantType =
+      p.grantType === 'refresh_token'
+        ? 'refresh_token'
+        : p.grantType === 'authorization_code'
+          ? 'authorization_code'
+          : 'client_credentials'
     return {
       type: 'oauth2',
       tokenUrl: String(p.tokenUrl || ''),
-      grantType: p.grantType === 'refresh_token' ? 'refresh_token' : 'client_credentials',
+      ...(p.authUrl ? { authUrl: String(p.authUrl) } : {}),
+      ...(p.redirectUri ? { redirectUri: String(p.redirectUri) } : {}),
+      grantType,
       clientId: String(p.clientId || ''),
       clientSecret: String(p.clientSecret || ''),
       ...(p.refreshToken ? { refreshToken: String(p.refreshToken) } : {}),

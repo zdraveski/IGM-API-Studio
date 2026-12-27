@@ -15,7 +15,9 @@ export type AuthConfig =
   | {
       type: 'oauth2'
       tokenUrl: string
-      grantType: 'client_credentials' | 'refresh_token'
+      authUrl?: string
+      redirectUri?: string
+      grantType: 'client_credentials' | 'refresh_token' | 'authorization_code'
       clientId: string
       clientSecret: string
       refreshToken?: string
@@ -64,6 +66,9 @@ export interface HttpRequestBlock {
   auth: AuthConfig
   expects: ExpectRule[]
   captures?: CaptureRule[]
+  sleepMs?: number
+  retryCount?: number
+  retryDelayMs?: number
   comments: string[]
 }
 
@@ -125,6 +130,7 @@ export interface HttpResponseRecord {
   redirects: RedirectHop[]
   assertions: AssertionResult[]
   capturedVars?: Record<string, string>
+  attempts?: number
   error?: string
   errorHint?: string
   timestamp: number
@@ -241,6 +247,19 @@ export interface DiscoveredRoute {
   sourceFile: string
   name: string
   sampleBody?: string
+}
+
+export interface GrpcCallResult {
+  ok: boolean
+  grpcStatus: number
+  grpcStatusName: string
+  grpcMessage?: string
+  responseJson?: unknown
+  rawHex?: string
+  headers: Record<string, string>
+  trailers: Record<string, string>
+  latencyMs: number
+  error?: string
 }
 
 export interface BenchmarkResult {

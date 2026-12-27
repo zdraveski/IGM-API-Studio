@@ -9,6 +9,12 @@ import {
 } from '../shared/json-highlight'
 import { extractLlmDelta } from '../shared/llm-stream'
 import {
+  buildSampleProtoPayload,
+  parseProtoSchema,
+  type ProtoSchema,
+  SAMPLE_GRPC_PROTO
+} from '../shared/proto-parser'
+import {
   copyText,
   formatBytes,
   formatTimeAgo,
@@ -19,6 +25,7 @@ import type {
   AgentHandoffGoal,
   CookieEntry,
   DiscoveredRoute,
+  GrpcCallResult,
   HistoryEntry,
   HttpMethod,
   MockRouteRule,
@@ -75,7 +82,7 @@ let cookies: CookieEntry[] = []
 let history: HistoryEntry[] = []
 let selectedHistoryId = ''
 let diffRightId = ''
-let streamKind: 'ws' | 'sse' | 'mcp' = 'ws'
+let streamKind: 'ws' | 'sse' | 'mcp' | 'grpc' = 'ws'
 let streamUrl = 'ws://localhost:3000'
 let streamHeadersRaw = ''
 let streamConnections: StreamStatus[] = []
@@ -116,6 +123,24 @@ let mcpArgsJson = '{}'
 let mcpBusy = false
 let mcpLastOutput = ''
 let mcpLastLatencyMs = 0
+
+// gRPC / Protobuf Unary Inspector state
+let grpcProtoText = SAMPLE_GRPC_PROTO
+let grpcSchema: ProtoSchema = parseProtoSchema(SAMPLE_GRPC_PROTO)
+let grpcSelectedKey = grpcSchema.services[0]?.methods[0]
+  ? `${grpcSchema.services[0].fullName}/${grpcSchema.services[0].methods[0].name}`
+  : ''
+let grpcPayloadJson = grpcSchema.services[0]?.methods[0]
+  ? JSON.stringify(
+      buildSampleProtoPayload(grpcSchema, grpcSchema.services[0].methods[0].inputType),
+      null,
+      2
+    )
+  : '{}'
+let grpcBusy = false
+let grpcAbort: AbortController | null = null
+let grpcResult: GrpcCallResult | null = null
+
 let showAllMockRoutes = false
 let webhookStatus: WebhookServerStatus = {
   running: false,
@@ -205,7 +230,7 @@ async function startDemoMock(): Promise<void> {
   }
 }
 let selectedWebhookId = ''
-let importKind: 'curl' | 'postman' | 'openapi' = 'curl'
+let importKind: 'curl' | 'postman' | 'openapi' | 'har' | 'insomnia' = 'curl'
 let importInput = ''
 let importFileName = 'requests/imported.http'
 let importPreview = ''
@@ -1489,6 +1514,72 @@ async function invokeMcpTool(): Promise<void> {
   }
 }
 
+function listUnaryGrpcMethods(schema: ProtoSchema) {
+  const out: { key: string; serviceName: string; methodName: string; inputType: string; outputType: string; streaming: boolean }[] = []
+  for (const s of schema.services) {
+    for (const m of s.methods) {
+      out.push({
+        key: `${s.fullName}/${m.name}`,
+        serviceName: s.fullName,
+        methodName: m.name,
+        inputType: m.inputType,
+        outputType: m.outputType,
+        streaming: m.clientStreaming || m.serverStreaming
+      })
+    }
+  }
+  return out
+}
+
+async function invokeGrpcCall(): Promise<void> {
+  if (grpcBusy) {
+    grpcAbort?.abort()
+    return
+  }
+  const targetUrl = streamUrl.trim()
+  if (!targetUrl) {
+    showToast('Enter a gRPC server URL first (e.g. http://127.0.0.1:50051).', 'warn')
+    return
+  }
+  const methods = listUnaryGrpcMethods(grpcSchema)
+  const chosen = methods.find((m) => m.key === grpcSelectedKey) || methods[0]
+  if (!chosen) {
+    showToast('Paste a .proto schema with at least one service rpc and click Parse.', 'warn')
+    return
+  }
+  grpcBusy = true
+  grpcAbort = new AbortController()
+  if (activeTab === 'streams') renderBody()
+  try {
+    const res = await orca.plugin.request(
+      'grpc.call',
+      {
+        targetUrl,
+        protoText: grpcProtoText,
+        serviceName: chosen.serviceName,
+        methodName: chosen.methodName,
+        payloadJson: grpcPayloadJson,
+        metadata: parseRawHeaders(streamHeadersRaw),
+        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+      },
+      { signal: grpcAbort.signal }
+    )
+    grpcResult = res
+    showToast(
+      res.ok
+        ? `gRPC ${res.grpcStatusName} in ${res.latencyMs} ms`
+        : res.error || `gRPC ${res.grpcStatusName} (${res.grpcStatus})`,
+      res.ok ? 'ok' : 'err'
+    )
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'gRPC invocation failed', 'err')
+  } finally {
+    grpcBusy = false
+    grpcAbort = null
+    if (activeTab === 'streams') renderBody()
+  }
+}
+
 function renderStreamsTab(): void {
   const activeConn = getActiveStreamConn()
   const form = document.createElement('div')
@@ -1497,12 +1588,13 @@ function renderStreamsTab(): void {
   const row1 = document.createElement('div')
   row1.className = 'row wrap'
   const kindSel = document.createElement('select')
-  kindSel.setAttribute('aria-label', 'Stream or MCP protocol')
+  kindSel.setAttribute('aria-label', 'Stream, MCP, or gRPC protocol')
   kindSel.disabled = Boolean(activeConn)
   for (const [val, txt] of [
     ['ws', 'WebSocket'],
     ['sse', 'SSE / AI Stream'],
-    ['mcp', 'MCP Server']
+    ['mcp', 'MCP Server'],
+    ['grpc', 'gRPC (Proto)']
   ]) {
     const opt = document.createElement('option')
     opt.value = val
@@ -1512,8 +1604,11 @@ function renderStreamsTab(): void {
   }
   kindSel.addEventListener('change', () => {
     const next = kindSel.value
-    streamKind = next === 'sse' ? 'sse' : next === 'mcp' ? 'mcp' : 'ws'
-    if (streamKind === 'mcp' && (streamUrl.startsWith('ws') || streamUrl.endsWith('/events'))) {
+    streamKind =
+      next === 'sse' ? 'sse' : next === 'mcp' ? 'mcp' : next === 'grpc' ? 'grpc' : 'ws'
+    if (streamKind === 'grpc' && (streamUrl.startsWith('ws') || streamUrl.endsWith('/mcp') || streamUrl.endsWith('/events'))) {
+      streamUrl = 'http://127.0.0.1:50051'
+    } else if (streamKind === 'mcp' && (streamUrl.startsWith('ws') || streamUrl.endsWith('/events') || streamUrl.includes(':50051'))) {
       streamUrl = 'http://localhost:3000/mcp'
     } else if (streamKind === 'sse' && streamUrl.startsWith('ws')) {
       streamUrl = streamUrl.replace(/^ws/, 'http')
@@ -1533,14 +1628,197 @@ function renderStreamsTab(): void {
       ? 'ws://localhost:3000/ws'
       : streamKind === 'mcp'
         ? 'http://localhost:3000/mcp'
-        : 'http://localhost:3000/events'
-  urlInp.setAttribute('aria-label', streamKind === 'mcp' ? 'MCP server URL' : 'Stream endpoint URL')
+        : streamKind === 'grpc'
+          ? 'http://127.0.0.1:50051'
+          : 'http://localhost:3000/events'
+  urlInp.setAttribute(
+    'aria-label',
+    streamKind === 'mcp'
+      ? 'MCP server URL'
+      : streamKind === 'grpc'
+        ? 'gRPC server URL'
+        : 'Stream endpoint URL'
+  )
   urlInp.addEventListener('input', () => {
     streamUrl = urlInp.value
     if (streamKind === 'mcp' && mcpDiscoveredUrl && streamUrl.trim() !== mcpDiscoveredUrl) {
       resetMcpState()
     }
   })
+
+  if (streamKind === 'grpc') {
+    const callBtn = document.createElement('button')
+    callBtn.type = 'button'
+    callBtn.className = grpcBusy ? 'sm danger' : 'sm primary'
+    callBtn.textContent = grpcBusy ? 'Cancel' : 'Invoke RPC'
+    callBtn.addEventListener('click', () => void invokeGrpcCall())
+    urlInp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !grpcBusy) {
+        e.preventDefault()
+        void invokeGrpcCall()
+      }
+    })
+    row1.append(kindSel, urlInp, callBtn)
+    form.append(row1)
+
+    const protoHead = document.createElement('div')
+    protoHead.className = 'row wrap'
+    const protoLbl = document.createElement('span')
+    protoLbl.className = 'field-label grow'
+    protoLbl.style.margin = '0'
+    protoLbl.textContent = '.proto Schema (Unary HTTP/2)'
+    const sampleBtn = document.createElement('button')
+    sampleBtn.type = 'button'
+    sampleBtn.className = 'sm ghost'
+    sampleBtn.textContent = 'Sample'
+    sampleBtn.addEventListener('click', () => {
+      grpcProtoText = SAMPLE_GRPC_PROTO
+      grpcSchema = parseProtoSchema(grpcProtoText)
+      const methods = listUnaryGrpcMethods(grpcSchema)
+      grpcSelectedKey = methods[0]?.key || ''
+      grpcPayloadJson = methods[0]
+        ? JSON.stringify(buildSampleProtoPayload(grpcSchema, methods[0].inputType), null, 2)
+        : '{}'
+      renderBody()
+    })
+    const parseBtn = document.createElement('button')
+    parseBtn.type = 'button'
+    parseBtn.className = 'sm'
+    parseBtn.textContent = 'Parse .proto'
+    parseBtn.addEventListener('click', () => {
+      grpcSchema = parseProtoSchema(grpcProtoText)
+      const methods = listUnaryGrpcMethods(grpcSchema)
+      if (methods.length === 0) {
+        showToast('No service RPC definitions found in .proto schema.', 'warn')
+      } else {
+        if (!methods.some((m) => m.key === grpcSelectedKey)) {
+          grpcSelectedKey = methods[0].key
+          grpcPayloadJson = JSON.stringify(
+            buildSampleProtoPayload(grpcSchema, methods[0].inputType),
+            null,
+            2
+          )
+        }
+        showToast(`Parsed ${plural(methods.length, 'RPC method')}`, 'ok')
+      }
+      renderBody()
+    })
+    protoHead.append(protoLbl, sampleBtn, parseBtn)
+
+    const protoTa = document.createElement('textarea')
+    protoTa.className = 'code'
+    protoTa.rows = 5
+    protoTa.value = grpcProtoText
+    protoTa.setAttribute('aria-label', 'Protobuf .proto schema definition')
+    protoTa.addEventListener('input', () => {
+      grpcProtoText = protoTa.value
+    })
+    form.append(protoHead, protoTa)
+
+    const methods = listUnaryGrpcMethods(grpcSchema)
+    if (methods.length > 0) {
+      const mSel = document.createElement('select')
+      mSel.className = 'mono'
+      mSel.setAttribute('aria-label', 'gRPC RPC method')
+      for (const m of methods) {
+        const o = document.createElement('option')
+        o.value = m.key
+        o.textContent = `${m.serviceName}/${m.methodName}${m.streaming ? ' (stream)' : ''}`
+        o.selected = m.key === grpcSelectedKey
+        mSel.append(o)
+      }
+      mSel.addEventListener('change', () => {
+        grpcSelectedKey = mSel.value
+        const chosen = methods.find((x) => x.key === grpcSelectedKey)
+        if (chosen) {
+          grpcPayloadJson = JSON.stringify(
+            buildSampleProtoPayload(grpcSchema, chosen.inputType),
+            null,
+            2
+          )
+        }
+        renderBody()
+      })
+      form.append(mSel)
+    }
+
+    const payLbl = document.createElement('label')
+    const payId = nextUid('grpc-payload')
+    payLbl.htmlFor = payId
+    payLbl.className = 'field-label'
+    payLbl.textContent = 'Request Payload (JSON → Protobuf)'
+    const payTa = document.createElement('textarea')
+    payTa.id = payId
+    payTa.className = 'code'
+    payTa.rows = 4
+    payTa.value = grpcPayloadJson
+    payTa.addEventListener('input', () => {
+      grpcPayloadJson = payTa.value
+    })
+
+    const mdTa = document.createElement('textarea')
+    mdTa.className = 'code'
+    mdTa.rows = 2
+    mdTa.value = streamHeadersRaw
+    mdTa.setAttribute('aria-label', 'Optional gRPC metadata headers')
+    mdTa.placeholder = 'Optional metadata (one per line), e.g. authorization: Bearer {{API_TOKEN}}'
+    mdTa.addEventListener('input', () => {
+      streamHeadersRaw = mdTa.value
+    })
+    form.append(payLbl, payTa, mdTa)
+    body.append(form)
+
+    if (grpcResult) {
+      const resCard = document.createElement('div')
+      resCard.className = 'card stack-sm'
+      const rHead = document.createElement('div')
+      rHead.className = 'row wrap'
+      const stB = document.createElement('span')
+      stB.className = `badge ${grpcResult.ok ? 'st-2xx' : 'st-5xx'}`
+      stB.textContent = `gRPC ${grpcResult.grpcStatus} ${grpcResult.grpcStatusName}`
+      const lat = document.createElement('span')
+      lat.className = 'mono muted grow'
+      lat.textContent = `${grpcResult.latencyMs} ms`
+      const cpRes = document.createElement('button')
+      cpRes.type = 'button'
+      cpRes.className = 'sm ghost'
+      cpRes.textContent = 'Copy JSON'
+      const resText =
+        grpcResult.responseJson !== undefined
+          ? JSON.stringify(grpcResult.responseJson, null, 2)
+          : grpcResult.error || ''
+      cpRes.addEventListener('click', async () => {
+        await copyText(resText)
+        showToast('gRPC response copied', 'ok')
+      })
+      rHead.append(stB, lat, cpRes)
+      resCard.append(rHead)
+
+      if (grpcResult.error) {
+        const errEl = document.createElement('div')
+        errEl.className = 'field-error'
+        errEl.textContent = grpcResult.error
+        resCard.append(errEl)
+      }
+      if (grpcResult.responseJson !== undefined) {
+        const pre = document.createElement('pre')
+        pre.className = 'code-view'
+        pre.style.maxBlockSize = '220px'
+        renderHighlightedJson(pre, JSON.stringify(grpcResult.responseJson, null, 2))
+        resCard.append(pre)
+      }
+      const trEntries = Object.entries(grpcResult.trailers || {})
+      if (trEntries.length > 0) {
+        const trPre = document.createElement('pre')
+        trPre.className = 'code-view'
+        trPre.style.maxBlockSize = '90px'
+        trPre.textContent = trEntries.map(([k, v]) => `${k}: ${v}`).join('\n')
+        resCard.append(trPre)
+      }
+      body.append(resCard)
+    }
+    return
+  }
 
   if (streamKind === 'mcp') {
     const discBtn = document.createElement('button')
@@ -2448,7 +2726,9 @@ function renderImportAndEnvTab(): void {
   for (const [val, txt] of [
     ['curl', 'cURL command'],
     ['postman', 'Postman v2.1 JSON'],
-    ['openapi', 'OpenAPI 3 / Swagger (YAML or JSON)']
+    ['openapi', 'OpenAPI 3 / Swagger (YAML or JSON)'],
+    ['har', 'HAR 1.2 (DevTools Network JSON)'],
+    ['insomnia', 'Insomnia v4 (JSON or YAML)']
   ]) {
     const opt = document.createElement('option')
     opt.value = val
@@ -2472,7 +2752,11 @@ function renderImportAndEnvTab(): void {
       ? "Paste curl -X POST https://api.example.com/v1/items -H 'Content-Type: application/json' -d '{\"a\":1}'"
       : importKind === 'postman'
         ? 'Paste Postman Collection v2.1 JSON…'
-        : 'Paste OpenAPI 3.x or Swagger 2.0 YAML or JSON…'
+        : importKind === 'har'
+          ? 'Paste Chrome/Firefox DevTools HAR 1.2 JSON (static assets & cookies auto-stripped)…'
+          : importKind === 'insomnia'
+            ? 'Paste Insomnia v4 export JSON or YAML…'
+            : 'Paste OpenAPI 3.x or Swagger 2.0 YAML or JSON…'
   ta.addEventListener('input', () => {
     importInput = ta.value
   })

@@ -39,6 +39,10 @@ function scrubAuthForCi(auth: AuthConfig): AuthConfig {
     }
   }
   if (auth.type === 'oauth2') {
+    if (auth.grantType === 'authorization_code') {
+      // Browser-interactive PKCE cannot run in headless CI; expect token via env var
+      return { type: 'bearer', token: '{{OAUTH_ACCESS_TOKEN}}' }
+    }
     return {
       type: 'oauth2',
       tokenUrl: auth.tokenUrl,
@@ -144,6 +148,9 @@ export function generateCiTestScript(
       formFields: r.formFields || [],
       expects: r.expects,
       captures: r.captures || [],
+      ...(r.sleepMs ? { sleepMs: r.sleepMs } : {}),
+      ...(r.retryCount ? { retryCount: r.retryCount } : {}),
+      ...(r.retryDelayMs ? { retryDelayMs: r.retryDelayMs } : {}),
       goldenKey: goldenMap[key] ? key : null
     }
   })
@@ -335,8 +342,15 @@ function assertContractCompatible(expectedJson, actualJson, path = '$') {
 }
 
 test('API Studio .http suite', async (t) => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
   for (const req of REQUESTS) {
     await t.test(\`\${req.method} \${req.name}\`, async () => {
+      if (req.sleepMs > 0) await sleep(Math.min(60_000, req.sleepMs))
+      const maxAttempts = 1 + Math.min(10, Math.max(0, req.retryCount || 0))
+      const baseBackoff = Math.min(30_000, Math.max(50, req.retryDelayMs || 500))
+      let lastErr = null
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
       let url = resolveTemplate(req.url)
       if (!/^https?:\\/\\//i.test(url)) url = \`http://\${url}\`
       const headers = {}
@@ -477,6 +491,18 @@ test('API Studio .http suite', async (t) => {
           if (err?.name === 'AssertionError') throw err
         }
       }
+      lastErr = null
+      break
+        } catch (err) {
+          lastErr = err
+          if (attempt < maxAttempts) {
+            await sleep(Math.min(30_000, baseBackoff * attempt))
+            continue
+          }
+          throw err
+        }
+      }
+      if (lastErr) throw lastErr
     })
   }
 })

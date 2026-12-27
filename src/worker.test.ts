@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
+import * as http2 from 'node:http2'
 import * as https from 'node:https'
 import * as net from 'node:net'
 import * as os from 'node:os'
@@ -21,12 +22,21 @@ import {
 } from './shared/http-parser'
 import {
   importCurl,
+  importHarArchive,
+  importInsomniaExport,
   importOpenApiSpec,
   importOpenApiToMockRoutes,
   importPostmanCollection
 } from './shared/importers'
 import { extractJsonPaths } from './shared/json-highlight'
 import { extractLlmDelta } from './shared/llm-stream'
+import {
+  buildSampleProtoPayload,
+  decodeProtoMessage,
+  encodeProtoMessage,
+  parseProtoSchema,
+  SAMPLE_GRPC_PROTO
+} from './shared/proto-parser'
 import { buildAgentBrief, redactBody, redactHeaders, redactHistoryEntry, redactUrl } from './shared/redaction'
 import { parseSimpleYaml } from './shared/yaml-parser'
 import * as workerModule from './worker'
@@ -2477,5 +2487,480 @@ Authorization: Basic user:{{$hmac sha256 SEC ok}}
     proxySrv.closeAllConnections?.()
     await new Promise<void>((r) => httpsSrv.close(() => r()))
     await new Promise<void>((r) => proxySrv.close(() => r()))
+  }
+})
+
+test('imports HAR 1.2 (filtering static assets & cookies) and Insomnia v4 collections cleanly', () => {
+  const harJson = JSON.stringify({
+    log: {
+      version: '1.2',
+      entries: [
+        {
+          _resourceType: 'image',
+          request: { method: 'GET', url: 'https://app.test/logo.png', headers: [] },
+          response: { content: { mimeType: 'image/png' } }
+        },
+        {
+          request: { method: 'OPTIONS', url: 'https://api.test/v1/orders', headers: [] },
+          response: { content: { mimeType: 'text/plain' } }
+        },
+        {
+          _resourceType: 'fetch',
+          request: {
+            method: 'GET',
+            url: 'https://api.test/v1/orders',
+            headers: [
+              { name: ':method', value: 'GET' },
+              { name: 'Cookie', value: 'sid=SECRET_COOKIE' },
+              { name: 'sec-fetch-mode', value: 'cors' },
+              { name: 'Authorization', value: 'Bearer RAW_BROWSER_JWT' },
+              { name: 'Accept', value: 'application/json' }
+            ]
+          },
+          response: { content: { mimeType: 'application/json' } }
+        },
+        {
+          _resourceType: 'xhr',
+          request: {
+            method: 'POST',
+            url: 'https://api.test/v1/orders',
+            headers: [{ name: 'Content-Type', value: 'application/json' }],
+            postData: { mimeType: 'application/json', text: '{"sku":"A1"}' }
+          },
+          response: { content: { mimeType: 'application/json' } }
+        }
+      ]
+    }
+  })
+
+  const harDoc = importHarArchive(harJson)
+  assert.equal(harDoc.requests.length, 2)
+  assert.equal(harDoc.variables[0]?.key, 'baseUrl')
+  assert.equal(harDoc.variables[0]?.value, 'https://api.test')
+  assert.equal(harDoc.requests[0].url, '{{baseUrl}}/v1/orders')
+  assert.deepEqual(harDoc.requests[0].auth, { type: 'bearer', token: '{{API_TOKEN}}' })
+  assert.ok(!harDoc.requests[0].headers.some((h) => /cookie|sec-fetch|:method/i.test(h.key)))
+  assert.ok(harDoc.requests[1].body.includes('"sku": "A1"'))
+
+  const insomniaJson = JSON.stringify({
+    _type: 'export',
+    __export_format: 4,
+    resources: [
+      { _id: 'env_1', _type: 'environment', data: { baseUrl: 'https://ins.test', apiKey: '{{KEY}}' } },
+      { _id: 'fld_1', _type: 'request_group', name: 'Billing' },
+      {
+        _id: 'req_1',
+        _type: 'request',
+        parentId: 'fld_1',
+        name: 'Create Invoice',
+        method: 'POST',
+        url: '{{ _.baseUrl }}/invoices',
+        parameters: [{ name: 'dry', value: 'true' }],
+        headers: [{ name: 'X-Trace', value: '1' }],
+        authentication: { type: 'apikey', addTo: 'header', key: 'X-Api-Key', value: '{{ _.apiKey }}' },
+        body: { mimeType: 'application/json', text: '{"amount":42}' }
+      }
+    ]
+  })
+  const insDoc = importInsomniaExport(insomniaJson)
+  assert.equal(insDoc.variables.length, 2)
+  assert.equal(insDoc.requests.length, 1)
+  assert.equal(insDoc.requests[0].name, 'Billing / Create Invoice')
+  assert.equal(insDoc.requests[0].url, '{{baseUrl}}/invoices?dry=true')
+  assert.deepEqual(insDoc.requests[0].auth, {
+    type: 'apikey',
+    in: 'header',
+    key: 'X-Api-Key',
+    value: '{{apiKey}}'
+  })
+})
+
+test('supports # @sleep and # @retry flow directives with backoff, abort cancellation, and CI export parity', async () => {
+  let hits = 0
+  const srv = http.createServer((_req, res) => {
+    hits += 1
+    if (hits < 3) {
+      res.writeHead(503, { 'Content-Type': 'application/json' })
+      res.end('{"ok":false}')
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end('{"ok":true}')
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  try {
+    const src = `### Flaky Endpoint
+# @sleep 40ms
+# @retry 3 50ms
+# @expect status 200
+GET http://127.0.0.1:${port}/flaky
+`
+    const doc = parseHttpDocument(src)
+    assert.equal(doc.requests[0].sleepMs, 40)
+    assert.equal(doc.requests[0].retryCount, 3)
+    assert.equal(doc.requests[0].retryDelayMs, 50)
+    const rt = serializeHttpDocument(doc)
+    assert.ok(rt.includes('# @sleep 40ms'))
+    assert.ok(rt.includes('# @retry 3 50ms'))
+
+    const t0 = Date.now()
+    const res = await executeHttpRequest(doc.requests[0], {
+      variables: {},
+      timeoutMs: 5000,
+      followRedirects: false,
+      allowInsecureLocalhost: true
+    })
+    assert.equal(res.response.status, 200)
+    assert.equal(res.response.attempts, 3)
+    assert.ok(Date.now() - t0 >= 30)
+
+    // Abort during # @sleep 5000ms must cancel promptly
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 50)
+    const cancelStart = Date.now()
+    const cancelled = await executeHttpRequest(
+      { ...doc.requests[0], sleepMs: 5000 },
+      { variables: {}, timeoutMs: 5000, followRedirects: false, allowInsecureLocalhost: true, signal: ac.signal }
+    )
+    assert.equal(cancelled.response.status, 0)
+    assert.ok(/cancel/i.test(cancelled.response.error || ''))
+    assert.ok(Date.now() - cancelStart < 1000)
+
+    // CI export preserves sleep & retry and succeeds on flaky server
+    hits = 0
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-retry-ci-'))
+    try {
+      const sp = path.join(tmpDir, 'retry.test.mjs')
+      fs.writeFileSync(sp, generateCiTestScript(doc), 'utf8')
+      const isoEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH || '',
+        HOME: tmpDir,
+        USERPROFILE: tmpDir,
+        TEMP: tmpDir,
+        TMP: tmpDir
+      }
+      if (process.env.SYSTEMROOT) isoEnv.SYSTEMROOT = process.env.SYSTEMROOT
+      if (process.env.COMSPEC) isoEnv.COMSPEC = process.env.COMSPEC
+      const { stdout } = await execFileAsync(process.execPath, ['--test', '--test-reporter=tap', sp], {
+        env: isoEnv,
+        cwd: tmpDir,
+        timeout: 15000
+      })
+      assert.ok(stdout.includes('ok ') && hits === 3)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  } finally {
+    srv.closeAllConnections?.()
+    await new Promise<void>((r) => srv.close(() => r()))
+  }
+})
+
+test('executes OAuth 2.0 Authorization Code + PKCE end-to-end with state verification, S256 verifier check, and cached token reuse', async () => {
+  let expectedChallenge = ''
+  let lastSeenAuth = ''
+  let tokenHits = 0
+
+  const oauthSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(c as Buffer))
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8')
+      if (req.url === '/oauth/token') {
+        tokenHits += 1
+        const p = new URLSearchParams(bodyStr)
+        assert.equal(p.get('grant_type'), 'authorization_code')
+        assert.equal(p.get('code'), 'good-auth-code')
+        const verifier = p.get('code_verifier') || ''
+        const computed = crypto.createHash('sha256').update(verifier, 'ascii').digest('base64url')
+        assert.equal(computed, expectedChallenge)
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            access_token: 'pkce-live-access-token',
+            refresh_token: 'pkce-live-refresh-token',
+            token_type: 'Bearer',
+            expires_in: 3600,
+            scope: 'openid profile'
+          })
+        )
+        return
+      }
+      if (req.url === '/me') {
+        lastSeenAuth = String(req.headers.authorization || '')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => oauthSrv.listen(0, '127.0.0.1', r))
+  const port = (oauthSrv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-pkce', branch: 'main', displayName: 'pkce', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. Rejects unsafe protocols and non-loopback redirect URI
+    await assert.rejects(
+      () =>
+        worker.request('auth.startOAuthPkce', {
+          authUrl: 'javascript:alert(1)',
+          tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+          clientId: 'cli'
+        }),
+      /protocol/i
+    )
+    await assert.rejects(
+      () =>
+        worker.request('auth.startOAuthPkce', {
+          authUrl: `http://127.0.0.1:${port}/authorize`,
+          tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+          clientId: 'cli',
+          redirectUri: 'https://evil.example/cb'
+        }),
+      /127\.0\.0\.1|localhost/i
+    )
+
+    // 2. Tampered state must be rejected with HTTP 400
+    const badStart = await worker.request('auth.startOAuthPkce', {
+      authUrl: `http://127.0.0.1:${port}/authorize`,
+      tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+      clientId: 'cli'
+    })
+    const [badCb] = await Promise.all([
+      fetch(`${badStart.callbackUrl}?code=good-auth-code&state=WRONG_STATE`),
+      assert.rejects(
+        () => worker.request('auth.awaitOAuthPkce', { sessionId: badStart.sessionId }),
+        /state mismatch/i
+      )
+    ])
+    assert.equal(badCb.status, 400)
+
+    // 3. Full happy path: valid state + S256 verifier exchange + masked return + cached http.send
+    const started = await worker.request('auth.startOAuthPkce', {
+      authUrl: `http://127.0.0.1:${port}/authorize`,
+      tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+      clientId: 'spa-client',
+      scope: 'openid profile'
+    })
+    const authParsed = new URL(started.authorizeUrl)
+    assert.equal(authParsed.searchParams.get('code_challenge_method'), 'S256')
+    expectedChallenge = authParsed.searchParams.get('code_challenge') || ''
+    const validState = authParsed.searchParams.get('state') || ''
+
+    const awaitPromise = worker.request('auth.awaitOAuthPkce', { sessionId: started.sessionId })
+    const cbRes = await fetch(
+      `${started.callbackUrl}?code=good-auth-code&state=${encodeURIComponent(validState)}`
+    )
+    assert.equal(cbRes.status, 200)
+    assert.ok((cbRes.headers.get('content-type') || '').includes('text/plain'))
+
+    const tokMeta = await awaitPromise
+    assert.equal(tokMeta.ok, true)
+    assert.equal(tokMeta.scope, 'openid profile')
+    assert.equal('accessToken' in tokMeta, false)
+    assert.equal('refreshToken' in tokMeta, false)
+    assert.equal(tokenHits, 1)
+
+    // Subsequent http.send uses cached PKCE token without re-fetching
+    const apiRes = await worker.request('http.send', {
+      request: {
+        id: 'pkce-api',
+        name: 'Me',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/me`,
+        headers: [],
+        body: '',
+        auth: {
+          type: 'oauth2',
+          authUrl: `http://127.0.0.1:${port}/authorize`,
+          tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+          grantType: 'authorization_code',
+          clientId: 'spa-client',
+          clientSecret: '',
+          scope: 'openid profile'
+        },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(apiRes.response.status, 200)
+    assert.equal(lastSeenAuth, 'Bearer pkce-live-access-token')
+    assert.equal(tokenHits, 1)
+  } finally {
+    await worker.deactivate()
+    oauthSrv.closeAllConnections?.()
+    await new Promise<void>((r) => oauthSrv.close(() => r()))
+  }
+})
+
+test('encodes/decodes Protobuf schemas and executes live HTTP/2 unary gRPC calls (plain, gzip, and error trailers)', async () => {
+  // 1. Protobuf schema parser + binary wire codec round-trip
+  const richProto = `syntax = "proto3";
+package acme.v1;
+
+enum Role {
+  GUEST = 0;
+  ADMIN = 2;
+}
+
+message Meta {
+  string region = 1;
+  sint32 delta = 2;
+}
+
+message Complex {
+  string name = 1;
+  int64 big = 2;
+  bool active = 3;
+  double score = 4;
+  Role role = 5;
+  Meta meta = 6;
+  repeated string tags = 7;
+  map<string, int32> counts = 8;
+}
+`
+  const richSchema = parseProtoSchema(richProto)
+  const sample = buildSampleProtoPayload(richSchema, 'Complex')
+  assert.equal(typeof sample.name, 'string')
+  const orig = {
+    name: 'Ada',
+    big: 900719925474000,
+    active: true,
+    score: 98.5,
+    role: 'ADMIN',
+    meta: { region: 'eu', delta: -42 },
+    tags: ['alpha', 'beta'],
+    counts: { a: 1, b: 7 }
+  }
+  const wire = encodeProtoMessage(richSchema, 'Complex', orig)
+  const decoded = decodeProtoMessage(richSchema, 'Complex', wire)
+  assert.deepEqual(decoded, orig)
+
+  // 2. Real HTTP/2 gRPC server testing unary OK, gzipped reply, and UNAUTHENTICATED trailers
+  const sampleSchema = parseProtoSchema(SAMPLE_GRPC_PROTO)
+  let seenAuth = ''
+  let sendGzip = false
+  let sendAuthErr = false
+
+  const h2Srv = http2.createServer()
+  h2Srv.on('stream', (stream, headers) => {
+    seenAuth = String(headers.authorization || '')
+    const pathHdr = String(headers[':path'] || '')
+    const bufs: Buffer[] = []
+    stream.on('data', (c: Buffer) => bufs.push(c))
+    stream.on('end', () => {
+      if (sendAuthErr) {
+        stream.respond(
+          {
+            ':status': 200,
+            'content-type': 'application/grpc',
+            'grpc-status': '16',
+            'grpc-message': 'bad%20token'
+          },
+          { endStream: true }
+        )
+        return
+      }
+      assert.equal(pathHdr, '/greeter.v1.Greeter/SayHello')
+      const raw = Buffer.concat(bufs)
+      const msgLen = raw.readUInt32BE(1)
+      const reqObj = decodeProtoMessage(
+        sampleSchema,
+        'HelloRequest',
+        new Uint8Array(raw.subarray(5, 5 + msgLen))
+      )
+      const replyBytes = encodeProtoMessage(sampleSchema, 'HelloReply', {
+        message: `Hello ${reqObj.name} x${reqObj.count} [${((reqObj.tags as string[]) || []).join(',')}]`,
+        ok: true
+      })
+      const payloadBuf = sendGzip ? zlib.gzipSync(Buffer.from(replyBytes)) : Buffer.from(replyBytes)
+      const frame = Buffer.allocUnsafe(5 + payloadBuf.byteLength)
+      frame.writeUInt8(sendGzip ? 1 : 0, 0)
+      frame.writeUInt32BE(payloadBuf.byteLength, 1)
+      payloadBuf.copy(frame, 5)
+
+      stream.respond(
+        { ':status': 200, 'content-type': 'application/grpc' },
+        { waitForTrailers: true }
+      )
+      stream.on('wantTrailers', () => {
+        stream.sendTrailers({ 'grpc-status': '0', 'x-rpc-server': 'test-h2' })
+      })
+      stream.end(frame)
+    })
+  })
+  await new Promise<void>((r) => h2Srv.listen(0, '127.0.0.1', r))
+  const port = (h2Srv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-grpc', branch: 'main', displayName: 'grpc', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    await worker.request('secret.set', { key: 'GRPC_TOK', value: 'tok-999' })
+
+    const r1 = await worker.request('grpc.call', {
+      targetUrl: `http://127.0.0.1:${port}`,
+      protoText: SAMPLE_GRPC_PROTO,
+      serviceName: 'greeter.v1.Greeter',
+      methodName: 'SayHello',
+      payloadJson: JSON.stringify({ name: 'Orca', count: 3, tags: ['fast', 'native'] }),
+      metadata: { authorization: 'Bearer {{GRPC_TOK}}' }
+    })
+    assert.equal(r1.ok, true)
+    assert.equal(r1.grpcStatus, 0)
+    assert.equal(r1.grpcStatusName, 'OK')
+    assert.equal(seenAuth, 'Bearer tok-999')
+    assert.deepEqual(r1.responseJson, { message: 'Hello Orca x3 [fast,native]', ok: true })
+    assert.equal(r1.trailers['x-rpc-server'], 'test-h2')
+
+    sendGzip = true
+    const r2 = await worker.request('grpc.call', {
+      targetUrl: `http://127.0.0.1:${port}`,
+      protoText: SAMPLE_GRPC_PROTO,
+      serviceName: 'greeter.v1.Greeter',
+      methodName: 'SayHello',
+      payloadJson: JSON.stringify({ name: 'Gzip', count: 1, tags: [] })
+    })
+    assert.equal(r2.ok, true)
+    assert.deepEqual(r2.responseJson, { message: 'Hello Gzip x1 []', ok: true })
+
+    sendGzip = false
+    sendAuthErr = true
+    const r3 = await worker.request('grpc.call', {
+      targetUrl: `http://127.0.0.1:${port}`,
+      protoText: SAMPLE_GRPC_PROTO,
+      serviceName: 'greeter.v1.Greeter',
+      methodName: 'SayHello',
+      payloadJson: '{}'
+    })
+    assert.equal(r3.ok, false)
+    assert.equal(r3.grpcStatus, 16)
+    assert.equal(r3.grpcStatusName, 'UNAUTHENTICATED')
+    assert.equal(r3.grpcMessage, 'bad token')
+  } finally {
+    await worker.deactivate()
+    await new Promise<void>((r) => h2Srv.close(() => r()))
   }
 })

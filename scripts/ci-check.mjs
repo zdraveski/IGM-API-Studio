@@ -123,6 +123,7 @@ const redaction = await import('../src/shared/redaction.ts')
 const ciExport = await import('../src/shared/ci-export.ts')
 const jsonHl = await import('../src/shared/json-highlight.ts')
 const importers = await import('../src/shared/importers.ts')
+const protoParser = await import('../src/shared/proto-parser.ts')
 const envLoader = await import('../src/worker/env-loader.ts')
 const httpRunner = await import('../src/worker/http-runner.ts')
 const { WebhookCatcherServer } = await import('../src/worker/webhook-server.ts')
@@ -161,7 +162,24 @@ const jar = new CookieJar()
 jar.storeFromSetCookie('https://api.test/a', ['s=1; Secure; Path=/'])
 assert.equal(jar.getCookieHeader('http://api.test/a'), null)
 assert.equal(jar.getCookieHeader('https://api.test/a'), 's=1')
-console.log('PASS 4/5 CORE_UNITS (parser, sync, redaction, ci-export, llm, importers, cookie-jar)')
+
+// v1.2 smoke: HAR, Insomnia, # @sleep/# @retry, Protobuf wire round-trip
+const harRes = importers.importHarArchive(
+  JSON.stringify({ log: { entries: [{ request: { method: 'GET', url: 'https://a.test/x', headers: [{ name: 'Cookie', value: 's=1' }] } }] } })
+)
+assert.equal(harRes.requests.length, 1)
+assert.equal(harRes.requests[0].headers.length, 0)
+const insRes = importers.importInsomniaExport(
+  JSON.stringify({ _type: 'export', resources: [{ _id: 'r1', _type: 'request', method: 'GET', url: 'https://a.test/y', headers: [] }] })
+)
+assert.equal(insRes.requests.length, 1)
+const flowDoc = httpParser.parseHttpDocument('### Retry\n# @sleep 25ms\n# @retry 2 50ms\nGET https://a.test/z\n')
+assert.equal(flowDoc.requests[0].sleepMs, 25)
+assert.equal(flowDoc.requests[0].retryCount, 2)
+const pSchema = protoParser.parseProtoSchema(protoParser.SAMPLE_GRPC_PROTO)
+const pBytes = protoParser.encodeProtoMessage(pSchema, 'HelloRequest', { name: 'CI', count: 2, tags: ['ok'] })
+assert.deepEqual(protoParser.decodeProtoMessage(pSchema, 'HelloRequest', pBytes), { name: 'CI', count: 2, tags: ['ok'] })
+console.log('PASS 4/5 CORE_UNITS (parser, sync, redaction, ci-export, llm, importers, proto, cookie-jar)')
 
 // 5. Live loopback HTTP runner + mock server + workspace write containment check
 const wh = new WebhookCatcherServer(() => undefined, () => undefined)

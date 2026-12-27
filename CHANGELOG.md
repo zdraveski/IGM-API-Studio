@@ -2,6 +2,14 @@
 
 All notable changes to API Studio for Orca are documented in this file.
 
+## [1.2.0] - 2026-12-27
+
+### Added
+- **HAR 1.2 & Insomnia v4 Importers:** Convert browser DevTools `.har` recordings (auto-filtering static assets/preflights, stripping browser cookies & noise headers, extracting `@baseUrl`) and Insomnia v4 JSON/YAML exports (nested folders, environments, auth, bodies) directly into `.http` files.
+- **Flow Control Directives (`# @sleep` & `# @retry`):** Abort-aware pre-request delays (`# @sleep 500ms` / `2s`) and automatic retries with backoff (`# @retry 3 500ms`, honoring `Retry-After` and `AbortSignal`), editable in the Tests tab and mirrored in exported CI `.mjs` scripts.
+- **OAuth 2.0 Authorization Code + PKCE (`S256`):** One-click browser sign-in flow using `shell.openExternal`, one-shot `127.0.0.1` loopback callback listener, constant-time `state` verification (`crypto.timingSafeEqual`), automatic code exchange, worker-only token caching, and seamless refresh-token renewal.
+- **Zero-Dependency gRPC / Protobuf Unary Inspector:** Pure TypeScript `.proto` parser + binary wire encoder/decoder (`int32`/`int64`/`sint32`/`sint64`/`bool`/`float`/`double`/`string`/`bytes`/`enum`/nested messages/`repeated`/packed/`map`/`oneof`) running over Node `http2` (`h2c` & TLS with custom CA/mTLS, bounded gzip decompression, and `grpc-status`/trailers display).
+
 ## [1.1.0] - 2026-12-27
 
 ### Added
