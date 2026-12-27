@@ -92,11 +92,19 @@ declare module 'orca' {
     'cookies.list': {
       output: { cookies: CookieEntry[] }
     }
+    'cookies.set': {
+      input: {
+        cookie: CookieEntry
+        previous?: { domain: string; name: string; path: string }
+      }
+      output: { cookies: CookieEntry[] }
+    }
     'cookies.delete': {
       input: { domain: string; name: string; path?: string }
       output: { cookies: CookieEntry[] }
     }
     'cookies.clear': {
+      input?: { domain?: string }
       output: { cookies: CookieEntry[] }
     }
     'http.send': {
@@ -110,7 +118,12 @@ declare module 'orca' {
       output: { entry: HistoryEntry; response: HttpResponseRecord }
     }
     'http.sendFromFile': {
-      input: { relativePath: string; requestIndex: number; envName?: string }
+      input: {
+        relativePath: string
+        requestIndex: number
+        envName?: string
+        runtimeVars?: Record<string, string>
+      }
       output: { entry: HistoryEntry; response: HttpResponseRecord }
     }
     'http.benchmark': {
@@ -129,11 +142,34 @@ declare module 'orca' {
       output: { entries: HistoryEntry[] }
     }
     'history.clear': {
+      input?: { keepPinned?: boolean }
       output: { ok: true }
     }
     'history.delete': {
       input: { id: string }
       output: { ok: true }
+    }
+    'history.togglePin': {
+      input: { id: string; pinned?: boolean }
+      output: { ok: true; entry: HistoryEntry | null; entries: HistoryEntry[] }
+    }
+    'openapi.fetchUrl': {
+      input: {
+        url: string
+        headers?: Record<string, string>
+        auth?: AuthConfig
+        envName?: string
+        fileVariables?: Record<string, string>
+      }
+      output: {
+        url: string
+        title: string
+        version: string
+        specText: string
+        httpText: string
+        endpointCount: number
+        mockRoutes: MockRouteRule[]
+      }
     }
     'golden.list': {
       output: { snapshots: GoldenSnapshot[] }

@@ -1,0 +1,681 @@
+import '../../protocol'
+import { tryFormatJson } from '../../shared/diff'
+import { serializeHttpDocument } from '../../shared/http-parser'
+import { createIcon } from '../../shared/icons'
+import { renderHighlightedJson } from '../../shared/json-highlight'
+import { redactBody, redactHeaders, redactUrl } from '../../shared/redaction'
+import { copyText, formatBytes, formatTimeAgo, showToast } from '../../shared/styles'
+import type { AgentHandoffGoal, HistoryEntry, HttpMethod } from '../../shared/types'
+import {
+  confirmActionDialog,
+  createCheckboxHitbox,
+  createIconButton,
+  createPopupMenu,
+  debounce,
+  formatStatusBadge,
+  plural,
+  renderDiffView,
+  renderTruncationNotice
+} from '../../shared/ui-components'
+
+export type HistoryStatusFilter = 'all' | '2xx' | '3xx' | '4xx' | '5xx' | 'errors'
+export type HistoryLatencyFilter = 'all' | 'slow200' | 'slow1000'
+
+export interface HistoryViewState {
+  searchText: string
+  methodFilter: string
+  statusFilter: HistoryStatusFilter
+  latencyFilter: HistoryLatencyFilter
+  pinnedOnly: boolean
+  selectedId: string
+  compareMode: boolean
+  compareIds: string[]
+  busyId: string
+}
+
+export interface HistoryViewOptions {
+  state: HistoryViewState
+  entries: HistoryEntry[]
+  onEntriesChanged: (nextEntries: HistoryEntry[]) => void
+  onReplayRequest?: (entry: HistoryEntry) => void | Promise<void>
+  onAgentHandoff?: (goal: AgentHandoffGoal, entry: HistoryEntry) => void
+  onWorkspaceChanged?: () => void
+  onRequestRerender: () => void
+}
+
+const VALID_METHODS = new Set<HttpMethod>([
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS'
+])
+
+const HOP_BY_HOP = new Set([
+  'host',
+  'content-length',
+  'connection',
+  'transfer-encoding',
+  'keep-alive',
+  'upgrade',
+  'accept-encoding',
+  'proxy-connection',
+  'te',
+  'trailer'
+])
+
+export function createHistoryViewState(): HistoryViewState {
+  return {
+    searchText: '',
+    methodFilter: 'ALL',
+    statusFilter: 'all',
+    latencyFilter: 'all',
+    pinnedOnly: false,
+    selectedId: '',
+    compareMode: false,
+    compareIds: [],
+    busyId: ''
+  }
+}
+
+/**
+ * Pure filter + pin-first sort helper for History Pro.
+ */
+export function filterHistoryEntries(
+  entries: HistoryEntry[],
+  state: Pick<
+    HistoryViewState,
+    'searchText' | 'methodFilter' | 'statusFilter' | 'latencyFilter' | 'pinnedOnly'
+  >
+): HistoryEntry[] {
+  const q = state.searchText.trim().toLowerCase()
+  const method = state.methodFilter.toUpperCase()
+
+  const filtered = entries.filter((e) => {
+    if (state.pinnedOnly && !e.pinned) return false
+    if (method !== 'ALL' && e.method.toUpperCase() !== method) return false
+
+    const st = e.response.status
+    if (state.statusFilter === '2xx' && !(st >= 200 && st < 300)) return false
+    if (state.statusFilter === '3xx' && !(st >= 300 && st < 400)) return false
+    if (state.statusFilter === '4xx' && !(st >= 400 && st < 500)) return false
+    if (state.statusFilter === '5xx' && !(st >= 500)) return false
+    if (state.statusFilter === 'errors' && !(st === 0 || st >= 400 || Boolean(e.response.error))) {
+      return false
+    }
+
+    const ms = e.response.timing?.totalMs ?? 0
+    if (state.latencyFilter === 'slow200' && ms <= 200) return false
+    if (state.latencyFilter === 'slow1000' && ms <= 1000) return false
+
+    if (q) {
+      const hay = `${e.method} ${e.name} ${e.url} ${e.resolvedUrl} ${st} ${e.envName}`.toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
+
+  // Pinned entries first, preserving relative chronological order inside each group
+  return [...filtered].sort((a, b) => {
+    const ap = a.pinned ? 1 : 0
+    const bp = b.pinned ? 1 : 0
+    if (ap !== bp) return bp - ap
+    return (b.response.timestamp || 0) - (a.response.timestamp || 0)
+  })
+}
+
+/**
+ * Serializes a single HistoryEntry into a secret-redacted `.http` document string.
+ */
+export function buildHistoryEntryHttpText(entry: HistoryEntry): string {
+  const rawMethod = entry.method.toUpperCase() as HttpMethod
+  const method: HttpMethod = VALID_METHODS.has(rawMethod) ? rawMethod : 'GET'
+  const safeUrl = redactUrl(entry.url || entry.resolvedUrl)
+  const safeHdrs = redactHeaders(entry.requestHeaders || {})
+  const headers = Object.entries(safeHdrs)
+    .filter(([k]) => k.trim() && !HOP_BY_HOP.has(k.trim().toLowerCase()))
+    .map(([key, value]) => ({ key, value, enabled: true }))
+  const safeBody = entry.requestBody ? redactBody(entry.requestBody, 32000) : ''
+  const expectedStatus = entry.response.status >= 100 ? entry.response.status : 0
+
+  return serializeHttpDocument({
+    preamble: ['# Saved from API Studio History (sensitive values redacted)'],
+    variables: [],
+    requests: [
+      {
+        id: entry.id,
+        name: entry.name || `${method} ${safeUrl}`,
+        method,
+        url: safeUrl,
+        headers,
+        body: safeBody,
+        auth: { type: 'none' },
+        expects:
+          expectedStatus > 0
+            ? [
+                {
+                  raw: `status == ${expectedStatus}`,
+                  kind: 'status',
+                  operator: '==',
+                  expected: String(expectedStatus)
+                }
+              ]
+            : [],
+        comments: []
+      }
+    ]
+  })
+}
+
+function methodBadgeClass(method: string): string {
+  const m = method.toUpperCase()
+  return VALID_METHODS.has(m as HttpMethod) ? `m-${m}` : 'm-HEAD'
+}
+
+export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
+  const { state, entries } = opts
+  const root = document.createElement('div')
+  root.className = 'stack'
+
+  const pinnedCount = entries.filter((e) => e.pinned).length
+
+  // --- 1. Search & Multi-Facet Filter Bar ---
+  const filterWrap = document.createElement('div')
+  filterWrap.className = 'stack-sm'
+
+  const row1 = document.createElement('div')
+  row1.className = 'filter-bar'
+
+  const searchInp = document.createElement('input')
+  searchInp.type = 'search'
+  searchInp.className = 'grow'
+  searchInp.placeholder = 'Search URL, name, method, status…'
+  searchInp.setAttribute('aria-label', 'Filter request history')
+  searchInp.value = state.searchText
+
+  const clearMenu = createPopupMenu({
+    triggerLabel: 'Clear',
+    triggerTrailingIcon: 'chevronDown',
+    triggerAriaLabel: 'Clear history options',
+    triggerClass: 'sm ghost',
+    items: [
+      {
+        label: pinnedCount > 0 ? `Clear Unpinned (keep ${pinnedCount} pinned)` : 'Clear Unpinned',
+        onSelect: async () => {
+          try {
+            await orca.plugin.request('history.clear', { keepPinned: true })
+            const kept = entries.filter((e) => e.pinned)
+            state.compareIds = state.compareIds.filter((id) => kept.some((k) => k.id === id))
+            opts.onEntriesChanged(kept)
+            showToast('Cleared unpinned history entries', 'info')
+            opts.onRequestRerender()
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Failed to clear history', 'err')
+          }
+        }
+      },
+      { kind: 'separator' },
+      {
+        label: 'Clear All History',
+        danger: true,
+        onSelect: async () => {
+          if (pinnedCount > 0) {
+            const ok = await confirmActionDialog({
+              title: 'Clear all history including pinned items?',
+              message: `This will permanently delete all ${entries.length} entries, including ${plural(pinnedCount, 'pinned item')}.`,
+              confirmLabel: 'Clear All',
+              danger: true
+            })
+            if (!ok) return
+          }
+          try {
+            await orca.plugin.request('history.clear', { keepPinned: false })
+            state.selectedId = ''
+            state.compareIds = []
+            opts.onEntriesChanged([])
+            showToast('Request history cleared', 'info')
+            opts.onRequestRerender()
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Failed to clear history', 'err')
+          }
+        }
+      }
+    ]
+  })
+  if (entries.length === 0) clearMenu.button.disabled = true
+
+  row1.append(searchInp, clearMenu.wrap)
+
+  const row2 = document.createElement('div')
+  row2.className = 'filter-bar'
+
+  const methSel = document.createElement('select')
+  methSel.setAttribute('aria-label', 'Filter by HTTP method')
+  for (const m of ['ALL', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE']) {
+    const o = document.createElement('option')
+    o.value = m
+    o.textContent = m === 'ALL' ? 'Method: All' : m
+    o.selected = state.methodFilter === m
+    methSel.append(o)
+  }
+  methSel.addEventListener('change', () => {
+    state.methodFilter = methSel.value
+    renderContent()
+  })
+
+  const statusSel = document.createElement('select')
+  statusSel.setAttribute('aria-label', 'Filter by HTTP status')
+  for (const [val, lbl] of [
+    ['all', 'Status: All'],
+    ['2xx', '2xx OK'],
+    ['3xx', '3xx Redirect'],
+    ['4xx', '4xx Client'],
+    ['5xx', '5xx Server'],
+    ['errors', 'Errors']
+  ] as [HistoryStatusFilter, string][]) {
+    const o = document.createElement('option')
+    o.value = val
+    o.textContent = lbl
+    o.selected = state.statusFilter === val
+    statusSel.append(o)
+  }
+  statusSel.addEventListener('change', () => {
+    state.statusFilter = statusSel.value as HistoryStatusFilter
+    renderContent()
+  })
+
+  const latSel = document.createElement('select')
+  latSel.setAttribute('aria-label', 'Filter by latency')
+  for (const [val, lbl] of [
+    ['all', 'Latency: All'],
+    ['slow200', '> 200 ms'],
+    ['slow1000', '> 1000 ms']
+  ] as [HistoryLatencyFilter, string][]) {
+    const o = document.createElement('option')
+    o.value = val
+    o.textContent = lbl
+    o.selected = state.latencyFilter === val
+    latSel.append(o)
+  }
+  latSel.addEventListener('change', () => {
+    state.latencyFilter = latSel.value as HistoryLatencyFilter
+    renderContent()
+  })
+
+  const pinFilterBtn = document.createElement('button')
+  pinFilterBtn.type = 'button'
+  pinFilterBtn.className = 'sm ghost pin-btn'
+  pinFilterBtn.setAttribute('aria-pressed', String(state.pinnedOnly))
+  pinFilterBtn.append(createIcon('pin', 12))
+  const pfLbl = document.createElement('span')
+  pfLbl.textContent = pinnedCount > 0 ? `Pinned (${pinnedCount})` : 'Pinned'
+  pinFilterBtn.append(pfLbl)
+  pinFilterBtn.addEventListener('click', () => {
+    state.pinnedOnly = !state.pinnedOnly
+    pinFilterBtn.setAttribute('aria-pressed', String(state.pinnedOnly))
+    renderContent()
+  })
+
+  const cmpBtn = document.createElement('button')
+  cmpBtn.type = 'button'
+  cmpBtn.className = 'sm ghost'
+  cmpBtn.setAttribute('aria-pressed', String(state.compareMode))
+  cmpBtn.textContent = state.compareMode ? `Diff (${state.compareIds.length}/2)` : 'Compare 2 Runs'
+  cmpBtn.title = 'Select any 2 history runs to diff their responses'
+  cmpBtn.addEventListener('click', () => {
+    state.compareMode = !state.compareMode
+    if (!state.compareMode) state.compareIds = []
+    cmpBtn.setAttribute('aria-pressed', String(state.compareMode))
+    cmpBtn.textContent = state.compareMode ? `Diff (${state.compareIds.length}/2)` : 'Compare 2 Runs'
+    renderContent()
+  })
+
+  row2.append(methSel, statusSel, latSel, pinFilterBtn, cmpBtn)
+  filterWrap.append(row1, row2)
+  root.append(filterWrap)
+
+  const contentHost = document.createElement('div')
+  contentHost.className = 'stack'
+  root.append(contentHost)
+
+  const handleTogglePin = async (entry: HistoryEntry) => {
+    if (state.busyId === entry.id) return
+    state.busyId = entry.id
+    renderContent()
+    try {
+      const res = await orca.plugin.request('history.togglePin', {
+        id: entry.id,
+        pinned: !entry.pinned
+      })
+      opts.onEntriesChanged(res.entries)
+      showToast(entry.pinned ? 'Unpinned history entry' : 'Pinned (protected from auto-prune)', 'ok')
+      opts.onRequestRerender()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to toggle pin', 'err')
+    } finally {
+      state.busyId = ''
+    }
+  }
+
+  const handleSaveToHttp = async (entry: HistoryEntry) => {
+    try {
+      const slug = (entry.name || entry.method || 'request')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 36)
+      const fileName = `requests/${slug || 'saved-request'}.http`
+      const content = buildHistoryEntryHttpText(entry)
+      const created = await orca.plugin.request('workspace.createHttpFile', {
+        fileName,
+        content,
+        open: true,
+        overwrite: false
+      })
+      showToast(`Saved redacted request to ${created.relativePath}`, 'ok')
+      opts.onWorkspaceChanged?.()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save .http file', 'err')
+    }
+  }
+
+  const handleDelete = async (entry: HistoryEntry) => {
+    try {
+      await orca.plugin.request('history.delete', { id: entry.id })
+      const next = entries.filter((e) => e.id !== entry.id)
+      state.compareIds = state.compareIds.filter((id) => id !== entry.id)
+      if (state.selectedId === entry.id) state.selectedId = next[0]?.id || ''
+      opts.onEntriesChanged(next)
+      opts.onRequestRerender()
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete entry', 'err')
+    }
+  }
+
+  const renderContent = () => {
+    contentHost.textContent = ''
+    cmpBtn.textContent = state.compareMode ? `Diff (${state.compareIds.length}/2)` : 'Compare 2 Runs'
+
+    if (entries.length === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'empty-state card'
+      const strong = document.createElement('strong')
+      strong.textContent = 'No requests sent yet'
+      const span = document.createElement('span')
+      span.textContent = 'Send any HTTP or GraphQL request to inspect, pin, diff, or save it here.'
+      empty.append(strong, span)
+      contentHost.append(empty)
+      return
+    }
+
+    const filtered = filterHistoryEntries(entries, state)
+    if (filtered.length === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'empty-state card'
+      empty.textContent = 'No history entries match the active filters.'
+      contentHost.append(empty)
+      return
+    }
+
+    // Inline 2-Run Diff panel when compareMode is active
+    if (state.compareMode) {
+      const cmpCard = document.createElement('div')
+      cmpCard.className = 'card stack-sm'
+      const cHead = document.createElement('div')
+      cHead.className = 'row wrap'
+      const cTitle = document.createElement('strong')
+      cTitle.className = 'grow'
+      cTitle.textContent = `Compare Runs (${state.compareIds.length} / 2 selected)`
+      const swapBtn = document.createElement('button')
+      swapBtn.type = 'button'
+      swapBtn.className = 'sm ghost'
+      swapBtn.textContent = 'Swap'
+      swapBtn.disabled = state.compareIds.length < 2
+      swapBtn.addEventListener('click', () => {
+        if (state.compareIds.length === 2) {
+          state.compareIds = [state.compareIds[1], state.compareIds[0]]
+          renderContent()
+        }
+      })
+      const exitBtn = document.createElement('button')
+      exitBtn.type = 'button'
+      exitBtn.className = 'sm ghost'
+      exitBtn.textContent = 'Done'
+      exitBtn.addEventListener('click', () => {
+        state.compareMode = false
+        state.compareIds = []
+        cmpBtn.setAttribute('aria-pressed', 'false')
+        renderContent()
+      })
+      cHead.append(cTitle, swapBtn, exitBtn)
+      cmpCard.append(cHead)
+
+      if (state.compareIds.length < 2) {
+        const hint = document.createElement('div')
+        hint.className = 'muted'
+        hint.style.fontSize = '0.75rem'
+        hint.textContent = 'Check any 2 entries below to compare their response bodies.'
+        cmpCard.append(hint)
+      } else {
+        const leftEntry = entries.find((e) => e.id === state.compareIds[0])
+        const rightEntry = entries.find((e) => e.id === state.compareIds[1])
+        if (leftEntry && rightEntry) {
+          const cap = document.createElement('div')
+          cap.className = 'mono muted'
+          cap.style.fontSize = '0.72rem'
+          cap.textContent = `A: ${leftEntry.method} ${leftEntry.name} (${leftEntry.response.status || 'ERR'})  vs  B: ${rightEntry.method} ${rightEntry.name} (${rightEntry.response.status || 'ERR'})`
+          cmpCard.append(
+            cap,
+            renderDiffView({
+              leftBody: leftEntry.response.body,
+              rightBody: rightEntry.response.body,
+              maxLines: 500,
+              maxBlockSize: '260px'
+            })
+          )
+        }
+      }
+      contentHost.append(cmpCard)
+    }
+
+    const cur =
+      filtered.find((e) => e.id === state.selectedId) ||
+      filtered[0]
+    if (cur && state.selectedId !== cur.id) state.selectedId = cur.id
+
+    // History List
+    const listBox = document.createElement('div')
+    listBox.className = 'stack-sm'
+    listBox.style.cssText = 'max-block-size:210px;overflow:auto;'
+
+    const shown = filtered.slice(0, 120)
+    shown.forEach((h, idx) => {
+      const isSelected = h.id === cur?.id
+      const rowWrap = document.createElement('div')
+      rowWrap.className = idx >= 40 ? 'row cv-row' : 'row'
+      rowWrap.style.gap = '4px'
+
+      if (state.compareMode) {
+        const cb = document.createElement('input')
+        cb.type = 'checkbox'
+        cb.checked = state.compareIds.includes(h.id)
+        cb.addEventListener('change', () => {
+          if (cb.checked) {
+            state.compareIds = [...state.compareIds.filter((x) => x !== h.id), h.id].slice(-2)
+          } else {
+            state.compareIds = state.compareIds.filter((x) => x !== h.id)
+          }
+          renderContent()
+        })
+        rowWrap.append(createCheckboxHitbox(cb, `Select ${h.name} for diff comparison`))
+      }
+
+      const itemBtn = document.createElement('button')
+      itemBtn.type = 'button'
+      itemBtn.className = `list-item grow${isSelected ? ' active' : ''}`
+      if (isSelected) itemBtn.setAttribute('aria-current', 'true')
+
+      const mBadge = document.createElement('span')
+      mBadge.className = `badge m-fixed ${methodBadgeClass(h.method)}`
+      mBadge.textContent = h.method
+
+      const stInfo = formatStatusBadge(h.response)
+      const stB = document.createElement('span')
+      stB.className = `badge ${stInfo.className}`
+      stB.textContent = h.response.status > 0 ? String(h.response.status) : 'ERR'
+
+      const nameEl = document.createElement('span')
+      nameEl.className = 'truncate grow'
+      nameEl.textContent = h.name || h.url
+      nameEl.title = `${h.method} ${h.resolvedUrl || h.url}`
+
+      const latEl = document.createElement('span')
+      latEl.className = 'mono muted'
+      latEl.style.fontSize = '0.7rem'
+      latEl.style.flex = 'none'
+      latEl.textContent = `${h.response.timing?.totalMs ?? 0}ms`
+
+      itemBtn.append(mBadge, stB, nameEl, latEl)
+      if (h.pinned) {
+        const pinMark = createIcon('pin', 12)
+        itemBtn.append(pinMark)
+      }
+      itemBtn.addEventListener('click', () => {
+        state.selectedId = h.id
+        renderContent()
+      })
+
+      const pinBtn = createIconButton({
+        icon: 'pin',
+        label: h.pinned ? `Unpin ${h.name}` : `Pin ${h.name}`,
+        title: h.pinned ? 'Unpin entry' : 'Pin entry (protected from auto-prune)',
+        disabled: state.busyId === h.id,
+        onClick: () => void handleTogglePin(h)
+      })
+      pinBtn.classList.add('pin-btn')
+      pinBtn.setAttribute('aria-pressed', String(Boolean(h.pinned)))
+
+      rowWrap.append(itemBtn, pinBtn)
+      listBox.append(rowWrap)
+    })
+
+    if (filtered.length > shown.length) {
+      listBox.append(renderTruncationNotice(shown.length, filtered.length, 'history entries'))
+    }
+    contentHost.append(listBox)
+
+    // Selected Entry Detail Card
+    if (cur) {
+      const detail = document.createElement('div')
+      detail.className = 'card stack-sm'
+
+      const dHead = document.createElement('div')
+      dHead.className = 'row wrap'
+      const stInfo = formatStatusBadge(cur.response)
+      const stB = document.createElement('span')
+      stB.className = `badge ${stInfo.className}`
+      stB.textContent = stInfo.label
+
+      const meta = document.createElement('span')
+      meta.className = 'mono muted grow'
+      meta.style.fontSize = '0.73rem'
+      meta.textContent = `${cur.response.timing.totalMs} ms · ${formatBytes(cur.response.sizeBytes)} · ${formatTimeAgo(cur.response.timestamp)}`
+
+      if (cur.pinned) {
+        const pBadge = document.createElement('span')
+        pBadge.className = 'badge m-GET'
+        pBadge.textContent = 'Pinned'
+        dHead.append(stB, pBadge, meta)
+      } else {
+        dHead.append(stB, meta)
+      }
+
+      const urlLine = document.createElement('div')
+      urlLine.className = 'mono truncate'
+      urlLine.style.fontSize = '0.74rem'
+      urlLine.textContent = `${cur.method} ${cur.resolvedUrl || cur.url}`
+      urlLine.title = urlLine.textContent
+
+      const actRow = document.createElement('div')
+      actRow.className = 'row wrap'
+
+      if (opts.onReplayRequest) {
+        const repBtn = document.createElement('button')
+        repBtn.type = 'button'
+        repBtn.className = 'sm primary'
+        repBtn.append(createIcon('play', 12))
+        const rTxt = document.createElement('span')
+        rTxt.textContent = 'Replay'
+        repBtn.append(rTxt)
+        repBtn.addEventListener('click', () => void opts.onReplayRequest?.(cur))
+        actRow.append(repBtn)
+      }
+
+      const saveBtn = document.createElement('button')
+      saveBtn.type = 'button'
+      saveBtn.className = 'sm'
+      saveBtn.append(createIcon('file', 12))
+      const sTxt = document.createElement('span')
+      sTxt.textContent = 'Save .http'
+      saveBtn.append(sTxt)
+      saveBtn.title = 'Save a secret-redacted copy of this request to a .http file'
+      saveBtn.addEventListener('click', () => void handleSaveToHttp(cur))
+
+      const cpBtn = document.createElement('button')
+      cpBtn.type = 'button'
+      cpBtn.className = 'sm ghost'
+      cpBtn.textContent = 'Copy Body'
+      cpBtn.addEventListener('click', async () => {
+        await copyText(cur.response.body)
+        showToast('Response body copied', 'ok')
+      })
+
+      actRow.append(saveBtn, cpBtn)
+
+      if (opts.onAgentHandoff) {
+        const isErr = cur.response.status === 0 || cur.response.status >= 400
+        const agentMenu = createPopupMenu({
+          triggerIcon: 'sparkle',
+          triggerLabel: isErr ? 'Debug' : 'Agent',
+          triggerTrailingIcon: 'chevronDown',
+          triggerAriaLabel: 'Coding agent handoff actions',
+          triggerClass: 'sm ghost',
+          items: [
+            { label: 'Debug with Agent', icon: 'sparkle', onSelect: () => opts.onAgentHandoff?.('debug', cur) },
+            { label: 'Generate Types', onSelect: () => opts.onAgentHandoff?.('types', cur) },
+            { label: 'Write Tests', onSelect: () => opts.onAgentHandoff?.('tests', cur) },
+            { label: 'Explain Response', onSelect: () => opts.onAgentHandoff?.('explain', cur) }
+          ]
+        })
+        actRow.append(agentMenu.wrap)
+      }
+
+      const delBtn = createIconButton({
+        icon: 'close',
+        label: `Delete history entry ${cur.name}`,
+        title: 'Delete entry',
+        onClick: () => void handleDelete(cur)
+      })
+      actRow.append(delBtn)
+
+      const pre = document.createElement('pre')
+      pre.className = 'code-view'
+      pre.style.maxBlockSize = '220px'
+      renderHighlightedJson(pre, tryFormatJson(cur.response.body).formatted)
+
+      detail.append(dHead, urlLine, actRow, pre)
+      contentHost.append(detail)
+    }
+  }
+
+  const debouncedSearch = debounce(() => {
+    state.searchText = searchInp.value
+    renderContent()
+  }, 120)
+  searchInp.addEventListener('input', debouncedSearch)
+  renderContent()
+
+  return root
+}

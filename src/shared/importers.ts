@@ -1,20 +1,36 @@
 import {
+  applyPathParams,
   buildUrlWithParams,
   createEmptyRequest,
   decodeBase64Utf8,
   encodePreservingTemplates,
+  parseExpectRule,
   parseQueryParams,
+  resolveEffectiveAuth,
+  resolveTemplate,
   serializeHttpDocument
 } from './http-parser'
-import { SENSITIVE_HEADER_RE, SENSITIVE_PARAM_RE } from './redaction'
+import {
+  redactBody,
+  redactHeaders,
+  redactTextSecrets,
+  redactUrl,
+  SENSITIVE_HEADER_RE,
+  SENSITIVE_JSON_KEY_RE,
+  SENSITIVE_PARAM_RE
+} from './redaction'
 import { parseSimpleYaml } from './yaml-parser'
 import type {
   AuthConfig,
   BodyKind,
+  EffectiveAuthConfig,
+  ExpectRule,
   FormFieldRow,
+  HistoryEntry,
   HttpDocument,
   HttpMethod,
   HttpRequestBlock,
+  ImportSourceKind,
   KeyValueRow,
   MockRouteRule
 } from './types'
@@ -1439,8 +1455,1488 @@ export function importInsomniaExport(jsonOrYamlText: string): HttpDocument {
   return { preamble: ['# Imported from Insomnia v4'], variables, requests }
 }
 
+const MAX_BRUNO_REQUESTS = 200
+const MAX_HOPPSCOTCH_REQUESTS = 200
+
+const BRU_RAW_BLOCKS = new Set([
+  'body:json',
+  'body:text',
+  'body:xml',
+  'body:sparql',
+  'body:graphql',
+  'body:graphql:vars',
+  'docs',
+  'script:pre-request',
+  'script:post-response',
+  'tests'
+])
+
+function stripCommonIndent(lines: string[]): string {
+  const nonEmpty = lines.filter((l) => l.trim().length > 0)
+  if (nonEmpty.length === 0) return ''
+  let minIndent = Infinity
+  for (const l of nonEmpty) {
+    const m = l.match(/^([ \t]*)/)
+    if (m && m[1].length < minIndent) minIndent = m[1].length
+  }
+  const trimLen = Number.isFinite(minIndent) ? minIndent : 0
+  return lines
+    .map((l) => (l.length >= trimLen ? l.slice(trimLen) : l.trimStart()))
+    .join('\n')
+    .replace(/^\n+|\n+$/g, '')
+}
+
+function updateBraceDepth(line: string, startDepth: number): number {
+  let depth = startDepth
+  let inStr = false
+  let escaped = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (inStr) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+    } else if (ch === '{') {
+      depth += 1
+    } else if (ch === '}') {
+      depth -= 1
+    }
+  }
+  return depth
+}
+
+function parseBruKvEntries(lines: string[]): { key: string; value: string; enabled: boolean }[] {
+  const out: { key: string; value: string; enabled: boolean }[] = []
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue
+    let enabled = true
+    let body = trimmed
+    if (body.startsWith('~')) {
+      enabled = false
+      body = body.slice(1).trim()
+    }
+    const sep = body.indexOf(':')
+    if (sep <= 0) continue
+    const key = sanitizeSingleLine(body.slice(0, sep))
+    const value = sanitizeSingleLine(body.slice(sep + 1))
+    if (key) out.push({ key, value, enabled })
+  }
+  return out
+}
+
+function parseBruBlocks(text: string): Map<string, string[]> {
+  const blocks = new Map<string, string[]>()
+  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
+  let i = 0
+  while (i < lines.length) {
+    const headerMatch = lines[i].match(/^([A-Za-z][A-Za-z0-9_:-]*)\s*\{\s*$/)
+    if (!headerMatch) {
+      i += 1
+      continue
+    }
+    const blockName = headerMatch[1].toLowerCase()
+    const isRaw = BRU_RAW_BLOCKS.has(blockName)
+    let depth = 1
+    const bodyLines: string[] = []
+    i += 1
+    while (i < lines.length) {
+      const cur = lines[i]
+      if (!isRaw) {
+        if (cur.trim() === '}') {
+          i += 1
+          break
+        }
+        bodyLines.push(cur)
+        i += 1
+        continue
+      }
+      // For raw blocks (body:json, body:graphql, etc.), close on column-0 `}` or depth hitting 0
+      if (cur === '}' && depth <= 1) {
+        i += 1
+        break
+      }
+      const nextDepth = updateBraceDepth(cur, depth)
+      if (nextDepth <= 0 && cur.trim() === '}') {
+        i += 1
+        break
+      }
+      depth = Math.max(1, nextDepth)
+      bodyLines.push(cur)
+      i += 1
+    }
+    blocks.set(blockName, bodyLines)
+  }
+  return blocks
+}
+
+function translateBrunoAssert(key: string, value: string): ExpectRule | null {
+  const k = key.trim()
+  const v = value.trim()
+  if (!k || !v) return null
+
+  const parseOpVal = (expr: string): { op: string; rhs: string } => {
+    const m = expr.match(/^(eq|neq|gt|gte|lt|lte|contains|isDefined|isTruthy|isNumber|isString|isBoolean|isNull)\b\s*(.*)$/i)
+    if (!m) return { op: 'eq', rhs: expr }
+    return { op: m[1].toLowerCase(), rhs: m[2].trim() }
+  }
+  const { op, rhs } = parseOpVal(v)
+  const opSym: Record<string, string> = {
+    eq: '==',
+    neq: '!=',
+    gt: '>',
+    gte: '>=',
+    lt: '<',
+    lte: '<=',
+    contains: 'contains'
+  }
+
+  if (k === 'res.status') {
+    if (op === 'eq' && /^\d{3}$/.test(rhs)) return parseExpectRule(`status ${rhs}`)
+    if (opSym[op] && rhs) return parseExpectRule(`status ${opSym[op]} ${rhs}`)
+    return null
+  }
+  if (k === 'res.responseTime') {
+    if ((op === 'lt' || op === 'lte') && /^\d+(?:\.\d+)?$/.test(rhs)) {
+      return parseExpectRule(`time ${opSym[op]} ${rhs}`)
+    }
+    return null
+  }
+  if (k.startsWith('res.headers.')) {
+    const hdr = k.slice('res.headers.'.length).replace(/^['"]|['"]$/g, '').trim()
+    if (!hdr) return null
+    if (op === 'isdefined') return parseExpectRule(`header ${hdr} exists`)
+    if (opSym[op] && rhs) return parseExpectRule(`header ${hdr} ${opSym[op]} ${rhs}`)
+    return null
+  }
+  if (k === 'res.body' && op === 'contains' && rhs) {
+    return parseExpectRule(`contains ${rhs}`)
+  }
+  if (k.startsWith('res.body.')) {
+    const jsonPath = `$.${k.slice('res.body.'.length)}`
+    if (op === 'isdefined') return parseExpectRule(`json ${jsonPath} exists`)
+    if (opSym[op] && rhs) return parseExpectRule(`json ${jsonPath} ${opSym[op]} ${rhs}`)
+    return null
+  }
+  return null
+}
+
+function splitConcatenatedBruFiles(rawText: string): { prefix: string; text: string }[] {
+  const cleaned = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  const sepRe = /^(?:===+|---+)\s*(.+?\.bru)\s*(?:===+|---+)\s*$/gm
+  const sepMatches = [...cleaned.matchAll(sepRe)]
+  if (sepMatches.length > 0) {
+    const parts: { prefix: string; text: string }[] = []
+    for (let i = 0; i < sepMatches.length; i++) {
+      const m = sepMatches[i]
+      const start = (m.index ?? 0) + m[0].length
+      const end = i + 1 < sepMatches.length ? (sepMatches[i + 1].index ?? cleaned.length) : cleaned.length
+      const filePath = m[1].trim().replace(/\\/g, '/')
+      const folder = filePath.includes('/')
+        ? filePath.slice(0, filePath.lastIndexOf('/')).split('/').filter(Boolean).join(' / ')
+        : ''
+      const slice = cleaned.slice(start, end).trim()
+      if (slice) parts.push({ prefix: folder, text: slice })
+    }
+    if (parts.length > 0) return parts
+  }
+
+  // Split multiple top-level `meta {` documents concatenated without delimiter banners
+  const lines = cleaned.split('\n')
+  const metaLineIndices: number[] = []
+  let depth = 0
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (depth === 0 && /^meta\s*\{\s*$/.test(line)) {
+      metaLineIndices.push(i)
+    }
+    depth = Math.max(0, updateBraceDepth(line, depth))
+  }
+  if (metaLineIndices.length > 1) {
+    const parts: { prefix: string; text: string }[] = []
+    for (let i = 0; i < metaLineIndices.length; i++) {
+      const start = metaLineIndices[i]
+      const end = i + 1 < metaLineIndices.length ? metaLineIndices[i + 1] : lines.length
+      const chunk = lines.slice(start, end).join('\n').trim()
+      if (chunk) parts.push({ prefix: '', text: chunk })
+    }
+    return parts
+  }
+
+  return [{ prefix: '', text: cleaned }]
+}
+
+export function importBrunoCollection(input: string): HttpDocument {
+  const trimmed = (input || '').replace(/^\uFEFF/, '').trim()
+  if (!trimmed) {
+    throw new Error('Paste a Bruno .bru file or JSON bundle of .bru files to import.')
+  }
+
+  const bruDocs: { prefix: string; fallbackName?: string; text: string }[] = []
+  const variables: KeyValueRow[] = []
+  const seenVars = new Set<string>()
+  let collectionTitle = ''
+
+  const addVar = (key: string, value: string, enabled = true) => {
+    const k = sanitizeSingleLine(key)
+    if (!k || seenVars.has(k)) return
+    seenVars.add(k)
+    variables.push({ key: k, value: sanitizeSingleLine(value), enabled })
+  }
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    let parsed: unknown = null
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      parsed = null
+    }
+    if (parsed && typeof parsed === 'object') {
+      const extractFileItem = (item: unknown) => {
+        if (!item || typeof item !== 'object') return
+        const rec = item as Record<string, unknown>
+        const content =
+          typeof rec.content === 'string'
+            ? rec.content
+            : typeof rec.bru === 'string'
+              ? rec.bru
+              : ''
+        if (!content.trim()) return
+        const rawPath = String(rec.path || rec.filePath || rec.name || '').replace(/\\/g, '/')
+        const segs = rawPath.split('/').filter(Boolean)
+        const fileName = segs.pop()?.replace(/\.bru$/i, '') || ''
+        bruDocs.push({
+          prefix: segs.join(' / '),
+          fallbackName: fileName || undefined,
+          text: content
+        })
+      }
+
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) extractFileItem(item)
+      } else {
+        const obj = parsed as Record<string, unknown>
+        if (typeof obj.name === 'string' && obj.name.trim()) {
+          collectionTitle = sanitizeSingleLine(obj.name)
+        }
+        if (Array.isArray(obj.files)) {
+          for (const item of obj.files) extractFileItem(item)
+        } else {
+          // Plain map: { "users/list.bru": "meta { ... }" }
+          for (const [k, v] of Object.entries(obj)) {
+            if (typeof v === 'string' && /\b(?:meta|get|post|put|patch|delete|head|options)\s*\{/i.test(v)) {
+              const segs = k.replace(/\\/g, '/').split('/').filter(Boolean)
+              const fileName = segs.pop()?.replace(/\.bru$/i, '') || ''
+              bruDocs.push({
+                prefix: segs.join(' / '),
+                fallbackName: fileName || undefined,
+                text: v
+              })
+            }
+          }
+        }
+        const envSources = [obj.variables, obj.vars]
+        for (const src of envSources) {
+          if (src && typeof src === 'object' && !Array.isArray(src)) {
+            for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+              addVar(k, typeof v === 'string' ? v : JSON.stringify(v ?? ''))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (bruDocs.length === 0) {
+    for (const part of splitConcatenatedBruFiles(trimmed)) {
+      bruDocs.push(part)
+    }
+  }
+
+  const requests: HttpRequestBlock[] = []
+  let idx = 0
+
+  for (const item of bruDocs) {
+    if (requests.length >= MAX_BRUNO_REQUESTS) break
+    const blocks = parseBruBlocks(item.text)
+    if (blocks.size === 0) continue
+
+    const metaMap = new Map(
+      parseBruKvEntries(blocks.get('meta') || []).map((e) => [e.key.toLowerCase(), e.value])
+    )
+    if (metaMap.get('type')?.toLowerCase() === 'graphql' && !blocks.has('post')) {
+      // Allow graphql type even when method block is post
+    }
+
+    let method: HttpMethod | null = null
+    let methodBlockEntries: { key: string; value: string; enabled: boolean }[] = []
+    for (const m of VALID_METHODS) {
+      const mLines = blocks.get(m.toLowerCase())
+      if (mLines) {
+        method = m
+        methodBlockEntries = parseBruKvEntries(mLines)
+        break
+      }
+    }
+    if (!method) continue
+
+    const methodMap = new Map(methodBlockEntries.map((e) => [e.key.toLowerCase(), e.value]))
+    let url = sanitizeSingleLine(methodMap.get('url') || '')
+    if (!url) continue
+
+    const queryEntries = [
+      ...parseBruKvEntries(blocks.get('query') || []),
+      ...parseBruKvEntries(blocks.get('params:query') || [])
+    ].filter((q) => q.enabled)
+    if (queryEntries.length > 0) {
+      const parsedQ = parseQueryParams(url)
+      url = buildUrlWithParams(
+        parsedQ.baseUrl,
+        [...parsedQ.params, ...queryEntries.map((q) => ({ key: q.key, value: q.value, enabled: true }))],
+        parsedQ.hash
+      )
+    }
+
+    const pathParams = parseBruKvEntries(blocks.get('params:path') || []).map((p) => ({
+      key: p.key,
+      value: p.value,
+      enabled: p.enabled
+    }))
+
+    const headers: KeyValueRow[] = parseBruKvEntries(blocks.get('headers') || []).map((h) => ({
+      key: h.key,
+      value: h.value,
+      enabled: h.enabled
+    }))
+
+    const preVars = parseBruKvEntries(blocks.get('vars:pre-request') || [])
+    for (const v of preVars) {
+      addVar(v.key, v.value, v.enabled)
+    }
+
+    // Auth resolution
+    const authHint = (methodMap.get('auth') || '').toLowerCase()
+    let auth: AuthConfig = authHint === 'inherit' ? { type: 'inherit' } : { type: 'none' }
+    if (blocks.has('auth:bearer') && (authHint === 'bearer' || !authHint)) {
+      const m = new Map(parseBruKvEntries(blocks.get('auth:bearer')!).map((e) => [e.key.toLowerCase(), e.value]))
+      auth = { type: 'bearer', token: m.get('token') || '' }
+    } else if (blocks.has('auth:basic') && (authHint === 'basic' || !authHint)) {
+      const m = new Map(parseBruKvEntries(blocks.get('auth:basic')!).map((e) => [e.key.toLowerCase(), e.value]))
+      auth = { type: 'basic', username: m.get('username') || '', password: m.get('password') || '' }
+    } else if (blocks.has('auth:apikey') && (authHint === 'apikey' || !authHint)) {
+      const m = new Map(parseBruKvEntries(blocks.get('auth:apikey')!).map((e) => [e.key.toLowerCase(), e.value]))
+      const loc = (m.get('placement') || m.get('in') || 'header').toLowerCase()
+      auth = {
+        type: 'apikey',
+        key: m.get('key') || 'X-API-Key',
+        value: m.get('value') || '',
+        in: loc === 'query' || loc === 'queryparams' ? 'query' : 'header'
+      }
+    } else if (blocks.has('auth:awsv4') && (authHint === 'awsv4' || !authHint)) {
+      const m = new Map(parseBruKvEntries(blocks.get('auth:awsv4')!).map((e) => [e.key.toLowerCase(), e.value]))
+      const sess = m.get('sessiontoken') || m.get('session_token') || ''
+      auth = {
+        type: 'aws-sigv4',
+        accessKeyId: m.get('accesskeyid') || m.get('access_key_id') || '',
+        secretAccessKey: m.get('secretaccesskey') || m.get('secret_access_key') || '',
+        ...(sess ? { sessionToken: sess } : {}),
+        region: m.get('region') || 'us-east-1',
+        service: m.get('service') || 'execute-api'
+      }
+    } else if (blocks.has('auth:digest') && (authHint === 'digest' || !authHint)) {
+      const m = new Map(parseBruKvEntries(blocks.get('auth:digest')!).map((e) => [e.key.toLowerCase(), e.value]))
+      auth = { type: 'digest', username: m.get('username') || '', password: m.get('password') || '' }
+    }
+
+    // Body resolution
+    let body = ''
+    let bodyKind: BodyKind = 'raw'
+    let formFields: FormFieldRow[] | undefined
+    const bodyHint = (methodMap.get('body') || '').toLowerCase()
+
+    if (blocks.has('body:json') && (bodyHint === 'json' || !bodyHint)) {
+      body = stripCommonIndent(blocks.get('body:json')!)
+      if (!headers.some((h) => h.key.toLowerCase() === 'content-type')) {
+        headers.push({ key: 'Content-Type', value: 'application/json', enabled: true })
+      }
+    } else if (blocks.has('body:graphql') && (bodyHint === 'graphql' || !bodyHint)) {
+      bodyKind = 'graphql'
+      const gqlQuery = stripCommonIndent(blocks.get('body:graphql')!)
+      const rawVars = blocks.has('body:graphql:vars')
+        ? stripCommonIndent(blocks.get('body:graphql:vars')!)
+        : ''
+      let parsedVars: unknown = undefined
+      if (rawVars) {
+        try {
+          parsedVars = JSON.parse(rawVars)
+        } catch {
+          parsedVars = undefined
+        }
+      }
+      body = JSON.stringify(
+        parsedVars !== undefined ? { query: gqlQuery, variables: parsedVars } : { query: gqlQuery },
+        null,
+        2
+      )
+      if (!headers.some((h) => h.key.toLowerCase() === 'content-type')) {
+        headers.push({ key: 'Content-Type', value: 'application/json', enabled: true })
+      }
+    } else if (blocks.has('body:form-urlencoded') && (bodyHint === 'formurlencoded' || !bodyHint)) {
+      bodyKind = 'form'
+      formFields = parseBruKvEntries(blocks.get('body:form-urlencoded')!).map((f) => ({
+        key: f.key,
+        value: f.value,
+        kind: 'text' as const,
+        enabled: f.enabled
+      }))
+    } else if (blocks.has('body:multipart-form') && (bodyHint === 'multipartform' || !bodyHint)) {
+      bodyKind = 'multipart'
+      formFields = parseBruKvEntries(blocks.get('body:multipart-form')!).map((f) => {
+        const fileMatch = f.value.match(/^@file\((.+)\)$/i)
+        if (fileMatch) {
+          return {
+            key: f.key,
+            value: `./${sanitizeFileBasename(fileMatch[1])}`,
+            kind: 'file' as const,
+            enabled: f.enabled
+          }
+        }
+        return { key: f.key, value: f.value, kind: 'text' as const, enabled: f.enabled }
+      })
+    } else if (blocks.has('body:xml') && (bodyHint === 'xml' || !bodyHint)) {
+      body = stripCommonIndent(blocks.get('body:xml')!)
+      if (!headers.some((h) => h.key.toLowerCase() === 'content-type')) {
+        headers.push({ key: 'Content-Type', value: 'application/xml', enabled: true })
+      }
+    } else if (blocks.has('body:text') && (bodyHint === 'text' || !bodyHint)) {
+      body = stripCommonIndent(blocks.get('body:text')!)
+      if (!headers.some((h) => h.key.toLowerCase() === 'content-type')) {
+        headers.push({ key: 'Content-Type', value: 'text/plain', enabled: true })
+      }
+    }
+
+    const expects: ExpectRule[] = []
+    for (const a of parseBruKvEntries(blocks.get('assert') || [])) {
+      if (!a.enabled) continue
+      const rule = translateBrunoAssert(a.key, a.value)
+      if (rule) expects.push(rule)
+    }
+
+    const rawName = metaMap.get('name') || item.fallbackName || `${method} ${url}`
+    const fullName = item.prefix ? `${item.prefix} / ${rawName}` : rawName
+    idx += 1
+    requests.push({
+      id: `bru-${idx}`,
+      name: sanitizeSingleLine(fullName),
+      method,
+      url,
+      headers,
+      ...(pathParams.length > 0 ? { pathParams } : {}),
+      body,
+      bodyKind,
+      ...(formFields ? { formFields } : {}),
+      auth,
+      expects,
+      captures: [],
+      comments: []
+    })
+  }
+
+  if (requests.length === 0) {
+    throw new Error('No valid HTTP requests found in Bruno .bru input.')
+  }
+  const title = collectionTitle
+    ? `# Imported from Bruno: ${collectionTitle}`
+    : '# Imported from Bruno (.bru)'
+  return { preamble: [title], variables, requests }
+}
+
+function normalizeHoppTpl(s: string): string {
+  return s.replace(/<<\s*([A-Za-z0-9_.-]+)\s*>>/g, '{{$1}}')
+}
+
+function parseHoppAuth(rawAuth: unknown): AuthConfig | null {
+  if (!rawAuth || typeof rawAuth !== 'object') return null
+  const a = rawAuth as Record<string, unknown>
+  if (a.authActive === false) return { type: 'none' }
+  const t = String(a.authType || 'none').toLowerCase()
+  if (t === 'none') return { type: 'none' }
+  if (t === 'inherit') return { type: 'inherit' }
+  if (t === 'bearer') {
+    return { type: 'bearer', token: sanitizeSingleLine(normalizeHoppTpl(String(a.token ?? ''))) }
+  }
+  if (t === 'basic') {
+    return {
+      type: 'basic',
+      username: sanitizeSingleLine(normalizeHoppTpl(String(a.username ?? ''))),
+      password: sanitizeSingleLine(normalizeHoppTpl(String(a.password ?? '')))
+    }
+  }
+  if (t === 'api-key') {
+    const addTo = String(a.addTo || 'HEADERS').toUpperCase()
+    return {
+      type: 'apikey',
+      key: sanitizeSingleLine(normalizeHoppTpl(String(a.key ?? 'X-API-Key'))) || 'X-API-Key',
+      value: sanitizeSingleLine(normalizeHoppTpl(String(a.value ?? ''))),
+      in: addTo === 'QUERY_PARAMS' ? 'query' : 'header'
+    }
+  }
+  if (t === 'aws-signature') {
+    const sess = sanitizeSingleLine(normalizeHoppTpl(String(a.serviceToken ?? a.sessionToken ?? '')))
+    return {
+      type: 'aws-sigv4',
+      accessKeyId: sanitizeSingleLine(normalizeHoppTpl(String(a.accessKey ?? a.accessKeyId ?? ''))),
+      secretAccessKey: sanitizeSingleLine(normalizeHoppTpl(String(a.secretKey ?? a.secretAccessKey ?? ''))),
+      ...(sess ? { sessionToken: sess } : {}),
+      region: sanitizeSingleLine(normalizeHoppTpl(String(a.region ?? 'us-east-1'))) || 'us-east-1',
+      service: sanitizeSingleLine(normalizeHoppTpl(String(a.serviceName ?? a.service ?? 'execute-api'))) || 'execute-api'
+    }
+  }
+  if (t === 'digest') {
+    const algRaw = String(a.algorithm || '').toUpperCase()
+    const algorithm = algRaw === 'SHA-256' ? 'SHA-256' : algRaw === 'MD5' ? 'MD5' : undefined
+    return {
+      type: 'digest',
+      username: sanitizeSingleLine(normalizeHoppTpl(String(a.username ?? ''))),
+      password: sanitizeSingleLine(normalizeHoppTpl(String(a.password ?? ''))),
+      ...(algorithm ? { algorithm } : {})
+    }
+  }
+  if (t === 'oauth-2') {
+    const info =
+      a.grantTypeInfo && typeof a.grantTypeInfo === 'object'
+        ? (a.grantTypeInfo as Record<string, unknown>)
+        : {}
+    const gtRaw = String(info.grantType || a.grantType || 'CLIENT_CREDENTIALS').toLowerCase()
+    const grantType = gtRaw.includes('auth')
+      ? 'authorization_code'
+      : gtRaw.includes('refresh')
+        ? 'refresh_token'
+        : 'client_credentials'
+    const authUrl = sanitizeSingleLine(normalizeHoppTpl(String(info.authEndpoint ?? a.authUrl ?? '')))
+    const scope = sanitizeSingleLine(normalizeHoppTpl(String(info.scopes ?? a.scopes ?? a.scope ?? '')))
+    return {
+      type: 'oauth2',
+      tokenUrl: sanitizeSingleLine(normalizeHoppTpl(String(info.tokenEndpoint ?? a.accessTokenUrl ?? a.tokenUrl ?? ''))),
+      ...(authUrl ? { authUrl } : {}),
+      grantType,
+      clientId: sanitizeSingleLine(normalizeHoppTpl(String(info.clientID ?? info.clientId ?? a.clientId ?? ''))),
+      clientSecret: sanitizeSingleLine(normalizeHoppTpl(String(info.clientSecret ?? a.clientSecret ?? ''))),
+      ...(scope ? { scope } : {})
+    }
+  }
+  return null
+}
+
+function parseHoppHeaderList(raw: unknown): KeyValueRow[] {
+  if (!Array.isArray(raw)) return []
+  const out: KeyValueRow[] = []
+  for (const hRaw of raw) {
+    if (!hRaw || typeof hRaw !== 'object') continue
+    const h = hRaw as { key?: unknown; value?: unknown; active?: unknown }
+    const key = sanitizeSingleLine(normalizeHoppTpl(String(h.key ?? '')))
+    if (!key) continue
+    out.push({
+      key,
+      value: sanitizeSingleLine(normalizeHoppTpl(String(h.value ?? ''))),
+      enabled: h.active !== false
+    })
+  }
+  return out
+}
+
+export function importHoppscotchCollection(jsonText: string): HttpDocument {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse((jsonText || '').replace(/^\uFEFF/, ''))
+  } catch {
+    throw new Error('Invalid Hoppscotch JSON. Export a collection JSON from Hoppscotch.')
+  }
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('Hoppscotch export must be a JSON object or array of collections.')
+  }
+
+  const requests: HttpRequestBlock[] = []
+  let idx = 0
+  let title = ''
+
+  const addRequest = (
+    rawReq: Record<string, unknown>,
+    prefix: string,
+    inheritedAuth: AuthConfig,
+    inheritedHeaders: KeyValueRow[]
+  ) => {
+    if (requests.length >= MAX_HOPPSCOTCH_REQUESTS) return
+    const rawMethod = String(rawReq.method || 'GET').toUpperCase() as HttpMethod
+    const method: HttpMethod = VALID_METHODS.has(rawMethod) ? rawMethod : 'GET'
+    let url = sanitizeSingleLine(normalizeHoppTpl(String(rawReq.endpoint || rawReq.url || '')))
+    if (!url) return
+
+    if (Array.isArray(rawReq.params)) {
+      const qRows: KeyValueRow[] = []
+      for (const pRaw of rawReq.params) {
+        if (!pRaw || typeof pRaw !== 'object') continue
+        const p = pRaw as { key?: unknown; value?: unknown; active?: unknown }
+        const pk = sanitizeSingleLine(normalizeHoppTpl(String(p.key ?? '')))
+        if (!pk || p.active === false) continue
+        qRows.push({
+          key: pk,
+          value: sanitizeSingleLine(normalizeHoppTpl(String(p.value ?? ''))),
+          enabled: true
+        })
+      }
+      if (qRows.length > 0) {
+        const parsedQ = parseQueryParams(url)
+        url = buildUrlWithParams(parsedQ.baseUrl, [...parsedQ.params, ...qRows], parsedQ.hash)
+      }
+    }
+
+    const reqHeaders = parseHoppHeaderList(rawReq.headers)
+    const mergedHeaders: KeyValueRow[] = []
+    const seenHdr = new Set<string>()
+    for (const h of [...reqHeaders, ...inheritedHeaders]) {
+      const low = h.key.toLowerCase()
+      if (seenHdr.has(low)) continue
+      seenHdr.add(low)
+      mergedHeaders.push(h)
+    }
+
+    const ownAuth = parseHoppAuth(rawReq.auth)
+    const auth: AuthConfig =
+      !ownAuth || ownAuth.type === 'inherit' ? inheritedAuth : ownAuth
+
+    let body = ''
+    let bodyKind: BodyKind = 'raw'
+    let formFields: FormFieldRow[] | undefined
+    const rawBody =
+      rawReq.body && typeof rawReq.body === 'object'
+        ? (rawReq.body as { contentType?: unknown; body?: unknown })
+        : undefined
+    if (rawBody && !['GET', 'HEAD'].includes(method)) {
+      const ct = sanitizeSingleLine(rawBody.contentType)
+      const ctLow = ct.toLowerCase()
+      if (ctLow.includes('application/x-www-form-urlencoded')) {
+        bodyKind = 'form'
+        if (Array.isArray(rawBody.body)) {
+          formFields = rawBody.body
+            .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+            .map((x) => ({
+              key: sanitizeSingleLine(normalizeHoppTpl(String(x.key ?? ''))),
+              value: sanitizeSingleLine(normalizeHoppTpl(String(x.value ?? ''))),
+              kind: 'text' as const,
+              enabled: x.active !== false
+            }))
+            .filter((f) => f.key)
+        } else if (typeof rawBody.body === 'string' && rawBody.body.trim()) {
+          const textBody = normalizeHoppTpl(rawBody.body.trim())
+          const pairs = textBody.includes('\n')
+            ? textBody.split(/\r?\n/).map((line) => {
+                const sep = line.indexOf(':')
+                return sep > 0 ? [line.slice(0, sep), line.slice(sep + 1)] : line.split('=')
+              })
+            : textBody.split('&').map((part) => part.split('='))
+          formFields = pairs
+            .map(([k, v]) => ({
+              key: sanitizeSingleLine(k || ''),
+              value: sanitizeSingleLine(v || ''),
+              kind: 'text' as const,
+              enabled: true
+            }))
+            .filter((f) => f.key)
+        }
+      } else if (ctLow.includes('multipart/form-data') && Array.isArray(rawBody.body)) {
+        bodyKind = 'multipart'
+        formFields = rawBody.body
+          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+          .map((x) => {
+            const isFile = Boolean(x.isFile)
+            return {
+              key: sanitizeSingleLine(normalizeHoppTpl(String(x.key ?? ''))),
+              value: isFile
+                ? `./${sanitizeFileBasename(x.value)}`
+                : sanitizeSingleLine(normalizeHoppTpl(String(x.value ?? ''))),
+              kind: (isFile ? 'file' : 'text') as 'text' | 'file',
+              enabled: x.active !== false
+            }
+          })
+          .filter((f) => f.key)
+      } else if (typeof rawBody.body === 'string' && rawBody.body.trim()) {
+        body = normalizeHoppTpl(rawBody.body)
+        if (ct && !mergedHeaders.some((h) => h.key.toLowerCase() === 'content-type')) {
+          mergedHeaders.push({ key: 'Content-Type', value: ct, enabled: true })
+        }
+      }
+    }
+
+    const reqName = sanitizeSingleLine(String(rawReq.name || '')) || `${method} ${url}`
+    idx += 1
+    requests.push({
+      id: `hopp-${idx}`,
+      name: prefix ? `${prefix} / ${reqName}` : reqName,
+      method,
+      url,
+      headers: mergedHeaders,
+      body,
+      bodyKind,
+      ...(formFields ? { formFields } : {}),
+      auth,
+      expects: [],
+      captures: [],
+      comments: []
+    })
+  }
+
+  const walkCollection = (
+    node: Record<string, unknown>,
+    prefix: string,
+    parentAuth: AuthConfig,
+    parentHeaders: KeyValueRow[],
+    depth: number
+  ) => {
+    if (depth > 12 || requests.length >= MAX_HOPPSCOTCH_REQUESTS) return
+    const nodeAuth = parseHoppAuth(node.auth)
+    const effectiveAuth: AuthConfig =
+      !nodeAuth || nodeAuth.type === 'inherit' ? parentAuth : nodeAuth
+    const ownHeaders = parseHoppHeaderList(node.headers)
+    const effectiveHeaders = [...ownHeaders, ...parentHeaders]
+
+    if (Array.isArray(node.requests)) {
+      for (const r of node.requests) {
+        if (r && typeof r === 'object') {
+          addRequest(r as Record<string, unknown>, prefix, effectiveAuth, effectiveHeaders)
+        }
+      }
+    }
+    if (Array.isArray(node.folders)) {
+      for (const f of node.folders) {
+        if (!f || typeof f !== 'object') continue
+        const fRec = f as Record<string, unknown>
+        const fName = sanitizeSingleLine(String(fRec.name || 'Folder'))
+        const nextPrefix = prefix ? `${prefix} / ${fName}` : fName
+        walkCollection(fRec, nextPrefix, effectiveAuth, effectiveHeaders, depth + 1)
+      }
+    }
+  }
+
+  if (Array.isArray(parsed)) {
+    for (const col of parsed) {
+      if (!col || typeof col !== 'object') continue
+      const cRec = col as Record<string, unknown>
+      const cName = sanitizeSingleLine(String(cRec.name || ''))
+      if (!title && cName) title = cName
+      walkCollection(cRec, parsed.length > 1 ? cName : '', { type: 'none' }, [], 0)
+    }
+  } else {
+    const rec = parsed as Record<string, unknown>
+    if (typeof rec.endpoint === 'string' && !Array.isArray(rec.requests) && !Array.isArray(rec.folders)) {
+      addRequest(rec, '', { type: 'none' }, [])
+    } else {
+      title = sanitizeSingleLine(String(rec.name || ''))
+      walkCollection(rec, '', { type: 'none' }, [], 0)
+    }
+  }
+
+  if (requests.length === 0) {
+    throw new Error('No requests found in Hoppscotch collection JSON.')
+  }
+  const heading = title ? `# Imported from Hoppscotch: ${title}` : '# Imported from Hoppscotch'
+  return { preamble: [heading], variables: [], requests }
+}
+
+// --- Secret-Scrubbing Helpers for Reverse Exporters ---
+
+function isTemplateValue(val: string): boolean {
+  const t = val.trim()
+  return t.length > 4 && t.startsWith('{{') && t.endsWith('}}') && !/\s/.test(t)
+}
+
+function scrubSecretVal(val: string, placeholder: string): string {
+  const t = val.trim()
+  if (!t) return ''
+  if (isTemplateValue(t)) return t
+  return placeholder
+}
+
+function scrubAuthForExport(
+  auth: AuthConfig,
+  defaultAuth?: EffectiveAuthConfig
+): EffectiveAuthConfig {
+  const eff = resolveEffectiveAuth(auth, defaultAuth)
+  switch (eff.type) {
+    case 'none':
+      return { type: 'none' }
+    case 'bearer':
+      return { type: 'bearer', token: scrubSecretVal(eff.token, '{{API_TOKEN}}') }
+    case 'basic':
+      return {
+        type: 'basic',
+        username: eff.username,
+        password: scrubSecretVal(eff.password, '{{API_PASSWORD}}')
+      }
+    case 'apikey':
+      return {
+        type: 'apikey',
+        key: eff.key,
+        value: scrubSecretVal(eff.value, toImportPlaceholder('API_KEY', eff.key || 'TOKEN')),
+        in: eff.in
+      }
+    case 'oauth2':
+      return {
+        ...eff,
+        clientSecret: scrubSecretVal(eff.clientSecret, '{{OAUTH_CLIENT_SECRET}}'),
+        ...(eff.refreshToken
+          ? { refreshToken: scrubSecretVal(eff.refreshToken, '{{OAUTH_REFRESH_TOKEN}}') }
+          : {})
+      }
+    case 'aws-sigv4':
+      return {
+        ...eff,
+        accessKeyId: scrubSecretVal(eff.accessKeyId, '{{AWS_ACCESS_KEY_ID}}'),
+        secretAccessKey: scrubSecretVal(eff.secretAccessKey, '{{AWS_SECRET_ACCESS_KEY}}'),
+        ...(eff.sessionToken
+          ? { sessionToken: scrubSecretVal(eff.sessionToken, '{{AWS_SESSION_TOKEN}}') }
+          : {})
+      }
+    case 'digest':
+      return {
+        ...eff,
+        password: scrubSecretVal(eff.password, '{{DIGEST_PASSWORD}}')
+      }
+    case 'oauth1':
+      return {
+        ...eff,
+        consumerSecret: scrubSecretVal(eff.consumerSecret, '{{OAUTH1_CONSUMER_SECRET}}'),
+        ...(eff.token ? { token: scrubSecretVal(eff.token, '{{OAUTH1_TOKEN}}') } : {}),
+        ...(eff.tokenSecret
+          ? { tokenSecret: scrubSecretVal(eff.tokenSecret, '{{OAUTH1_TOKEN_SECRET}}') }
+          : {})
+      }
+  }
+}
+
+function scrubHeadersForExport(headers: KeyValueRow[]): KeyValueRow[] {
+  return headers.map((h) => {
+    const key = h.key.trim()
+    const val = h.value.trim()
+    if (!key || !SENSITIVE_HEADER_RE.test(key)) return h
+    if (!val || isTemplateValue(val)) return h
+    if (key.toLowerCase() === 'authorization') {
+      const m = val.match(/^(Bearer|Basic|Digest|OAuth|AWS4-HMAC-SHA256)\s+(.+)$/i)
+      if (m) {
+        const rest = m[2].trim()
+        return {
+          ...h,
+          value: isTemplateValue(rest) ? val : `${m[1]} {{API_TOKEN}}`
+        }
+      }
+      return { ...h, value: '{{API_TOKEN}}' }
+    }
+    return { ...h, value: toImportPlaceholder('HEADER', key) }
+  })
+}
+
+function scrubUrlForExport(rawUrl: string): string {
+  const scrubbedQuery = scrubHarQueryParams(rawUrl)
+  // Strip any literal user:pass@ userinfo while keeping {{templates}} intact
+  return scrubbedQuery.replace(
+    /(https?:\/\/)([^/?#@\s]+)(@)/i,
+    (_m, proto: string, userinfo: string, at: string) => {
+      if (isTemplateValue(userinfo)) return `${proto}${userinfo}${at}`
+      return `${proto}{{USER}}:{{PASSWORD}}${at}`
+    }
+  )
+}
+
+function scrubVarsForExport(vars: KeyValueRow[]): KeyValueRow[] {
+  return vars.map((v) => {
+    const k = v.key.trim()
+    if (!k) return v
+    if (SENSITIVE_JSON_KEY_RE.test(k) && v.value.trim() && !isTemplateValue(v.value)) {
+      return { ...v, value: '' }
+    }
+    return { ...v, value: redactTextSecrets(v.value) }
+  })
+}
+
+function inferInlineJsonSchema(val: unknown, depth = 0): Record<string, unknown> {
+  if (depth > 8 || val === null || val === undefined) return { type: 'null' }
+  if (typeof val === 'string') return { type: 'string' }
+  if (typeof val === 'number') return { type: Number.isInteger(val) ? 'integer' : 'number' }
+  if (typeof val === 'boolean') return { type: 'boolean' }
+  if (Array.isArray(val)) {
+    return {
+      type: 'array',
+      items: val.length > 0 ? inferInlineJsonSchema(val[0], depth + 1) : {}
+    }
+  }
+  const properties: Record<string, unknown> = {}
+  const required: string[] = []
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    properties[k] = inferInlineJsonSchema(v, depth + 1)
+    required.push(k)
+  }
+  return {
+    type: 'object',
+    properties,
+    ...(required.length > 0 ? { required } : {})
+  }
+}
+
+export function exportToOpenApi31(
+  doc: HttpDocument,
+  meta?: { title?: string; version?: string }
+): string {
+  const safeVars = scrubVarsForExport(doc.variables || [])
+  const baseUrlVar = safeVars.find((v) => v.enabled && v.key.trim().toLowerCase() === 'baseurl')?.value
+  let serverUrl = baseUrlVar && /^https?:\/\//i.test(baseUrlVar) ? baseUrlVar.replace(/\/$/, '') : ''
+  if (!serverUrl) {
+    for (const r of doc.requests) {
+      const m = r.url.trim().match(/^(https?:\/\/[^/?#]+)/i)
+      if (m) {
+        serverUrl = m[1]
+        break
+      }
+    }
+  }
+  if (!serverUrl) serverUrl = 'http://localhost:3000'
+
+  const securitySchemes: Record<string, Record<string, unknown>> = {}
+  const paths: Record<string, Record<string, unknown>> = {}
+
+  for (const req of doc.requests) {
+    const cleanUrl = scrubUrlForExport(req.url.trim())
+    const { baseUrl: rawPathBase, params: queryParams } = parseQueryParams(cleanUrl)
+    let routePath = rawPathBase
+      .replace(/^\{\{baseUrl\}\}/i, '')
+      .replace(/^https?:\/\/[^/]+/i, '')
+    if (!routePath.startsWith('/')) routePath = `/${routePath}`
+
+    // Convert :param and {{param}} path segments to OpenAPI {param}
+    const pathParamNames: string[] = []
+    routePath = routePath
+      .replace(/\/:([A-Za-z_][A-Za-z0-9_-]*)/g, (_m, name: string) => {
+        if (!pathParamNames.includes(name)) pathParamNames.push(name)
+        return `/{${name}}`
+      })
+      .replace(/\{\{([A-Za-z_][A-Za-z0-9_-]*)\}\}/g, (_m, name: string) => {
+        if (!pathParamNames.includes(name)) pathParamNames.push(name)
+        return `{${name}}`
+      })
+      .replace(/\{([A-Za-z_][A-Za-z0-9_-]*)\}/g, (_m, name: string) => {
+        if (!pathParamNames.includes(name)) pathParamNames.push(name)
+        return `{${name}}`
+      })
+
+    const parameters: Record<string, unknown>[] = []
+    for (const pn of pathParamNames) {
+      const explicitVal = (req.pathParams || []).find((p) => p.enabled && p.key === pn)?.value
+      parameters.push({
+        name: pn,
+        in: 'path',
+        required: true,
+        schema: { type: 'string' },
+        ...(explicitVal && !explicitVal.includes('{{') ? { example: explicitVal } : {})
+      })
+    }
+    for (const q of queryParams) {
+      if (!q.enabled || !q.key.trim()) continue
+      parameters.push({
+        name: q.key.trim(),
+        in: 'query',
+        required: false,
+        schema: { type: 'string' },
+        ...(q.value && !q.value.includes('{{') ? { example: q.value } : {})
+      })
+    }
+
+    const safeHeaders = scrubHeadersForExport(req.headers || [])
+    for (const h of safeHeaders) {
+      if (!h.enabled || !h.key.trim()) continue
+      const low = h.key.trim().toLowerCase()
+      if (low === 'content-type' || low === 'accept' || low === 'authorization') continue
+      parameters.push({
+        name: h.key.trim(),
+        in: 'header',
+        required: false,
+        schema: { type: 'string' }
+      })
+    }
+
+    const effAuth = scrubAuthForExport(req.auth, doc.defaultAuth)
+    const opSecurity: Record<string, string[]>[] = []
+    if (effAuth.type === 'bearer') {
+      securitySchemes.bearerAuth = { type: 'http', scheme: 'bearer' }
+      opSecurity.push({ bearerAuth: [] })
+    } else if (effAuth.type === 'basic') {
+      securitySchemes.basicAuth = { type: 'http', scheme: 'basic' }
+      opSecurity.push({ basicAuth: [] })
+    } else if (effAuth.type === 'apikey') {
+      const sName = `apiKey_${effAuth.key.replace(/[^A-Za-z0-9]/g, '_') || 'Header'}`
+      securitySchemes[sName] = {
+        type: 'apiKey',
+        name: effAuth.key || 'X-API-Key',
+        in: effAuth.in === 'query' ? 'query' : 'header'
+      }
+      opSecurity.push({ [sName]: [] })
+    } else if (effAuth.type === 'oauth2') {
+      securitySchemes.oauth2Auth = {
+        type: 'oauth2',
+        flows: {
+          clientCredentials: {
+            tokenUrl: effAuth.tokenUrl || 'https://auth.example.com/oauth/token',
+            scopes: {}
+          }
+        }
+      }
+      opSecurity.push({ oauth2Auth: [] })
+    }
+
+    let requestBody: Record<string, unknown> | undefined
+    if (!['GET', 'HEAD'].includes(req.method)) {
+      if (req.bodyKind === 'form' && (req.formFields || []).length > 0) {
+        const props: Record<string, unknown> = {}
+        for (const f of req.formFields || []) {
+          if (f.enabled && f.key.trim()) props[f.key.trim()] = { type: 'string' }
+        }
+        requestBody = {
+          content: {
+            'application/x-www-form-urlencoded': {
+              schema: { type: 'object', properties: props }
+            }
+          }
+        }
+      } else if (req.bodyKind === 'multipart' && (req.formFields || []).length > 0) {
+        const props: Record<string, unknown> = {}
+        for (const f of req.formFields || []) {
+          if (!f.enabled || !f.key.trim()) continue
+          props[f.key.trim()] =
+            f.kind === 'file' ? { type: 'string', format: 'binary' } : { type: 'string' }
+        }
+        requestBody = {
+          content: {
+            'multipart/form-data': {
+              schema: { type: 'object', properties: props }
+            }
+          }
+        }
+      } else if (req.bodyKind === 'binary') {
+        requestBody = {
+          content: {
+            'application/octet-stream': {
+              schema: { type: 'string', contentMediaType: 'application/octet-stream' }
+            }
+          }
+        }
+      } else if (req.body && req.body.trim()) {
+        const redactedText = redactBody(req.body, 64_000)
+        try {
+          const parsedBody = JSON.parse(redactedText)
+          requestBody = {
+            content: {
+              'application/json': {
+                schema: inferInlineJsonSchema(parsedBody),
+                example: parsedBody
+              }
+            }
+          }
+        } catch {
+          const ct =
+            safeHeaders.find((h) => h.enabled && h.key.toLowerCase() === 'content-type')?.value ||
+            'text/plain'
+          requestBody = {
+            content: {
+              [ct.split(';')[0].trim() || 'text/plain']: {
+                schema: { type: 'string' }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    const expectedStatus = req.expects.find(
+      (e) => e.kind === 'status' && /^\d{3}$/.test(e.expected.trim())
+    )?.expected.trim()
+    const statusCode = expectedStatus || '200'
+
+    const tagParts = req.name.split(' / ')
+    const tags = tagParts.length > 1 ? [tagParts[0].trim()] : undefined
+    const summary = tagParts.length > 1 ? tagParts.slice(1).join(' / ').trim() : req.name
+
+    const op: Record<string, unknown> = {
+      summary,
+      ...(tags ? { tags } : {}),
+      ...(parameters.length > 0 ? { parameters } : {}),
+      ...(requestBody ? { requestBody } : {}),
+      ...(opSecurity.length > 0 ? { security: opSecurity } : {}),
+      responses: {
+        [statusCode]: { description: `HTTP ${statusCode} response` }
+      }
+    }
+
+    if (!paths[routePath]) paths[routePath] = {}
+    paths[routePath][req.method.toLowerCase()] = op
+  }
+
+  const spec: Record<string, unknown> = {
+    openapi: '3.1.0',
+    info: {
+      title: meta?.title?.trim() || 'API Studio Export',
+      version: meta?.version?.trim() || '1.0.0'
+    },
+    servers: [{ url: serverUrl }],
+    paths,
+    ...(Object.keys(securitySchemes).length > 0 ? { components: { securitySchemes } } : {})
+  }
+  return JSON.stringify(spec, null, 2)
+}
+
+function toPostmanAuth(auth: EffectiveAuthConfig): Record<string, unknown> | undefined {
+  switch (auth.type) {
+    case 'none':
+      return undefined
+    case 'bearer':
+      return { type: 'bearer', bearer: [{ key: 'token', value: auth.token, type: 'string' }] }
+    case 'basic':
+      return {
+        type: 'basic',
+        basic: [
+          { key: 'username', value: auth.username, type: 'string' },
+          { key: 'password', value: auth.password, type: 'string' }
+        ]
+      }
+    case 'apikey':
+      return {
+        type: 'apikey',
+        apikey: [
+          { key: 'key', value: auth.key, type: 'string' },
+          { key: 'value', value: auth.value, type: 'string' },
+          { key: 'in', value: auth.in, type: 'string' }
+        ]
+      }
+    case 'aws-sigv4':
+      return {
+        type: 'awsv4',
+        awsv4: [
+          { key: 'accessKey', value: auth.accessKeyId, type: 'string' },
+          { key: 'secretKey', value: auth.secretAccessKey, type: 'string' },
+          { key: 'region', value: auth.region, type: 'string' },
+          { key: 'service', value: auth.service, type: 'string' },
+          ...(auth.sessionToken
+            ? [{ key: 'sessionToken', value: auth.sessionToken, type: 'string' }]
+            : [])
+        ]
+      }
+    case 'digest':
+      return {
+        type: 'digest',
+        digest: [
+          { key: 'username', value: auth.username, type: 'string' },
+          { key: 'password', value: auth.password, type: 'string' },
+          ...(auth.algorithm ? [{ key: 'algorithm', value: auth.algorithm, type: 'string' }] : [])
+        ]
+      }
+    case 'oauth1':
+      return {
+        type: 'oauth1',
+        oauth1: [
+          { key: 'consumerKey', value: auth.consumerKey, type: 'string' },
+          { key: 'consumerSecret', value: auth.consumerSecret, type: 'string' },
+          ...(auth.token ? [{ key: 'token', value: auth.token, type: 'string' }] : []),
+          ...(auth.tokenSecret
+            ? [{ key: 'tokenSecret', value: auth.tokenSecret, type: 'string' }]
+            : []),
+          ...(auth.signatureMethod
+            ? [{ key: 'signatureMethod', value: auth.signatureMethod, type: 'string' }]
+            : [])
+        ]
+      }
+    case 'oauth2':
+      return {
+        type: 'oauth2',
+        oauth2: [
+          { key: 'accessTokenUrl', value: auth.tokenUrl, type: 'string' },
+          { key: 'clientId', value: auth.clientId, type: 'string' },
+          { key: 'clientSecret', value: auth.clientSecret, type: 'string' },
+          { key: 'grant_type', value: auth.grantType, type: 'string' },
+          ...(auth.scope ? [{ key: 'scope', value: auth.scope, type: 'string' }] : [])
+        ]
+      }
+  }
+}
+
+export function exportToPostmanV21(doc: HttpDocument, meta?: { name?: string }): string {
+  const safeVars = scrubVarsForExport(doc.variables || [])
+  const rootItems: Record<string, unknown>[] = []
+
+  const ensureFolder = (
+    container: Record<string, unknown>[],
+    folderName: string
+  ): Record<string, unknown>[] => {
+    const existing = container.find(
+      (it) => it.name === folderName && Array.isArray(it.item)
+    ) as { item: Record<string, unknown>[] } | undefined
+    if (existing) return existing.item
+    const created: { name: string; item: Record<string, unknown>[] } = {
+      name: folderName,
+      item: []
+    }
+    container.push(created)
+    return created.item
+  }
+
+  for (const req of doc.requests) {
+    const cleanUrl = scrubUrlForExport(req.url.trim())
+    const { params: qParams } = parseQueryParams(cleanUrl)
+    const safeHeaders = scrubHeadersForExport(req.headers || [])
+    const effAuth = scrubAuthForExport(req.auth, doc.defaultAuth)
+    const pmAuth = toPostmanAuth(effAuth)
+
+    let pmBody: Record<string, unknown> | undefined
+    if (!['GET', 'HEAD'].includes(req.method)) {
+      if (req.bodyKind === 'form' && (req.formFields || []).length > 0) {
+        pmBody = {
+          mode: 'urlencoded',
+          urlencoded: (req.formFields || []).map((f) => ({
+            key: f.key,
+            value: SENSITIVE_PARAM_RE.test(f.key.trim()) && !isTemplateValue(f.value)
+              ? toImportPlaceholder('FORM', f.key.trim())
+              : f.value,
+            type: 'text',
+            disabled: !f.enabled
+          }))
+        }
+      } else if (req.bodyKind === 'multipart' && (req.formFields || []).length > 0) {
+        pmBody = {
+          mode: 'formdata',
+          formdata: (req.formFields || []).map((f) =>
+            f.kind === 'file'
+              ? { key: f.key, src: f.value, type: 'file', disabled: !f.enabled }
+              : { key: f.key, value: f.value, type: 'text', disabled: !f.enabled }
+          )
+        }
+      } else if (req.bodyKind === 'graphql' && req.body.trim()) {
+        let query = req.body
+        let variablesStr = ''
+        try {
+          const parsedGql = JSON.parse(req.body) as { query?: string; variables?: unknown }
+          if (typeof parsedGql.query === 'string') query = parsedGql.query
+          if (parsedGql.variables !== undefined) {
+            variablesStr = JSON.stringify(parsedGql.variables, null, 2)
+          }
+        } catch {
+          // keep raw query
+        }
+        pmBody = {
+          mode: 'graphql',
+          graphql: { query, ...(variablesStr ? { variables: variablesStr } : {}) }
+        }
+      } else if (req.bodyKind === 'binary' && req.binaryFilePath) {
+        pmBody = { mode: 'file', file: { src: req.binaryFilePath } }
+      } else if (req.body && req.body.trim()) {
+        pmBody = { mode: 'raw', raw: redactBody(req.body, 128_000) }
+      }
+    }
+
+    const testLines: string[] = []
+    for (const ex of req.expects || []) {
+      if (ex.kind === 'status' && /^\d{3}$/.test(ex.expected.trim())) {
+        testLines.push(
+          `pm.test("Status is ${ex.expected.trim()}", () => pm.response.to.have.status(${ex.expected.trim()}));`
+        )
+      } else if (ex.kind === 'contains' && ex.expected) {
+        testLines.push(
+          `pm.test("Body contains expected text", () => pm.expect(pm.response.text()).to.include(${JSON.stringify(ex.expected)}));`
+        )
+      } else if (ex.kind === 'time' && /^\d+$/.test(ex.expected.trim())) {
+        testLines.push(
+          `pm.test("Response time < ${ex.expected.trim()}ms", () => pm.expect(pm.response.responseTime).to.be.below(${ex.expected.trim()}));`
+        )
+      }
+    }
+
+    const segments = req.name.split(' / ').map((s) => s.trim()).filter(Boolean)
+    const leafName = segments.length > 0 ? segments[segments.length - 1] : req.name
+    let targetList = rootItems
+    for (let i = 0; i < segments.length - 1; i++) {
+      targetList = ensureFolder(targetList, segments[i])
+    }
+
+    targetList.push({
+      name: leafName,
+      ...(testLines.length > 0
+        ? {
+            event: [
+              {
+                listen: 'test',
+                script: { type: 'text/javascript', exec: testLines }
+              }
+            ]
+          }
+        : {}),
+      request: {
+        method: req.method,
+        ...(pmAuth ? { auth: pmAuth } : {}),
+        header: safeHeaders.map((h) => ({
+          key: h.key,
+          value: h.value,
+          disabled: !h.enabled
+        })),
+        url: {
+          raw: cleanUrl,
+          ...(qParams.length > 0
+            ? {
+                query: qParams.map((q) => ({
+                  key: q.key,
+                  value: q.value,
+                  disabled: !q.enabled
+                }))
+              }
+            : {})
+        },
+        ...(pmBody ? { body: pmBody } : {})
+      }
+    })
+  }
+
+  const collection: Record<string, unknown> = {
+    info: {
+      name: meta?.name?.trim() || 'API Studio Collection',
+      schema: 'https://schema.getpostman.com/json/collection/v2.1.0/collection.json'
+    },
+    ...(safeVars.length > 0
+      ? {
+          variable: safeVars.map((v) => ({
+            key: v.key,
+            value: v.value,
+            disabled: !v.enabled
+          }))
+        }
+      : {}),
+    item: rootItems
+  }
+  return JSON.stringify(collection, null, 2)
+}
+
+export function exportToHar12(
+  doc: HttpDocument,
+  historyByReqId?: Map<string, HistoryEntry>
+): string {
+  const safeVars: Record<string, string> = {}
+  for (const v of scrubVarsForExport(doc.variables || [])) {
+    if (v.enabled && v.key.trim() && v.value) {
+      safeVars[v.key.trim()] = v.value
+    }
+  }
+
+  const entries: Record<string, unknown>[] = []
+  for (const req of doc.requests) {
+    const hist = historyByReqId?.get(req.id)
+    const rawResolved = hist?.resolvedUrl
+      ? hist.resolvedUrl
+      : resolveTemplate(applyPathParams(req.url.trim(), req.pathParams, safeVars), safeVars)
+    const finalUrl = redactUrl(scrubUrlForExport(rawResolved))
+
+    const rawHdrObj: Record<string, string> = {}
+    if (hist?.requestHeaders) {
+      Object.assign(rawHdrObj, hist.requestHeaders)
+    } else {
+      for (const h of scrubHeadersForExport(req.headers || [])) {
+        if (h.enabled && h.key.trim()) {
+          rawHdrObj[h.key.trim()] = resolveTemplate(h.value, safeVars)
+        }
+      }
+    }
+    const safeReqHeaders = redactHeaders(rawHdrObj)
+    const { params: qParams } = parseQueryParams(finalUrl)
+
+    const reqBodyText = hist?.requestBody !== undefined
+      ? redactBody(hist.requestBody, 128_000)
+      : redactBody(req.body || '', 128_000)
+    const reqMime =
+      Object.entries(safeReqHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ||
+      'application/json'
+
+    const resp = hist?.response
+    const safeRespHeaders = resp ? redactHeaders(resp.headers || {}) : {}
+    const safeRespBody = resp ? redactBody(resp.body || '', 128_000) : ''
+
+    entries.push({
+      startedDateTime: new Date(resp?.timestamp || Date.now()).toISOString(),
+      time: resp?.timing?.totalMs ?? 0,
+      request: {
+        method: req.method,
+        url: finalUrl,
+        httpVersion: 'HTTP/1.1',
+        cookies: [],
+        headers: Object.entries(safeReqHeaders).map(([name, value]) => ({ name, value })),
+        queryString: qParams.map((q) => ({ name: q.key, value: q.value })),
+        headersSize: -1,
+        bodySize: reqBodyText ? reqBodyText.length : 0,
+        ...(reqBodyText && !['GET', 'HEAD'].includes(req.method)
+          ? { postData: { mimeType: reqMime, text: reqBodyText } }
+          : {})
+      },
+      response: resp
+        ? {
+            status: resp.status,
+            statusText: resp.statusText || '',
+            httpVersion: 'HTTP/1.1',
+            cookies: [],
+            headers: Object.entries(safeRespHeaders).map(([name, value]) => ({ name, value })),
+            content: {
+              size: resp.sizeBytes ?? safeRespBody.length,
+              mimeType: resp.contentType || 'application/octet-stream',
+              text: safeRespBody
+            },
+            redirectURL: '',
+            headersSize: -1,
+            bodySize: resp.sizeBytes ?? safeRespBody.length
+          }
+        : {
+            status: 0,
+            statusText: '',
+            httpVersion: 'HTTP/1.1',
+            cookies: [],
+            headers: [],
+            content: { size: 0, mimeType: '' },
+            redirectURL: '',
+            headersSize: -1,
+            bodySize: 0
+          },
+      cache: {},
+      timings: resp?.timing
+        ? {
+            dns: resp.timing.dnsMs,
+            connect: resp.timing.tcpMs,
+            ssl: resp.timing.tlsMs,
+            send: 0,
+            wait: resp.timing.ttfbMs,
+            receive: resp.timing.downloadMs
+          }
+        : { send: 0, wait: 0, receive: 0 }
+    })
+  }
+
+  return JSON.stringify(
+    {
+      log: {
+        version: '1.2',
+        creator: { name: 'Orca API Studio', version: '2.0.0' },
+        entries
+      }
+    },
+    null,
+    2
+  )
+}
+
 export function importAnyToHttpText(
-  kind: 'curl' | 'postman' | 'openapi' | 'har' | 'insomnia',
+  kind: ImportSourceKind,
   input: string
 ): { httpText: string; count: number } {
   if (kind === 'curl') {
@@ -1455,6 +2951,10 @@ export function importAnyToHttpText(
         ? importHarArchive(input)
         : kind === 'insomnia'
           ? importInsomniaExport(input)
-          : importOpenApiSpec(input)
+          : kind === 'bruno'
+            ? importBrunoCollection(input)
+            : kind === 'hoppscotch'
+              ? importHoppscotchCollection(input)
+              : importOpenApiSpec(input)
   return { httpText: serializeHttpDocument(doc), count: doc.requests.length }
 }

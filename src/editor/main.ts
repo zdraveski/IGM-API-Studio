@@ -9,8 +9,10 @@ import {
   renderFileDefaultAuthBar
 } from '../shared/auth-panel'
 import { generateCiTestScript, generateGithubActionsWorkflow } from '../shared/ci-export'
-import { generateCodeSnippet } from '../shared/codegen'
+import { CODEGEN_TARGETS, generateCodeSnippet } from '../shared/codegen'
+import { createCommandPalette, type CommandPaletteItem } from '../shared/command-palette'
 import { compareAgainstGolden, endpointContractKey } from '../shared/contract-diff'
+import { getUpstreamChainIndices } from '../shared/dataset-runner'
 import { tryFormatJson } from '../shared/diff'
 import {
   applyPathParams,
@@ -23,7 +25,12 @@ import {
   resolveTemplate
 } from '../shared/http-parser'
 import { createIcon } from '../shared/icons'
-import { importCurl } from '../shared/importers'
+import {
+  exportToHar12,
+  exportToOpenApi31,
+  exportToPostmanV21,
+  importCurl
+} from '../shared/importers'
 import {
   enableTablistKeyboard,
   extractJsonPaths,
@@ -31,7 +38,22 @@ import {
   renderHighlightedJson,
   syncTablistRoving
 } from '../shared/json-highlight'
+import {
+  matchRouteSourceForRequest,
+  syncOpenApiIntoHttpDoc,
+  validateResponseAgainstOpenApi
+} from '../shared/openapi-validator'
 import { redactTextSecrets, redactUrl } from '../shared/redaction'
+import {
+  createResponseSearchBar,
+  downloadResponseBody,
+  evaluateJsonPathExpression,
+  parseCsvPreviewRows,
+  renderHexDumpView,
+  renderSandboxedHtmlPreview,
+  renderSortableDataTable
+} from '../shared/response-preview'
+import { generateResponseSchema, type ResponseSchemaFormat } from '../shared/response-schema-gen'
 import {
   copyText,
   formatBytes,
@@ -44,6 +66,7 @@ import type {
   BenchmarkResult,
   BodyKind,
   CodegenTarget,
+  DiscoveredRoute,
   GoldenSnapshot,
   GraphqlSchemaSummary,
   HistoryEntry,
@@ -73,6 +96,8 @@ import {
   renderTruncationNotice
 } from '../shared/ui-components'
 import { startHttpEditorSession } from './sync'
+import { findUnresolvedVarsInDocument, openEnvMatrixDialog } from './views/env-matrix'
+import { openRunnerModal, type RunnerModalTab } from './views/runner-modal'
 import { renderScriptConsoleSection, renderScriptEditorSection } from './views/script-view'
 import {
   renderSentWireSection,
@@ -86,6 +111,7 @@ const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 
 
 type ReqTab = 'params' | 'headers' | 'auth' | 'body' | 'tests'
 type ResTab = 'body' | 'headers' | 'timing' | 'tests' | 'diff' | 'contract' | 'benchmark'
+type ResBodyMode = 'pretty' | 'raw' | 'preview' | 'table' | 'hex'
 
 let httpDoc: HttpDocument = { preamble: [], variables: [], requests: [createEmptyRequest(1)] }
 let undoStack = createUndoHistory(httpDoc)
@@ -93,8 +119,9 @@ let selectedReqIdx = 0
 let reqTab: ReqTab = 'headers'
 let resTab: ResTab = 'body'
 let narrowPane: 'request' | 'response' = 'request'
-let prettyJson = true
-let responseSearch = ''
+let resBodyMode: ResBodyMode = 'pretty'
+let resJsonPathQuery = ''
+let binaryShowHex = false
 let railFilter = ''
 let sendingReqId: string | null = null
 let runningAll = false
@@ -105,6 +132,7 @@ let activeBenchAbort: AbortController | null = null
 let benchCount = 20
 let benchConcurrency = 4
 let benchmarkByReqId = new Map<string, BenchmarkResult>()
+let benchmarkBaselineByReqId = new Map<string, BenchmarkResult>()
 let responseByReqId = new Map<string, { entry: HistoryEntry; response: HttpResponseRecord }>()
 let goldens: GoldenSnapshot[] = []
 let codegenLang: CodegenTarget = 'fetch'
@@ -115,6 +143,11 @@ let workspace: WorkspaceSnapshot | null = null
 let history: HistoryEntry[] = []
 let runResults = new Map<string, { status: number; totalMs: number; ok: boolean }>()
 let chainedVars: Record<string, string> = {}
+let openApiSpecUrl = ''
+let openApiSpecText = ''
+let openApiSpecTitle = ''
+let openApiFetching = false
+let openApiPanelOpen = false
 let gqlSchemaByReqId = new Map<string, GraphqlSchemaSummary>()
 let gqlVarsDraftByReqId = new Map<string, string>()
 let oauthStatusByReqId = new Map<string, OAuthCachedStatus>()
@@ -149,6 +182,7 @@ interface CollectionRunSummary {
 let lastCollectionRun: CollectionRunSummary | null = null
 
 let envSelEl: HTMLSelectElement | null = null
+let envMatrixBtnEl: HTMLButtonElement | null = null
 let undoBtnEl: HTMLButtonElement | null = null
 let redoBtnEl: HTMLButtonElement | null = null
 let sendBtnEl: HTMLButtonElement | null = null
@@ -281,7 +315,7 @@ curlDialog.addEventListener('close', () => {
   curlDialog.returnValue = ''
 })
 
-// Codegen modal dialog (6 languages)
+// Codegen modal dialog (14 languages)
 const codeDialog = document.createElement('dialog')
 codeDialog.setAttribute('aria-labelledby', 'code-dlg-title')
 const codeForm = document.createElement('form')
@@ -292,21 +326,14 @@ codeHead.className = 'row wrap'
 const codeTitle = document.createElement('h1')
 codeTitle.id = 'code-dlg-title'
 codeTitle.className = 'dialog-title grow'
-codeTitle.textContent = 'Generate Client Code'
+codeTitle.textContent = 'Generate Client Code (14 Languages)'
 const codeLangSel = document.createElement('select')
 codeLangSel.id = 'code-lang'
 codeLangSel.setAttribute('aria-label', 'Target language')
-for (const [v, t] of [
-  ['fetch', 'JavaScript / TS (fetch)'],
-  ['axios', 'Axios'],
-  ['curl', 'cURL'],
-  ['python', 'Python (requests)'],
-  ['go', 'Go (net/http)'],
-  ['powershell', 'PowerShell (Invoke-RestMethod)']
-]) {
+for (const target of CODEGEN_TARGETS) {
   const opt = document.createElement('option')
-  opt.value = v
-  opt.textContent = t
+  opt.value = target.id
+  opt.textContent = target.label
   codeLangSel.append(opt)
 }
 codeHead.append(codeTitle, codeLangSel)
@@ -340,7 +367,12 @@ function openCodegenDialog(): void {
   const vars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
   const update = () => {
     codegenLang = codeLangSel.value as CodegenTarget
-    codeOut.textContent = generateCodeSnippet(codegenLang, activeRequest(), vars)
+    codeOut.textContent = generateCodeSnippet(
+      codegenLang,
+      activeRequest(),
+      vars,
+      httpDoc.defaultAuth
+    )
   }
   codeLangSel.onchange = update
   codeCopyBtn.onclick = async () => {
@@ -350,6 +382,336 @@ function openCodegenDialog(): void {
   update()
   codeDialog.showModal()
 }
+
+async function exportSuiteFormat(kind: 'openapi' | 'postman' | 'har'): Promise<void> {
+  try {
+    let content = ''
+    let fileName = ''
+    let label = ''
+    if (kind === 'openapi') {
+      content = exportToOpenApi31(httpDoc)
+      fileName = 'exports/openapi-3.1.json'
+      label = 'OpenAPI 3.1'
+    } else if (kind === 'postman') {
+      content = exportToPostmanV21(httpDoc)
+      fileName = 'exports/postman-v2.1.json'
+      label = 'Postman v2.1'
+    } else {
+      const histByReqId: Record<string, HistoryEntry> = {}
+      for (const [reqId, run] of responseByReqId.entries()) {
+        histByReqId[reqId] = run.entry
+      }
+      content = exportToHar12(httpDoc, histByReqId)
+      fileName = 'exports/collection.har.json'
+      label = 'HAR 1.2'
+    }
+    try {
+      const created = await orca.plugin.request('workspace.createHttpFile', {
+        fileName,
+        content,
+        open: true,
+        overwrite: false
+      })
+      showToast(`Exported ${label} (secrets scrubbed) to ${created.relativePath}`, 'ok')
+    } catch {
+      await copyText(content)
+      showToast(`Copied secret-scrubbed ${label} JSON to clipboard`, 'ok')
+    }
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Export failed', 'err')
+  }
+}
+
+function openEditorEnvMatrix(): void {
+  openEnvMatrixDialog({
+    doc: httpDoc,
+    workspace,
+    onWorkspaceUpdated: async () => {
+      try {
+        workspace = await orca.plugin.request('workspace.snapshot', { refresh: true })
+        syncEnvDropdown()
+        renderTopBar()
+      } catch {
+        // ignore snapshot refresh error
+      }
+    }
+  })
+}
+
+function openEditorRunner(initialTab: RunnerModalTab = 'dataset'): void {
+  openRunnerModal({
+    doc: httpDoc,
+    activeRequestIndex: selectedReqIdx,
+    workspaceFiles: workspace?.files || [],
+    envName: workspace?.activeEnv || 'default',
+    initialTab,
+    runRequest: async (req, extraVars, signal) => {
+      const res = await orca.plugin.request(
+        'http.send',
+        {
+          request: req,
+          ...(httpDoc.defaultAuth ? { defaultAuth: httpDoc.defaultAuth } : {}),
+          fileVariables: { ...fileVarsMap(), ...extraVars },
+          ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+        },
+        { signal }
+      )
+      responseByReqId.set(req.id, { entry: res.entry, response: res.response })
+      const assertionsOk = res.response.assertions.every((a) => a.passed)
+      runResults.set(req.id, {
+        status: res.response.status,
+        totalMs: res.response.timing.totalMs,
+        ok: res.response.ok && assertionsOk
+      })
+      history = [res.entry, ...history.filter((h) => h.id !== res.entry.id)].slice(0, 50)
+      renderRail()
+      if (activeRequest().id === req.id) renderResponsePane()
+      return res.response
+    },
+    onChainCapturedVars: (captured) => {
+      chainedVars = { ...chainedVars, ...captured }
+      updateUrlPreview()
+      if (reqTab === 'tests') renderRequestPane()
+    },
+    onSelectRequest: (idx) => {
+      if (idx >= 0 && idx < httpDoc.requests.length) {
+        selectedReqIdx = idx
+        pickedJsonLeaf = null
+        restoreMatchingResponse()
+        render()
+      }
+    }
+  })
+}
+
+async function runUpstreamChainForSelected(): Promise<void> {
+  if (runningAll || sendingReqId !== null) return
+  const indices = getUpstreamChainIndices(httpDoc, selectedReqIdx)
+  if (indices.length <= 1) {
+    await sendCurrentRequest()
+    return
+  }
+  runningAll = true
+  activeSendAbort = new AbortController()
+  runAllProgress = `Chain 0/${indices.length}…`
+  render()
+  let passed = 0
+  try {
+    for (let step = 0; step < indices.length; step++) {
+      if (activeSendAbort.signal.aborted) break
+      const reqIdx = indices[step]
+      const req = httpDoc.requests[reqIdx]
+      if (!req || !req.url.trim()) continue
+      selectedReqIdx = reqIdx
+      runAllProgress = `Chain ${step + 1}/${indices.length}…`
+      renderRail()
+      renderTopBar()
+      await runSingleRequest(req, activeSendAbort.signal)
+      if (runResults.get(req.id)?.ok) passed += 1
+      renderRail()
+      renderResponsePane()
+    }
+    showToast(
+      `Upstream chain finished: ${passed}/${indices.length} passed`,
+      passed === indices.length ? 'ok' : 'warn'
+    )
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Upstream chain stopped', 'err')
+  } finally {
+    runningAll = false
+    runAllProgress = ''
+    activeSendAbort = null
+    render()
+  }
+}
+
+function buildEditorCommandItems(): CommandPaletteItem[] {
+  const chainIndices = getUpstreamChainIndices(httpDoc, selectedReqIdx)
+  const items: CommandPaletteItem[] = [
+    {
+      id: 'act-send',
+      group: 'Actions',
+      label: 'Send Active Request',
+      hint: 'Ctrl+Enter',
+      icon: 'play',
+      run: () => void sendCurrentRequest()
+    },
+    ...(chainIndices.length > 1
+      ? [
+          {
+            id: 'act-run-chain',
+            group: 'Actions',
+            label: `Run Upstream Chain (${chainIndices.length} requests)`,
+            icon: 'layers' as const,
+            keywords: ['upstream', 'dependency', 'chain'],
+            run: () => void runUpstreamChainForSelected()
+          }
+        ]
+      : []),
+    {
+      id: 'act-run-all',
+      group: 'Actions',
+      label: 'Run All Requests in File',
+      icon: 'play',
+      keywords: ['collection', 'suite'],
+      run: () => void runAllRequests()
+    },
+    {
+      id: 'act-runner-dataset',
+      group: 'Runners',
+      label: 'Data-Driven Runner (CSV / JSON)',
+      icon: 'table',
+      keywords: ['csv', 'json', 'dataset', 'junit', 'report'],
+      run: () => openEditorRunner('dataset')
+    },
+    {
+      id: 'act-runner-chain',
+      group: 'Runners',
+      label: 'Dependency Chain Visualizer',
+      icon: 'layers',
+      keywords: ['dag', 'upstream', 'graph'],
+      run: () => openEditorRunner('chain')
+    },
+    {
+      id: 'act-runner-workspace',
+      group: 'Runners',
+      label: 'Workspace .http Suite Runner',
+      icon: 'folder',
+      keywords: ['workspace', 'all files', 'junit'],
+      run: () => openEditorRunner('workspace')
+    },
+    {
+      id: 'act-env-matrix',
+      group: 'Environments',
+      label: 'Open Environment Matrix',
+      icon: 'table',
+      keywords: ['vars', 'unresolved', 'secrets', 'grid'],
+      run: () => openEditorEnvMatrix()
+    },
+    {
+      id: 'act-codegen',
+      group: 'Export & Codegen',
+      label: 'Generate Client Code (14 Languages)',
+      icon: 'code',
+      keywords: ['curl', 'fetch', 'python', 'go', 'rust', 'java', 'csharp', 'httpie'],
+      run: () => openCodegenDialog()
+    },
+    {
+      id: 'act-export-ci',
+      group: 'Export & Codegen',
+      label: 'Export Zero-Dep CI Test (.mjs)',
+      icon: 'terminal',
+      keywords: ['github actions', 'node --test'],
+      run: () => openCiExportDialog()
+    },
+    {
+      id: 'act-export-openapi',
+      group: 'Export & Codegen',
+      label: 'Export Suite as OpenAPI 3.1 (.json)',
+      icon: 'download',
+      keywords: ['swagger', 'spec'],
+      run: () => void exportSuiteFormat('openapi')
+    },
+    {
+      id: 'act-export-postman',
+      group: 'Export & Codegen',
+      label: 'Export Suite as Postman v2.1 (.json)',
+      icon: 'download',
+      run: () => void exportSuiteFormat('postman')
+    },
+    {
+      id: 'act-export-har',
+      group: 'Export & Codegen',
+      label: 'Export Suite as HAR 1.2 (.har.json)',
+      icon: 'download',
+      run: () => void exportSuiteFormat('har')
+    },
+    {
+      id: 'act-openapi-sync',
+      group: 'Contracts',
+      label: 'OpenAPI 2-Way Sync & Schema Validator',
+      icon: 'shieldCheck',
+      keywords: ['drift', 'validate', 'swagger'],
+      run: () => {
+        openApiPanelOpen = true
+        resTab = 'contract'
+        narrowPane = 'response'
+        split.dataset.narrowPane = narrowPane
+        renderTopBar()
+        renderResponsePane()
+      }
+    },
+    {
+      id: 'act-import-curl',
+      group: 'Actions',
+      label: 'Import cURL into File',
+      icon: 'terminal',
+      run: () => {
+        if (!isReadOnly && !runningAll) {
+          curlErr.style.display = 'none'
+          curlErr.textContent = ''
+          curlDialog.showModal()
+        }
+      }
+    }
+  ]
+
+  if (activeRun()) {
+    items.push({
+      id: 'act-agent',
+      group: 'Actions',
+      label: 'Hand Off Active Response to Coding Agent',
+      icon: 'sparkle',
+      keywords: ['debug', 'fix', 'types', 'tests'],
+      run: () => stageAgentHandoff('debug')
+    })
+  }
+
+  for (const env of workspace?.environments || []) {
+    const isActive = env.name === workspace?.activeEnv
+    items.push({
+      id: `env:${env.name}`,
+      group: 'Environments',
+      label: `Switch Environment: ${env.name}`,
+      badge: isActive ? 'Active' : env.source,
+      badgeClass: isActive ? 'st-2xx' : 'm-HEAD',
+      icon: 'table',
+      run: async () => {
+        await orca.plugin.request('env.select', { name: env.name })
+        if (workspace) workspace = { ...workspace, activeEnv: env.name }
+        syncEnvDropdown()
+        showToast(`Switched environment to ${env.name}`, 'ok')
+      }
+    })
+  }
+
+  httpDoc.requests.forEach((req, idx) => {
+    items.push({
+      id: `req:${req.id}`,
+      group: 'Requests in File',
+      label: req.name || req.url || `Request ${idx + 1}`,
+      hint: req.url ? req.url.slice(0, 36) : undefined,
+      badge: req.method,
+      badgeClass: `m-${req.method}`,
+      keywords: [req.url, req.method],
+      run: () => {
+        if (runningAll) return
+        if (idx !== selectedReqIdx) cancelPendingAuthForReq(activeRequest().id)
+        selectedReqIdx = idx
+        pickedJsonLeaf = null
+        restoreMatchingResponse()
+        render()
+      }
+    })
+  })
+
+  return items
+}
+
+const editorCommandPalette = createCommandPalette(() => buildEditorCommandItems(), {
+  placeholder: 'Jump to request, switch env, run chain, or export…',
+  ariaLabel: 'HTTP Editor command palette'
+})
 
 function openCiExportDialog(): void {
   const dlg = document.createElement('dialog')
@@ -571,6 +933,26 @@ function updateUrlPreview(): void {
   urlPreviewEl.append(copyUrlBtn)
 }
 
+function syncEnvMatrixButton(): void {
+  if (!envMatrixBtnEl) return
+  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const resolved = { ...(envProfile?.variables || {}), ...fileVarsMap() }
+  const unresolved = findUnresolvedVarsInDocument(httpDoc, resolved, workspace?.secretKeys || [])
+  envMatrixBtnEl.textContent = ''
+  envMatrixBtnEl.append(createIcon('table', 13))
+  const lbl = document.createElement('span')
+  lbl.textContent = unresolved.length > 0 ? `Matrix (${unresolved.length})` : 'Matrix'
+  envMatrixBtnEl.append(lbl)
+  if (unresolved.length > 0) {
+    envMatrixBtnEl.append(createIcon('alertTriangle', 12))
+    envMatrixBtnEl.style.borderColor = 'var(--as-warn)'
+    envMatrixBtnEl.title = `Open Environment Matrix — ${plural(unresolved.length, 'unresolved variable')}: ${unresolved.map((k) => `{{${k}}}`).join(', ')}`
+  } else {
+    envMatrixBtnEl.style.borderColor = ''
+    envMatrixBtnEl.title = 'Open Environment Matrix (compare & edit environments)'
+  }
+}
+
 function syncEnvDropdown(): void {
   if (!envSelEl) return
   const envNames = workspace?.environments.map((e) => e.name) || ['default']
@@ -584,6 +966,7 @@ function syncEnvDropdown(): void {
     opt.selected = name === active
     envSelEl.append(opt)
   }
+  syncEnvMatrixButton()
   updateUrlPreview()
 }
 
@@ -1210,20 +1593,68 @@ function renderRail(): void {
   runAllBtn.disabled = sendingReqId !== null || httpDoc.requests.length === 0
   runAllBtn.addEventListener('click', () => void runAllRequests())
 
-  const curlBtn = document.createElement('button')
-  curlBtn.type = 'button'
-  curlBtn.className = 'sm'
-  curlBtn.style.flex = '1 1 0'
-  curlBtn.textContent = 'Import cURL'
-  curlBtn.title = 'Import request from a cURL command'
-  curlBtn.disabled = isReadOnly || runningAll
-  curlBtn.addEventListener('click', () => {
-    curlErr.style.display = 'none'
-    curlErr.textContent = ''
-    curlDialog.showModal()
+  const runnerMenu = createPopupMenu({
+    triggerLabel: 'Suites',
+    triggerTrailingIcon: 'chevronDown',
+    triggerAriaLabel: 'Data-driven, chain, and workspace runners',
+    triggerTitle: 'Open Data-Driven (CSV/JSON), Dependency Chain, or Workspace Suite Runner',
+    triggerClass: 'sm',
+    items: [
+      {
+        label: 'Data-Driven (CSV / JSON)…',
+        icon: 'table',
+        disabled: runningAll || sendingReqId !== null,
+        onSelect: () => openEditorRunner('dataset')
+      },
+      {
+        label: 'Dependency Chain…',
+        icon: 'layers',
+        disabled: runningAll || sendingReqId !== null,
+        onSelect: () => openEditorRunner('chain')
+      },
+      {
+        label: 'Workspace .http Suite…',
+        icon: 'folder',
+        disabled: runningAll || sendingReqId !== null,
+        onSelect: () => openEditorRunner('workspace')
+      },
+      { kind: 'separator' },
+      {
+        label: 'Import cURL…',
+        icon: 'terminal',
+        disabled: isReadOnly || runningAll,
+        onSelect: () => {
+          curlErr.style.display = 'none'
+          curlErr.textContent = ''
+          curlDialog.showModal()
+        }
+      }
+    ]
   })
-  headActions.append(runAllBtn, curlBtn)
+  headActions.append(runAllBtn, runnerMenu.wrap)
   head.append(headTop, headActions)
+
+  const upstreamChain = getUpstreamChainIndices(httpDoc, selectedReqIdx)
+  if (upstreamChain.length > 1 && !runningAll) {
+    const chainBtn = document.createElement('button')
+    chainBtn.type = 'button'
+    chainBtn.className = 'sm ghost'
+    chainBtn.style.cssText = 'inline-size:100%;justify-content:space-between;'
+    chainBtn.disabled = sendingReqId !== null
+    chainBtn.title = `Run ${upstreamChain.length} chained requests ending with "${activeRequest().name}"`
+    const cLeft = document.createElement('span')
+    cLeft.className = 'row'
+    cLeft.append(createIcon('layers', 13))
+    const cTxt = document.createElement('span')
+    cTxt.textContent = 'Run Chain'
+    cLeft.append(cTxt)
+    const cBadge = document.createElement('span')
+    cBadge.className = 'badge m-PUT'
+    cBadge.textContent = `${upstreamChain.length} steps`
+    chainBtn.append(cLeft, cBadge)
+    chainBtn.addEventListener('click', () => void runUpstreamChainForSelected())
+    head.append(chainBtn)
+  }
 
   if (lastCollectionRun && !runningAll) {
     const passN = lastCollectionRun.items.filter((x) => x.ok).length
@@ -1528,6 +1959,17 @@ function renderTopBar(): void {
     row1.append(roBadge)
   }
 
+  const cmdBtn = document.createElement('button')
+  cmdBtn.type = 'button'
+  cmdBtn.className = 'sm cmd-trigger'
+  cmdBtn.setAttribute('aria-label', 'Open Command Palette (Ctrl/Cmd + K)')
+  cmdBtn.title = 'Command Palette (Ctrl/Cmd + K)'
+  cmdBtn.append(createIcon('command', 13))
+  const cmdKbd = document.createElement('kbd')
+  cmdKbd.textContent = 'K'
+  cmdBtn.append(cmdKbd)
+  cmdBtn.addEventListener('click', () => editorCommandPalette.open())
+
   const envSel = document.createElement('select')
   envSel.setAttribute('aria-label', 'Active environment')
   envSel.title = 'Worktree environment (.env / http-client.env.json / custom)'
@@ -1536,12 +1978,19 @@ function renderTopBar(): void {
     try {
       await orca.plugin.request('env.select', { name: envSel.value })
       if (workspace) workspace = { ...workspace, activeEnv: envSel.value }
+      syncEnvMatrixButton()
       updateUrlPreview()
       showToast(`Switched environment to ${envSel.value}`, 'ok')
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to switch environment', 'err')
     }
   })
+
+  const envMatrixBtn = document.createElement('button')
+  envMatrixBtn.type = 'button'
+  envMatrixBtn.className = 'sm ghost'
+  envMatrixBtnEl = envMatrixBtn
+  envMatrixBtn.addEventListener('click', () => openEditorEnvMatrix())
 
   const undoBtn = createIconButton({
     icon: 'undo',
@@ -1584,12 +2033,43 @@ function renderTopBar(): void {
     triggerClass: 'ghost icon-btn',
     items: [
       {
-        label: 'Generate Code…',
+        label: 'Generate Code (14 Languages)…',
+        icon: 'code',
         onSelect: () => openCodegenDialog()
       },
       {
         label: 'Export CI Test (.mjs)…',
+        icon: 'terminal',
         onSelect: () => openCiExportDialog()
+      },
+      { kind: 'separator' },
+      {
+        label: 'Export OpenAPI 3.1 (.json)',
+        icon: 'download',
+        onSelect: () => void exportSuiteFormat('openapi')
+      },
+      {
+        label: 'Export Postman v2.1 (.json)',
+        icon: 'download',
+        onSelect: () => void exportSuiteFormat('postman')
+      },
+      {
+        label: 'Export HAR 1.2 (.har.json)',
+        icon: 'download',
+        onSelect: () => void exportSuiteFormat('har')
+      },
+      { kind: 'separator' },
+      {
+        label: 'OpenAPI 2-Way Sync & Validator',
+        icon: 'shieldCheck',
+        onSelect: () => {
+          openApiPanelOpen = true
+          resTab = 'contract'
+          narrowPane = 'response'
+          split.dataset.narrowPane = narrowPane
+          renderTopBar()
+          renderResponsePane()
+        }
       },
       {
         label: 'Duplicate Request',
@@ -1635,7 +2115,7 @@ function renderTopBar(): void {
     ]
   })
 
-  row1.append(envSel, undoBtn, redoBtn, overflowMenu.wrap)
+  row1.append(cmdBtn, envSel, envMatrixBtn, undoBtn, redoBtn, overflowMenu.wrap)
 
   // Row 2: Colored Method + URL + Single Primary Send CTA
   const row2 = document.createElement('div')
@@ -3204,6 +3684,9 @@ function renderBenchmarkPanel(content: HTMLElement): void {
   }
 
   const b = lastBenchmark
+  const reqId = activeRequest().id
+  const baseline = benchmarkBaselineByReqId.get(reqId)
+
   const grid = document.createElement('div')
   grid.className = 'card'
   grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:10px;'
@@ -3232,11 +3715,103 @@ function renderBenchmarkPanel(content: HTMLElement): void {
   }
   content.append(grid)
 
+  // Latency Distribution Histogram
+  if (b.histogram && b.histogram.length > 0) {
+    const histCard = document.createElement('div')
+    histCard.className = 'card stack-sm'
+    const hTitle = document.createElement('strong')
+    hTitle.style.fontSize = '0.76rem'
+    hTitle.textContent = 'Latency Distribution'
+    histCard.append(hTitle)
+
+    const wf = document.createElement('div')
+    wf.className = 'waterfall'
+    const maxCount = Math.max(1, ...b.histogram.map((h) => h.count))
+    for (const bucket of b.histogram) {
+      const lbl = document.createElement('span')
+      lbl.className = 'mono muted'
+      lbl.textContent = bucket.bucketLabel
+
+      const track = document.createElement('div')
+      track.className = 'wf-track'
+      const bar = document.createElement('div')
+      bar.className = 'wf-bar'
+      bar.style.inlineSize = `${Math.max(2, Math.round((bucket.count / maxCount) * 100))}%`
+      bar.style.background = 'var(--as-primary)'
+      track.append(bar)
+
+      const val = document.createElement('span')
+      val.className = 'mono'
+      const pct = b.totalRequests > 0 ? Math.round((bucket.count / b.totalRequests) * 100) : 0
+      val.textContent = `${bucket.count} (${pct}%)`
+
+      wf.append(lbl, track, val)
+    }
+    histCard.append(wf)
+    content.append(histCard)
+  }
+
+  // Baseline Regression Compare
+  if (baseline) {
+    const cmpCard = document.createElement('div')
+    cmpCard.className = 'card stack-sm'
+    const cHead = document.createElement('div')
+    cHead.className = 'row wrap'
+    const cTitle = document.createElement('strong')
+    cTitle.className = 'grow'
+    cTitle.style.fontSize = '0.76rem'
+    cTitle.textContent = 'Baseline Regression Compare'
+    const clrBase = document.createElement('button')
+    clrBase.type = 'button'
+    clrBase.className = 'sm ghost'
+    clrBase.textContent = 'Clear Baseline'
+    clrBase.addEventListener('click', () => {
+      benchmarkBaselineByReqId.delete(reqId)
+      renderResponsePane()
+    })
+    cHead.append(cTitle, clrBase)
+    cmpCard.append(cHead)
+
+    const deltaRow = document.createElement('div')
+    deltaRow.className = 'row wrap'
+    const addDelta = (label: string, curVal: number, baseVal: number, unit: string, higherIsBetter: boolean) => {
+      const diff = Number((curVal - baseVal).toFixed(1))
+      const sign = diff > 0 ? '+' : ''
+      const improved = higherIsBetter ? diff >= 0 : diff <= 0
+      const pill = document.createElement('span')
+      pill.className = `badge ${diff === 0 ? 'm-HEAD' : improved ? 'st-2xx' : 'st-5xx'}`
+      pill.textContent = `${label}: ${sign}${diff}${unit}`
+      pill.title = `Current ${curVal}${unit} vs baseline ${baseVal}${unit}`
+      deltaRow.append(pill)
+    }
+    addDelta('p50', b.p50Ms, baseline.p50Ms, 'ms', false)
+    addDelta('p95', b.p95Ms, baseline.p95Ms, 'ms', false)
+    addDelta('p99', b.p99Ms, baseline.p99Ms, 'ms', false)
+    addDelta('RPS', b.rps, baseline.rps, ' req/s', true)
+    cmpCard.append(deltaRow)
+    content.append(cmpCard)
+  }
+
+  const benchActions = document.createElement('div')
+  benchActions.className = 'row wrap'
+  const saveBaseBtn = document.createElement('button')
+  saveBaseBtn.type = 'button'
+  saveBaseBtn.className = 'sm'
+  saveBaseBtn.append(createIcon('pin', 12))
+  const sbTxt = document.createElement('span')
+  sbTxt.textContent = baseline ? 'Update Baseline' : 'Save Baseline'
+  saveBaseBtn.append(sbTxt)
+  saveBaseBtn.addEventListener('click', () => {
+    benchmarkBaselineByReqId.set(reqId, structuredClone(b))
+    showToast('Benchmark baseline saved for regression comparison', 'ok')
+    renderResponsePane()
+  })
+  benchActions.append(saveBaseBtn)
+
   if (activeRun()) {
     const optBtn = document.createElement('button')
     optBtn.type = 'button'
     optBtn.className = 'sm'
-    optBtn.style.alignSelf = 'flex-start'
     optBtn.append(createIcon('sparkle', 13))
     const ot = document.createElement('span')
     ot.textContent = 'Ask Agent to Optimize Latency'
@@ -3247,8 +3822,279 @@ function renderBenchmarkPanel(content: HTMLElement): void {
         `Benchmark (${b.totalRequests} reqs, c=${b.concurrency}): ${b.rps} req/s, avg=${b.avgMs}ms, p50=${b.p50Ms}ms, p95=${b.p95Ms}ms, p99=${b.p99Ms}ms, errors=${b.errorCount}.`
       )
     )
-    content.append(optBtn)
+    benchActions.append(optBtn)
   }
+  content.append(benchActions)
+}
+
+function renderSearchHighlightedText(
+  pre: HTMLPreElement,
+  text: string,
+  query: string,
+  activeIdx: number
+): void {
+  pre.textContent = ''
+  if (!query) {
+    pre.textContent = text
+    return
+  }
+  const lowText = text.toLowerCase()
+  const lowQ = query.toLowerCase()
+  const qLen = lowQ.length
+  let pos = 0
+  let matchIdx = 0
+  let activeMark: HTMLElement | null = null
+
+  while (pos < text.length) {
+    const found = lowText.indexOf(lowQ, pos)
+    if (found === -1) {
+      pre.append(document.createTextNode(text.slice(pos)))
+      break
+    }
+    if (found > pos) {
+      pre.append(document.createTextNode(text.slice(pos, found)))
+    }
+    const mark = document.createElement('mark')
+    mark.textContent = text.slice(found, found + qLen)
+    if (matchIdx === activeIdx) {
+      mark.style.cssText =
+        'background:var(--as-primary);color:var(--as-primary-fg);border-radius:2px;padding:0 1px;'
+      activeMark = mark
+    } else {
+      mark.style.cssText = 'background:var(--as-warn-bg);color:var(--as-fg);border-radius:2px;'
+    }
+    pre.append(mark)
+    matchIdx += 1
+    pos = found + qLen
+    if (matchIdx >= 2000) {
+      pre.append(document.createTextNode(text.slice(pos)))
+      break
+    }
+  }
+  if (activeMark) {
+    activeMark.scrollIntoView({ block: 'nearest' })
+  }
+}
+
+function renderOpenApiContractSection(
+  content: HTMLElement,
+  req: HttpRequestBlock,
+  r?: HttpResponseRecord,
+  entry?: HistoryEntry
+): void {
+  const det = document.createElement('details')
+  det.className = 'section-disclosure'
+  det.open = openApiPanelOpen
+  det.addEventListener('toggle', () => {
+    openApiPanelOpen = det.open
+  })
+
+  const validation =
+    openApiSpecText.trim() && r
+      ? validateResponseAgainstOpenApi(
+          openApiSpecText,
+          req.method,
+          entry?.resolvedUrl || req.url,
+          r.status,
+          r.body,
+          r.contentType
+        )
+      : null
+
+  const sum = document.createElement('summary')
+  sum.append(createIcon('shieldCheck', 14))
+  const sTitle = document.createElement('span')
+  sTitle.className = 'grow'
+  sTitle.textContent = openApiSpecTitle
+    ? `OpenAPI Schema · ${openApiSpecTitle}`
+    : 'OpenAPI 2-Way Sync & Schema Validator'
+  sum.append(sTitle)
+
+  if (validation) {
+    const vb = document.createElement('span')
+    vb.className = `badge ${!validation.matched ? 'm-HEAD' : validation.valid ? 'st-2xx' : 'st-5xx'}`
+    vb.textContent = !validation.matched
+      ? 'Unmatched'
+      : validation.valid
+        ? 'Valid'
+        : `Drift (${validation.issues.length})`
+    sum.append(vb)
+  }
+
+  const bodyBox = document.createElement('div')
+  bodyBox.className = 'section-body'
+
+  const urlRow = document.createElement('div')
+  urlRow.className = 'row wrap'
+  const uInp = document.createElement('input')
+  uInp.type = 'text'
+  uInp.className = 'mono grow'
+  uInp.style.minInlineSize = '150px'
+  uInp.value = openApiSpecUrl
+  uInp.placeholder = 'https://api.example.com/openapi.json or {{baseUrl}}/openapi.yaml'
+  uInp.setAttribute('aria-label', 'OpenAPI specification URL')
+  uInp.addEventListener('input', () => {
+    openApiSpecUrl = uInp.value
+  })
+
+  const fetchBtn = document.createElement('button')
+  fetchBtn.type = 'button'
+  fetchBtn.className = 'sm'
+  fetchBtn.disabled = openApiFetching
+  fetchBtn.append(createIcon(openApiFetching ? 'spinner' : 'globe', 13))
+  const fTxt = document.createElement('span')
+  fTxt.textContent = openApiFetching ? 'Fetching…' : 'Fetch URL'
+  fetchBtn.append(fTxt)
+  fetchBtn.addEventListener('click', async () => {
+    const target = openApiSpecUrl.trim()
+    if (!target) {
+      showToast('Enter an OpenAPI URL first.', 'warn')
+      uInp.focus()
+      return
+    }
+    openApiFetching = true
+    openApiPanelOpen = true
+    renderResponsePane()
+    try {
+      const res = await orca.plugin.request('openapi.fetchUrl', {
+        url: target,
+        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+      })
+      openApiSpecText = res.specText
+      openApiSpecTitle = res.version ? `${res.title} v${res.version}` : res.title
+      showToast(`Loaded OpenAPI spec: ${openApiSpecTitle} (${plural(res.endpointCount, 'endpoint')})`, 'ok')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to fetch OpenAPI URL', 'err')
+    } finally {
+      openApiFetching = false
+      renderResponsePane()
+    }
+  })
+
+  const syncBtn = document.createElement('button')
+  syncBtn.type = 'button'
+  syncBtn.className = 'sm'
+  syncBtn.disabled = isReadOnly || runningAll || !openApiSpecText.trim()
+  syncBtn.title = '2-way sync endpoints into this .http file without erasing manual assertions or scripts'
+  syncBtn.textContent = '2-Way Sync .http'
+  syncBtn.addEventListener('click', () => {
+    try {
+      const diff = syncOpenApiIntoHttpDoc(httpDoc, openApiSpecText)
+      commitDoc(diff.doc)
+      normalizeDocAndSelection(activeRequest().id)
+      render()
+      showToast(
+        `OpenAPI synced: +${diff.added} added, ${diff.updated} updated, ${diff.preserved} preserved`,
+        'ok'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'OpenAPI sync failed', 'err')
+    }
+  })
+
+  urlRow.append(uInp, fetchBtn, syncBtn)
+  bodyBox.append(urlRow)
+
+  const pasteId = nextUid('oa-spec-ta')
+  const pasteLbl = document.createElement('label')
+  pasteLbl.htmlFor = pasteId
+  pasteLbl.className = 'field-label'
+  pasteLbl.textContent = 'OpenAPI 3.x / Swagger 2.0 JSON or YAML'
+  const pasteTa = document.createElement('textarea')
+  pasteTa.id = pasteId
+  pasteTa.className = 'code'
+  pasteTa.rows = 3
+  pasteTa.value = openApiSpecText
+  pasteTa.placeholder = 'Paste OpenAPI JSON/YAML here or fetch from URL above…'
+  const syncSpecDebounced = debounce(() => {
+    openApiSpecText = pasteTa.value
+    openApiSpecTitle = ''
+    renderResponsePane()
+  }, 400)
+  pasteTa.addEventListener('input', syncSpecDebounced)
+  bodyBox.append(pasteLbl, pasteTa)
+
+  if (validation) {
+    const valCard = document.createElement('div')
+    valCard.className = 'inline-result stack-sm'
+
+    const vHead = document.createElement('div')
+    vHead.className = 'row wrap'
+    const vStatus = document.createElement('span')
+    vStatus.className = `badge ${!validation.matched ? 'm-HEAD' : validation.valid ? 'st-2xx' : 'st-5xx'}`
+    vStatus.textContent = !validation.matched
+      ? 'No matching route'
+      : validation.valid
+        ? 'Schema Valid'
+        : `${plural(validation.issues.length, 'drift issue')}`
+    const vSum = document.createElement('span')
+    vSum.className = 'mono muted grow'
+    vSum.style.fontSize = '0.73rem'
+    vSum.textContent = validation.operationLabel
+      ? `${validation.operationLabel} — ${validation.summary}`
+      : validation.summary
+    vHead.append(vStatus, vSum)
+    valCard.append(vHead)
+
+    if (validation.issues.length > 0) {
+      for (const issue of validation.issues.slice(0, 30)) {
+        const line = document.createElement('div')
+        line.className = 'mono'
+        line.style.cssText = 'font-size:0.73rem;color:var(--as-err);'
+        line.textContent = `• ${issue.path} [${issue.keyword}]: ${issue.message}`
+        valCard.append(line)
+      }
+      if (validation.issues.length > 30) {
+        valCard.append(renderTruncationNotice(30, validation.issues.length, 'schema issues'))
+      }
+
+      if (entry) {
+        const fixDriftBtn = document.createElement('button')
+        fixDriftBtn.type = 'button'
+        fixDriftBtn.className = 'sm primary'
+        fixDriftBtn.style.alignSelf = 'flex-start'
+        fixDriftBtn.append(createIcon('sparkle', 13))
+        const fdTxt = document.createElement('span')
+        fdTxt.textContent = 'Fix Drift with Agent'
+        fixDriftBtn.append(fdTxt)
+        fixDriftBtn.addEventListener('click', async () => {
+          fixDriftBtn.disabled = true
+          try {
+            let matchedRoute: DiscoveredRoute | null = null
+            try {
+              const scan = await orca.plugin.request('routes.scan', undefined)
+              matchedRoute = matchRouteSourceForRequest(
+                scan.routes,
+                req.method,
+                entry.resolvedUrl || req.url
+              )
+            } catch {
+              matchedRoute = null
+            }
+            const routeLine = matchedRoute
+              ? `Matched backend route handler: ${matchedRoute.framework} ${matchedRoute.method} ${matchedRoute.path} in ${matchedRoute.sourceFile}.\n`
+              : ''
+            const issueLines = validation.issues
+              .slice(0, 15)
+              .map((iss, idx) => `${idx + 1}. ${iss.path} [${iss.keyword}]: ${iss.message}`)
+              .join('\n')
+            const instruction =
+              `OpenAPI schema drift detected for ${validation.operationLabel || `${req.method} ${req.url}`}:\n` +
+              routeLine +
+              `Issues:\n${issueLines}\nAlign the API handler or OpenAPI contract to resolve this schema drift.`
+            stageAgentHandoff('contract', instruction, entry)
+          } finally {
+            if (fixDriftBtn.isConnected) fixDriftBtn.disabled = false
+          }
+        })
+        valCard.append(fixDriftBtn)
+      }
+    }
+    bodyBox.append(valCard)
+  }
+
+  det.append(sum, bodyBox)
+  content.append(det)
 }
 
 function renderResponsePane(): void {
@@ -3268,7 +4114,7 @@ function renderResponsePane(): void {
   }
 
   const curRun = activeRun()
-  if (!curRun && resTab !== 'benchmark') {
+  if (!curRun && resTab !== 'benchmark' && resTab !== 'contract') {
     const empty = document.createElement('div')
     empty.className = 'empty-state'
     const strong = document.createElement('strong')
@@ -3280,7 +4126,7 @@ function renderResponsePane(): void {
     line1.append(kbd, document.createTextNode(' to execute via Node (zero CORS limits).'))
     const line2 = document.createElement('span')
     line2.textContent =
-      'Switch Body to GraphQL for schema introspection, or click Run All to chain # @set variables.'
+      'Switch Body to GraphQL for schema introspection, or press Ctrl/Cmd + K for commands & runners.'
     const benchShortcut = document.createElement('button')
     benchShortcut.type = 'button'
     benchShortcut.className = 'sm'
@@ -3294,14 +4140,14 @@ function renderResponsePane(): void {
     return
   }
 
-  if (!curRun && resTab === 'benchmark') {
+  if (!curRun && (resTab === 'benchmark' || resTab === 'contract')) {
     const head = document.createElement('div')
     head.className = 'pane-head'
     const row = document.createElement('div')
     row.className = 'row'
     const title = document.createElement('strong')
     title.className = 'grow'
-    title.textContent = 'Load Benchmark'
+    title.textContent = resTab === 'benchmark' ? 'Load Benchmark' : 'OpenAPI Sync & Contracts'
     const backBtn = document.createElement('button')
     backBtn.type = 'button'
     backBtn.className = 'sm ghost'
@@ -3314,7 +4160,11 @@ function renderResponsePane(): void {
     head.append(row)
     const content = document.createElement('div')
     content.className = 'scroll pane-body'
-    renderBenchmarkPanel(content)
+    if (resTab === 'benchmark') {
+      renderBenchmarkPanel(content)
+    } else {
+      renderOpenApiContractSection(content, activeRequest())
+    }
     resPane.append(head, content)
     return
   }
@@ -3483,7 +4333,6 @@ function renderResponsePane(): void {
     if (r.isBinary) {
       const binCard = document.createElement('div')
       binCard.className = 'card stack'
-      binCard.style.alignItems = 'flex-start'
       const bMeta = document.createElement('div')
       bMeta.className = 'row wrap'
       const binBadge = document.createElement('span')
@@ -3497,43 +4346,51 @@ function renderResponsePane(): void {
         .toLowerCase()
       ctEl.textContent = cleanMime || 'application/octet-stream'
       const szEl = document.createElement('span')
-      szEl.className = 'mono muted'
+      szEl.className = 'mono muted grow'
       szEl.textContent = formatBytes(r.sizeBytes)
       bMeta.append(binBadge, ctEl, szEl)
+
+      if (r.bodyBase64) {
+        const hexToggle = document.createElement('button')
+        hexToggle.type = 'button'
+        hexToggle.className = 'sm ghost'
+        hexToggle.setAttribute('aria-pressed', String(binaryShowHex))
+        hexToggle.textContent = binaryShowHex ? 'Preview' : 'Hex Dump'
+        hexToggle.addEventListener('click', () => {
+          binaryShowHex = !binaryShowHex
+          renderResponsePane()
+        })
+
+        const dlBtn = document.createElement('button')
+        dlBtn.type = 'button'
+        dlBtn.className = 'sm'
+        dlBtn.append(createIcon('download', 12))
+        const dlTxt = document.createElement('span')
+        dlTxt.textContent = 'Download'
+        dlBtn.append(dlTxt)
+        dlBtn.addEventListener('click', () => {
+          const ext = cleanMime.split('/')[1]?.replace(/[^a-z0-9]/gi, '') || 'bin'
+          void downloadResponseBody(r.bodyBase64!, cleanMime, `response.${ext}`, true)
+        })
+        bMeta.append(hexToggle, dlBtn)
+      }
       binCard.append(bMeta)
 
       const isRasterImg = /^image\/(png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)$/i.test(
         cleanMime
       )
-      if (r.bodyBase64 && isRasterImg) {
+      if (r.bodyBase64 && binaryShowHex) {
+        binCard.append(renderHexDumpView(r.bodyBase64, true))
+      } else if (r.bodyBase64 && isRasterImg) {
         const img = document.createElement('img')
         img.alt = 'Response image preview'
         img.src = `data:${cleanMime};base64,${r.bodyBase64}`
         img.style.cssText =
           'max-inline-size:100%;max-block-size:360px;border-radius:var(--as-radius);border:1px solid var(--as-border);display:block;'
         binCard.append(img)
-      }
-      if (r.bodyBase64 && orca.files?.saveAs) {
-        const dlBtn = document.createElement('button')
-        dlBtn.type = 'button'
-        dlBtn.className = 'sm'
-        dlBtn.textContent = 'Save Binary File…'
-        dlBtn.addEventListener('click', async () => {
-          try {
-            const raw = atob(r.bodyBase64!)
-            const arr = new Uint8Array(raw.length)
-            for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i)
-            await orca.files!.saveAs({
-              suggestedName: 'response.bin',
-              mimeType: cleanMime || 'application/octet-stream',
-              data: arr
-            })
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : 'Failed to save binary file', 'err')
-          }
-        })
-        binCard.append(dlBtn)
-      } else if (!r.bodyBase64) {
+      } else if (r.bodyBase64) {
+        binCard.append(renderHexDumpView(r.bodyBase64, true))
+      } else {
         const capNote = document.createElement('div')
         capNote.className = 'muted'
         capNote.textContent =
@@ -3552,30 +4409,42 @@ function renderResponsePane(): void {
         content.append(trunc)
       }
 
+      const ctLow = (r.contentType || '').toLowerCase()
+      const formattedJson = tryFormatJson(r.body)
+      const isHtmlOrSvg =
+        ctLow.includes('html') ||
+        ctLow.includes('svg') ||
+        /^\s*(?:<!doctype\s+html|<html\b|<svg\b|<\?xml[\s\S]*?<svg\b)/i.test(r.body)
+      const parsedTable = parseCsvPreviewRows(r.body, 500, r.contentType)
+
+      let effectiveMode: ResBodyMode = resBodyMode
+      if (effectiveMode === 'preview' && !isHtmlOrSvg) effectiveMode = 'pretty'
+      if (effectiveMode === 'table' && !parsedTable) effectiveMode = 'pretty'
+
       const tools = document.createElement('div')
       tools.className = 'row wrap'
 
       const fmtSeg = document.createElement('div')
       fmtSeg.className = 'segmented'
-      const prettyBtn = document.createElement('button')
-      prettyBtn.type = 'button'
-      prettyBtn.setAttribute('aria-pressed', String(prettyJson))
-      prettyBtn.textContent = 'Pretty'
-      prettyBtn.addEventListener('click', () => {
-        if (prettyJson) return
-        prettyJson = true
-        renderResponsePane()
-      })
-      const rawBtn = document.createElement('button')
-      rawBtn.type = 'button'
-      rawBtn.setAttribute('aria-pressed', String(!prettyJson))
-      rawBtn.textContent = 'Raw'
-      rawBtn.addEventListener('click', () => {
-        if (!prettyJson) return
-        prettyJson = false
-        renderResponsePane()
-      })
-      fmtSeg.append(prettyBtn, rawBtn)
+      const modeChoices: { id: ResBodyMode; label: string }[] = [
+        { id: 'pretty', label: 'Pretty' },
+        { id: 'raw', label: 'Raw' },
+        ...(isHtmlOrSvg ? [{ id: 'preview' as const, label: 'Preview' }] : []),
+        ...(parsedTable ? [{ id: 'table' as const, label: 'Table' }] : []),
+        { id: 'hex', label: 'Hex' }
+      ]
+      for (const m of modeChoices) {
+        const b = document.createElement('button')
+        b.type = 'button'
+        b.setAttribute('aria-pressed', String(effectiveMode === m.id))
+        b.textContent = m.label
+        b.addEventListener('click', () => {
+          if (effectiveMode === m.id) return
+          resBodyMode = m.id
+          renderResponsePane()
+        })
+        fmtSeg.append(b)
+      }
 
       const copyBtn = document.createElement('button')
       copyBtn.type = 'button'
@@ -3586,147 +4455,291 @@ function renderResponsePane(): void {
         showToast('Response body copied', 'ok')
       })
 
-      const saveBtn = document.createElement('button')
-      saveBtn.type = 'button'
-      saveBtn.className = 'sm ghost'
-      saveBtn.textContent = 'Save…'
-      saveBtn.addEventListener('click', async () => {
-        if (!orca.files?.saveAs) {
-          showToast('Save dialog is available in Orca desktop.', 'info')
-          return
-        }
-        try {
-          const isJson = r.contentType.toLowerCase().includes('json')
-          await orca.files.saveAs({
-            suggestedName: isJson ? 'response.json' : 'response.txt',
-            mimeType: isJson ? 'application/json' : 'text/plain',
-            data: prettyJson ? tryFormatJson(r.body).formatted : r.body
-          })
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : 'Failed to save response', 'err')
-        }
+      const dlBtn = document.createElement('button')
+      dlBtn.type = 'button'
+      dlBtn.className = 'sm ghost'
+      dlBtn.append(createIcon('download', 12))
+      const dlTxt = document.createElement('span')
+      dlTxt.textContent = 'Download'
+      dlBtn.append(dlTxt)
+      dlBtn.addEventListener('click', () => {
+        const ext = formattedJson.isJson
+          ? 'json'
+          : ctLow.includes('html')
+            ? 'html'
+            : ctLow.includes('svg')
+              ? 'svg'
+              : ctLow.includes('csv')
+                ? 'csv'
+                : 'txt'
+        const bodyOut = effectiveMode === 'pretty' && formattedJson.isJson ? formattedJson.formatted : r.body
+        void downloadResponseBody(bodyOut, r.contentType || 'text/plain', `response.${ext}`, false)
       })
 
-      const searchInp = document.createElement('input')
-      searchInp.type = 'search'
-      searchInp.placeholder = 'Filter response lines…'
-      searchInp.setAttribute('aria-label', 'Filter response lines')
-      searchInp.value = responseSearch
-      searchInp.style.flex = '1 1 120px'
-      resSearchInputEl = searchInp
-      tools.append(fmtSeg, copyBtn, saveBtn, searchInp)
+      tools.append(fmtSeg, copyBtn, dlBtn)
+
+      if (formattedJson.isJson) {
+        const rootName = (activeRequest().name || 'Response').replace(/[^A-Za-z0-9]/g, '') || 'Response'
+        const copySchema = async (fmt: ResponseSchemaFormat, label: string) => {
+          try {
+            const generated = generateResponseSchema(fmt, r.body, rootName)
+            await copyText(generated)
+            showToast(`Copied ${label} to clipboard`, 'ok')
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : `Failed to generate ${label}`, 'err')
+          }
+        }
+        const schemaMenu = createPopupMenu({
+          triggerIcon: 'code',
+          triggerLabel: 'Schema',
+          triggerTrailingIcon: 'chevronDown',
+          triggerAriaLabel: 'Generate TypeScript, Zod, or JSON Schema from response',
+          triggerClass: 'sm ghost',
+          items: [
+            {
+              label: 'Copy TypeScript Interface',
+              onSelect: () => void copySchema('typescript', 'TypeScript Interface')
+            },
+            {
+              label: 'Copy Zod Schema',
+              onSelect: () => void copySchema('zod', 'Zod Schema')
+            },
+            {
+              label: 'Copy JSON Schema (2020-12)',
+              onSelect: () => void copySchema('json-schema', 'JSON Schema')
+            }
+          ]
+        })
+        tools.append(schemaMenu.wrap)
+      }
+
       content.append(tools)
 
-      const fullText = prettyJson ? tryFormatJson(r.body).formatted : r.body
-      const cachedLines = fullText.split('\n')
-
-      // Click-to-Assert & Click-to-Capture action bar for selected JSON leaf
-      const pickBarSlot = document.createElement('div')
-      const renderPickBar = () => {
-        pickBarSlot.textContent = ''
-        if (!pickedJsonLeaf) return
-        const leaf = pickedJsonLeaf
-        const bar = document.createElement('div')
-        bar.className = 'json-action-bar'
-
-        const pathCode = document.createElement('code')
-        pathCode.className = 'mono truncate'
-        pathCode.style.maxInlineSize = '240px'
-        pathCode.title = `${leaf.path} = ${leaf.displayValue}`
-        pathCode.textContent = `${leaf.path} = ${leaf.displayValue.slice(0, 28)}`
-
-        const assertEqBtn = document.createElement('button')
-        assertEqBtn.type = 'button'
-        assertEqBtn.className = 'sm'
-        assertEqBtn.textContent = '+ Assert =='
-        assertEqBtn.disabled = isReadOnly || runningAll
-        assertEqBtn.addEventListener('click', () => {
-          const valLiteral = /\s/.test(leaf.displayValue)
-            ? JSON.stringify(leaf.displayValue)
-            : leaf.displayValue
-          const ruleRaw = `json ${leaf.path} == ${valLiteral}`
-          updateActiveRequest((item) => ({
-            ...item,
-            expects: [...item.expects, parseExpectRule(ruleRaw)]
-          }))
-          reqTab = 'tests'
-          renderRequestPane()
-          showToast(`Added # @expect ${ruleRaw}`, 'ok')
-        })
-
-        const assertExBtn = document.createElement('button')
-        assertExBtn.type = 'button'
-        assertExBtn.className = 'sm ghost'
-        assertExBtn.textContent = '+ Exists'
-        assertExBtn.disabled = isReadOnly || runningAll
-        assertExBtn.addEventListener('click', () => {
-          const ruleRaw = `json ${leaf.path} exists`
-          updateActiveRequest((item) => ({
-            ...item,
-            expects: [...item.expects, parseExpectRule(ruleRaw)]
-          }))
-          reqTab = 'tests'
-          renderRequestPane()
-          showToast(`Added # @expect ${ruleRaw}`, 'ok')
-        })
-
-        const capBtn = document.createElement('button')
-        capBtn.type = 'button'
-        capBtn.className = 'sm'
-        capBtn.textContent = `+ Capture {{${leaf.suggestedVar}}}`
-        capBtn.disabled = isReadOnly || runningAll
-        capBtn.addEventListener('click', () => {
-          const capRaw = `${leaf.suggestedVar} = ${leaf.path}`
-          updateActiveRequest((item) => ({
-            ...item,
-            captures: [
-              ...(item.captures || []),
-              { raw: capRaw, varName: leaf.suggestedVar, jsonPath: leaf.path }
-            ]
-          }))
-          reqTab = 'tests'
-          renderRequestPane()
-          showToast(`Added # @set ${capRaw}`, 'ok')
-        })
-
-        const cpBtn = document.createElement('button')
-        cpBtn.type = 'button'
-        cpBtn.className = 'sm ghost'
-        cpBtn.textContent = 'Copy Path'
-        cpBtn.addEventListener('click', async () => {
-          await copyText(leaf.path)
-          showToast(`Copied ${leaf.path}`, 'ok')
-        })
-
-        const closePick = createIconButton({
-          icon: 'close',
-          label: 'Close JSON field actions',
-          onClick: () => {
-            pickedJsonLeaf = null
-            renderPickBar()
+      if (effectiveMode === 'preview' && isHtmlOrSvg) {
+        content.append(renderSandboxedHtmlPreview(r.body, r.contentType))
+      } else if (effectiveMode === 'table' && parsedTable) {
+        content.append(
+          renderSortableDataTable(
+            parsedTable.headers,
+            parsedTable.rows,
+            activeRequest().name || 'Response Table',
+            parsedTable.truncated
+          )
+        )
+      } else if (effectiveMode === 'hex') {
+        content.append(renderHexDumpView(r.body, false))
+      } else {
+        const baseText = effectiveMode === 'pretty' ? formattedJson.formatted : r.body
+        let parsedJsonRoot: unknown = undefined
+        if (formattedJson.isJson) {
+          try {
+            parsedJsonRoot = JSON.parse(r.body)
+          } catch {
+            parsedJsonRoot = undefined
           }
-        })
+        }
 
-        bar.append(pathCode, assertEqBtn, assertExBtn, capBtn, cpBtn, closePick)
-        pickBarSlot.append(bar)
-      }
-      renderPickBar()
-      content.append(pickBarSlot)
+        let currentDisplayText = baseText
+        let activeSearchQuery = ''
+        let activeSearchIdx = -1
 
-      const pre = document.createElement('pre')
-      pre.className = 'code-view'
-      pre.style.flex = '1 1 auto'
+        // Optional JSONPath live filter bar for JSON responses
+        if (formattedJson.isJson && parsedJsonRoot !== undefined) {
+          const jpRow = document.createElement('div')
+          jpRow.className = 'filter-bar'
+          const jpInp = document.createElement('input')
+          jpInp.type = 'text'
+          jpInp.className = 'mono grow'
+          jpInp.style.minInlineSize = '150px'
+          jpInp.value = resJsonPathQuery
+          jpInp.placeholder = 'JSONPath filter (e.g. $.items[*].name, $..id, $[?(@.active==true)])'
+          jpInp.setAttribute('aria-label', 'Filter JSON response by JSONPath expression')
 
-      const renderBodyPre = () => {
-        const q = responseSearch.trim().toLowerCase()
-        if (!q) {
-          if (!fullText && r.status === 204) {
+          const jpBadge = document.createElement('span')
+          jpBadge.className = 'mono muted'
+          jpBadge.style.fontSize = '0.72rem'
+
+          const jpCopyBtn = document.createElement('button')
+          jpCopyBtn.type = 'button'
+          jpCopyBtn.className = 'sm ghost'
+          jpCopyBtn.textContent = 'Copy Matches'
+          jpCopyBtn.style.display = 'none'
+          jpCopyBtn.addEventListener('click', async () => {
+            await copyText(currentDisplayText)
+            showToast('JSONPath matches copied', 'ok')
+          })
+
+          const applyJsonPath = () => {
+            resJsonPathQuery = jpInp.value
+            const q = resJsonPathQuery.trim()
+            if (!q) {
+              jpBadge.textContent = ''
+              jpBadge.style.color = ''
+              jpCopyBtn.style.display = 'none'
+              currentDisplayText = baseText
+              renderBodyPre()
+              return
+            }
+            const evalRes = evaluateJsonPathExpression(parsedJsonRoot, q)
+            if (!evalRes.ok) {
+              jpBadge.textContent = evalRes.error || 'Invalid JSONPath'
+              jpBadge.style.color = 'var(--as-err)'
+              jpCopyBtn.style.display = 'none'
+              return
+            }
+            jpBadge.style.color = ''
+            jpBadge.textContent = plural(evalRes.matches.length, 'match', 'matches')
+            jpCopyBtn.style.display = evalRes.matches.length > 0 ? '' : 'none'
+            currentDisplayText = JSON.stringify(
+              evalRes.matches.length === 1 ? evalRes.matches[0] : evalRes.matches,
+              null,
+              2
+            )
+            renderBodyPre()
+          }
+          const debouncedJp = debounce(applyJsonPath, 150)
+          jpInp.addEventListener('input', debouncedJp)
+          jpRow.append(jpInp, jpBadge, jpCopyBtn)
+          content.append(jpRow)
+
+          if (resJsonPathQuery.trim()) {
+            const evalRes = evaluateJsonPathExpression(parsedJsonRoot, resJsonPathQuery.trim())
+            if (evalRes.ok) {
+              jpBadge.textContent = plural(evalRes.matches.length, 'match', 'matches')
+              jpCopyBtn.style.display = evalRes.matches.length > 0 ? '' : 'none'
+              currentDisplayText = JSON.stringify(
+                evalRes.matches.length === 1 ? evalRes.matches[0] : evalRes.matches,
+                null,
+                2
+              )
+            } else {
+              jpBadge.textContent = evalRes.error || 'Invalid JSONPath'
+              jpBadge.style.color = 'var(--as-err)'
+            }
+          }
+        }
+
+        // Ctrl+F Match Search Bar with counter + Prev/Next
+        const searchBar = createResponseSearchBar(
+          () => currentDisplayText,
+          (query, activeIdx) => {
+            activeSearchQuery = query
+            activeSearchIdx = activeIdx
+            renderBodyPre()
+          }
+        )
+        resSearchInputEl = searchBar.querySelector<HTMLInputElement>('input[type="search"]')
+        content.append(searchBar)
+
+        // Click-to-Assert & Click-to-Capture action bar for selected JSON leaf
+        const pickBarSlot = document.createElement('div')
+        const renderPickBar = () => {
+          pickBarSlot.textContent = ''
+          if (!pickedJsonLeaf) return
+          const leaf = pickedJsonLeaf
+          const bar = document.createElement('div')
+          bar.className = 'json-action-bar'
+
+          const pathCode = document.createElement('code')
+          pathCode.className = 'mono truncate'
+          pathCode.style.maxInlineSize = '240px'
+          pathCode.title = `${leaf.path} = ${leaf.displayValue}`
+          pathCode.textContent = `${leaf.path} = ${leaf.displayValue.slice(0, 28)}`
+
+          const assertEqBtn = document.createElement('button')
+          assertEqBtn.type = 'button'
+          assertEqBtn.className = 'sm'
+          assertEqBtn.textContent = '+ Assert =='
+          assertEqBtn.disabled = isReadOnly || runningAll
+          assertEqBtn.addEventListener('click', () => {
+            const valLiteral = /\s/.test(leaf.displayValue)
+              ? JSON.stringify(leaf.displayValue)
+              : leaf.displayValue
+            const ruleRaw = `json ${leaf.path} == ${valLiteral}`
+            updateActiveRequest((item) => ({
+              ...item,
+              expects: [...item.expects, parseExpectRule(ruleRaw)]
+            }))
+            reqTab = 'tests'
+            renderRequestPane()
+            showToast(`Added # @expect ${ruleRaw}`, 'ok')
+          })
+
+          const assertExBtn = document.createElement('button')
+          assertExBtn.type = 'button'
+          assertExBtn.className = 'sm ghost'
+          assertExBtn.textContent = '+ Exists'
+          assertExBtn.disabled = isReadOnly || runningAll
+          assertExBtn.addEventListener('click', () => {
+            const ruleRaw = `json ${leaf.path} exists`
+            updateActiveRequest((item) => ({
+              ...item,
+              expects: [...item.expects, parseExpectRule(ruleRaw)]
+            }))
+            reqTab = 'tests'
+            renderRequestPane()
+            showToast(`Added # @expect ${ruleRaw}`, 'ok')
+          })
+
+          const capBtn = document.createElement('button')
+          capBtn.type = 'button'
+          capBtn.className = 'sm'
+          capBtn.textContent = `+ Capture {{${leaf.suggestedVar}}}`
+          capBtn.disabled = isReadOnly || runningAll
+          capBtn.addEventListener('click', () => {
+            const capRaw = `${leaf.suggestedVar} = ${leaf.path}`
+            updateActiveRequest((item) => ({
+              ...item,
+              captures: [
+                ...(item.captures || []),
+                { raw: capRaw, varName: leaf.suggestedVar, jsonPath: leaf.path }
+              ]
+            }))
+            reqTab = 'tests'
+            renderRequestPane()
+            showToast(`Added # @set ${capRaw}`, 'ok')
+          })
+
+          const cpBtn = document.createElement('button')
+          cpBtn.type = 'button'
+          cpBtn.className = 'sm ghost'
+          cpBtn.textContent = 'Copy Path'
+          cpBtn.addEventListener('click', async () => {
+            await copyText(leaf.path)
+            showToast(`Copied ${leaf.path}`, 'ok')
+          })
+
+          const closePick = createIconButton({
+            icon: 'close',
+            label: 'Close JSON field actions',
+            onClick: () => {
+              pickedJsonLeaf = null
+              renderPickBar()
+            }
+          })
+
+          bar.append(pathCode, assertEqBtn, assertExBtn, capBtn, cpBtn, closePick)
+          pickBarSlot.append(bar)
+        }
+        renderPickBar()
+        content.append(pickBarSlot)
+
+        const pre = document.createElement('pre')
+        pre.className = 'code-view'
+        pre.style.flex = '1 1 auto'
+
+        const renderBodyPre = () => {
+          if (activeSearchQuery) {
+            renderSearchHighlightedText(pre, currentDisplayText, activeSearchQuery, activeSearchIdx)
+            return
+          }
+          if (!currentDisplayText && r.status === 204) {
             pre.textContent = '(204 No Content)'
           } else {
             renderHighlightedJson(
               pre,
-              fullText,
-              prettyJson
+              currentDisplayText,
+              effectiveMode === 'pretty' && !resJsonPathQuery.trim()
                 ? (leaf) => {
                     pickedJsonLeaf = leaf
                     renderPickBar()
@@ -3734,18 +4747,10 @@ function renderResponsePane(): void {
                 : undefined
             )
           }
-          return
         }
-        const matching = cachedLines.filter((line) => line.toLowerCase().includes(q)).join('\n')
-        pre.textContent = matching || `No lines matching "${responseSearch}".`
-      }
-      const debouncedBodyFilter = debounce(() => {
-        responseSearch = searchInp.value
         renderBodyPre()
-      }, 160)
-      searchInp.addEventListener('input', debouncedBodyFilter)
-      renderBodyPre()
-      content.append(pre)
+        content.append(pre)
+      }
     }
   } else if (resTab === 'headers') {
     if (r.redirects.length > 0) {
@@ -3880,6 +4885,7 @@ function renderResponsePane(): void {
         onFixWithAgent: (summary) => stageAgentHandoff('contract', summary)
       })
     )
+    renderOpenApiContractSection(content, req, r, lastEntry)
   } else if (resTab === 'benchmark') {
     renderBenchmarkPanel(content)
   }
@@ -3895,10 +4901,16 @@ function render(): void {
   renderResponsePane()
 }
 
-// Keyboard shortcuts: Ctrl+Enter sends, Ctrl+L focuses URL, Ctrl+F focuses response filter, Ctrl+Z undo/redo
+// Keyboard shortcuts: Ctrl+K palette, Ctrl+Enter sends, Ctrl+L focuses URL, Ctrl+F focuses response search, Ctrl+Z undo/redo
 window.addEventListener('keydown', (e) => {
-  if (curlDialog.open || codeDialog.open || document.querySelector('dialog[open]')) return
   const mod = e.ctrlKey || e.metaKey
+  if (mod && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    if (editorCommandPalette.isOpen()) editorCommandPalette.close()
+    else editorCommandPalette.open()
+    return
+  }
+  if (curlDialog.open || codeDialog.open || document.querySelector('dialog[open]')) return
   if (mod && e.key === 'Enter') {
     e.preventDefault()
     void sendCurrentRequest()

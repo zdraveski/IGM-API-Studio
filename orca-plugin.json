@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "id": "api-studio",
   "name": "API Studio",
-  "version": "1.2.0",
-  "description": "Zero-dependency API Studio for Orca: visual .http/.rest & .graphql editors (dark + light), click-to-assert/capture JSON, OAuth 2.0 (incl. PKCE) & Proxy/mTLS, # @sleep/# @retry flows, gRPC/Protobuf unary HTTP/2, AI/LLM SSE & MCP inspector, HAR/Insomnia/OpenAPI/Postman/cURL importers, CI .mjs exporter, local mock server, and 1-click Agent handoff.",
+  "version": "2.0.0",
+  "description": "Zero-dependency API Studio for Orca: visual .http/.rest & .graphql editors, OpenAPI 2-way URL sync & live schema validator, Bruno/Hoppscotch/Postman/HAR/Insomnia/cURL import & reverse export, 14-lang codegen, AWS SigV4/Digest/OAuth2/OAuth1/JWT + gated VM scripts, gRPC 4-mode streaming/reflection/gRPC-Web, GraphQL WS subscriptions, MCP Studio, Recording Proxy, Data/Chain/Workspace runners, Response Studio, Mod+K, and Agent handoff.",
   "icon": "images/icon.png",
   "author": {
     "name": "zdraveski"

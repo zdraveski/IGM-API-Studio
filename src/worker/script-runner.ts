@@ -79,6 +79,323 @@ const VALID_VAR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/
 const VALID_HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
 const VALID_HMAC_ALGS = new Set<string>(['sha256', 'sha384', 'sha512', 'sha1', 'md5'])
 const URL_IN_TEXT_RE = /https?:\/\/[^\s`"')>]+/gi
+const ASYNC_DISABLED_MSG =
+  'Async/Promise APIs are disabled in synchronous API Studio scripts.'
+
+const REGEX_PREV_KEYWORDS = new Set<string>([
+  'return',
+  'throw',
+  'case',
+  'delete',
+  'void',
+  'typeof',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'yield',
+  'await',
+  'do',
+  'else'
+])
+
+const REGEX_PREV_PUNCT = new Set<string>([
+  '(',
+  '[',
+  '{',
+  ',',
+  ';',
+  ':',
+  '?',
+  '=',
+  '!',
+  '&',
+  '|',
+  '^',
+  '~',
+  '+',
+  '-',
+  '*',
+  '/',
+  '%',
+  '<',
+  '>',
+  '=>'
+])
+
+interface SimpleJsToken {
+  kind: 'ident' | 'punct' | 'literal'
+  value: string
+  lineBefore: boolean
+}
+
+function isIdentStart(ch: string): boolean {
+  const c = ch.charCodeAt(0)
+  return (
+    (c >= 65 && c <= 90) ||
+    (c >= 97 && c <= 122) ||
+    c === 95 ||
+    c === 36 ||
+    c === 92 ||
+    c >= 128
+  )
+}
+
+function isIdentPart(ch: string): boolean {
+  const c = ch.charCodeAt(0)
+  return isIdentStart(ch) || (c >= 48 && c <= 57)
+}
+
+/**
+ * Lightweight JS lexer used purely to reject `async` functions/arrows/methods and
+ * `for await` loops before compilation. Skips comments, strings, regexes, and scans
+ * inside template literal `${ ... }` expressions so `async` cannot be hidden there.
+ */
+function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
+  const tokens: SimpleJsToken[] = []
+  const templateBraceStack: number[] = []
+  let i = 0
+  let sawNewline = false
+
+  const canStartRegex = (): boolean => {
+    if (tokens.length === 0) return true
+    const prev = tokens[tokens.length - 1]
+    if (prev.kind === 'punct') return REGEX_PREV_PUNCT.has(prev.value)
+    if (prev.kind === 'ident') return REGEX_PREV_KEYWORDS.has(prev.value)
+    return false
+  }
+
+  const scanTemplateTail = () => {
+    while (i < src.length) {
+      const ch = src[i]
+      if (ch === '\\') {
+        i += 2
+        continue
+      }
+      if (ch === '`') {
+        i += 1
+        tokens.push({ kind: 'literal', value: '`', lineBefore: sawNewline })
+        sawNewline = false
+        return
+      }
+      if (ch === '$' && src[i + 1] === '{') {
+        i += 2
+        tokens.push({ kind: 'punct', value: '${', lineBefore: sawNewline })
+        sawNewline = false
+        templateBraceStack.push(0)
+        return
+      }
+      i += 1
+    }
+    tokens.push({ kind: 'literal', value: '`', lineBefore: sawNewline })
+    sawNewline = false
+  }
+
+  while (i < src.length) {
+    const ch = src[i]
+
+    // Whitespace
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v' || ch === '\uFEFF') {
+      i += 1
+      continue
+    }
+    if (ch === '\n' || ch === '\r') {
+      sawNewline = true
+      i += 1
+      continue
+    }
+
+    // Line comment
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2
+      while (i < src.length && src[i] !== '\n' && src[i] !== '\r') i += 1
+      continue
+    }
+
+    // Block comment
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n' || src[i] === '\r') sawNewline = true
+        i += 1
+      }
+      i += 2
+      continue
+    }
+
+    // Single / double quoted string
+    if (ch === "'" || ch === '"') {
+      const quote = ch
+      i += 1
+      while (i < src.length) {
+        if (src[i] === '\\') {
+          i += 2
+          continue
+        }
+        if (src[i] === quote || src[i] === '\n' || src[i] === '\r') {
+          if (src[i] === quote) i += 1
+          break
+        }
+        i += 1
+      }
+      tokens.push({ kind: 'literal', value: quote, lineBefore: sawNewline })
+      sawNewline = false
+      continue
+    }
+
+    // Template literal start
+    if (ch === '`') {
+      i += 1
+      scanTemplateTail()
+      continue
+    }
+
+    // Track braces inside template `${ ... }` interpolation
+    if (ch === '{' && templateBraceStack.length > 0) {
+      templateBraceStack[templateBraceStack.length - 1] += 1
+      tokens.push({ kind: 'punct', value: '{', lineBefore: sawNewline })
+      sawNewline = false
+      i += 1
+      continue
+    }
+    if (ch === '}' && templateBraceStack.length > 0) {
+      const depth = templateBraceStack[templateBraceStack.length - 1]
+      if (depth === 0) {
+        templateBraceStack.pop()
+        tokens.push({ kind: 'punct', value: '}', lineBefore: sawNewline })
+        sawNewline = false
+        i += 1
+        scanTemplateTail()
+        continue
+      }
+      templateBraceStack[templateBraceStack.length - 1] = depth - 1
+      tokens.push({ kind: 'punct', value: '}', lineBefore: sawNewline })
+      sawNewline = false
+      i += 1
+      continue
+    }
+
+    // Regex literal
+    if (ch === '/' && canStartRegex()) {
+      i += 1
+      let inClass = false
+      while (i < src.length) {
+        const c = src[i]
+        if (c === '\\') {
+          i += 2
+          continue
+        }
+        if (c === '\n' || c === '\r') break
+        if (c === '[') inClass = true
+        else if (c === ']') inClass = false
+        else if (c === '/' && !inClass) {
+          i += 1
+          while (i < src.length && /[a-z]/i.test(src[i])) i += 1
+          break
+        }
+        i += 1
+      }
+      tokens.push({ kind: 'literal', value: '/re/', lineBefore: sawNewline })
+      sawNewline = false
+      continue
+    }
+
+    // Identifier / keyword
+    if (isIdentStart(ch)) {
+      const start = i
+      i += 1
+      while (i < src.length && isIdentPart(src[i])) i += 1
+      tokens.push({ kind: 'ident', value: src.slice(start, i), lineBefore: sawNewline })
+      sawNewline = false
+      continue
+    }
+
+    // Numeric literal
+    if (ch >= '0' && ch <= '9') {
+      const start = i
+      i += 1
+      while (i < src.length && /[0-9a-fA-FxXoObBn._]/.test(src[i])) i += 1
+      tokens.push({ kind: 'literal', value: src.slice(start, i), lineBefore: sawNewline })
+      sawNewline = false
+      continue
+    }
+
+    // Multi-char punctuators relevant to async / regex detection
+    const two = src.slice(i, i + 2)
+    if (two === '=>' || two === '++' || two === '--' || two === '?.') {
+      tokens.push({ kind: 'punct', value: two, lineBefore: sawNewline })
+      sawNewline = false
+      i += 2
+      continue
+    }
+
+    tokens.push({ kind: 'punct', value: ch, lineBefore: sawNewline })
+    sawNewline = false
+    i += 1
+  }
+
+  return tokens
+}
+
+function containsDisallowedAsyncSyntax(src: string): boolean {
+  const tokens = tokenizeJsForAsyncCheck(src)
+  for (let i = 0; i < tokens.length; i++) {
+    const cur = tokens[i]
+    const prev = i > 0 ? tokens[i - 1] : null
+    const next = i + 1 < tokens.length ? tokens[i + 1] : null
+    const next2 = i + 2 < tokens.length ? tokens[i + 2] : null
+
+    // Reject `for await (...)`
+    if (cur.kind === 'ident' && cur.value === 'for' && next?.kind === 'ident' && next.value === 'await') {
+      return true
+    }
+
+    // Reject `async` function / arrow / method / generator (not member access `obj.async`)
+    if (cur.kind === 'ident' && cur.value === 'async') {
+      if (prev && prev.kind === 'punct' && (prev.value === '.' || prev.value === '?.')) {
+        continue
+      }
+      if (!next) continue
+      // `async function ...`
+      if (next.kind === 'ident' && next.value === 'function') return true
+      // `async *gen() {}`
+      if (next.kind === 'punct' && next.value === '*') return true
+      // `async () =>` or `async (a) =>` (scan matching `)` to confirm arrow or reject `async (...) =>`)
+      if (next.kind === 'punct' && next.value === '(' && !next.lineBefore) {
+        let parenDepth = 1
+        let j = i + 2
+        while (j < tokens.length && parenDepth > 0) {
+          if (tokens[j].kind === 'punct' && tokens[j].value === '(') parenDepth += 1
+          else if (tokens[j].kind === 'punct' && tokens[j].value === ')') parenDepth -= 1
+          j += 1
+        }
+        if (j < tokens.length && tokens[j].kind === 'punct' && tokens[j].value === '=>') {
+          return true
+        }
+      }
+      // `async x => ...`, `{ async foo() {} }`, `{ async "foo"() {} }`, `class C { async foo() {} }`
+      if ((next.kind === 'ident' || next.kind === 'literal') && !next.lineBefore) {
+        if (next2?.kind === 'punct' && (next2.value === '=>' || next2.value === '(')) {
+          return true
+        }
+      }
+      // `{ async [expr]() {} }` or `class C { async [expr]() {} }`
+      if (next.kind === 'punct' && next.value === '[' && !next.lineBefore) {
+        let brDepth = 1
+        let j = i + 2
+        while (j < tokens.length && brDepth > 0) {
+          if (tokens[j].kind === 'punct' && tokens[j].value === '[') brDepth += 1
+          else if (tokens[j].kind === 'punct' && tokens[j].value === ']') brDepth -= 1
+          j += 1
+        }
+        if (j < tokens.length && tokens[j].kind === 'punct' && tokens[j].value === '(') {
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
 
 function roundMs(ms: number): number {
   return Math.max(0, Math.round(ms * 10) / 10)
@@ -202,6 +519,7 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
   const VmDefineProperty = Object.defineProperty;
   const VmKeys = Object.keys;
   const VmError = Error;
+  const VmTypeError = TypeError;
   const VmString = String;
   const VmNumber = Number;
   const VmBoolean = Boolean;
@@ -218,6 +536,45 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
   const arrJoin = fnCall.bind(Array.prototype.join);
   const wsHas = fnCall.bind(WeakSet.prototype.has);
   const wsAdd = fnCall.bind(WeakSet.prototype.add);
+
+  // Harden synchronous-only VM realm against runaway Promise / microtask loops
+  // (prevents Node async_hooks stack corruption when AsyncLocalStorage is active).
+  const ASYNC_DISABLED_ERROR = 'Async/Promise APIs are disabled in synchronous API Studio scripts.';
+  function denyAsyncApi() {
+    throw new VmTypeError(ASYNC_DISABLED_ERROR);
+  }
+  if (typeof Promise === 'function' && Promise.prototype) {
+    const proto = Promise.prototype;
+    VmDefineProperty(proto, 'then', { value: denyAsyncApi, writable: false, enumerable: false, configurable: false });
+    VmDefineProperty(proto, 'catch', { value: denyAsyncApi, writable: false, enumerable: false, configurable: false });
+    VmDefineProperty(proto, 'finally', { value: denyAsyncApi, writable: false, enumerable: false, configurable: false });
+    VmFreeze(proto);
+  }
+  const DisabledPromise = function Promise() {
+    throw new VmTypeError(ASYNC_DISABLED_ERROR);
+  };
+  const promiseStaticNames = ['resolve', 'reject', 'all', 'race', 'any', 'allSettled', 'try', 'withResolvers'];
+  for (let i = 0; i < promiseStaticNames.length; i++) {
+    VmDefineProperty(DisabledPromise, promiseStaticNames[i], {
+      value: denyAsyncApi,
+      writable: false,
+      enumerable: false,
+      configurable: false
+    });
+  }
+  VmFreeze(DisabledPromise);
+  VmDefineProperty(globalThis, 'Promise', {
+    value: DisabledPromise,
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
+  VmDefineProperty(globalThis, 'queueMicrotask', {
+    value: denyAsyncApi,
+    writable: false,
+    enumerable: false,
+    configurable: false
+  });
 
   function callHost(op, a0, a1, a2) {
     const res = bridge(
@@ -516,6 +873,17 @@ function executeSandboxedScript(
       assertions: [],
       logs: [],
       error: `Script exceeds maximum size of ${MAX_SCRIPT_BYTES} bytes.`,
+      durationMs: roundMs(performance.now() - startedAt)
+    }
+  }
+
+  if (containsDisallowedAsyncSyntax(scriptText)) {
+    return {
+      ok: false,
+      mutatedVars: {},
+      assertions: [],
+      logs: [],
+      error: ASYNC_DISABLED_MSG,
       durationMs: roundMs(performance.now() - startedAt)
     }
   }

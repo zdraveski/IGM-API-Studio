@@ -45,6 +45,29 @@ function validateCookieDomain(reqHost: string, rawDomain: string): string | null
   return null
 }
 
+function stripControlChars(raw: string): string {
+  return raw.replace(/[\r\n\0]+/g, '')
+}
+
+function normalizeManualDomain(raw: string): string {
+  const candidate = stripControlChars(raw).trim().replace(/^\.+/, '').toLowerCase()
+  if (
+    !candidate ||
+    candidate.endsWith('.') ||
+    candidate.includes('..') ||
+    /[\s/;?#@]/.test(candidate)
+  ) {
+    throw new Error('Cookie domain must be a valid non-empty hostname.')
+  }
+  return candidate
+}
+
+function normalizeManualPath(raw: string): string {
+  const cleaned = stripControlChars(raw).trim().replace(/;/g, '')
+  if (!cleaned) return '/'
+  return cleaned.startsWith('/') ? cleaned : `/${cleaned}`
+}
+
 export class CookieJar {
   private entries: CookieEntry[] = []
 
@@ -96,6 +119,82 @@ export class CookieJar {
 
   clear(): void {
     this.entries = []
+  }
+
+  clearDomain(domain: string): CookieEntry[] {
+    const target = stripControlChars(String(domain ?? ''))
+      .trim()
+      .replace(/^\.+/, '')
+      .toLowerCase()
+    if (!target) return this.toJSON()
+    this.entries = this.entries.filter(
+      (c) => !(c.domain === target || c.domain.endsWith(`.${target}`))
+    )
+    return this.toJSON()
+  }
+
+  setCookie(
+    cookie: CookieEntry,
+    previous?: { domain: string; name: string; path: string }
+  ): CookieEntry[] {
+    if (!cookie || typeof cookie !== 'object') {
+      throw new Error('Cookie entry is required.')
+    }
+    const domain = normalizeManualDomain(String(cookie.domain ?? ''))
+    const name = stripControlChars(String(cookie.name ?? '')).trim()
+    if (!name || /[=;\s]/.test(name)) {
+      throw new Error('Cookie name must be non-empty and must not contain spaces, "=" or ";".')
+    }
+    const cookiePath = normalizeManualPath(String(cookie.path ?? '/'))
+    const value = stripControlChars(String(cookie.value ?? ''))
+    const secure = Boolean(cookie.secure)
+    const httpOnly = Boolean(cookie.httpOnly)
+    const hostOnly = cookie.hostOnly === undefined ? false : Boolean(cookie.hostOnly)
+    const expiresAt =
+      typeof cookie.expiresAt === 'number' && Number.isFinite(cookie.expiresAt)
+        ? cookie.expiresAt
+        : undefined
+
+    // Atomic replacement: remove `previous` entry (if renamed/moved) and any duplicate target key
+    if (previous && typeof previous === 'object') {
+      const prevDomain = stripControlChars(String(previous.domain ?? ''))
+        .trim()
+        .replace(/^\.+/, '')
+        .toLowerCase()
+      const prevName = stripControlChars(String(previous.name ?? '')).trim()
+      const prevRawPath = stripControlChars(String(previous.path ?? '/')).trim() || '/'
+      const prevNormPath = normalizeManualPath(prevRawPath)
+      this.entries = this.entries.filter(
+        (c) =>
+          !(
+            c.domain === prevDomain &&
+            c.name === prevName &&
+            (c.path === prevRawPath || c.path === prevNormPath)
+          )
+      )
+    }
+
+    this.entries = this.entries.filter(
+      (c) => !(c.domain === domain && c.name === name && c.path === cookiePath)
+    )
+
+    if (expiresAt === undefined || expiresAt > Date.now()) {
+      this.entries.push({
+        domain,
+        path: cookiePath,
+        name,
+        value,
+        secure,
+        httpOnly,
+        hostOnly,
+        ...(expiresAt !== undefined ? { expiresAt } : {})
+      })
+      if (this.entries.length > MAX_COOKIES) {
+        this.entries = this.entries.slice(-MAX_COOKIES)
+      }
+    }
+
+    return this.toJSON()
   }
 
   delete(domain: string, name: string, cookiePath = '/'): void {

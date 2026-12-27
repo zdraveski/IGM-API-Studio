@@ -11,8 +11,17 @@ import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { generateCiTestScript, generateGithubActionsWorkflow } from './shared/ci-export'
-import { generateCodeSnippet } from './shared/codegen'
+import { CODEGEN_TARGETS, generateCodeSnippet } from './shared/codegen'
+import { scoreCommandMatch } from './shared/command-palette'
 import { compareAgainstGolden, endpointContractKey } from './shared/contract-diff'
+import {
+  buildRequestDependencyGraph,
+  generateHtmlRunReport,
+  generateJunitXmlReport,
+  generateMarkdownRunReport,
+  getUpstreamChainIndices,
+  parseDatasetText
+} from './shared/dataset-runner'
 import { diffLines } from './shared/diff'
 import {
   applyPathParams,
@@ -24,8 +33,14 @@ import {
   toCurlCommand
 } from './shared/http-parser'
 import {
+  exportToHar12,
+  exportToOpenApi31,
+  exportToPostmanV21,
+  importAnyToHttpText,
+  importBrunoCollection,
   importCurl,
   importHarArchive,
+  importHoppscotchCollection,
   importInsomniaExport,
   importOpenApiSpec,
   importOpenApiToMockRoutes,
@@ -33,6 +48,11 @@ import {
 } from './shared/importers'
 import { extractJsonPaths } from './shared/json-highlight'
 import { extractLlmDelta } from './shared/llm-stream'
+import {
+  matchRouteSourceForRequest,
+  syncOpenApiIntoHttpDoc,
+  validateResponseAgainstOpenApi
+} from './shared/openapi-validator'
 import {
   buildSampleProtoPayload,
   decodeFileDescriptorProtoBytes,
@@ -43,6 +63,10 @@ import {
   SAMPLE_GRPC_PROTO,
   WELL_KNOWN_PROTO_SOURCES
 } from './shared/proto-parser'
+import { findUnresolvedVarsInDocument } from './editor/views/env-matrix'
+import { computeRunSummaryStats } from './editor/views/runner-modal'
+import { groupCookiesByDomain } from './panel/views/cookies-view'
+import { buildHistoryEntryHttpText, filterHistoryEntries } from './panel/views/history-view'
 import { generateMcpSmokeHttp } from './panel/views/mcp-studio'
 import {
   buildAgentBrief,
@@ -53,6 +77,13 @@ import {
   redactSentWire,
   redactUrl
 } from './shared/redaction'
+import { evaluateJsonPathExpression, parseCsvPreviewRows } from './shared/response-preview'
+import {
+  generateJsonSchema,
+  generateResponseSchema,
+  generateTypeScriptInterface,
+  generateZodSchema
+} from './shared/response-schema-gen'
 import { parseSimpleYaml } from './shared/yaml-parser'
 import * as workerModule from './worker'
 import {
@@ -6354,4 +6385,1430 @@ test('Local Recording Proxy captures and scrubs HTTP traffic, blocks 508 self-lo
     await new Promise<void>((r) => targetHttps.close(() => r()))
     fs.rmSync(wsDir, { recursive: true, force: true })
   }
+})
+
+test('OpenAPI 2-way URL fetch/sync, live schema validation (OA 3.0/3.1, Swagger 2.0, $ref cycle, ReDoS guard), route source matching, and 1-click mock', async () => {
+  const oa3JsonSpec = JSON.stringify({
+    openapi: '3.0.3',
+    info: { title: 'Catalog API', version: '2.1.0' },
+    servers: [{ url: 'https://catalog.example.com/v1' }],
+    components: {
+      schemas: {
+        Item: {
+          type: 'object',
+          required: ['id', 'email', 'price'],
+          additionalProperties: false,
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            email: { type: 'string', format: 'email' },
+            price: { type: 'number', minimum: 0 },
+            note: { type: 'string', nullable: true },
+            sku: { type: 'string', pattern: '^[a-z]+[0-9]+$' },
+            createdAt: { type: 'string', format: 'date-time' },
+            homepage: { type: 'string', format: 'uri' },
+            ip: { type: 'string', format: 'ipv4' }
+          }
+        }
+      }
+    },
+    paths: {
+      '/items/{id}': {
+        get: {
+          summary: 'Get Item',
+          parameters: [
+            { name: 'expand', in: 'query', example: 'details' },
+            { name: 'X-Spec-Ver', in: 'header', example: '2' }
+          ],
+          responses: {
+            '200': {
+              description: 'OK',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/Item' }
+                }
+              }
+            }
+          }
+        }
+      },
+      '/items': {
+        post: {
+          summary: 'Create Item',
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: { type: 'object', properties: { name: { type: 'string', example: 'Widget' } } }
+              }
+            }
+          },
+          responses: {
+            '201': {
+              description: 'Created',
+              content: {
+                'application/json': {
+                  schema: { type: 'object', required: ['id'], properties: { id: { type: 'string' } } }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+
+  const oa3YamlSpec = [
+    'openapi: 3.0.3',
+    'info:',
+    '  title: YAML Store',
+    '  version: 3.0.1',
+    'servers:',
+    '  - url: https://yaml.example.com/api',
+    'paths:',
+    '  /ping:',
+    '    get:',
+    '      summary: Ping',
+    '      responses:',
+    '        "200":',
+    '          description: ok',
+    '          content:',
+    '            application/json:',
+    '              schema:',
+    '                type: object',
+    '                properties:',
+    '                  pong:',
+    '                    type: boolean',
+    '                    example: true'
+  ].join('\n')
+
+  const oversizedSpec = `{"openapi":"3.0.3","info":{"title":"Huge","version":"1.0"},"paths":{},"x-pad":"${'A'.repeat(2_200_000)}"}`
+
+  let seenAuthHeader = ''
+  const specServer = http.createServer((req, res) => {
+    seenAuthHeader = String(req.headers.authorization || '')
+    if (req.url === '/openapi.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(oa3JsonSpec)
+      return
+    }
+    if (req.url === '/openapi.yaml') {
+      res.writeHead(200, { 'Content-Type': 'application/yaml' })
+      res.end(oa3YamlSpec)
+      return
+    }
+    if (req.url === '/huge.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(oversizedSpec)
+      return
+    }
+    res.writeHead(404, { 'Content-Type': 'text/plain' })
+    res.end('Not Found')
+  })
+  await new Promise<void>((r) => specServer.listen(0, '127.0.0.1', r))
+  const specPort = (specServer.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-oa', branch: 'main', displayName: 'oa', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true, webhookPort: 0 }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. Live loopback openapi.fetchUrl: JSON + YAML + auth + 1-click mockRoutes
+    const fetchedJson = await worker.request('openapi.fetchUrl', {
+      url: `http://127.0.0.1:${specPort}/{{specFile}}`,
+      fileVariables: { specFile: 'openapi.json' },
+      auth: { type: 'bearer', token: 'spec-token-1' }
+    })
+    assert.equal(seenAuthHeader, 'Bearer spec-token-1')
+    assert.equal(fetchedJson.title, 'Catalog API')
+    assert.equal(fetchedJson.version, '2.1.0')
+    assert.equal(fetchedJson.endpointCount, 2)
+    assert.equal(fetchedJson.mockRoutes.length, 2)
+    assert.ok(fetchedJson.httpText.includes('GET {{baseUrl}}/items/{{id}}'))
+
+    // Spin up 1-click mock from fetched mockRoutes and verify live response
+    await worker.request('mock.setRoutes', { routes: fetchedJson.mockRoutes })
+    const mockSrv = await worker.request('webhook.start', { port: 0 })
+    const liveMockRes = await fetch(`${mockSrv.url}/items/abc-123`)
+    assert.equal(liveMockRes.status, 200)
+    const liveMockJson = (await liveMockRes.json()) as { id?: string }
+    assert.equal(liveMockJson.id, 'abc-123')
+    await worker.request('webhook.stop')
+
+    const fetchedYaml = await worker.request('openapi.fetchUrl', {
+      url: `http://127.0.0.1:${specPort}/openapi.yaml`
+    })
+    assert.equal(fetchedYaml.title, 'YAML Store')
+    assert.equal(fetchedYaml.version, '3.0.1')
+    assert.equal(fetchedYaml.endpointCount, 1)
+    assert.equal(fetchedYaml.mockRoutes.length, 1)
+
+    // >2 MiB truncation rejection
+    await assert.rejects(
+      () => worker.request('openapi.fetchUrl', { url: `http://127.0.0.1:${specPort}/huge.json` }),
+      /2 MiB/i
+    )
+    // HTTP 404 rejection
+    await assert.rejects(
+      () => worker.request('openapi.fetchUrl', { url: `http://127.0.0.1:${specPort}/missing.json` }),
+      /404/
+    )
+    // Bad protocol rejection
+    for (const badUrl of ['file:///etc/passwd', 'ftp://127.0.0.1/spec.json', 'javascript:alert(1)']) {
+      await assert.rejects(
+        () => worker.request('openapi.fetchUrl', { url: badUrl }),
+        /Unsupported OpenAPI URL protocol|Invalid OpenAPI spec URL/i
+      )
+    }
+
+    // 2. syncOpenApiIntoHttpDoc preserves manual directives & is strictly idempotent
+    const existingDoc = parseHttpDocument(`@baseUrl = https://catalog.example.com/v1
+
+### Get Item Manual
+# Custom manual comment
+# @expect status 200
+# @expect json $.price >= 0
+# @set itemId = $.id
+# @sleep 100ms
+# @retry 2 250ms
+# @path id = 42
+# @pre-script
+env.set('preRan', 'yes')
+# @end-script
+# @post-script
+assert.equal(res.status, 200)
+# @end-script
+GET {{baseUrl}}/items/{{id}}
+Authorization: Bearer {{MY_TOKEN}}
+X-Custom: keep-me
+
+### Orphaned Health Check
+# @expect status 200
+GET {{baseUrl}}/internal/health
+`)
+    const firstSync = syncOpenApiIntoHttpDoc(existingDoc, oa3JsonSpec)
+    assert.equal(firstSync.added, 1)
+    assert.equal(firstSync.updated, 1)
+    assert.equal(firstSync.preserved, 1)
+    assert.equal(firstSync.doc.requests.length, 3)
+
+    const syncedGet = firstSync.doc.requests[0]
+    assert.ok(syncedGet.url.includes('expand=details'))
+    assert.ok(syncedGet.headers.some((h) => h.key === 'X-Spec-Ver' && h.value === '2'))
+    assert.ok(syncedGet.headers.some((h) => h.key === 'X-Custom' && h.value === 'keep-me'))
+    assert.equal(syncedGet.auth.type, 'bearer')
+    assert.equal(syncedGet.expects.length, 2)
+    assert.equal(syncedGet.captures?.length, 1)
+    assert.equal(syncedGet.captures?.[0].varName, 'itemId')
+    assert.equal(syncedGet.preScript, "env.set('preRan', 'yes')")
+    assert.equal(syncedGet.postScript, 'assert.equal(res.status, 200)')
+    assert.equal(syncedGet.sleepMs, 100)
+    assert.equal(syncedGet.retryCount, 2)
+    assert.equal(syncedGet.pathParams?.[0].key, 'id')
+    assert.ok(syncedGet.comments.some((c) => c.includes('Custom manual comment')))
+    // Orphaned manual endpoint untouched
+    assert.equal(firstSync.doc.requests[1].url, '{{baseUrl}}/internal/health')
+
+    // Re-syncing is strictly idempotent
+    const secondSync = syncOpenApiIntoHttpDoc(firstSync.doc, oa3JsonSpec)
+    assert.equal(secondSync.added, 0)
+    assert.equal(secondSync.updated, 0)
+    assert.equal(secondSync.preserved, 3)
+    assert.equal(secondSync.httpText, firstSync.httpText)
+
+    // 3. validateResponseAgainstOpenApi: OA 3.0, OA 3.1, Swagger 2.0, $ref cycles, ReDoS <100ms
+    const oa3Valid = validateResponseAgainstOpenApi(
+      oa3JsonSpec,
+      'GET',
+      'https://catalog.example.com/v1/items/99?expand=details',
+      200,
+      JSON.stringify({
+        id: '123e4567-e89b-12d3-a456-426614174000',
+        email: 'ada@example.com',
+        price: 19.5,
+        note: null,
+        sku: 'abc123',
+        createdAt: '2026-12-27T10:00:00Z',
+        homepage: 'https://example.com/item',
+        ip: '127.0.0.1'
+      }),
+      'application/json'
+    )
+    assert.equal(oa3Valid.matched, true)
+    assert.equal(oa3Valid.valid, true)
+    assert.equal(oa3Valid.issues.length, 0)
+
+    const oa3Drift = validateResponseAgainstOpenApi(
+      oa3JsonSpec,
+      'GET',
+      'https://catalog.example.com/v1/items/99',
+      200,
+      JSON.stringify({
+        id: 'not-a-uuid',
+        price: -5,
+        sku: 'BAD_SKU',
+        extraProp: true
+      }),
+      'application/json'
+    )
+    assert.equal(oa3Drift.matched, true)
+    assert.equal(oa3Drift.valid, false)
+    assert.ok(oa3Drift.issues.some((i) => i.keyword === 'required' && i.path === '$.email'))
+    assert.ok(oa3Drift.issues.some((i) => i.keyword === 'format' && i.path === '$.id'))
+    assert.ok(oa3Drift.issues.some((i) => i.keyword === 'minimum' && i.path === '$.price'))
+    assert.ok(oa3Drift.issues.some((i) => i.keyword === 'pattern' && i.path === '$.sku'))
+    assert.ok(oa3Drift.issues.some((i) => i.keyword === 'additionalProperties' && i.path === '$.extraProp'))
+
+    // OpenAPI 3.1 (type arrays, const, numeric exclusiveMinimum)
+    const oa31Spec = JSON.stringify({
+      openapi: '3.1.0',
+      info: { title: 'OA31', version: '1.0' },
+      paths: {
+        '/accounts/{id}': {
+          get: {
+            responses: {
+              '2XX': {
+                description: 'ok',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      required: ['kind', 'balance', 'nickname'],
+                      properties: {
+                        kind: { const: 'checking' },
+                        balance: { type: 'number', exclusiveMinimum: 0 },
+                        nickname: { type: ['string', 'null'] }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    })
+    assert.equal(
+      validateResponseAgainstOpenApi(
+        oa31Spec,
+        'GET',
+        'https://bank.test/accounts/1',
+        200,
+        JSON.stringify({ kind: 'checking', balance: 10, nickname: null }),
+        'application/json'
+      ).valid,
+      true
+    )
+    const oa31Bad = validateResponseAgainstOpenApi(
+      oa31Spec,
+      'GET',
+      'https://bank.test/accounts/1',
+      200,
+      JSON.stringify({ kind: 'savings', balance: 0, nickname: 42 }),
+      'application/json'
+    )
+    assert.equal(oa31Bad.valid, false)
+    assert.ok(oa31Bad.issues.some((i) => i.keyword === 'const'))
+    assert.ok(oa31Bad.issues.some((i) => i.keyword === 'exclusiveMinimum'))
+    assert.ok(oa31Bad.issues.some((i) => i.keyword === 'type' && i.path === '$.nickname'))
+
+    // Swagger 2.0 (basePath + definitions $ref + responses[200].schema)
+    const swagger2Spec = JSON.stringify({
+      swagger: '2.0',
+      info: { title: 'Legacy', version: '1.0' },
+      basePath: '/api/v2',
+      definitions: {
+        Book: {
+          type: 'object',
+          required: ['isbn'],
+          properties: { isbn: { type: 'string' }, pages: { type: 'integer' } }
+        }
+      },
+      paths: {
+        '/books/{isbn}': {
+          get: {
+            responses: {
+              '200': { description: 'ok', schema: { $ref: '#/definitions/Book' } }
+            }
+          }
+        }
+      }
+    })
+    assert.equal(
+      validateResponseAgainstOpenApi(
+        swagger2Spec,
+        'GET',
+        'https://lib.test/api/v2/books/123',
+        200,
+        JSON.stringify({ isbn: '123', pages: 320 }),
+        'application/json'
+      ).valid,
+      true
+    )
+    assert.equal(
+      validateResponseAgainstOpenApi(
+        swagger2Spec,
+        'GET',
+        'https://lib.test/api/v2/books/123',
+        200,
+        JSON.stringify({ pages: 3.14 }),
+        'application/json'
+      ).valid,
+      false
+    )
+
+    // $ref cycle + ReDoS adversarial patterns rejected cleanly in <100ms
+    const cyclicAndRedosSpec = JSON.stringify({
+      openapi: '3.0.3',
+      info: { title: 'Adversarial', version: '1.0' },
+      components: {
+        schemas: {
+          DirectCycle: { $ref: '#/components/schemas/DirectCycle' },
+          TreeNode: {
+            type: 'object',
+            properties: {
+              id: { type: 'string' },
+              child: { $ref: '#/components/schemas/TreeNode' }
+            }
+          },
+          RedosPayload: {
+            type: 'object',
+            properties: {
+              evil1: { type: 'string', pattern: '(a+)+$' },
+              evil2: { type: 'string', pattern: '(a|aa)+$' },
+              evil3: { type: 'string', pattern: 'a{1,5000}' },
+              evil4: { type: 'string', pattern: '(a)\\1' },
+              evil5: { type: 'string', pattern: 'a'.repeat(205) }
+            }
+          }
+        }
+      },
+      paths: {
+        '/cycle': {
+          get: {
+            responses: {
+              '200': {
+                description: 'ok',
+                content: { 'application/json': { schema: { $ref: '#/components/schemas/DirectCycle' } } }
+              }
+            }
+          }
+        },
+        '/tree': {
+          get: {
+            responses: {
+              '200': {
+                description: 'ok',
+                content: { 'application/json': { schema: { $ref: '#/components/schemas/TreeNode' } } }
+              }
+            }
+          }
+        },
+        '/redos': {
+          get: {
+            responses: {
+              '200': {
+                description: 'ok',
+                content: { 'application/json': { schema: { $ref: '#/components/schemas/RedosPayload' } } }
+              }
+            }
+          }
+        }
+      }
+    })
+    const cycleRes = validateResponseAgainstOpenApi(
+      cyclicAndRedosSpec,
+      'GET',
+      'https://sec.test/cycle',
+      200,
+      '{"anything":1}',
+      'application/json'
+    )
+    assert.equal(cycleRes.matched, true)
+    assert.equal(cycleRes.valid, true)
+
+    // Deep nested tree exceeding depth 16 terminates safely
+    let deepTree: Record<string, unknown> = { id: 'leaf' }
+    for (let d = 0; d < 22; d++) deepTree = { id: `n${d}`, child: deepTree }
+    const deepRes = validateResponseAgainstOpenApi(
+      cyclicAndRedosSpec,
+      'GET',
+      'https://sec.test/tree',
+      200,
+      JSON.stringify(deepTree),
+      'application/json'
+    )
+    assert.equal(deepRes.matched, true)
+    assert.equal(deepRes.valid, true)
+
+    const evilInput = `${'a'.repeat(35)}!`
+    const t0 = performance.now()
+    const redosRes = validateResponseAgainstOpenApi(
+      cyclicAndRedosSpec,
+      'GET',
+      'https://sec.test/redos',
+      200,
+      JSON.stringify({
+        evil1: evilInput,
+        evil2: evilInput,
+        evil3: 'aaa',
+        evil4: 'aa',
+        evil5: 'a'
+      }),
+      'application/json'
+    )
+    const elapsedMs = performance.now() - t0
+    assert.ok(elapsedMs < 100, `ReDoS check took ${elapsedMs.toFixed(1)}ms (expected <100ms)`)
+    assert.equal(redosRes.valid, false)
+    assert.equal(redosRes.issues.length, 5)
+    assert.ok(redosRes.issues.every((i) => i.keyword === 'pattern'))
+
+    // 4. matchRouteSourceForRequest: static priority + handler-over-OpenAPI + catch-all
+    const routes = [
+      { method: 'GET' as const, path: '/api/users/{{id}}', file: 'openapi.yaml', framework: 'OpenAPI' },
+      { method: 'GET' as const, path: '/api/users/:id', file: 'src/routes/users.ts', framework: 'Express' },
+      { method: 'GET' as const, path: '/api/users/me', file: 'src/routes/me.ts', framework: 'Express' },
+      { method: 'GET' as const, path: '/docs/[[...slug]]', file: 'app/docs/[[...slug]]/route.ts', framework: 'Next.js' }
+    ]
+    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/api/users/42')?.file, 'src/routes/users.ts')
+    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/api/users/me')?.file, 'src/routes/me.ts')
+    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/docs')?.file, 'app/docs/[[...slug]]/route.ts')
+    assert.equal(matchRouteSourceForRequest(routes, 'GET', 'https://app.test/docs/a/b')?.file, 'app/docs/[[...slug]]/route.ts')
+    assert.equal(matchRouteSourceForRequest(routes, 'POST', 'https://app.test/api/users/42'), null)
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    specServer.closeAllConnections?.()
+    await new Promise<void>((r) => specServer.close(() => r()))
+  }
+})
+
+test('Ecosystem importers (Bruno/Hoppscotch), secret-scrubbed reverse exporters (OpenAPI 3.1/Postman v2.1/HAR 1.2), all 14 codegen targets, and TS/Zod/JSON Schema generators', () => {
+  // 1. Bruno single .bru + JSON bundle
+  const singleBru = `
+meta {
+  name: Update Order
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{baseUrl}}/orders/:id
+  body: json
+  auth: bearer
+}
+
+params:query {
+  dryRun: true
+}
+
+params:path {
+  id: ord-99
+}
+
+headers {
+  X-Tenant: acme
+  ~X-Disabled: off
+}
+
+auth:bearer {
+  token: {{API_TOKEN}}
+}
+
+vars:pre-request {
+  baseUrl: https://shop.test
+}
+
+body:json {
+  {
+    "status": "shipped"
+  }
+}
+
+assert {
+  res.status: eq 200
+  res.responseTime: lt 400
+  res.body.ok: eq true
+}
+`
+  const bruSingleDoc = importBrunoCollection(singleBru)
+  assert.equal(bruSingleDoc.requests.length, 1)
+  assert.equal(bruSingleDoc.variables.find((v) => v.key === 'baseUrl')?.value, 'https://shop.test')
+  const bruReq = bruSingleDoc.requests[0]
+  assert.equal(bruReq.name, 'Update Order')
+  assert.equal(bruReq.method, 'POST')
+  assert.ok(bruReq.url.includes('/orders/:id?dryRun=true'))
+  assert.equal(bruReq.pathParams?.[0].key, 'id')
+  assert.equal(bruReq.pathParams?.[0].value, 'ord-99')
+  assert.equal(bruReq.auth.type, 'bearer')
+  assert.ok(bruReq.headers.some((h) => h.key === 'X-Tenant' && h.enabled))
+  assert.ok(bruReq.headers.some((h) => h.key === 'X-Disabled' && !h.enabled))
+  assert.equal(bruReq.expects.length, 3)
+
+  const bruBundleDoc = importBrunoCollection(
+    JSON.stringify({
+      name: 'Payments',
+      variables: { env: 'staging' },
+      files: [
+        { path: 'charges/list.bru', content: 'meta {\n  name: List Charges\n}\nget {\n  url: https://pay.test/charges\n}\n' },
+        { path: 'charges/create.bru', content: 'meta {\n  name: Create Charge\n}\npost {\n  url: https://pay.test/charges\n  body: formUrlEncoded\n}\nbody:form-urlencoded {\n  amount: 500\n}\n' }
+      ]
+    })
+  )
+  assert.equal(bruBundleDoc.requests.length, 2)
+  assert.equal(bruBundleDoc.requests[0].name, 'charges / List Charges')
+  assert.equal(bruBundleDoc.requests[1].bodyKind, 'form')
+  assert.equal(importAnyToHttpText('bruno', singleBru).count, 1)
+
+  // 2. Hoppscotch nested folders + <<var>> -> {{var}} + auth/header inheritance
+  const hoppJson = JSON.stringify({
+    v: 3,
+    name: 'Acme API',
+    auth: { authType: 'bearer', authActive: true, token: '<<GLOBAL_TOKEN>>' },
+    headers: [{ key: 'X-Org', value: '<<ORG_ID>>', active: true }],
+    requests: [],
+    folders: [
+      {
+        name: 'Users',
+        auth: { authType: 'inherit', authActive: true },
+        headers: [{ key: 'X-Scope', value: 'users', active: true }],
+        requests: [
+          {
+            name: 'Get Profile',
+            method: 'GET',
+            endpoint: '<<baseUrl>>/users/<<userId>>',
+            params: [{ key: 'include', value: '<<fields>>', active: true }],
+            headers: [],
+            auth: { authType: 'inherit', authActive: true }
+          },
+          {
+            name: 'Sign S3',
+            method: 'PUT',
+            endpoint: '<<baseUrl>>/bucket/obj',
+            auth: {
+              authType: 'aws-signature',
+              authActive: true,
+              accessKey: '<<AWS_AK>>',
+              secretKey: '<<AWS_SK>>',
+              region: 'us-east-1',
+              serviceName: 's3'
+            },
+            body: { contentType: 'application/json', body: '{"owner":"<<userId>>"}' }
+          }
+        ],
+        folders: []
+      }
+    ]
+  })
+  const hoppDoc = importHoppscotchCollection(hoppJson)
+  assert.equal(hoppDoc.requests.length, 2)
+  assert.equal(hoppDoc.requests[0].name, 'Users / Get Profile')
+  assert.equal(hoppDoc.requests[0].url, '{{baseUrl}}/users/{{userId}}?include={{fields}}')
+  assert.equal(hoppDoc.requests[0].auth.type, 'bearer')
+  if (hoppDoc.requests[0].auth.type === 'bearer') {
+    assert.equal(hoppDoc.requests[0].auth.token, '{{GLOBAL_TOKEN}}')
+  }
+  assert.ok(hoppDoc.requests[0].headers.some((h) => h.key === 'X-Org' && h.value === '{{ORG_ID}}'))
+  assert.ok(hoppDoc.requests[0].headers.some((h) => h.key === 'X-Scope' && h.value === 'users'))
+  assert.equal(hoppDoc.requests[1].auth.type, 'aws-sigv4')
+  assert.ok(hoppDoc.requests[1].body.includes('{{userId}}'))
+  assert.equal(importAnyToHttpText('hoppscotch', hoppJson).count, 2)
+
+  // 3. Reverse Exporters (OpenAPI 3.1 / Postman v2.1 / HAR 1.2) — ZERO literal secret leaks
+  const secretDoc = parseHttpDocument(`
+@baseUrl = https://api.secure.test
+@api_secret = RAW_FILE_VAR_SECRET_1
+
+### Auth / Bearer Literal
+# @expect status 200
+POST https://user:RAW_URL_PASS_2@api.secure.test/v1/orders/:orderId?api_key=RAW_QUERY_KEY_3&page=1
+Authorization: Bearer RAW_BEARER_SECRET_4
+X-API-Key: RAW_HDR_KEY_5
+Content-Type: application/json
+
+{"password":"RAW_BODY_PASS_6","sku":"PRO-1"}
+
+### Auth / Preserved Template
+GET {{baseUrl}}/v1/profile
+Authorization: Bearer {{KEEP_ME_TOKEN}}
+
+### Auth / AWS SigV4 Literal
+# @auth aws-sigv4 {"accessKeyId":"AKIA_RAW_7","secretAccessKey":"RAW_AWS_SK_8","sessionToken":"RAW_AWS_ST_9","region":"us-east-1","service":"s3"}
+GET {{baseUrl}}/v1/s3
+
+### Auth / Digest & OAuth1 Literals
+# @auth digest {"username":"alice","password":"RAW_DIGEST_PW_10","algorithm":"SHA-256"}
+GET {{baseUrl}}/v1/digest
+
+### Auth / OAuth1
+# @auth oauth1 {"consumerKey":"ck","consumerSecret":"RAW_O1_CS_11","token":"RAW_O1_TK_12","tokenSecret":"RAW_O1_TS_13"}
+GET {{baseUrl}}/v1/o1
+`)
+
+  const forbiddenLiterals = [
+    'RAW_FILE_VAR_SECRET_1',
+    'RAW_URL_PASS_2',
+    'RAW_QUERY_KEY_3',
+    'RAW_BEARER_SECRET_4',
+    'RAW_HDR_KEY_5',
+    'RAW_BODY_PASS_6',
+    'AKIA_RAW_7',
+    'RAW_AWS_SK_8',
+    'RAW_AWS_ST_9',
+    'RAW_DIGEST_PW_10',
+    'RAW_O1_CS_11',
+    'RAW_O1_TK_12',
+    'RAW_O1_TS_13',
+    'RAW_RESP_SECRET_14'
+  ]
+
+  const oa31Out = exportToOpenApi31(secretDoc, { title: 'Secure API', version: '2.0.0' })
+  const oa31Parsed = JSON.parse(oa31Out) as { openapi: string; paths: Record<string, unknown> }
+  assert.equal(oa31Parsed.openapi, '3.1.0')
+  assert.ok('/v1/orders/{orderId}' in oa31Parsed.paths)
+
+  const pmOut = exportToPostmanV21(secretDoc, { name: 'Secure Collection' })
+  assert.ok(pmOut.includes('{{KEEP_ME_TOKEN}}'))
+  const pmRoundTrip = importPostmanCollection(pmOut)
+  assert.equal(pmRoundTrip.requests.length, secretDoc.requests.length)
+
+  const histMap = new Map([
+    [
+      secretDoc.requests[0].id,
+      {
+        id: 'h-exp',
+        name: 'Order',
+        method: 'POST',
+        url: secretDoc.requests[0].url,
+        resolvedUrl: 'https://api.secure.test/v1/orders/42?api_key=RAW_QUERY_KEY_3',
+        requestHeaders: { Authorization: 'Bearer RAW_BEARER_SECRET_4', 'Content-Type': 'application/json' },
+        requestBody: '{"password":"RAW_BODY_PASS_6"}',
+        envName: 'default',
+        workspaceName: 'ws',
+        response: {
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          url: 'https://api.secure.test/v1/orders/42',
+          method: 'POST',
+          headers: { 'Set-Cookie': 'sid=RAW_RESP_SECRET_14' },
+          body: '{"access_token":"RAW_RESP_SECRET_14"}',
+          bodyTruncated: false,
+          contentType: 'application/json',
+          sizeBytes: 38,
+          timing: { dnsMs: 1, tcpMs: 2, tlsMs: 3, ttfbMs: 4, downloadMs: 1, totalMs: 11 },
+          redirects: [],
+          assertions: [],
+          timestamp: Date.now()
+        }
+      }
+    ]
+  ])
+  const harOut = exportToHar12(secretDoc, histMap)
+  const harParsed = JSON.parse(harOut) as { log: { version: string; entries: unknown[] } }
+  assert.equal(harParsed.log.version, '1.2')
+  assert.equal(harParsed.log.entries.length, secretDoc.requests.length)
+
+  for (const [label, blob] of [
+    ['OpenAPI 3.1', oa31Out],
+    ['Postman v2.1', pmOut],
+    ['HAR 1.2', harOut]
+  ]) {
+    for (const secret of forbiddenLiterals) {
+      assert.ok(!blob.includes(secret), `${label} export leaked literal secret: ${secret}`)
+    }
+  }
+
+  // 4. All 14 CODEGEN_TARGETS with pathParams, defaultAuth inheritance, and binary body
+  assert.equal(CODEGEN_TARGETS.length, 14)
+  const codegenReq = {
+    id: 'cg-1',
+    name: 'Patch User',
+    method: 'PATCH' as const,
+    url: '{{baseUrl}}/users/:id',
+    pathParams: [{ key: 'id', value: 'u-42', enabled: true }],
+    headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+    body: '{"active":true}',
+    auth: { type: 'inherit' as const },
+    expects: [],
+    comments: []
+  }
+  for (const target of CODEGEN_TARGETS) {
+    const snippet = generateCodeSnippet(
+      target.id,
+      codegenReq,
+      { baseUrl: 'https://api.codegen.test' },
+      { type: 'bearer', token: 'tok-abc' }
+    )
+    assert.ok(snippet.length > 20, `Empty codegen snippet for ${target.id}`)
+    assert.ok(
+      snippet.includes('https://api.codegen.test/users/u-42'),
+      `Codegen target ${target.id} did not resolve path param URL`
+    )
+    assert.ok(
+      snippet.includes('Bearer tok-abc'),
+      `Codegen target ${target.id} did not inherit defaultAuth Bearer token`
+    )
+  }
+  const binarySnippet = generateCodeSnippet('curl', {
+    ...codegenReq,
+    method: 'POST',
+    body: '',
+    bodyKind: 'binary',
+    binaryFilePath: './upload.bin'
+  }, { baseUrl: 'https://api.codegen.test' })
+  assert.ok(binarySnippet.includes('--data-binary') && binarySnippet.includes('./upload.bin'))
+
+  // 5. Response Schema Generators (TS Interface, Zod, JSON Schema Draft 2020-12)
+  const samplePayload = JSON.stringify({
+    id: '123e4567-e89b-12d3-a456-426614174000',
+    email: 'dev@orca.so',
+    website: 'https://orca.so',
+    createdAt: '2026-12-27T04:00:00Z',
+    'first-name': 'Ada',
+    count: 5,
+    score: 99.5,
+    items: [
+      { sku: 'A1', note: null },
+      { sku: 'A2', note: 'express', gift: true }
+    ]
+  })
+  const tsOut = generateTypeScriptInterface(samplePayload, 'OrderResponse')
+  assert.ok(tsOut.includes('export interface OrderResponse'))
+  assert.ok(tsOut.includes('"first-name": string'))
+  assert.ok(tsOut.includes('note: null | string') || tsOut.includes('note: string | null'))
+  assert.ok(tsOut.includes('gift?: boolean'))
+
+  const zodOut = generateZodSchema(samplePayload, 'OrderResponse')
+  assert.ok(zodOut.includes('export const OrderResponseSchema = z.object('))
+  assert.ok(zodOut.includes('z.string().uuid()'))
+  assert.ok(zodOut.includes('z.string().email()'))
+  assert.ok(zodOut.includes('z.string().url()'))
+  assert.ok(zodOut.includes('z.string().datetime()'))
+  assert.ok(zodOut.includes('z.number().int()'))
+  assert.ok(zodOut.includes('.nullable()'))
+  assert.ok(zodOut.includes('.optional()'))
+  assert.ok(zodOut.includes('export type OrderResponse = z.infer<typeof OrderResponseSchema>'))
+
+  const jsOut = JSON.parse(generateJsonSchema(samplePayload, 'OrderResponse')) as {
+    $schema: string
+    properties: Record<string, Record<string, unknown>>
+    required: string[]
+  }
+  assert.equal(jsOut.$schema, 'https://json-schema.org/draft/2020-12/schema')
+  assert.equal(jsOut.properties.id.format, 'uuid')
+  assert.equal(jsOut.properties.count.type, 'integer')
+  assert.equal(jsOut.properties.score.type, 'number')
+  assert.equal(generateResponseSchema('zod', samplePayload, 'OrderResponse'), zodOut)
+})
+
+test('Data-driven runner (RFC 4180 CSV/JSON + 500-row cap), dependency graph + cycle guard, XSS/secret-safe JUnit/MD/HTML reports, live http.sendFromFile runtimeVars chaining, benchmark histogram, and summary stats', async () => {
+  // 1. parseDatasetText: RFC 4180 CSV (BOM, quoted commas, "", embedded newlines) + JSON + __proto__ guard + 500-row cap
+  const csvText = '\uFEFFid,name,notes,__proto__,constructor\r\n1,"Ada, ""The Count""","line1\nline2",evil,bad\r\n2,Grace,clean,x,y\r\n\r\n'
+  const parsedCsv = parseDatasetText(csvText)
+  assert.equal(parsedCsv.format, 'csv')
+  assert.deepEqual(parsedCsv.columns, ['id', 'name', 'notes'])
+  assert.equal(parsedCsv.rows.length, 2)
+  assert.equal(parsedCsv.rows[0].name, 'Ada, "The Count"')
+  assert.equal(parsedCsv.rows[0].notes, 'line1\nline2')
+  assert.equal(({} as Record<string, unknown>).polluted, undefined)
+
+  const parsedJson = parseDatasetText(
+    '{"rows":[{"sku":"A1","__proto__":{"polluted":true},"qty":2},{"sku":"B2","prototype":"no"}]}'
+  )
+  assert.equal(parsedJson.format, 'json')
+  assert.deepEqual(parsedJson.columns, ['sku', 'qty'])
+  assert.equal(parsedJson.rows[0].qty, '2')
+  assert.equal(parsedJson.rows[1].qty, '')
+
+  // Hard 500-row cap even when maxRows > 500 is passed
+  const bigCsv = ['k,v', ...Array.from({ length: 520 }, (_, i) => `k${i},v${i}`)].join('\n')
+  const cappedCsv = parseDatasetText(bigCsv, 999)
+  assert.equal(cappedCsv.rows.length, 500)
+  assert.equal(cappedCsv.truncated, true)
+
+  const bigJson = JSON.stringify(Array.from({ length: 515 }, (_, i) => ({ n: i })))
+  const cappedJson = parseDatasetText(bigJson, 999)
+  assert.equal(cappedJson.rows.length, 500)
+  assert.equal(cappedJson.truncated, true)
+
+  // 2. buildRequestDependencyGraph + getUpstreamChainIndices + cycle guard
+  const chainDoc = parseHttpDocument(`
+@orderEndpoint = {{baseUrl}}/orders/{{orderId}}
+
+### 1. Login
+# @set authToken = $.token
+# @post-script
+// env.set('commentedOut', 'no')
+/* env.set('blockCommented', 'no') */
+env.set('tenantId', 'acme')
+# @end-script
+POST {{baseUrl}}/login
+
+### 2. Create Order
+# @set orderId = $.id
+# @pre-script
+const t = env.get('tenantId')
+# @end-script
+POST {{baseUrl}}/orders
+Authorization: Bearer {{authToken}}
+
+### 3. Fetch Order
+GET {{orderEndpoint}}
+Authorization: Bearer {{authToken}}
+
+### 4. Health
+GET {{baseUrl}}/health
+`)
+  const graph = buildRequestDependencyGraph(chainDoc)
+  assert.deepEqual(graph[0].produces.sort(), ['authToken', 'tenantId'])
+  assert.ok(!graph[0].produces.includes('commentedOut'))
+  assert.ok(!graph[0].produces.includes('blockCommented'))
+  assert.deepEqual(getUpstreamChainIndices(chainDoc, 2), [0, 1, 2])
+  assert.deepEqual(getUpstreamChainIndices(chainDoc, 3), [3])
+
+  const cycleDoc = parseHttpDocument(`
+### Step A
+# @set x = $.x
+GET https://cyc.test/a?y={{y}}
+
+### Step B
+# @set y = $.y
+GET https://cyc.test/b?x={{x}}
+`)
+  assert.deepEqual(getUpstreamChainIndices(cycleDoc, 1), [0, 1])
+  assert.deepEqual(getUpstreamChainIndices(cycleDoc, 0), [1, 0])
+
+  // 3. JUnit XML / Markdown / HTML Reports — strict XSS/XML escaping + secret redaction + zero <script>
+  const adversarialRun = {
+    title: 'Suite <script>alert(1)</script> & "Quotes" | Bearer RAW_TITLE_TOK_99',
+    startedAt: '2026-12-27T04:00:00.000Z',
+    durationMs: 250,
+    total: 2,
+    passed: 1,
+    failed: 1,
+    items: [
+      {
+        rowIndex: 0,
+        rowLabel: '<img src=x onerror=alert(1)>',
+        requestName: 'Login | `backtick`',
+        method: 'POST',
+        url: 'https://api.test/login?api_key=RAW_REP_QUERY_1&mode=fast',
+        status: 200,
+        latencyMs: 50,
+        passed: true,
+        assertions: [{ raw: 'status 200', passed: true }]
+      },
+      {
+        rowIndex: 1,
+        requestName: 'Checkout "><svg onload=alert(1)>',
+        method: 'POST',
+        url: 'https://api.test/checkout?token=RAW_REP_QUERY_2',
+        status: 500,
+        latencyMs: 200,
+        passed: false,
+        error: 'Failed with Bearer RAW_REP_ERR_3 <script>evil()</script>',
+        assertions: [
+          {
+            raw: 'status 200',
+            passed: false,
+            message: 'expected 200 got 500\npassword=RAW_REP_ASSERT_4&token=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.RAW_JWT_SIG_5'
+          }
+        ]
+      }
+    ]
+  }
+  const junitXml = generateJunitXmlReport(adversarialRun)
+  assert.ok(junitXml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'))
+  assert.ok(junitXml.includes('<testsuites ') && junitXml.includes('<failure '))
+  assert.ok(!junitXml.includes('<script>') && !junitXml.includes('<svg'))
+
+  const mdReport = generateMarkdownRunReport(adversarialRun)
+  assert.ok(mdReport.includes('1/2 passed') && mdReport.includes('## Failures'))
+  assert.ok(mdReport.includes('Login \\| \\`backtick\\`'))
+
+  const htmlReport = generateHtmlRunReport(adversarialRun)
+  assert.ok(htmlReport.includes('Content-Security-Policy'))
+  assert.ok(!/<script\b/i.test(htmlReport), 'HTML run report must contain zero <script> tags')
+  assert.ok(!htmlReport.includes('<img src=x'))
+  assert.ok(!htmlReport.includes('<svg onload='))
+  assert.ok(htmlReport.includes('&lt;script&gt;alert(1)&lt;/script&gt;'))
+
+  for (const [label, rep] of [
+    ['JUnit XML', junitXml],
+    ['Markdown', mdReport],
+    ['HTML', htmlReport]
+  ]) {
+    for (const sec of [
+      'RAW_TITLE_TOK_99',
+      'RAW_REP_QUERY_1',
+      'RAW_REP_QUERY_2',
+      'RAW_REP_ERR_3',
+      'RAW_REP_ASSERT_4',
+      'RAW_JWT_SIG_5'
+    ]) {
+      assert.ok(!rep.includes(sec), `${label} report leaked secret: ${sec}`)
+    }
+  }
+
+  // 4. computeRunSummaryStats
+  assert.deepEqual(computeRunSummaryStats([]), {
+    total: 0,
+    passed: 0,
+    failed: 0,
+    p50Ms: 0,
+    p95Ms: 0,
+    avgMs: 0
+  })
+  const stats = computeRunSummaryStats([
+    { requestName: 'a', method: 'GET', url: 'https://t/1', status: 200, latencyMs: 10, passed: true, assertions: [] },
+    { requestName: 'b', method: 'GET', url: 'https://t/2', status: 200, latencyMs: 20, passed: true, assertions: [] },
+    { requestName: 'c', method: 'GET', url: 'https://t/3', status: 200, latencyMs: 30, passed: true, assertions: [] },
+    { requestName: 'd', method: 'GET', url: 'https://t/4', status: 500, latencyMs: 40, passed: false, assertions: [] },
+    { requestName: 'e', method: 'GET', url: 'https://t/5', status: 500, latencyMs: 100, passed: false, assertions: [] }
+  ])
+  assert.deepEqual(stats, { total: 5, passed: 3, failed: 2, p50Ms: 30, p95Ms: 100, avgMs: 40 })
+
+  // 5. Live loopback http.sendFromFile({ runtimeVars }) chaining + BenchmarkResult.histogram
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-runner-'))
+  let seenAuth = ''
+  let seenOrderHeader = ''
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/auth') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ token: 'chained-tok-77' }))
+      return
+    }
+    if (req.url === '/orders/ord-9') {
+      seenAuth = String(req.headers.authorization || '')
+      seenOrderHeader = String(req.headers['x-order'] || '')
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end('{"pong":true}')
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  fs.writeFileSync(
+    path.join(wsDir, 'chain.http'),
+    [
+      `@baseUrl = http://127.0.0.1:${port}`,
+      '',
+      '### 1. Auth',
+      '# @set authToken = $.token',
+      'POST {{baseUrl}}/auth',
+      '',
+      '### 2. Get Order',
+      '# @expect status 200',
+      'GET {{baseUrl}}/orders/{{orderId}}',
+      'Authorization: Bearer {{authToken}}',
+      'X-Order: {{orderId}}',
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-run', branch: 'main', displayName: 'run', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws-run', kind: 'folder', name: 'run', path: wsDir, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    const step1 = await worker.request('http.sendFromFile', {
+      relativePath: 'chain.http',
+      requestIndex: 0
+    })
+    assert.equal(step1.response.capturedVars?.authToken, 'chained-tok-77')
+
+    const runtimeVars = Object.assign(Object.create(null), {
+      authToken: step1.response.capturedVars!.authToken,
+      orderId: 'ord-9',
+      __proto__: 'ignored'
+    }) as Record<string, string>
+
+    const step2 = await worker.request('http.sendFromFile', {
+      relativePath: 'chain.http',
+      requestIndex: 1,
+      runtimeVars
+    })
+    assert.equal(step2.response.status, 200)
+    assert.equal(seenAuth, 'Bearer chained-tok-77')
+    assert.equal(seenOrderHeader, 'ord-9')
+
+    const bench = await worker.request('http.benchmark', {
+      request: {
+        id: 'hist-1',
+        name: 'Ping',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/ping`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      count: 15,
+      concurrency: 3
+    })
+    assert.equal(bench.totalRequests, 15)
+    assert.ok(Array.isArray(bench.histogram) && bench.histogram.length >= 1 && bench.histogram.length <= 6)
+    const bucketSum = bench.histogram!.reduce((acc, b) => acc + b.count, 0)
+    assert.equal(bucketSum, bench.totalRequests)
+    for (const b of bench.histogram!) {
+      assert.ok(b.bucketLabel.length > 0 && b.minMs <= b.maxMs && b.count >= 0)
+    }
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    srv.closeAllConnections?.()
+    await new Promise<void>((r) => srv.close(() => r()))
+    fs.rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('Cookie Jar CRUD + domain suffix isolation, History Pro pin/FIFO/keepPinned clear, and Response Studio / Mod+K / Env Matrix pure logic', async () => {
+  let reqCounter = 0
+  const srv = http.createServer((_req, res) => {
+    reqCounter += 1
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ seq: reqCounter }))
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-pro', branch: 'main', displayName: 'pro', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true, maxHistory: 10 }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. Cookie Jar CRUD (atomic add/rename/invalid-guard + clearDomain suffix isolation)
+    await worker.request('cookies.set', {
+      cookie: { domain: 'api.example.com', path: '/', name: 'sid', value: 'v1', secure: true, httpOnly: true, hostOnly: false }
+    })
+    await worker.request('cookies.set', {
+      cookie: { domain: 'sub.api.example.com', path: '/v1', name: 'sub', value: 'v2', secure: false, httpOnly: false, hostOnly: true }
+    })
+    await worker.request('cookies.set', {
+      cookie: { domain: 'notapi.example.com', path: '/', name: 'iso', value: 'safe', secure: false, httpOnly: false, hostOnly: true }
+    })
+
+    // Atomic rename of sid -> sid_v2
+    const renamed = await worker.request('cookies.set', {
+      cookie: { domain: 'api.example.com', path: '/', name: 'sid_v2', value: 'v1-new', secure: true, httpOnly: true, hostOnly: false },
+      previous: { domain: 'api.example.com', name: 'sid', path: '/' }
+    })
+    assert.equal(renamed.cookies.length, 3)
+    assert.ok(renamed.cookies.some((c) => c.name === 'sid_v2' && c.value === 'v1-new'))
+    assert.ok(!renamed.cookies.some((c) => c.name === 'sid'))
+
+    // Invalid name rejects atomically without deleting previous cookie
+    await assert.rejects(
+      () =>
+        worker.request('cookies.set', {
+          cookie: { domain: 'api.example.com', path: '/', name: 'bad=name', value: 'x', secure: false, httpOnly: false, hostOnly: true },
+          previous: { domain: 'api.example.com', name: 'sid_v2', path: '/' }
+        }),
+      /Cookie name/i
+    )
+    assert.ok((await worker.request('cookies.list')).cookies.some((c) => c.name === 'sid_v2'))
+
+    // Domain-scoped clear removes api.example.com + sub.api.example.com, preserves notapi.example.com
+    const afterDomClear = await worker.request('cookies.clear', { domain: 'api.example.com' })
+    assert.deepEqual(
+      afterDomClear.cookies.map((c) => c.domain),
+      ['notapi.example.com']
+    )
+    assert.equal(groupCookiesByDomain(afterDomClear.cookies, 'notapi').length, 1)
+    assert.equal((await worker.request('cookies.clear', {})).cookies.length, 0)
+
+    // 2. History Pro: togglePin + pinned-safe FIFO eviction at maxHistory (10) + keepPinned clear
+    const sendNamed = (name: string) =>
+      worker.request('http.send', {
+        request: {
+          id: `h-${name}`,
+          name,
+          method: 'GET',
+          url: `http://127.0.0.1:${port}/${name}`,
+          headers: [],
+          body: '',
+          auth: { type: 'none' },
+          expects: [],
+          comments: []
+        }
+      })
+
+    const r1 = await sendNamed('pin-one')
+    const r2 = await sendNamed('pin-two')
+    const p1 = await worker.request('history.togglePin', { id: r1.entry.id, pinned: true })
+    assert.equal(p1.entry?.pinned, true)
+    // Implicit toggle (undefined -> flips to true)
+    const p2 = await worker.request('history.togglePin', { id: r2.entry.id })
+    assert.equal(p2.entry?.pinned, true)
+
+    // Send 12 more requests (total 14 > maxHistory 10)
+    for (let i = 1; i <= 12; i++) {
+      await sendNamed(`run-${i}`)
+    }
+    const histAfterEvict = await worker.request('history.list', { limit: 50 })
+    assert.equal(histAfterEvict.entries.length, 10)
+    assert.ok(histAfterEvict.entries.some((e) => e.id === r1.entry.id && e.pinned))
+    assert.ok(histAfterEvict.entries.some((e) => e.id === r2.entry.id && e.pinned))
+    assert.ok(histAfterEvict.entries.some((e) => e.name === 'run-12'))
+    assert.ok(!histAfterEvict.entries.some((e) => e.name === 'run-1'))
+
+    // Clear keeping pinned retains ONLY the 2 pinned entries and does NOT emit history.cleared
+    const clearedBefore = worker.posts.filter((p) => p.event === 'history.cleared').length
+    await worker.request('history.clear', { keepPinned: true })
+    const kept = await worker.request('history.list', { limit: 50 })
+    assert.equal(kept.entries.length, 2)
+    assert.ok(kept.entries.every((e) => e.pinned === true))
+    assert.equal(worker.posts.filter((p) => p.event === 'history.cleared').length, clearedBefore)
+
+    // Full clear removes everything and broadcasts history.cleared
+    await worker.request('history.clear', { keepPinned: false })
+    assert.equal((await worker.request('history.list', { limit: 50 })).entries.length, 0)
+    assert.equal(worker.posts.filter((p) => p.event === 'history.cleared').length, clearedBefore + 1)
+
+    // 3. Response Studio pure logic: evaluateJsonPathExpression + parseCsvPreviewRows
+    const sampleData = {
+      'meta-info': { version: 2 },
+      items: [
+        { id: 1, name: 'Alpha', price: 12, active: true },
+        { id: 2, name: 'Beta', price: 5, active: true },
+        { id: 3, name: 'Gamma', price: 25, active: false }
+      ]
+    }
+    assert.deepEqual(evaluateJsonPathExpression(sampleData, "$['meta-info'].version"), { ok: true, matches: [2] })
+    assert.deepEqual(evaluateJsonPathExpression(sampleData, '$.items[-1].name'), { ok: true, matches: ['Gamma'] })
+    assert.deepEqual(evaluateJsonPathExpression(sampleData, '$.items[0:2].id'), { ok: true, matches: [1, 2] })
+    assert.deepEqual(evaluateJsonPathExpression(sampleData, '$..price'), { ok: true, matches: [12, 5, 25] })
+    assert.deepEqual(
+      evaluateJsonPathExpression(sampleData, '$.items[?(@.price>10 && @.active==true)].name'),
+      { ok: true, matches: ['Alpha'] }
+    )
+    // Prototype-key guard
+    for (const badPath of ['$.__proto__', '$.constructor', '$.items[0].prototype', '$..constructor']) {
+      const res = evaluateJsonPathExpression(sampleData, badPath)
+      assert.equal(res.ok, true)
+      assert.deepEqual(res.matches, [], `Expected empty match for prototype path ${badPath}`)
+    }
+    assert.equal(evaluateJsonPathExpression(sampleData, '$.items[').ok, false)
+
+    const csvPrev = parseCsvPreviewRows('\uFEFFid,label\r\n1,"a, ""b""\nc"\r\n2,d\r\n3,e\r\n', 2)
+    assert.ok(csvPrev)
+    assert.deepEqual(csvPrev!.headers, ['id', 'label'])
+    assert.equal(csvPrev!.rows.length, 2)
+    assert.equal(csvPrev!.rows[0][1], 'a, "b"\nc')
+    assert.equal(csvPrev!.truncated, true)
+
+    const jsonPrev = parseCsvPreviewRows('[{"a":1,"__proto__":{"x":1}},{"a":2,"b":"hi"}]')
+    assert.ok(jsonPrev)
+    assert.deepEqual(jsonPrev!.headers, ['a', 'b'])
+    assert.deepEqual(jsonPrev!.rows, [
+      ['1', ''],
+      ['2', 'hi']
+    ])
+
+    // 4. scoreCommandMatch
+    const mkItem = (label: string, badge = '') => ({
+      id: label,
+      group: 'Requests',
+      label,
+      badge,
+      run: () => undefined
+    })
+    assert.equal(scoreCommandMatch(mkItem('Get Users'), ''), 0)
+    assert.ok(scoreCommandMatch(mkItem('Get Users'), 'get users') > scoreCommandMatch(mkItem('Get Users List'), 'get users'))
+    assert.ok(scoreCommandMatch(mkItem('List Orders', 'GET'), 'get orders') > 0)
+    assert.ok(scoreCommandMatch(mkItem('Open Environment Matrix'), 'oem') > 0)
+    assert.equal(scoreCommandMatch(mkItem('Get Users'), 'zzzzz'), -1)
+
+    // 5. findUnresolvedVarsInDocument
+    const envDoc = parseHttpDocument(`
+@definedFileVar = ok
+@nested = {{MISSING_FROM_FILE_VAR}}
+
+### Check Vars
+# @path itemId = 7
+GET {{baseUrl}}/items/{{itemId}}/{{$guid}}/{{MISSING_URL_VAR}}
+X-Key: {{SECRET_KEY}}
+X-Env: {{DEFINED_ENV_VAR}}
+X-Miss: {{MISSING_HDR_VAR}}
+`)
+    assert.deepEqual(
+      findUnresolvedVarsInDocument(envDoc, { baseUrl: 'https://a.test', DEFINED_ENV_VAR: '1' }, ['SECRET_KEY']),
+      ['MISSING_FROM_FILE_VAR', 'MISSING_HDR_VAR', 'MISSING_URL_VAR']
+    )
+
+    // 6. filterHistoryEntries & buildHistoryEntryHttpText secret scrubbing
+    const mkHist = (
+      id: string,
+      method: string,
+      status: number,
+      totalMs: number,
+      pinned: boolean,
+      timestamp: number
+    ) => ({
+      id,
+      name: `Req ${id}`,
+      method,
+      url: `https://api.test/${id}?api_key=RAW_HIST_Q_99&ok=1`,
+      resolvedUrl: `https://api.test/${id}?api_key=RAW_HIST_Q_99&ok=1`,
+      requestHeaders: {
+        Host: 'api.test',
+        Authorization: 'Bearer RAW_HIST_TOK_99',
+        'X-API-Key': 'RAW_HIST_KEY_99',
+        Accept: 'application/json'
+      },
+      requestBody: '{"password":"RAW_HIST_PASS_99","name":"ada"}',
+      envName: 'dev',
+      workspaceName: 'ws',
+      ...(pinned ? { pinned: true } : {}),
+      response: {
+        ok: status >= 200 && status < 300,
+        status,
+        statusText: 'OK',
+        url: `https://api.test/${id}`,
+        method,
+        headers: {},
+        body: '{}',
+        bodyTruncated: false,
+        contentType: 'application/json',
+        sizeBytes: 2,
+        timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: totalMs, downloadMs: 0, totalMs },
+        redirects: [],
+        assertions: [],
+        timestamp
+      }
+    })
+    const entries = [
+      mkHist('a', 'GET', 200, 50, false, 300),
+      mkHist('b', 'POST', 500, 1200, true, 100),
+      mkHist('c', 'POST', 201, 400, false, 200)
+    ]
+    const sorted = filterHistoryEntries(entries, {
+      searchText: '',
+      methodFilter: 'ALL',
+      statusFilter: 'all',
+      latencyFilter: 'all',
+      pinnedOnly: false
+    })
+    assert.deepEqual(
+      sorted.map((e) => e.id),
+      ['b', 'a', 'c']
+    )
+    assert.deepEqual(
+      filterHistoryEntries(entries, {
+        searchText: '',
+        methodFilter: 'POST',
+        statusFilter: '5xx',
+        latencyFilter: 'slow1000',
+        pinnedOnly: true
+      }).map((e) => e.id),
+      ['b']
+    )
+
+    const savedHttp = buildHistoryEntryHttpText(entries[1])
+    assert.ok(savedHttp.includes('# @expect status == 500'))
+    assert.ok(savedHttp.includes('Accept: application/json'))
+    assert.ok(!savedHttp.includes('Host: api.test'))
+    for (const sec of ['RAW_HIST_Q_99', 'RAW_HIST_TOK_99', 'RAW_HIST_KEY_99', 'RAW_HIST_PASS_99']) {
+      assert.ok(!savedHttp.includes(sec), `buildHistoryEntryHttpText leaked secret: ${sec}`)
+    }
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    srv.closeAllConnections?.()
+    await new Promise<void>((r) => srv.close(() => r()))
+  }
+})
+
+test('VM script runner async/Promise/queueMicrotask lockdown inside async node:test with zero crash', async () => {
+  // Yield once to ensure async hook / AsyncLocalStorage context is active inside node:test
+  await Promise.resolve()
+
+  const baseReq = {
+    method: 'POST',
+    url: 'https://api.test/v1/items',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{"ok":true}'
+  }
+  const baseRes = {
+    status: 200,
+    statusText: 'OK',
+    ok: true,
+    url: 'https://api.test/v1/items',
+    headers: {},
+    body: '{"ok":true}'
+  }
+
+  const disallowedPayloads = [
+    'Promise.resolve(1).then(() => env.set("bad", "1"))',
+    'new Promise((resolve) => resolve(42))',
+    'Promise.all([])',
+    'Promise.withResolvers()',
+    'Promise.prototype.then.call({}, () => {})',
+    'queueMicrotask(() => env.set("bad", "1"))',
+    'async function f() { return 1 }; f()',
+    'const f = async () => 1; f()',
+    'const f = async x => x; f(1)',
+    'const o = { async m() { return 1 } }; o.m()',
+    'async function* gen() { yield 1 }',
+    'for await (const x of []) {}',
+    'const s = `${(async () => 1)()}`'
+  ]
+
+  for (const code of disallowedPayloads) {
+    const pre = runPreScript(code, baseReq, { allowScripts: true, vars: {}, timeoutMs: 250 })
+    assert.equal(pre.ok, false, `runPreScript must block async/Promise payload: ${code}`)
+    assert.ok(pre.error && pre.error.length > 0)
+
+    const post = runPostScript(code, baseReq, baseRes, { allowScripts: true, vars: {}, timeoutMs: 250 })
+    assert.equal(post.ok, false, `runPostScript must block async/Promise payload: ${code}`)
+    assert.ok(post.error && post.error.length > 0)
+  }
+
+  // Benign uses of the word "async" inside strings, comments, regexes, and property names remain allowed
+  const benignCode = `
+    // async () => {}
+    /* async function ignored() {} */
+    const s = "async function() {} for await";
+    const re = /async/;
+    const obj = { async: true };
+    env.set('benignOk', String(obj.async && re.test(s)));
+  `
+  const benignPre = runPreScript(benignCode, baseReq, { allowScripts: true, vars: {}, timeoutMs: 250 })
+  assert.equal(benignPre.ok, true, benignPre.error || 'Benign script using "async" identifier failed')
+  assert.equal(benignPre.mutatedVars.benignOk, 'true')
+
+  const benignPost = runPostScript(benignCode, baseReq, baseRes, { allowScripts: true, vars: {}, timeoutMs: 250 })
+  assert.equal(benignPost.ok, true, benignPost.error || 'Benign post-script failed')
+  assert.equal(benignPost.mutatedVars.benignOk, 'true')
 })

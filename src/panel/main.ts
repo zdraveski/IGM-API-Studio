@@ -1,4 +1,5 @@
 import '../protocol'
+import { createCommandPalette, type CommandPaletteItem } from '../shared/command-palette'
 import { tryFormatJson } from '../shared/diff'
 import { createIcon } from '../shared/icons'
 import { importAnyToHttpText, importOpenApiToMockRoutes } from '../shared/importers'
@@ -8,10 +9,10 @@ import {
   syncTablistRoving
 } from '../shared/json-highlight'
 import { extractLlmDelta } from '../shared/llm-stream'
+import { buildSampleProtoPayload } from '../shared/proto-parser'
 import {
   copyText,
   formatBytes,
-  formatTimeAgo,
   mountStudioStyles,
   showToast
 } from '../shared/styles'
@@ -22,6 +23,7 @@ import type {
   EnvNetworkOverride,
   HistoryEntry,
   HttpMethod,
+  ImportSourceKind,
   MockRouteRule,
   StreamMessage,
   StreamStatus,
@@ -33,7 +35,6 @@ import {
   confirmActionDialog,
   createCheckboxHitbox,
   createIconButton,
-  createPopupMenu,
   debounce,
   formatStatusBadge,
   humanizeAgent,
@@ -42,15 +43,16 @@ import {
   openAgentHandoffDialog,
   plural,
   renderBootErrorCard,
-  renderDiffView,
   renderTruncationNotice,
   truncateCodePoints
 } from '../shared/ui-components'
+import { createCookiesViewState, renderCookiesView } from './views/cookies-view'
 import {
   applyGrpcStreamEvent,
   createGrpcStudioState,
   renderGrpcStudio
 } from './views/grpc-studio'
+import { createHistoryViewState, renderHistoryView } from './views/history-view'
 import {
   createMcpStudioState,
   discoverMcpStudio,
@@ -62,6 +64,7 @@ import {
   createProxyViewState,
   renderProxyView
 } from './views/proxy-view'
+import { createWorkspaceTreeState, renderWorkspaceTree } from './views/tree-view'
 
 mountStudioStyles('API Studio')
 
@@ -79,7 +82,6 @@ let quickUrl = 'http://localhost:3000/health'
 let quickSending = false
 let quickAbort: AbortController | null = null
 let lastQuickResult: HistoryEntry | null = null
-const lastFileResultByPath = new Map<string, HistoryEntry>()
 let replayTargetUrl = 'http://localhost:3000'
 let customEnvName = ''
 let customEnvText = 'baseUrl=http://localhost:3000\nAPI_VERSION=v1'
@@ -92,8 +94,6 @@ let replyDraftDirty = false
 let ignoreNextWebhookStatusRender = false
 let cookies: CookieEntry[] = []
 let history: HistoryEntry[] = []
-let selectedHistoryId = ''
-let diffRightId = ''
 let streamKind: 'ws' | 'sse' | 'mcp' | 'grpc' = 'ws'
 let streamUrl = 'ws://localhost:3000'
 let streamHeadersRaw = ''
@@ -146,10 +146,26 @@ let llmPreEl: HTMLPreElement | null = null
 let llmRafId: number | null = null
 let streamClearBtnEl: HTMLButtonElement | null = null
 
-// Modular Milestone B View States
+// Modular Milestone B & C View States
 const mcpState = createMcpStudioState()
 const grpcState = createGrpcStudioState()
 const proxyState = createProxyViewState()
+const treeState = createWorkspaceTreeState()
+const historyState = createHistoryViewState()
+const cookiesState = createCookiesViewState()
+
+// Fetch OpenAPI URL state
+let openApiFetchUrl = ''
+let openApiFetching = false
+let openApiFetched: {
+  url: string
+  title: string
+  version: string
+  specText: string
+  httpText: string
+  endpointCount: number
+  mockRoutes: MockRouteRule[]
+} | null = null
 
 let showAllMockRoutes = false
 let webhookStatus: WebhookServerStatus = {
@@ -240,13 +256,11 @@ async function startDemoMock(): Promise<void> {
   }
 }
 let selectedWebhookId = ''
-let importKind: 'curl' | 'postman' | 'openapi' | 'har' | 'insomnia' = 'curl'
+let importKind: ImportSourceKind = 'curl'
 let importInput = ''
 let importFileName = 'requests/imported.http'
 let importPreview = ''
-const runningFileKeys = new Set<string>()
-const fileExpandedByPath = new Map<string, boolean>()
-const openEnvSections = new Set<string>(['import', 'secrets', 'active-env'])
+const openEnvSections = new Set<string>(['import', 'openapi-url', 'secrets', 'active-env'])
 
 let streamLogBoxEl: HTMLDivElement | null = null
 let streamStatusLabelEl: HTMLSpanElement | null = null
@@ -291,12 +305,286 @@ mainEl.append(body)
 
 shell.append(head, tabBar, mainEl)
 
-function splitPathParts(relPath: string): { dir: string; base: string } {
-  const norm = relPath.replace(/\\/g, '/')
-  const idx = norm.lastIndexOf('/')
-  if (idx < 0) return { dir: '', base: norm }
-  return { dir: norm.slice(0, idx + 1), base: norm.slice(idx + 1) }
+async function openProtoInGrpcStudio(relativePath: string): Promise<void> {
+  activeTab = 'streams'
+  streamKind = 'grpc'
+  grpcState.schemaSource = 'workspace'
+  grpcState.selectedWorkspaceProto = relativePath
+  grpcState.loadingSchema = true
+  renderTabs()
+  renderBody()
+  try {
+    const loaded = await orca.plugin.request('grpc.loadWorkspaceProto', { relativePath })
+    grpcState.loadedProtoInfo = loaded
+    grpcState.protoText = loaded.protoText
+    grpcState.lastParsedProto = loaded.protoText
+    grpcState.schema = loaded.schema
+    const firstSvc = loaded.schema.services[0]
+    const firstMethod = firstSvc?.methods[0]
+    grpcState.selectedServiceName = firstSvc?.fullName || ''
+    grpcState.selectedMethodName = firstMethod?.name || ''
+    grpcState.payloadJson = firstMethod
+      ? JSON.stringify(buildSampleProtoPayload(loaded.schema, firstMethod.inputType), null, 2)
+      : '{}'
+    showToast(`Loaded ${loaded.relativePath} in gRPC Studio`, 'ok')
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Failed to load .proto in gRPC Studio', 'err')
+  } finally {
+    grpcState.loadingSchema = false
+    if (activeTab === 'streams' && streamKind === 'grpc') renderBody()
+  }
 }
+
+async function replayHistoryEntry(cur: HistoryEntry): Promise<void> {
+  if (cur.sourceFile !== undefined && cur.requestIndex !== undefined) {
+    try {
+      const res = await orca.plugin.request('http.sendFromFile', {
+        relativePath: cur.sourceFile,
+        requestIndex: cur.requestIndex,
+        ...(cur.envName ? { envName: cur.envName } : {})
+      })
+      historyState.selectedId = res.entry.id
+      await refreshHistory()
+      renderTabs()
+      renderBody()
+      const info = formatStatusBadge(res.response)
+      showToast(`${info.label} · ${res.response.timing.totalMs} ms`, res.response.ok ? 'ok' : 'err')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Replay failed', 'err')
+    }
+    return
+  }
+
+  const targetUrl = cur.resolvedUrl || cur.url
+  const hasRedacted =
+    targetUrl.includes('[REDACTED]') ||
+    (cur.requestBody || '').includes('[REDACTED]') ||
+    Object.values(cur.requestHeaders || {}).some((v) => v.includes('[REDACTED]'))
+  const isTruncated = /\.\.\.\s*\[truncated \d+ chars\]$/.test(cur.requestBody || '')
+  if (isTruncated) {
+    showToast('Original body was truncated in history; re-run from the .http editor instead.', 'warn')
+    return
+  }
+  if (hasRedacted) {
+    const ok = await confirmActionDialog({
+      title: 'Replay without redacted secrets?',
+      message:
+        'Sensitive headers or fields were redacted when this run was saved. Replaying from History will omit those redacted values. Re-run from the .http file if authentication is required.',
+      confirmLabel: 'Replay Anyway'
+    })
+    if (!ok) return
+  }
+  const safeHeaders: Record<string, string> = {}
+  for (const [k, v] of Object.entries(cur.requestHeaders || {})) {
+    if (!v.includes('[REDACTED]')) safeHeaders[k] = v
+  }
+  void runQuickRequest(cur.method as HttpMethod, targetUrl, {
+    name: cur.name,
+    body: cur.requestBody || '',
+    headers: safeHeaders,
+    envName: cur.envName,
+    switchToHistory: true
+  })
+}
+
+function buildPanelCommandItems(): CommandPaletteItem[] {
+  const items: CommandPaletteItem[] = [
+    {
+      id: 'nav-files',
+      group: 'Navigation',
+      label: 'Files & Workspace Tree',
+      icon: 'folder',
+      keywords: ['tree', 'collections', 'http', 'graphql', 'proto'],
+      run: () => {
+        activeTab = 'files'
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'nav-history',
+      group: 'Navigation',
+      label: 'History Pro (Filter, Pin, Diff)',
+      icon: 'filter',
+      keywords: ['runs', 'pinned', 'diff'],
+      run: () => {
+        activeTab = 'history'
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'nav-streams',
+      group: 'Navigation',
+      label: 'Streams, MCP & gRPC Studio',
+      icon: 'radio',
+      keywords: ['ws', 'websocket', 'sse', 'mcp', 'grpc'],
+      run: () => {
+        activeTab = 'streams'
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'nav-proxy',
+      group: 'Navigation',
+      label: 'Local Recording Proxy',
+      icon: 'radio',
+      badge: proxyState.status.running ? `:${proxyState.status.port}` : 'Off',
+      badgeClass: proxyState.status.running ? 'st-2xx' : 'm-HEAD',
+      keywords: ['capture', 'http_proxy', 'record'],
+      run: () => {
+        activeTab = 'webhooks'
+        serverSubTab = 'proxy'
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'nav-openapi-url',
+      group: 'Navigation',
+      label: 'Fetch OpenAPI URL (Create .http / 1-Click Mock)',
+      icon: 'globe',
+      keywords: ['swagger', 'spec', 'sync', 'import'],
+      run: () => {
+        activeTab = 'import'
+        openEnvSections.add('openapi-url')
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'nav-cookies',
+      group: 'Navigation',
+      label: 'Cookie Jar Manager',
+      icon: 'key',
+      keywords: ['cookies', 'session', 'domain'],
+      run: () => {
+        activeTab = 'import'
+        openEnvSections.add('cookies')
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'act-toggle-proxy',
+      group: 'Local Servers',
+      label: proxyState.status.running ? 'Stop Local Recording Proxy' : 'Start Local Recording Proxy',
+      icon: 'radio',
+      run: async () => {
+        const next = proxyState.status.running
+          ? await orca.plugin.request('proxy.stop', undefined)
+          : await orca.plugin.request('proxy.start', {})
+        applyProxyStatus(proxyState, next)
+        renderHeader()
+        renderTabs()
+        if (activeTab === 'webhooks' && serverSubTab === 'proxy') renderBody()
+        showToast(next.running ? `Recording proxy on 127.0.0.1:${next.port}` : 'Recording proxy stopped', 'ok')
+      }
+    },
+    {
+      id: 'act-toggle-mock',
+      group: 'Local Servers',
+      label: webhookStatus.running ? 'Stop Mock & Webhook Server' : 'Start Mock & Webhook Server',
+      icon: 'globe',
+      run: async () => {
+        webhookStatus = webhookStatus.running
+          ? await orca.plugin.request('webhook.stop', undefined)
+          : await orca.plugin.request('webhook.start', {})
+        renderHeader()
+        renderTabs()
+        if (activeTab === 'webhooks') renderBody()
+        showToast(webhookStatus.url ? `Mock server listening at ${webhookStatus.url}` : 'Mock server stopped', 'ok')
+      }
+    },
+    {
+      id: 'act-refresh',
+      group: 'Actions',
+      label: 'Refresh Workspace Files & Environments',
+      icon: 'refresh',
+      run: () => void refreshWorkspace(true, true)
+    }
+  ]
+
+  for (const env of workspace?.environments || []) {
+    const isActive = env.name === workspace?.activeEnv
+    items.push({
+      id: `env:${env.name}`,
+      group: 'Environments',
+      label: `Switch Environment: ${env.name}`,
+      badge: isActive ? 'Active' : env.source,
+      badgeClass: isActive ? 'st-2xx' : 'm-HEAD',
+      icon: 'table',
+      keywords: ['env', 'profile', env.name],
+      run: async () => {
+        await orca.plugin.request('env.select', { name: env.name })
+        await refreshWorkspace(true)
+        showToast(`Switched environment to ${env.name}`, 'ok')
+      }
+    })
+  }
+
+  for (const file of workspace?.files || []) {
+    file.requests.forEach((req, idx) => {
+      items.push({
+        id: `req:${file.relativePath}#${idx}`,
+        group: 'HTTP Requests',
+        label: req.name || req.url,
+        hint: file.name,
+        badge: req.method,
+        badgeClass: `m-${req.method}`,
+        keywords: [file.relativePath, req.url, req.method],
+        run: async () => {
+          await orca.plugin.request('workspace.openRequest', {
+            relativePath: file.relativePath,
+            requestIndex: idx
+          })
+        }
+      })
+    })
+  }
+
+  for (const gFile of workspace?.graphqlFiles || []) {
+    items.push({
+      id: `gql:${gFile.relativePath}`,
+      group: 'GraphQL',
+      label: gFile.relativePath,
+      badge: 'GQL',
+      badgeClass: 'm-PATCH',
+      keywords: (gFile.operations || []).map((o) => o.name),
+      run: async () => {
+        await orca.plugin.request('workspace.openFile', { relativePath: gFile.relativePath })
+      }
+    })
+  }
+
+  for (const pFile of workspace?.protoFiles || []) {
+    items.push({
+      id: `proto:${pFile.relativePath}`,
+      group: 'Protobuf (.proto)',
+      label: pFile.relativePath,
+      badge: 'gRPC',
+      badgeClass: 'm-PUT',
+      icon: 'layers',
+      run: () => void openProtoInGrpcStudio(pFile.relativePath)
+    })
+  }
+
+  return items
+}
+
+const panelCommandPalette = createCommandPalette(() => buildPanelCommandItems(), {
+  placeholder: 'Jump to request, environment, proxy, or action…',
+  ariaLabel: 'API Studio command palette'
+})
+
+window.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault()
+    if (panelCommandPalette.isOpen()) panelCommandPalette.close()
+    else panelCommandPalette.open()
+  }
+})
 
 async function refreshWorkspace(force = false, showFeedback = false): Promise<void> {
   if (refreshingWorkspace) return
@@ -324,7 +612,7 @@ async function refreshHistory(): Promise<void> {
   try {
     const res = await orca.plugin.request('history.list', { limit: 50 })
     history = res.entries
-    if (!selectedHistoryId && history[0]) selectedHistoryId = history[0].id
+    if (!historyState.selectedId && history[0]) historyState.selectedId = history[0].id
     renderTabs()
     if (activeTab === 'history') renderBody()
   } catch {
@@ -384,7 +672,7 @@ function renderInlineResultStrip(entry: HistoryEntry, onDismiss: () => void): HT
   viewBtn.className = 'sm ghost'
   viewBtn.textContent = 'View in History'
   viewBtn.addEventListener('click', () => {
-    selectedHistoryId = entry.id
+    historyState.selectedId = entry.id
     activeTab = 'history'
     renderTabs()
     renderBody()
@@ -438,7 +726,18 @@ function renderHeader(): void {
   refBtn.append(refTxt)
   refBtn.addEventListener('click', () => void refreshWorkspace(true, true))
 
-  top.append(wsTitle, refBtn)
+  const cmdBtn = document.createElement('button')
+  cmdBtn.type = 'button'
+  cmdBtn.className = 'sm cmd-trigger'
+  cmdBtn.setAttribute('aria-label', 'Open Command Palette (Ctrl/Cmd + K)')
+  cmdBtn.title = 'Command Palette (Ctrl/Cmd + K)'
+  cmdBtn.append(createIcon('command', 13))
+  const cmdKbd = document.createElement('kbd')
+  cmdKbd.textContent = 'K'
+  cmdBtn.append(cmdKbd)
+  cmdBtn.addEventListener('click', () => panelCommandPalette.open())
+
+  top.append(wsTitle, cmdBtn, refBtn)
 
   const envRow = document.createElement('div')
   envRow.className = 'row'
@@ -596,7 +895,7 @@ async function runQuickRequest(
       },
       { signal: myAbort.signal }
     )
-    selectedHistoryId = res.entry.id
+    historyState.selectedId = res.entry.id
     lastQuickResult = res.entry
     await refreshHistory()
     if (opts?.switchToHistory) {
@@ -849,484 +1148,62 @@ function renderFilesTab(): void {
     body.append(rCard)
   }
 
-  const files = workspace?.files || []
-  if (files.length === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'empty-state card'
-    const strong = document.createElement('strong')
-    strong.textContent = 'No .http or .rest files in this workspace'
-    const span = document.createElement('span')
-    span.textContent =
-      'Click New .http File above, or open the Env/Import tab to convert cURL, Postman, or OpenAPI specs.'
-    empty.append(strong, span)
-    body.append(empty)
-    return
-  }
-
-  for (const file of files) {
-    const card = document.createElement('div')
-    card.className = 'card stack-sm'
-
-    const hasRequests = file.requests.length > 0
-    const isExpanded = fileExpandedByPath.has(file.relativePath)
-      ? Boolean(fileExpandedByPath.get(file.relativePath))
-      : files.length <= 5
-    const reqListId = nextUid('file-reqs')
-
-    const fHead = document.createElement('div')
-    fHead.className = 'row'
-    const parts = splitPathParts(file.relativePath)
-
-    if (hasRequests) {
-      const expBtn = document.createElement('button')
-      expBtn.type = 'button'
-      expBtn.className = 'ghost icon-btn'
-      expBtn.setAttribute('aria-expanded', String(isExpanded))
-      expBtn.setAttribute('aria-controls', reqListId)
-      expBtn.setAttribute(
-        'aria-label',
-        `${isExpanded ? 'Collapse' : 'Expand'} requests in ${parts.base}`
-      )
-      expBtn.title = `${isExpanded ? 'Collapse' : 'Expand'} ${plural(file.requests.length, 'request')}`
-      expBtn.append(createIcon(isExpanded ? 'chevronDown' : 'chevronRight', 13))
-      expBtn.addEventListener('click', () => {
-        fileExpandedByPath.set(file.relativePath, !isExpanded)
-        renderBody()
-      })
-      fHead.append(expBtn)
-    }
-
-    const fTitleWrap = document.createElement('div')
-    fTitleWrap.className = 'grow'
-    fTitleWrap.style.minInlineSize = '0'
-    fTitleWrap.title = file.relativePath
-
-    const fBase = document.createElement('strong')
-    fBase.className = 'mono truncate'
-    fBase.style.display = 'block'
-    fBase.textContent = parts.base
-    fTitleWrap.append(fBase)
-    if (parts.dir) {
-      const fDir = document.createElement('span')
-      fDir.className = 'mono muted truncate'
-      fDir.style.cssText = 'display:block;font-size:0.7rem;'
-      fDir.textContent = parts.dir
-      fTitleWrap.append(fDir)
-    }
-
-    if (hasRequests) {
-      const cntBadge = document.createElement('span')
-      cntBadge.className = 'badge m-HEAD'
-      cntBadge.textContent = String(file.requests.length)
-      fHead.append(fTitleWrap, cntBadge)
-    } else {
-      fHead.append(fTitleWrap)
-    }
-
-    const openBtn = document.createElement('button')
-    openBtn.type = 'button'
-    openBtn.className = 'sm'
-    openBtn.textContent = 'Open'
-    openBtn.setAttribute('aria-label', `Open ${parts.base}`)
-    openBtn.addEventListener('click', async () => {
-      openBtn.disabled = true
-      try {
-        const res = await orca.plugin.request('workspace.openFile', {
-          relativePath: file.relativePath
-        })
+  body.append(
+    renderWorkspaceTree({
+      state: treeState,
+      workspace,
+      onOpenHttpFile: async (relativePath) => {
+        const res = await orca.plugin.request('workspace.openFile', { relativePath })
         if (!res.opened) showToast('Could not open file in editor.', 'warn')
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Could not open file', 'err')
-      } finally {
-        openBtn.disabled = false
-      }
+      },
+      onOpenRequest: async (relativePath, requestIndex) => {
+        const res = await orca.plugin.request('workspace.openRequest', {
+          relativePath,
+          requestIndex
+        })
+        if (!res.opened) showToast('Could not open request in editor.', 'warn')
+      },
+      onSendRequest: async (relativePath, requestIndex) => {
+        const res = await orca.plugin.request('http.sendFromFile', {
+          relativePath,
+          requestIndex,
+          ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+        })
+        historyState.selectedId = res.entry.id
+        await refreshHistory()
+        const stInfo = formatStatusBadge(res.response)
+        showToast(
+          `${stInfo.label} · ${res.response.timing.totalMs} ms`,
+          res.response.ok ? 'ok' : 'err'
+        )
+      },
+      onOpenGraphqlFile: async (relativePath) => {
+        const res = await orca.plugin.request('workspace.openFile', { relativePath })
+        if (!res.opened) showToast('Could not open GraphQL file in editor.', 'warn')
+      },
+      onOpenProtoFile: (relativePath) => void openProtoInGrpcStudio(relativePath)
     })
-    fHead.append(openBtn)
-    card.append(fHead)
-
-    if (hasRequests && isExpanded) {
-      const reqList = document.createElement('div')
-      reqList.id = reqListId
-      reqList.className = 'stack-sm'
-
-      file.requests.forEach((req, idx) => {
-        const key = `${file.relativePath}#${idx}`
-        const row = document.createElement('div')
-        row.className = 'row'
-
-        const jumpBtn = document.createElement('button')
-        jumpBtn.type = 'button'
-        jumpBtn.className = 'list-item grow'
-        jumpBtn.title = `Open & focus ${req.method} ${req.url}`
-        jumpBtn.setAttribute('aria-label', `Open ${req.method} ${req.name} in editor`)
-
-        const badge = document.createElement('span')
-        badge.className = `badge m-fixed m-${req.method}`
-        badge.textContent = req.method
-        const title = document.createElement('span')
-        title.className = 'truncate grow'
-        title.textContent = req.name
-        jumpBtn.append(badge, title)
-        jumpBtn.addEventListener('click', async () => {
-          jumpBtn.disabled = true
-          try {
-            const res = await orca.plugin.request('workspace.openRequest', {
-              relativePath: file.relativePath,
-              requestIndex: idx
-            })
-            if (!res.opened) showToast('Could not open request in editor.', 'warn')
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : 'Could not focus request', 'err')
-          } finally {
-            jumpBtn.disabled = false
-          }
-        })
-
-        const isBusy = runningFileKeys.has(key)
-        const sendBtn = document.createElement('button')
-        sendBtn.type = 'button'
-        sendBtn.className = 'sm ghost'
-        sendBtn.setAttribute('aria-label', `Send ${req.name}`)
-        sendBtn.disabled = isBusy
-        if (isBusy) {
-          sendBtn.append(createIcon('spinner', 13))
-        } else {
-          sendBtn.textContent = 'Send'
-        }
-        sendBtn.addEventListener('click', async () => {
-          runningFileKeys.add(key)
-          renderBody()
-          try {
-            const res = await orca.plugin.request('http.sendFromFile', {
-              relativePath: file.relativePath,
-              requestIndex: idx,
-              ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-            })
-            selectedHistoryId = res.entry.id
-            lastFileResultByPath.set(file.relativePath, res.entry)
-            await refreshHistory()
-            const stInfo = formatStatusBadge(res.response)
-            showToast(
-              `${stInfo.label} · ${res.response.timing.totalMs} ms`,
-              res.response.ok ? 'ok' : 'err'
-            )
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : 'Request failed', 'err')
-          } finally {
-            runningFileKeys.delete(key)
-            renderBody()
-          }
-        })
-        row.append(jumpBtn, sendBtn)
-        reqList.append(row)
-      })
-
-      card.append(reqList)
-    }
-
-    const inlineFileRes = lastFileResultByPath.get(file.relativePath)
-    if (inlineFileRes) {
-      card.append(
-        renderInlineResultStrip(inlineFileRes, () => {
-          lastFileResultByPath.delete(file.relativePath)
-          renderBody()
-        })
-      )
-    }
-
-    body.append(card)
-  }
+  )
 }
 
 function renderHistoryTab(): void {
-  const bar = document.createElement('div')
-  bar.className = 'row'
-  const count = document.createElement('span')
-  count.className = 'muted grow'
-  count.textContent = `${plural(history.length, 'saved run')} (secrets redacted)`
-  const clr = document.createElement('button')
-  clr.type = 'button'
-  clr.className = 'sm danger'
-  clr.textContent = 'Clear'
-  clr.disabled = history.length === 0
-  clr.addEventListener('click', async () => {
-    const ok = await confirmActionDialog({
-      title: `Clear all ${plural(history.length, 'history entry', 'history entries')}?`,
-      message: 'This permanently removes your saved request history in this workspace.',
-      confirmLabel: 'Clear History',
-      danger: true
-    })
-    if (!ok) return
-    clr.disabled = true
-    try {
-      await orca.plugin.request('history.clear', undefined)
-      history = []
-      selectedHistoryId = ''
-      diffRightId = ''
-      renderTabs()
-      renderBody()
-      showToast('Request history cleared', 'info')
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to clear history', 'err')
-      clr.disabled = false
-    }
-  })
-  bar.append(count, clr)
-  body.append(bar)
-
-  if (history.length === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'empty-state card'
-    empty.textContent = 'No requests recorded yet. Send any request from a .http file or Quick Request.'
-    body.append(empty)
-    return
-  }
-
-  const cur = history.find((h) => h.id === selectedHistoryId) || history[0]
-  if (cur && selectedHistoryId !== cur.id) selectedHistoryId = cur.id
-
-  const list = document.createElement('div')
-  list.className = 'stack-sm'
-  list.style.cssText = 'max-block-size:210px;overflow:auto;'
-  for (const h of history) {
-    const rowWrap = document.createElement('div')
-    rowWrap.className = 'row'
-
-    const isSelected = h.id === cur?.id
-    const btn = document.createElement('button')
-    btn.type = 'button'
-    btn.className = `list-item grow${isSelected ? ' active' : ''}`
-    if (isSelected) btn.setAttribute('aria-current', 'true')
-
-    const m = document.createElement('span')
-    m.className = `badge m-fixed m-${h.method}`
-    m.textContent = h.method
-
-    const stInfo = formatStatusBadge(h.response)
-    const st = document.createElement('span')
-    st.className = `badge ${stInfo.className}`
-    st.textContent = h.response.status ? String(h.response.status) : stInfo.label === 'Cancelled' ? 'CXL' : 'ERR'
-
-    const nm = document.createElement('span')
-    nm.className = 'truncate grow'
-    nm.textContent = h.name
-
-    const tm = document.createElement('span')
-    tm.className = 'mono muted'
-    tm.style.fontSize = '0.72rem'
-    tm.textContent = `${h.response.timing.totalMs} ms`
-
-    btn.append(m, st, nm, tm)
-    btn.addEventListener('click', () => {
-      selectedHistoryId = h.id
-      if (diffRightId === h.id) diffRightId = ''
-      renderBody()
-    })
-
-    const delBtn = createIconButton({
-      icon: 'close',
-      label: `Delete history entry ${h.method} ${h.name}`,
-      onClick: async () => {
-        delBtn.disabled = true
-        try {
-          await orca.plugin.request('history.delete', { id: h.id })
-          history = history.filter((x) => x.id !== h.id)
-          if (selectedHistoryId === h.id) selectedHistoryId = history[0]?.id || ''
-          if (diffRightId === h.id) diffRightId = ''
-          renderTabs()
-          renderBody()
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : 'Failed to delete entry', 'err')
-          delBtn.disabled = false
-        }
-      }
-    })
-
-    rowWrap.append(btn, delBtn)
-    list.append(rowWrap)
-  }
-  body.append(list)
-
-  if (!cur) return
-
-  const detail = document.createElement('div')
-  detail.className = 'card stack'
-
-  const dHead = document.createElement('div')
-  dHead.className = 'row wrap'
-  const dmBadge = document.createElement('span')
-  dmBadge.className = `badge m-${cur.method}`
-  dmBadge.textContent = cur.method
-
-  const dsInfo = formatStatusBadge(cur.response)
-  const dsBadge = document.createElement('span')
-  dsBadge.className = `badge ${dsInfo.className}`
-  dsBadge.textContent = dsInfo.label
-
-  const dMeta = document.createElement('span')
-  dMeta.className = 'mono muted'
-  dMeta.textContent = `${cur.response.timing.totalMs} ms · ${formatBytes(cur.response.sizeBytes)} · ${formatTimeAgo(cur.response.timestamp)}`
-
-  const replayBtn = document.createElement('button')
-  replayBtn.type = 'button'
-  replayBtn.className = 'sm primary'
-  replayBtn.textContent = 'Replay'
-  replayBtn.addEventListener('click', async () => {
-    if (cur.sourceFile !== undefined && cur.requestIndex !== undefined) {
-      replayBtn.disabled = true
-      try {
-        const res = await orca.plugin.request('http.sendFromFile', {
-          relativePath: cur.sourceFile,
-          requestIndex: cur.requestIndex,
-          ...(cur.envName ? { envName: cur.envName } : {})
-        })
-        selectedHistoryId = res.entry.id
-        await refreshHistory()
+  body.append(
+    renderHistoryView({
+      state: historyState,
+      entries: history,
+      onEntriesChanged: (nextEntries) => {
+        history = nextEntries
         renderTabs()
-        renderBody()
-        const info = formatStatusBadge(res.response)
-        showToast(`${info.label} · ${res.response.timing.totalMs} ms`, res.response.ok ? 'ok' : 'err')
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Replay failed', 'err')
-      } finally {
-        replayBtn.disabled = false
+      },
+      onReplayRequest: (entry) => void replayHistoryEntry(entry),
+      onAgentHandoff: (goal, entry) => stageAgentHandoff(goal, entry),
+      onWorkspaceChanged: () => void refreshWorkspace(true),
+      onRequestRerender: () => {
+        renderTabs()
+        if (activeTab === 'history') renderBody()
       }
-      return
-    }
-
-    const targetUrl = cur.resolvedUrl || cur.url
-    const hasRedacted =
-      targetUrl.includes('[REDACTED]') ||
-      (cur.requestBody || '').includes('[REDACTED]') ||
-      Object.values(cur.requestHeaders || {}).some((v) => v.includes('[REDACTED]'))
-    const isTruncated = /\.\.\.\s*\[truncated \d+ chars\]$/.test(cur.requestBody || '')
-    if (isTruncated) {
-      showToast('Original body was truncated in history; re-run from the .http editor instead.', 'warn')
-      return
-    }
-    if (hasRedacted) {
-      const ok = await confirmActionDialog({
-        title: 'Replay without redacted secrets?',
-        message:
-          'Sensitive headers or fields were redacted when this run was saved. Replaying from History will omit those redacted values. Re-run from the .http file if authentication is required.',
-        confirmLabel: 'Replay Anyway'
-      })
-      if (!ok) return
-    }
-    const safeHeaders: Record<string, string> = {}
-    for (const [k, v] of Object.entries(cur.requestHeaders || {})) {
-      if (!v.includes('[REDACTED]')) safeHeaders[k] = v
-    }
-    void runQuickRequest(cur.method as HttpMethod, targetUrl, {
-      name: cur.name,
-      body: cur.requestBody || '',
-      headers: safeHeaders,
-      envName: cur.envName,
-      switchToHistory: true
     })
-  })
-  dHead.append(dmBadge, dsBadge, dMeta, replayBtn)
-
-  const urlEl = document.createElement('div')
-  urlEl.className = 'mono muted truncate'
-  urlEl.title = cur.resolvedUrl
-  urlEl.textContent = cur.resolvedUrl
-
-  const errDiv = cur.response.error ? document.createElement('div') : null
-  if (errDiv && cur.response.error) {
-    errDiv.className = 'field-error'
-    errDiv.setAttribute('role', 'alert')
-    errDiv.textContent = `${cur.response.error}${cur.response.errorHint ? ` — ${cur.response.errorHint}` : ''}`
-  }
-
-  const isErr = cur.response.status === 0 || cur.response.status >= 400
-  const agentRow = document.createElement('div')
-  agentRow.className = 'row wrap'
-  const agentMenu = createPopupMenu({
-    triggerIcon: 'sparkle',
-    triggerLabel: isErr ? 'Debug with Agent' : 'Agent',
-    triggerTrailingIcon: 'chevronDown',
-    triggerAriaLabel: 'Coding agent handoff actions',
-    triggerClass: 'sm',
-    items: [
-      {
-        label: 'Debug with Agent',
-        icon: 'sparkle',
-        onSelect: () => stageAgentHandoff('debug', cur)
-      },
-      {
-        label: 'Generate Types',
-        onSelect: () => stageAgentHandoff('types', cur)
-      },
-      {
-        label: 'Write Tests',
-        onSelect: () => stageAgentHandoff('tests', cur)
-      },
-      { kind: 'separator' },
-      {
-        label: 'Copy Redacted Brief',
-        icon: 'shieldCheck',
-        onSelect: async () => {
-          try {
-            const { prompt } = await orca.plugin.request('agent.buildBrief', {
-              goal: isErr ? 'debug' : 'explain',
-              entry: cur
-            })
-            await copyText(prompt)
-            showToast('Secret-redacted Agent brief copied', 'ok')
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : 'Failed to build brief', 'err')
-          }
-        }
-      }
-    ]
-  })
-  agentRow.append(agentMenu.wrap)
-
-  const others = history.filter((x) => x.id !== cur.id)
-  const diffSel = document.createElement('select')
-  diffSel.setAttribute('aria-label', 'Diff response against another run')
-  diffSel.className = 'grow'
-  const noneOpt = document.createElement('option')
-  noneOpt.value = ''
-  noneOpt.textContent = 'View response body (or pick run to diff)…'
-  diffSel.append(noneOpt)
-  for (const o of others) {
-    const opt = document.createElement('option')
-    opt.value = o.id
-    opt.textContent = `Diff vs ${o.method} ${o.name} (${o.response.status || 'ERR'}) · ${formatTimeAgo(o.response.timestamp)}`
-    opt.selected = o.id === diffRightId
-    diffSel.append(opt)
-  }
-  diffSel.addEventListener('change', () => {
-    diffRightId = diffSel.value
-    renderBody()
-  })
-  agentRow.append(diffSel)
-
-  detail.append(dHead, urlEl)
-  if (errDiv) detail.append(errDiv)
-  detail.append(agentRow)
-
-  const cmp = diffRightId ? others.find((x) => x.id === diffRightId) : null
-  if (cmp) {
-    detail.append(
-      renderDiffView({
-        leftBody: cmp.response.body,
-        rightBody: cur.response.body,
-        maxLines: 500,
-        maxBlockSize: '280px'
-      })
-    )
-  } else {
-    const pre = document.createElement('pre')
-    pre.className = 'code-view'
-    pre.style.maxBlockSize = '280px'
-    renderHighlightedJson(pre, tryFormatJson(cur.response.body).formatted)
-    detail.append(pre)
-  }
-
-  body.append(detail)
+  )
 }
 
 function buildStreamMessageNode(m: StreamMessage, deferred = false): HTMLDivElement {
@@ -2777,9 +2654,11 @@ function renderImportAndEnvTab(): void {
     ['curl', 'cURL command'],
     ['postman', 'Postman v2.1 JSON'],
     ['openapi', 'OpenAPI 3 / Swagger (YAML or JSON)'],
+    ['bruno', 'Bruno (.bru or JSON bundle)'],
+    ['hoppscotch', 'Hoppscotch Collection JSON'],
     ['har', 'HAR 1.2 (DevTools Network JSON)'],
     ['insomnia', 'Insomnia v4 (JSON or YAML)']
-  ]) {
+  ] as [ImportSourceKind, string][]) {
     const opt = document.createElement('option')
     opt.value = val
     opt.textContent = txt
@@ -2787,7 +2666,7 @@ function renderImportAndEnvTab(): void {
     sel.append(opt)
   }
   sel.addEventListener('change', () => {
-    importKind = sel.value as typeof importKind
+    importKind = sel.value as ImportSourceKind
     renderBody()
   })
   impHead.append(fmtLbl, sel)
@@ -2802,11 +2681,15 @@ function renderImportAndEnvTab(): void {
       ? "Paste curl -X POST https://api.example.com/v1/items -H 'Content-Type: application/json' -d '{\"a\":1}'"
       : importKind === 'postman'
         ? 'Paste Postman Collection v2.1 JSON…'
-        : importKind === 'har'
-          ? 'Paste Chrome/Firefox DevTools HAR 1.2 JSON (static assets & cookies auto-stripped)…'
-          : importKind === 'insomnia'
-            ? 'Paste Insomnia v4 export JSON or YAML…'
-            : 'Paste OpenAPI 3.x or Swagger 2.0 YAML or JSON…'
+        : importKind === 'bruno'
+          ? 'Paste a .bru request, multi-.bru text, or JSON bundle of .bru files…'
+          : importKind === 'hoppscotch'
+            ? 'Paste Hoppscotch v2/v3 collection JSON…'
+            : importKind === 'har'
+              ? 'Paste Chrome/Firefox DevTools HAR 1.2 JSON (static assets & cookies auto-stripped)…'
+              : importKind === 'insomnia'
+                ? 'Paste Insomnia v4 export JSON or YAML…'
+                : 'Paste OpenAPI 3.x or Swagger 2.0 YAML or JSON…'
   ta.addEventListener('input', () => {
     importInput = ta.value
   })
@@ -2874,6 +2757,157 @@ function renderImportAndEnvTab(): void {
     impSec.content.append(pre)
   }
   body.append(impSec.details)
+
+  // 1b. Fetch Live OpenAPI URL (Create .http Suite + 1-Click Mock Server)
+  const oaSec = createDisclosureCard(
+    'openapi-url',
+    'Fetch OpenAPI URL',
+    openApiFetched ? `${openApiFetched.endpointCount} ops` : undefined
+  )
+  const oaRow = document.createElement('div')
+  oaRow.className = 'row wrap'
+  const oaInp = document.createElement('input')
+  oaInp.type = 'text'
+  oaInp.className = 'mono grow'
+  oaInp.style.minInlineSize = '140px'
+  oaInp.value = openApiFetchUrl
+  oaInp.placeholder = 'https://api.example.com/openapi.json or {{baseUrl}}/openapi.yaml'
+  oaInp.setAttribute('aria-label', 'Live OpenAPI specification URL')
+  oaInp.addEventListener('input', () => {
+    openApiFetchUrl = oaInp.value
+  })
+
+  const doFetchOpenApi = async () => {
+    const targetUrl = openApiFetchUrl.trim()
+    if (!targetUrl) {
+      showToast('Enter an OpenAPI JSON or YAML URL first.', 'warn')
+      oaInp.focus()
+      return
+    }
+    openApiFetching = true
+    renderBody()
+    try {
+      const res = await orca.plugin.request('openapi.fetchUrl', {
+        url: targetUrl,
+        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+      })
+      openApiFetched = res
+      showToast(
+        `Fetched ${res.title}${res.version ? ` v${res.version}` : ''}: ${plural(res.endpointCount, 'endpoint')}`,
+        'ok'
+      )
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to fetch OpenAPI URL', 'err')
+    } finally {
+      openApiFetching = false
+      if (activeTab === 'import') renderBody()
+    }
+  }
+  oaInp.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !openApiFetching) {
+      e.preventDefault()
+      void doFetchOpenApi()
+    }
+  })
+
+  const oaFetchBtn = document.createElement('button')
+  oaFetchBtn.type = 'button'
+  oaFetchBtn.className = 'sm'
+  oaFetchBtn.disabled = openApiFetching
+  oaFetchBtn.append(createIcon(openApiFetching ? 'spinner' : 'globe', 13))
+  const oaLbl = document.createElement('span')
+  oaLbl.textContent = openApiFetching ? 'Fetching…' : 'Fetch Spec'
+  oaFetchBtn.append(oaLbl)
+  oaFetchBtn.addEventListener('click', () => void doFetchOpenApi())
+
+  oaRow.append(oaInp, oaFetchBtn)
+  oaSec.content.append(oaRow)
+
+  if (openApiFetched) {
+    const spec = openApiFetched
+    const resBox = document.createElement('div')
+    resBox.className = 'inline-result stack-sm'
+    const rTitle = document.createElement('div')
+    rTitle.className = 'row wrap'
+    const tName = document.createElement('strong')
+    tName.className = 'truncate grow'
+    tName.textContent = `${spec.title}${spec.version ? ` v${spec.version}` : ''}`
+    const cntB = document.createElement('span')
+    cntB.className = 'badge st-2xx'
+    cntB.textContent = `${plural(spec.endpointCount, 'endpoint')} · ${plural(spec.mockRoutes.length, 'mock')}`
+    rTitle.append(tName, cntB)
+
+    const rActions = document.createElement('div')
+    rActions.className = 'row wrap'
+
+    const createHttpBtn = document.createElement('button')
+    createHttpBtn.type = 'button'
+    createHttpBtn.className = 'sm'
+    createHttpBtn.append(createIcon('file', 12))
+    const chTxt = document.createElement('span')
+    chTxt.textContent = 'Create .http Suite'
+    createHttpBtn.append(chTxt)
+    createHttpBtn.addEventListener('click', async () => {
+      createHttpBtn.disabled = true
+      try {
+        const slug = (spec.title || 'openapi')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 32)
+        const created = await orca.plugin.request('workspace.createHttpFile', {
+          fileName: `requests/${slug || 'openapi'}.http`,
+          content: spec.httpText,
+          open: true,
+          overwrite: false
+        })
+        showToast(`Created ${created.relativePath}`, 'ok')
+        await refreshWorkspace(true)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to create .http file', 'err')
+      } finally {
+        createHttpBtn.disabled = false
+      }
+    })
+
+    const spinMockBtn = document.createElement('button')
+    spinMockBtn.type = 'button'
+    spinMockBtn.className = 'sm primary'
+    spinMockBtn.disabled = spec.mockRoutes.length === 0
+    spinMockBtn.append(createIcon('play', 12))
+    const smTxt = document.createElement('span')
+    smTxt.textContent = 'Spin Up 1-Click Mock'
+    spinMockBtn.append(smTxt)
+    spinMockBtn.addEventListener('click', async () => {
+      spinMockBtn.disabled = true
+      try {
+        const capped = spec.mockRoutes.slice(0, 100)
+        webhookStatus = await orca.plugin.request('mock.setRoutes', { routes: capped })
+        if (!webhookStatus.running) {
+          webhookStatus = await orca.plugin.request('webhook.start', {})
+        }
+        activeTab = 'webhooks'
+        serverSubTab = 'mocks'
+        renderHeader()
+        renderTabs()
+        renderBody()
+        showToast(
+          webhookStatus.url
+            ? `Mock server live at ${webhookStatus.url} with ${plural(capped.length, 'route')}`
+            : `Loaded ${plural(capped.length, 'mock route')}`,
+          'ok'
+        )
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to start mock server', 'err')
+        spinMockBtn.disabled = false
+      }
+    })
+
+    rActions.append(createHttpBtn, spinMockBtn)
+    resBox.append(rTitle, rActions)
+    oaSec.content.append(resBox)
+  }
+  body.append(oaSec.details)
 
   // 2. Encrypted Secrets Section
   const secretKeys = workspace?.secretKeys || []
@@ -3340,82 +3374,21 @@ function renderImportAndEnvTab(): void {
   ceSec.content.append(ceNameLbl, ceNameInp, ceVarsLbl, ceTa, ceSave)
   body.append(ceSec.details)
 
-  // 5. Automatic Domain Cookie Jar Manager (values masked by default for screen-share safety)
+  // 5. Cookie Jar CRUD Manager
   const ckSec = createDisclosureCard('cookies', 'Cookie Jar', String(cookies.length))
-  const cHead = document.createElement('div')
-  cHead.className = 'row'
-  const cDesc = document.createElement('span')
-  cDesc.className = 'muted grow'
-  cDesc.style.fontSize = '0.72rem'
-  cDesc.textContent = 'Values masked for safety.'
-  const cClear = document.createElement('button')
-  cClear.type = 'button'
-  cClear.className = 'sm danger'
-  cClear.textContent = 'Clear All'
-  cClear.disabled = cookies.length === 0
-  cClear.addEventListener('click', async () => {
-    const ok = await confirmActionDialog({
-      title: `Clear all ${plural(cookies.length, 'cookie')}?`,
-      message: 'This clears every stored Set-Cookie session across all domains in API Studio.',
-      confirmLabel: 'Clear All Cookies',
-      danger: true
+  ckSec.content.append(
+    renderCookiesView({
+      state: cookiesState,
+      cookies,
+      onCookiesChanged: (nextCookies) => {
+        cookies = nextCookies
+        if (activeTab === 'import') renderBody()
+      },
+      onRequestRerender: () => {
+        if (activeTab === 'import') renderBody()
+      }
     })
-    if (!ok) return
-    cClear.disabled = true
-    try {
-      const res = await orca.plugin.request('cookies.clear', undefined)
-      cookies = res.cookies
-      renderBody()
-      showToast('Cookie jar cleared', 'info')
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Failed to clear cookies', 'err')
-      cClear.disabled = false
-    }
-  })
-  cHead.append(cDesc, cClear)
-  ckSec.content.append(cHead)
-
-  if (cookies.length === 0) {
-    const cHint = document.createElement('span')
-    cHint.className = 'muted'
-    cHint.textContent =
-      'Set-Cookie responses are captured per domain and sent on matching follow-up requests.'
-    ckSec.content.append(cHint)
-  } else {
-    for (const c of cookies.slice(0, 40)) {
-      const r = document.createElement('div')
-      r.className = 'row'
-      const lbl = document.createElement('code')
-      lbl.className = 'mono truncate grow'
-      const safeName = truncateCodePoints(c.name, 24)
-      lbl.title = `${c.domain}${c.path} — ${c.name} (value hidden)`
-      lbl.textContent = `${c.domain} · ${safeName}=••••••••`
-      const del = createIconButton({
-        icon: 'close',
-        label: `Delete cookie ${c.name} for ${c.domain}`,
-        onClick: async () => {
-          del.disabled = true
-          try {
-            const res = await orca.plugin.request('cookies.delete', {
-              domain: c.domain,
-              name: c.name,
-              path: c.path
-            })
-            cookies = res.cookies
-            renderBody()
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : 'Failed to delete cookie', 'err')
-            del.disabled = false
-          }
-        }
-      })
-      r.append(lbl, del)
-      ckSec.content.append(r)
-    }
-    if (cookies.length > 40) {
-      ckSec.content.append(renderTruncationNotice(40, cookies.length, 'cookies'))
-    }
-  }
+  )
   body.append(ckSec.details)
 }
 
@@ -3552,15 +3525,15 @@ async function boot(): Promise<void> {
 
     orca.plugin.on('history.updated', ({ latest }) => {
       history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 200)
-      if (!selectedHistoryId) selectedHistoryId = latest.id
+      if (!historyState.selectedId) historyState.selectedId = latest.id
       renderTabs()
       if (activeTab === 'history' && !isEditingPanelInput()) renderBody()
     })
 
     orca.plugin.on('history.cleared', () => {
       history = []
-      selectedHistoryId = ''
-      diffRightId = ''
+      historyState.selectedId = ''
+      historyState.compareIds = []
       renderTabs()
       if (activeTab === 'history') renderBody()
     })
@@ -3719,7 +3692,7 @@ async function boot(): Promise<void> {
     if (snapRes.status === 'fulfilled') workspace = snapRes.value
     if (histRes.status === 'fulfilled') {
       history = histRes.value.entries
-      if (!selectedHistoryId && history[0]) selectedHistoryId = history[0].id
+      if (!historyState.selectedId && history[0]) historyState.selectedId = history[0].id
     }
     if (whRes.status === 'fulfilled') {
       webhookStatus = whRes.value

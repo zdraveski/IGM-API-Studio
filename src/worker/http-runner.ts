@@ -17,6 +17,7 @@ import {
 import { redactScriptResult, redactSentWire } from '../shared/redaction'
 import type {
   AssertionResult,
+  BenchmarkHistogramBucket,
   BenchmarkResult,
   EffectiveAuthConfig,
   ExpectRule,
@@ -60,6 +61,7 @@ export interface ExecuteOptions {
   defaultAuth?: EffectiveAuthConfig
   allowScripts?: boolean
   secretValues?: string[]
+  maxBodyBytes?: number
 }
 
 const MAX_PEM_FILE_BYTES = 1024 * 1024
@@ -222,13 +224,23 @@ async function openProxyConnectTunnel(
   })
 }
 
+const MIN_BODY_CAPTURE_BYTES = 16 * 1024
 const MAX_BODY_CAPTURE_BYTES = 512 * 1024
+const MAX_ALLOWED_BODY_CAPTURE_BYTES = 2 * 1024 * 1024
 const MAX_RAW_DRAIN_BYTES = 4 * 1024 * 1024
 const MAX_BINARY_PREVIEW_BYTES = 256 * 1024
 const MAX_REDIRECTS = 10
 const MAX_UPLOAD_FILE_BYTES = 16 * 1024 * 1024
 const MAX_BINARY_BODY_BYTES = 10 * 1024 * 1024
 const MAX_WIRE_PREVIEW_CHARS = 8192
+
+function resolveMaxBodyBytes(raw?: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return MAX_BODY_CAPTURE_BYTES
+  return Math.min(
+    MAX_ALLOWED_BODY_CAPTURE_BYTES,
+    Math.max(MIN_BODY_CAPTURE_BYTES, Math.round(raw))
+  )
+}
 
 export function formatNetError(err: unknown): string {
   if (typeof AggregateError !== 'undefined' && err instanceof AggregateError) {
@@ -679,6 +691,7 @@ async function performSingleRequest(params: {
   ca?: Buffer
   cert?: Buffer
   key?: Buffer
+  maxBodyBytes?: number
   signal?: AbortSignal
   onSentWire?: (wire: SentWireSnapshot) => void
 }): Promise<{
@@ -912,14 +925,16 @@ async function performSingleRequest(params: {
         })
       }
 
+      const bodyCap = resolveMaxBodyBytes(params.maxBodyBytes)
+      const rawDrainCap = Math.max(MAX_RAW_DRAIN_BYTES, bodyCap * 2)
       const decomp = createDecompressor(encStr)
 
       if (decomp) {
         let decompFailed = false
         const pushDecoded = (chunk: Buffer) => {
           decodedTotalBytes += chunk.byteLength
-          if (capturedBytes < MAX_BODY_CAPTURE_BYTES) {
-            const rem = MAX_BODY_CAPTURE_BYTES - capturedBytes
+          if (capturedBytes < bodyCap) {
+            const rem = bodyCap - capturedBytes
             if (chunk.byteLength <= rem) {
               decodedChunks.push(chunk)
               capturedBytes += chunk.byteLength
@@ -932,7 +947,7 @@ async function performSingleRequest(params: {
             truncated = true
           }
           // Stop gzip bomb / infinite compressed stream safely once cap reached
-          if (decodedTotalBytes > MAX_BODY_CAPTURE_BYTES * 2 && !stoppedEarly) {
+          if (decodedTotalBytes > bodyCap * 2 && !stoppedEarly) {
             stoppedEarly = true
             truncated = true
             res.unpipe(decomp)
@@ -955,10 +970,10 @@ async function performSingleRequest(params: {
 
         res.on('data', (chunk: Buffer) => {
           rawBytes += chunk.byteLength
-          if (rawFallbackChunks.reduce((s, c) => s + c.byteLength, 0) < MAX_BODY_CAPTURE_BYTES) {
+          if (rawFallbackChunks.reduce((s, c) => s + c.byteLength, 0) < bodyCap) {
             rawFallbackChunks.push(chunk)
           }
-          if (rawBytes > MAX_RAW_DRAIN_BYTES && !stoppedEarly) {
+          if (rawBytes > rawDrainCap && !stoppedEarly) {
             stoppedEarly = true
             truncated = true
             res.destroy()
@@ -982,8 +997,8 @@ async function performSingleRequest(params: {
         res.on('data', (chunk: Buffer) => {
           rawBytes += chunk.byteLength
           decodedTotalBytes = rawBytes
-          if (capturedBytes < MAX_BODY_CAPTURE_BYTES) {
-            const remaining = MAX_BODY_CAPTURE_BYTES - capturedBytes
+          if (capturedBytes < bodyCap) {
+            const remaining = bodyCap - capturedBytes
             if (chunk.byteLength <= remaining) {
               decodedChunks.push(chunk)
               capturedBytes += chunk.byteLength
@@ -995,7 +1010,7 @@ async function performSingleRequest(params: {
           } else {
             truncated = true
           }
-          if (rawBytes > MAX_RAW_DRAIN_BYTES && !stoppedEarly) {
+          if (rawBytes > rawDrainCap && !stoppedEarly) {
             stoppedEarly = true
             truncated = true
             res.destroy()
@@ -1547,6 +1562,7 @@ async function executeHttpRequestOnce(
       ca: caBuf,
       cert: certBuf,
       key: keyBuf,
+      maxBodyBytes: options.maxBodyBytes,
       signal: deadlineAc.signal,
       onSentWire: (wire) => {
         finalSentWire = wire
@@ -1602,6 +1618,7 @@ async function executeHttpRequestOnce(
           ca: caBuf,
           cert: certBuf,
           key: keyBuf,
+          maxBodyBytes: options.maxBodyBytes,
           signal: deadlineAc.signal,
           onSentWire: (wire) => {
             finalSentWire = wire
@@ -1699,6 +1716,7 @@ async function executeHttpRequestOnce(
         ca: caBuf,
         cert: certBuf,
         key: keyBuf,
+        maxBodyBytes: options.maxBodyBytes,
         signal: deadlineAc.signal
       })
       if (lastResult.tlsInfo) finalTlsInfo = lastResult.tlsInfo
@@ -1934,6 +1952,46 @@ function percentile(sorted: number[], p: number): number {
   return roundMs(sorted[idx])
 }
 
+function buildLatencyHistogram(sorted: number[]): BenchmarkHistogramBucket[] {
+  if (sorted.length === 0) return []
+  const minVal = sorted[0]
+  const maxVal = sorted[sorted.length - 1]
+  if (maxVal <= minVal) {
+    const v = roundMs(minVal)
+    return [{ bucketLabel: `${v} ms`, minMs: v, maxMs: v, count: sorted.length }]
+  }
+
+  const bucketCount = 6
+  const step = (maxVal - minVal) / bucketCount
+  const fmtBound = (v: number): string => {
+    if (v >= 1000) return `${roundMs(v / 1000)}s`
+    return step >= 2 ? String(Math.round(v)) : String(roundMs(v))
+  }
+
+  const buckets: BenchmarkHistogramBucket[] = []
+  for (let i = 0; i < bucketCount; i++) {
+    const lo = minVal + i * step
+    const hi = i === bucketCount - 1 ? maxVal : minVal + (i + 1) * step
+    const loR = roundMs(lo)
+    const hiR = roundMs(hi)
+    const unit = hi >= 1000 && lo >= 1000 ? '' : ' ms'
+    buckets.push({
+      bucketLabel: `${fmtBound(lo)}–${fmtBound(hi)}${unit}`,
+      minMs: loR,
+      maxMs: hiR,
+      count: 0
+    })
+  }
+
+  for (const sample of sorted) {
+    const rawIdx = Math.floor((sample - minVal) / step)
+    const idx = Math.min(bucketCount - 1, Math.max(0, rawIdx))
+    buckets[idx].count += 1
+  }
+
+  return buckets
+}
+
 export async function runHttpBenchmark(
   request: HttpRequestBlock,
   options: ExecuteOptions,
@@ -1997,6 +2055,7 @@ export async function runHttpBenchmark(
     p95Ms: percentile(latencies, 95),
     p99Ms: percentile(latencies, 99),
     maxMs: latencies.length ? roundMs(latencies[latencies.length - 1]) : 0,
-    statusCounts
+    statusCounts,
+    histogram: buildLatencyHistogram(latencies)
   }
 }

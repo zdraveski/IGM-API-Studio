@@ -9,10 +9,13 @@ import {
   buildEffectiveHeaders,
   parseHttpDocument,
   resolveEffectiveAuth,
-  type ResolveTemplateOptions
+  type ResolveTemplateOptions,
+  serializeHttpDocument
 } from './shared/http-parser'
+import { importOpenApiSpec, importOpenApiToMockRoutes } from './shared/importers'
 import type { ProtoSchema } from './shared/proto-parser'
 import { buildAgentBrief, redactBody, redactHistoryEntry } from './shared/redaction'
+import { parseSimpleYaml } from './shared/yaml-parser'
 import type {
   AuthConfig,
   BodyKind,
@@ -969,7 +972,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const settings = await readSettings()
       const stored = await orca.storage.get(STORAGE_HISTORY)
       const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
-      const next = [safeEntry, ...list].slice(0, settings.maxHistory)
+      const combined = [safeEntry, ...list]
+      const pinned = combined.filter((e) => e.pinned === true).slice(0, settings.maxHistory)
+      const unpinnedSlots = Math.max(0, settings.maxHistory - pinned.length)
+      const unpinned = combined.filter((e) => e.pinned !== true).slice(0, unpinnedSlots)
+      const kept = new Set<HistoryEntry>([...pinned, ...unpinned])
+      const next = combined.filter((e) => kept.has(e))
       await orca.storage.set(STORAGE_HISTORY, next)
       orca.panels.post('history.updated', { latest: safeEntry, total: next.length })
     })
@@ -1307,6 +1315,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   orca.panels.handle('cookies.list', async () => ({ cookies: cookieJar.list() }))
 
+  orca.panels.handle('cookies.set', async (input) => {
+    if (!input || !input.cookie || typeof input.cookie !== 'object') {
+      throw new Error('Cookie payload is required.')
+    }
+    cookieJar.setCookie(input.cookie, input.previous)
+    await persistCookies()
+    return { cookies: cookieJar.list() }
+  })
+
   orca.panels.handle('cookies.delete', async (input) => {
     if (!input || typeof input.domain !== 'string' || typeof input.name !== 'string') {
       throw new Error('Cookie domain and name are required.')
@@ -1316,10 +1333,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { cookies: cookieJar.list() }
   })
 
-  orca.panels.handle('cookies.clear', async () => {
-    cookieJar.clear()
+  orca.panels.handle('cookies.clear', async (input) => {
+    if (typeof input?.domain === 'string' && input.domain.trim()) {
+      cookieJar.clearDomain(input.domain.trim())
+    } else {
+      cookieJar.clear()
+    }
     await persistCookies()
-    return { cookies: [] }
+    return { cookies: cookieJar.list() }
   })
 
   // --- HTTP Execution & Benchmark RPCs ---
@@ -1422,6 +1443,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const fileVars: Record<string, string> = {}
     for (const v of doc.variables) {
       if (v.enabled && v.key.trim()) fileVars[v.key.trim()] = v.value
+    }
+    if (
+      input.runtimeVars &&
+      typeof input.runtimeVars === 'object' &&
+      !Array.isArray(input.runtimeVars)
+    ) {
+      for (const [k, v] of Object.entries(input.runtimeVars)) {
+        const cleanKey = k.trim()
+        if (!cleanKey || FORBIDDEN_KEYS.has(cleanKey)) continue
+        if (typeof v === 'string') fileVars[cleanKey] = v
+      }
     }
 
     const settings = await readSettings()
@@ -1537,11 +1569,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { entries: list.slice(0, limit) }
   })
 
-  orca.panels.handle('history.clear', async () => {
+  orca.panels.handle('history.clear', async (input) => {
+    const keepPinned = input?.keepPinned === true
+    let remainingCount = 0
     await withStorageLock(STORAGE_HISTORY, async () => {
-      await orca.storage.set(STORAGE_HISTORY, [])
+      if (keepPinned) {
+        const stored = await orca.storage.get(STORAGE_HISTORY)
+        const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
+        const retained = list.filter((e) => e.pinned === true)
+        remainingCount = retained.length
+        await orca.storage.set(STORAGE_HISTORY, retained)
+      } else {
+        remainingCount = 0
+        await orca.storage.set(STORAGE_HISTORY, [])
+      }
     })
-    orca.panels.post('history.cleared', { ok: true })
+    if (remainingCount === 0) {
+      orca.panels.post('history.cleared', { ok: true })
+    }
     return { ok: true }
   })
 
@@ -1556,6 +1601,158 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       )
     })
     return { ok: true }
+  })
+
+  orca.panels.handle('history.togglePin', async (input) => {
+    const id = typeof input?.id === 'string' ? input.id.trim() : ''
+    if (!id) throw new Error('History entry id is required.')
+    let updatedEntry: HistoryEntry | null = null
+    let updatedList: HistoryEntry[] = []
+    await withStorageLock(STORAGE_HISTORY, async () => {
+      const stored = await orca.storage.get(STORAGE_HISTORY)
+      const list: HistoryEntry[] = Array.isArray(stored) ? (stored as HistoryEntry[]) : []
+      updatedList = list.map((e) => {
+        if (e.id !== id) return e
+        const nextPinned = typeof input.pinned === 'boolean' ? input.pinned : !e.pinned
+        let nextEntry: HistoryEntry
+        if (nextPinned) {
+          nextEntry = { ...e, pinned: true }
+        } else {
+          const { pinned: _removed, ...rest } = e
+          nextEntry = rest
+        }
+        updatedEntry = nextEntry
+        return nextEntry
+      })
+      if (updatedEntry) {
+        await orca.storage.set(STORAGE_HISTORY, updatedList)
+        orca.panels.post('history.updated', {
+          latest: updatedEntry,
+          total: updatedList.length
+        })
+      }
+    })
+    return { ok: true, entry: updatedEntry, entries: updatedList }
+  })
+
+  orca.panels.handle('openapi.fetchUrl', async (input, ctx) => {
+    if (!input || typeof input.url !== 'string' || !input.url.trim()) {
+      throw new Error('OpenAPI spec URL is required.')
+    }
+    const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName, input.fileVariables)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
+
+    const resolvedUrl = resolveTemplateNode(input.url.trim(), merged)
+    let parsedTarget: URL
+    try {
+      parsedTarget = new URL(resolvedUrl)
+    } catch {
+      throw new Error('Invalid OpenAPI spec URL.')
+    }
+    if (parsedTarget.protocol !== 'http:' && parsedTarget.protocol !== 'https:') {
+      throw new Error(`Unsupported OpenAPI URL protocol: ${parsedTarget.protocol}`)
+    }
+
+    const userHeaders = Object.entries(input.headers || {}).filter(([k]) => k.trim())
+    const hasAccept = userHeaders.some(([k]) => k.trim().toLowerCase() === 'accept')
+    const headers: KeyValueRow[] = [
+      ...(hasAccept
+        ? []
+        : [
+            {
+              key: 'Accept',
+              value: 'application/json, application/yaml, text/yaml, */*',
+              enabled: true
+            }
+          ])
+    ]
+    for (const [k, v] of userHeaders) {
+      headers.push({ key: k.trim(), value: String(v), enabled: true })
+    }
+
+    const fetchReq = await resolveRequestOAuth(
+      {
+        id: 'openapi-fetch',
+        name: 'Fetch OpenAPI Spec',
+        method: 'GET',
+        url: resolvedUrl,
+        headers,
+        body: '',
+        auth: normalizeAuthConfig(input.auth, false),
+        expects: [],
+        comments: []
+      },
+      merged,
+      ctx.signal,
+      undefined,
+      resolvedEnvName
+    )
+
+    const exec = await executeHttpRequest(fetchReq, {
+      variables: merged,
+      timeoutMs: settings.defaultTimeoutMs,
+      followRedirects: settings.followRedirects,
+      allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
+      workspaceRoot: snap.rootPath,
+      proxyUrl: netCfg.proxyUrl,
+      customCaPath: netCfg.customCaPath,
+      clientCertPath: netCfg.clientCertPath,
+      clientKeyPath: netCfg.clientKeyPath,
+      maxBodyBytes: 2 * 1024 * 1024,
+      signal: ctx.signal
+    })
+
+    if (exec.response.error) throw new Error(exec.response.error)
+    if (exec.response.status >= 400) {
+      throw new Error(
+        `OpenAPI fetch failed: HTTP ${exec.response.status} ${exec.response.statusText}`
+      )
+    }
+    if (exec.response.bodyTruncated) {
+      throw new Error('OpenAPI specification exceeded the 2 MiB size limit.')
+    }
+
+    const specText = exec.response.body
+    const doc = importOpenApiSpec(specText)
+    let mockRoutes: MockRouteRule[] = []
+    try {
+      mockRoutes = importOpenApiToMockRoutes(specText)
+    } catch {
+      mockRoutes = []
+    }
+
+    let title = 'OpenAPI Specification'
+    let version = ''
+    try {
+      const parsed = parseSimpleYaml(specText) as {
+        info?: { title?: unknown; version?: unknown }
+      }
+      if (parsed && typeof parsed === 'object' && parsed.info && typeof parsed.info === 'object') {
+        if (typeof parsed.info.title === 'string' && parsed.info.title.trim()) {
+          title = parsed.info.title.trim()
+        }
+        if (
+          typeof parsed.info.version === 'string' ||
+          typeof parsed.info.version === 'number'
+        ) {
+          version = String(parsed.info.version).trim()
+        }
+      }
+    } catch {
+      // keep default title/version
+    }
+
+    return {
+      url: exec.resolvedUrl,
+      title,
+      version,
+      specText,
+      httpText: serializeHttpDocument(doc),
+      endpointCount: doc.requests.length,
+      mockRoutes
+    }
   })
 
   orca.panels.handle('golden.list', async () => ({ snapshots: await getGoldens() }))

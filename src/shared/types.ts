@@ -241,6 +241,7 @@ export interface HistoryEntry {
   workspaceName?: string
   sourceFile?: string
   requestIndex?: number
+  pinned?: boolean
   response: HttpResponseRecord
 }
 
@@ -468,6 +469,13 @@ export interface GrpcCallResult {
   error?: string
 }
 
+export interface BenchmarkHistogramBucket {
+  bucketLabel: string
+  minMs: number
+  maxMs: number
+  count: number
+}
+
 export interface BenchmarkResult {
   url: string
   method: string
@@ -484,6 +492,7 @@ export interface BenchmarkResult {
   p99Ms: number
   maxMs: number
   statusCounts: Record<string, number>
+  histogram?: BenchmarkHistogramBucket[]
 }
 
 export interface GoldenSnapshot {
@@ -511,7 +520,30 @@ export interface ContractReport {
   changes: ContractChange[]
 }
 
-export type CodegenTarget = 'curl' | 'fetch' | 'axios' | 'python' | 'go' | 'powershell'
+export type CodegenTarget =
+  | 'curl'
+  | 'fetch'
+  | 'node'
+  | 'axios'
+  | 'python'
+  | 'python-httpx'
+  | 'go'
+  | 'rust'
+  | 'php'
+  | 'ruby'
+  | 'csharp'
+  | 'java'
+  | 'httpie'
+  | 'powershell'
+
+export type ImportSourceKind =
+  | 'curl'
+  | 'postman'
+  | 'openapi'
+  | 'har'
+  | 'insomnia'
+  | 'bruno'
+  | 'hoppscotch'
 
 export type AgentHandoffGoal = 'debug' | 'types' | 'tests' | 'explain' | 'contract' | 'perf'
 

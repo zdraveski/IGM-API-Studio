@@ -169,6 +169,16 @@ const redaction = await import('../src/shared/redaction.ts')
 const ciExport = await import('../src/shared/ci-export.ts')
 const jsonHl = await import('../src/shared/json-highlight.ts')
 const importers = await import('../src/shared/importers.ts')
+const codegen = await import('../src/shared/codegen.ts')
+const responseSchemaGen = await import('../src/shared/response-schema-gen.ts')
+const openapiValidator = await import('../src/shared/openapi-validator.ts')
+const datasetRunner = await import('../src/shared/dataset-runner.ts')
+const responsePreview = await import('../src/shared/response-preview.ts')
+const commandPalette = await import('../src/shared/command-palette.ts')
+const runnerModal = await import('../src/editor/views/runner-modal.ts')
+const envMatrix = await import('../src/editor/views/env-matrix.ts')
+const historyView = await import('../src/panel/views/history-view.ts')
+const cookiesView = await import('../src/panel/views/cookies-view.ts')
 const protoParser = await import('../src/shared/proto-parser.ts')
 const envLoader = await import('../src/worker/env-loader.ts')
 const httpRunner = await import('../src/worker/http-runner.ts')
@@ -935,6 +945,346 @@ addUnitCheck('milestone-b-recording-proxy', async () => {
   }
 })
 
+// Milestone C pure-Node unit & security checks
+addUnitCheck('milestone-c-importers-exporters', () => {
+  const bruDoc = importers.importBrunoCollection(`
+meta {
+  name: List Items
+}
+get {
+  url: {{baseUrl}}/items/:id
+  auth: bearer
+}
+params:path {
+  id: 42
+}
+auth:bearer {
+  token: {{API_TOKEN}}
+}
+assert {
+  res.status: eq 200
+}
+`)
+  assert.equal(bruDoc.requests.length, 1)
+  assert.equal(bruDoc.requests[0].pathParams?.[0].value, '42')
+  assert.equal(bruDoc.requests[0].expects.length, 1)
+
+  const hoppDoc = importers.importHoppscotchCollection(
+    JSON.stringify({
+      v: 3,
+      name: 'Demo',
+      auth: { authType: 'bearer', authActive: true, token: '<<TOK>>' },
+      folders: [
+        {
+          name: 'Users',
+          requests: [
+            { name: 'Get', method: 'GET', endpoint: '<<baseUrl>>/users/<<id>>', auth: { authType: 'inherit' } }
+          ]
+        }
+      ]
+    })
+  )
+  assert.equal(hoppDoc.requests.length, 1)
+  assert.equal(hoppDoc.requests[0].name, 'Users / Get')
+  assert.equal(hoppDoc.requests[0].url, '{{baseUrl}}/users/{{id}}')
+
+  const secDoc = httpParser.parseHttpDocument(`
+@baseUrl = https://api.test
+@secret_key = CI_REV_VAR_1
+
+### Orders / Create
+POST https://u:CI_REV_PW_2@api.test/orders/:id?api_key=CI_REV_Q_3
+Authorization: Bearer CI_REV_HDR_4
+Content-Type: application/json
+
+{"password":"CI_REV_BODY_5","sku":"X1"}
+
+### Orders / Keep Template
+GET {{baseUrl}}/orders
+Authorization: Bearer {{KEEP_TOK}}
+`)
+  const oa31 = importers.exportToOpenApi31(secDoc, { title: 'CI', version: '2.0.0' })
+  const pm21 = importers.exportToPostmanV21(secDoc, { name: 'CI' })
+  const har12 = importers.exportToHar12(secDoc)
+  assert.equal(JSON.parse(oa31).openapi, '3.1.0')
+  assert.ok(pm21.includes('{{KEEP_TOK}}'))
+  assert.equal(importers.importPostmanCollection(pm21).requests.length, 2)
+  assert.equal(JSON.parse(har12).log.version, '1.2')
+  for (const out of [oa31, pm21, har12]) {
+    for (const sec of ['CI_REV_VAR_1', 'CI_REV_PW_2', 'CI_REV_Q_3', 'CI_REV_HDR_4', 'CI_REV_BODY_5']) {
+      assert.ok(!out.includes(sec), `Reverse exporter leaked ${sec}`)
+    }
+  }
+})
+
+addUnitCheck('milestone-c-codegen-and-schema-gen', () => {
+  assert.equal(codegen.CODEGEN_TARGETS.length, 14)
+  const req = {
+    id: 'c1',
+    name: 'Patch',
+    method: 'PATCH',
+    url: '{{base}}/items/:id',
+    pathParams: [{ key: 'id', value: '99', enabled: true }],
+    headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+    body: '{"ok":true}',
+    auth: { type: 'inherit' },
+    expects: [],
+    comments: []
+  }
+  for (const t of codegen.CODEGEN_TARGETS) {
+    const out = codegen.generateCodeSnippet(t.id, req, { base: 'https://cg.test' }, { type: 'bearer', token: 'tok' })
+    assert.ok(out.includes('https://cg.test/items/99') && out.includes('Bearer tok'), `Codegen failed for ${t.id}`)
+  }
+
+  const payload = JSON.stringify({
+    id: '123e4567-e89b-12d3-a456-426614174000',
+    email: 'a@b.co',
+    items: [{ n: 1, tag: null }, { n: 2, tag: 'x', opt: true }]
+  })
+  assert.ok(responseSchemaGen.generateTypeScriptInterface(payload, 'Res').includes('opt?: boolean'))
+  assert.ok(responseSchemaGen.generateZodSchema(payload, 'Res').includes('z.string().uuid()'))
+  const js = JSON.parse(responseSchemaGen.generateJsonSchema(payload, 'Res'))
+  assert.equal(js.$schema, 'https://json-schema.org/draft/2020-12/schema')
+  assert.equal(js.properties.email.format, 'email')
+})
+
+addUnitCheck('milestone-c-openapi-sync-and-validator', () => {
+  const spec = JSON.stringify({
+    openapi: '3.0.3',
+    info: { title: 'CI API', version: '1.0' },
+    servers: [{ url: 'https://ci.test/v1' }],
+    components: {
+      schemas: {
+        Loop: { $ref: '#/components/schemas/Loop' },
+        Item: {
+          type: 'object',
+          required: ['id'],
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            evil: { type: 'string', pattern: '(a+)+$' }
+          }
+        }
+      }
+    },
+    paths: {
+      '/items/{id}': {
+        get: {
+          parameters: [{ name: 'expand', in: 'query', example: '1' }],
+          responses: {
+            '200': { description: 'ok', content: { 'application/json': { schema: { $ref: '#/components/schemas/Item' } } } }
+          }
+        }
+      },
+      '/loop': {
+        get: {
+          responses: {
+            '200': { description: 'ok', content: { 'application/json': { schema: { $ref: '#/components/schemas/Loop' } } } }
+          }
+        }
+      }
+    }
+  })
+
+  const existing = httpParser.parseHttpDocument(`@baseUrl = https://ci.test/v1
+
+### Get Item
+# @expect status 200
+# @set itemId = $.id
+# @pre-script
+env.set('p', '1')
+# @end-script
+GET {{baseUrl}}/items/{{id}}
+`)
+  const sync1 = openapiValidator.syncOpenApiIntoHttpDoc(existing, spec)
+  assert.equal(sync1.added, 1)
+  assert.equal(sync1.updated, 1)
+  assert.equal(sync1.doc.requests[0].expects.length, 1)
+  assert.equal(sync1.doc.requests[0].captures?.[0].varName, 'itemId')
+  assert.equal(sync1.doc.requests[0].preScript, "env.set('p', '1')")
+  const sync2 = openapiValidator.syncOpenApiIntoHttpDoc(sync1.doc, spec)
+  assert.equal(sync2.added, 0)
+  assert.equal(sync2.updated, 0)
+
+  const t0 = performance.now()
+  const val = openapiValidator.validateResponseAgainstOpenApi(
+    spec,
+    'GET',
+    'https://ci.test/v1/items/1',
+    200,
+    JSON.stringify({ id: '123e4567-e89b-12d3-a456-426614174000', evil: `${'a'.repeat(35)}!` }),
+    'application/json'
+  )
+  assert.ok(performance.now() - t0 < 100, 'ReDoS guard exceeded 100ms')
+  assert.equal(val.valid, false)
+  assert.equal(val.issues[0]?.keyword, 'pattern')
+  assert.equal(
+    openapiValidator.validateResponseAgainstOpenApi(spec, 'GET', 'https://ci.test/v1/loop', 200, '{}', 'application/json').valid,
+    true
+  )
+  assert.equal(
+    openapiValidator.matchRouteSourceForRequest(
+      [
+        { method: 'GET', path: '/items/{{id}}', file: 'spec.yaml', framework: 'OpenAPI' },
+        { method: 'GET', path: '/items/:id', file: 'src/items.ts', framework: 'Express' }
+      ],
+      'GET',
+      'https://ci.test/items/42'
+    )?.file,
+    'src/items.ts'
+  )
+})
+
+addUnitCheck('milestone-c-dataset-chain-reports', () => {
+  const csv = datasetRunner.parseDatasetText('\uFEFFa,b,__proto__\r\n1,"x, ""y""\nz",bad\r\n')
+  assert.deepEqual(csv.columns, ['a', 'b'])
+  assert.equal(csv.rows[0].b, 'x, "y"\nz')
+  const big = datasetRunner.parseDatasetText(['k', ...Array.from({ length: 520 }, (_, i) => `v${i}`)].join('\n'), 900)
+  assert.equal(big.rows.length, 500)
+  assert.equal(big.truncated, true)
+
+  const doc = httpParser.parseHttpDocument(`
+### Login
+# @set tok = $.t
+POST https://ci.test/login
+
+### Me
+GET https://ci.test/me
+Authorization: Bearer {{tok}}
+`)
+  assert.deepEqual(datasetRunner.getUpstreamChainIndices(doc, 1), [0, 1])
+
+  const run = {
+    title: 'CI <script>x</script> Bearer CI_RPT_1',
+    startedAt: '2026-12-27T04:00:00Z',
+    durationMs: 100,
+    total: 1,
+    passed: 0,
+    failed: 1,
+    items: [
+      {
+        requestName: 'Bad | <img src=x onerror=1>',
+        method: 'GET',
+        url: 'https://ci.test/?api_key=CI_RPT_2',
+        status: 500,
+        latencyMs: 100,
+        passed: false,
+        error: 'Bearer CI_RPT_3',
+        assertions: [{ raw: 'status 200', passed: false }]
+      }
+    ]
+  }
+  const xml = datasetRunner.generateJunitXmlReport(run)
+  const md = datasetRunner.generateMarkdownRunReport(run)
+  const html = datasetRunner.generateHtmlRunReport(run)
+  assert.ok(xml.includes('<failure ') && !xml.includes('<script>'))
+  assert.ok(md.includes('## Failures'))
+  assert.ok(html.includes('Content-Security-Policy') && !/<script\b/i.test(html))
+  for (const r of [xml, md, html]) {
+    for (const s of ['CI_RPT_1', 'CI_RPT_2', 'CI_RPT_3']) assert.ok(!r.includes(s))
+  }
+  assert.equal(runnerModal.computeRunSummaryStats(run.items).failed, 1)
+})
+
+addUnitCheck('milestone-c-response-preview-and-ui-logic', () => {
+  const jp = responsePreview.evaluateJsonPathExpression(
+    { items: [{ id: 1, p: 20 }, { id: 2, p: 5 }] },
+    '$.items[?(@.p>10)].id'
+  )
+  assert.deepEqual(jp, { ok: true, matches: [1] })
+  assert.deepEqual(responsePreview.evaluateJsonPathExpression({ a: 1 }, '$.__proto__').matches, [])
+
+  const prev = responsePreview.parseCsvPreviewRows('a,b\n1,2\n3,4\n', 1)
+  assert.ok(prev && prev.rows.length === 1 && prev.truncated)
+
+  assert.ok(commandPalette.scoreCommandMatch({ id: '1', group: 'G', label: 'Run Suite', run: () => {} }, 'rs') > 0)
+  assert.deepEqual(
+    envMatrix.findUnresolvedVarsInDocument(
+      httpParser.parseHttpDocument('### T\nGET {{base}}/{{MISS_VAR}}/{{$guid}}\nX-K: {{SEC}}\n'),
+      { base: 'https://a.test' },
+      ['SEC']
+    ),
+    ['MISS_VAR']
+  )
+
+  const hEntry = {
+    id: 'h1',
+    name: 'Test',
+    method: 'POST',
+    url: 'https://a.test/x?api_key=CI_HIST_1',
+    resolvedUrl: 'https://a.test/x?api_key=CI_HIST_1',
+    requestHeaders: { Authorization: 'Bearer CI_HIST_2', Accept: 'application/json' },
+    requestBody: '{"password":"CI_HIST_3"}',
+    envName: 'dev',
+    workspaceName: 'ws',
+    pinned: true,
+    response: {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      url: 'https://a.test/x',
+      method: 'POST',
+      headers: {},
+      body: '{}',
+      bodyTruncated: false,
+      contentType: 'application/json',
+      sizeBytes: 2,
+      timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 10, downloadMs: 0, totalMs: 10 },
+      redirects: [],
+      assertions: [],
+      timestamp: 1
+    }
+  }
+  assert.equal(
+    historyView.filterHistoryEntries([hEntry], {
+      searchText: '',
+      methodFilter: 'POST',
+      statusFilter: '2xx',
+      latencyFilter: 'all',
+      pinnedOnly: true
+    }).length,
+    1
+  )
+  const hTxt = historyView.buildHistoryEntryHttpText(hEntry)
+  for (const s of ['CI_HIST_1', 'CI_HIST_2', 'CI_HIST_3']) assert.ok(!hTxt.includes(s))
+})
+
+addUnitCheck('milestone-c-cookie-jar-and-vm-async-lockdown', () => {
+  const jar = new CookieJar()
+  jar.setCookie({ domain: 'api.example.com', path: '/', name: 'a', value: '1', secure: false, httpOnly: false, hostOnly: false })
+  jar.setCookie({ domain: 'sub.api.example.com', path: '/', name: 'b', value: '2', secure: false, httpOnly: false, hostOnly: true })
+  jar.setCookie({ domain: 'notapi.example.com', path: '/', name: 'c', value: '3', secure: false, httpOnly: false, hostOnly: true })
+  jar.setCookie(
+    { domain: 'api.example.com', path: '/', name: 'a2', value: '1b', secure: false, httpOnly: false, hostOnly: false },
+    { domain: 'api.example.com', name: 'a', path: '/' }
+  )
+  assert.throws(
+    () =>
+      jar.setCookie(
+        { domain: 'api.example.com', path: '/', name: 'bad=n', value: 'x', secure: false, httpOnly: false, hostOnly: true },
+        { domain: 'api.example.com', name: 'a2', path: '/' }
+      ),
+    /Cookie name/i
+  )
+  assert.ok(jar.list().some((c) => c.name === 'a2'))
+  const left = jar.clearDomain('api.example.com')
+  assert.deepEqual(left.map((c) => c.domain), ['notapi.example.com'])
+  assert.equal(cookiesView.groupCookiesByDomain(left, 'notapi').length, 1)
+
+  const baseReq = { method: 'GET', url: 'https://ci.test/', headers: {}, body: '' }
+  for (const code of [
+    'Promise.resolve().then(() => {})',
+    'const f = async () => 1; f()',
+    'for await (const x of []) {}',
+    'queueMicrotask(() => {})'
+  ]) {
+    assert.equal(scriptRunner.runPreScript(code, baseReq, { allowScripts: true, vars: {}, timeoutMs: 100 }).ok, false)
+  }
+  assert.equal(
+    scriptRunner.runPreScript('const o = { async: true }; env.set("ok", String(o.async))', baseReq, { allowScripts: true, vars: {}, timeoutMs: 100 }).ok,
+    true
+  )
+})
+
 // Future Milestone A/B/C pure-Node unit & security sub-checks can be added above via addUnitCheck(name, fn)
 const passedUnits = await runRegisteredUnitChecks()
 console.log(`PASS 4/5 CORE_UNITS (${passedUnits.length} checks: ${passedUnits.join(', ')})`)
@@ -968,6 +1318,27 @@ try {
   assert.equal(exec.response.status, 200)
   assert.ok(exec.response.assertions.every((a) => a.passed))
   assert.equal(exec.response.capturedVars?.fn, 'Ada')
+
+  // Benchmark histogram bucket sum === totalRequests
+  const bench = await httpRunner.runHttpBenchmark(
+    {
+      id: 'b1',
+      name: 'Bench',
+      method: 'GET',
+      url: `${st.url}/items/1`,
+      headers: [],
+      body: '',
+      auth: { type: 'none' },
+      expects: [],
+      comments: []
+    },
+    { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true },
+    8,
+    2
+  )
+  assert.equal(bench.totalRequests, 8)
+  assert.ok(Array.isArray(bench.histogram) && bench.histogram.length >= 1)
+  assert.equal(bench.histogram.reduce((s, b) => s + b.count, 0), bench.totalRequests)
 
   // skipTemplate keeps {{$timestamp}} intact
   const echoSrv = http.createServer((req, res) => {
