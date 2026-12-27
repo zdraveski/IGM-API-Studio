@@ -1,6 +1,6 @@
 import '../protocol'
+import { createJwtAnatomyCard } from './graphics'
 import { createIcon } from './icons'
-import { renderHighlightedJson } from './json-highlight'
 import { copyText, showToast } from './styles'
 import type {
   AuthConfig,
@@ -20,6 +20,8 @@ export interface DecodedJwtInfo {
 
 export interface OAuthCachedStatus {
   expiresAt?: number
+  expiresIn?: number
+  fetchedAt?: number
   scope?: string
 }
 
@@ -400,8 +402,11 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
   typeGroup.className = 'field-group'
   const typeLbl = document.createElement('label')
   typeLbl.htmlFor = authTypeId
-  typeLbl.className = 'field-label'
-  typeLbl.textContent = 'Auth Type'
+  typeLbl.className = 'field-label row'
+  typeLbl.append(createIcon('lock', 12))
+  const typeLblTxt = document.createElement('span')
+  typeLblTxt.textContent = 'Auth Type'
+  typeLbl.append(typeLblTxt)
   const sel = document.createElement('select')
   sel.id = authTypeId
   sel.disabled = locked
@@ -478,83 +483,23 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
       jwtPreviewSlot.textContent = ''
       const decoded = decodeJwtPayloadSafe(tokVal)
       if (!decoded) return
-
-      const box = document.createElement('div')
-      box.className = 'inline-result'
-
-      const head = document.createElement('div')
-      head.className = 'row wrap'
-      head.append(createIcon('key', 13))
-
-      const alg = typeof decoded.header.alg === 'string' ? decoded.header.alg : 'JWT'
-      const algBadge = document.createElement('span')
-      algBadge.className = 'badge m-PUT'
-      algBadge.textContent = alg
-      head.append(algBadge)
-
-      if (decoded.secondsRemaining !== undefined) {
-        const expBadge = document.createElement('span')
-        expBadge.className = `badge ${
-          decoded.expired
-            ? 'st-5xx'
-            : decoded.secondsRemaining < 300
-              ? 'st-4xx'
-              : 'st-2xx'
-        }`
-        expBadge.append(
-          createIcon(
-            decoded.expired
-              ? 'xCircle'
-              : decoded.secondsRemaining < 300
-                ? 'alertTriangle'
-                : 'checkCircle',
-            12
-          )
+      const cleanRaw = tokVal.trim().replace(/^Bearer\s+/i, '').trim()
+      const sigPart = cleanRaw.split('.')[2] || ''
+      jwtPreviewSlot.append(
+        createJwtAnatomyCard(
+          {
+            header: decoded.header,
+            payload: decoded.payload,
+            signature: sigPart,
+            expired: decoded.expired,
+            ...(decoded.secondsRemaining !== undefined
+              ? { expiresInSec: decoded.secondsRemaining }
+              : {}),
+            ...(typeof decoded.header.alg === 'string' ? { alg: decoded.header.alg } : {})
+          },
+          cleanRaw
         )
-        const expTxt = document.createElement('span')
-        expTxt.textContent = decoded.expired
-          ? `Expired ${formatJwtDuration(decoded.secondsRemaining)} ago`
-          : `Valid · ${formatJwtDuration(decoded.secondsRemaining)} left`
-        expBadge.append(expTxt)
-        head.append(expBadge)
-      }
-
-      const unverified = document.createElement('span')
-      unverified.className = 'muted'
-      unverified.style.fontSize = '0.75rem'
-      unverified.textContent = 'Decoded locally (signature unverified)'
-      head.append(unverified)
-      box.append(head)
-
-      const summaryParts: string[] = []
-      if (typeof decoded.payload.sub === 'string') summaryParts.push(`sub: ${decoded.payload.sub}`)
-      if (typeof decoded.payload.iss === 'string') summaryParts.push(`iss: ${decoded.payload.iss}`)
-      if (typeof decoded.payload.aud === 'string') summaryParts.push(`aud: ${decoded.payload.aud}`)
-      if (summaryParts.length > 0) {
-        const sumLine = document.createElement('div')
-        sumLine.className = 'mono muted truncate'
-        sumLine.title = summaryParts.join(' · ')
-        sumLine.textContent = summaryParts.join(' · ')
-        box.append(sumLine)
-      }
-
-      const claimsDetails = document.createElement('details')
-      const claimsSummary = document.createElement('summary')
-      claimsSummary.className = 'muted'
-      claimsSummary.style.cursor = 'pointer'
-      claimsSummary.style.fontSize = '0.75rem'
-      claimsSummary.textContent = 'Inspect JWT Header & Claims'
-      const pre = document.createElement('pre')
-      pre.className = 'code-view'
-      pre.style.maxBlockSize = '180px'
-      pre.style.marginBlockStart = '6px'
-      renderHighlightedJson(
-        pre,
-        JSON.stringify({ header: decoded.header, payload: decoded.payload }, null, 2)
       )
-      claimsDetails.append(claimsSummary, pre)
-      box.append(claimsDetails)
-      jwtPreviewSlot.append(box)
     }
 
     const pw = createPasswordInput({
@@ -1108,6 +1053,8 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
             cancelPendingAuthFlows(opts.scopeId, pkceMap, deviceMap)
             oauthStatusMap.set(opts.scopeId, {
               expiresAt: res.expiresAt,
+              expiresIn: res.expiresIn,
+              fetchedAt: Date.now(),
               scope: res.scope
             })
             showToast(
@@ -1152,6 +1099,12 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
         : pendingDev
           ? 'Cancel Device Flow'
           : 'Start Device Flow'
+      const startIcon = createIcon(
+        pendingDev?.starting ? 'spinner' : pendingDev ? 'xCircle' : 'zap',
+        13
+      )
+      startIcon.style.order = '-1'
+      startBtn.append(startIcon)
       startBtn.disabled = locked || Boolean(pendingDev?.starting)
       startBtn.addEventListener('click', async () => {
         const curDev = deviceMap.get(opts.scopeId)
@@ -1235,6 +1188,9 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
         pollBtn.type = 'button'
         pollBtn.className = 'sm'
         pollBtn.textContent = pendingDev.polling ? 'Polling…' : 'Poll Now'
+        const pollIcon = createIcon(pendingDev.polling ? 'spinner' : 'refresh', 13)
+        pollIcon.style.order = '-1'
+        pollBtn.append(pollIcon)
         pollBtn.disabled = pendingDev.polling
         pollBtn.addEventListener('click', () => {
           if (pendingDev.polling) return
@@ -1313,6 +1269,12 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           ? 'Starting…'
           : 'Cancel Sign-In'
         : 'Sign In (Browser PKCE)'
+      const pkceIcon = createIcon(
+        pendingPkce?.starting ? 'spinner' : pendingPkce ? 'xCircle' : 'externalLink',
+        13
+      )
+      pkceIcon.style.order = '-1'
+      pkceBtn.append(pkceIcon)
       pkceBtn.disabled = locked || Boolean(pendingPkce?.starting)
       pkceBtn.addEventListener('click', async () => {
         const existing = pkceMap.get(opts.scopeId)
@@ -1368,6 +1330,8 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           const tok = await awaitPromise
           oauthStatusMap.set(opts.scopeId, {
             expiresAt: tok.expiresAt,
+            expiresIn: tok.expiresIn,
+            fetchedAt: Date.now(),
             scope: tok.scope
           })
           showToast(
@@ -1394,6 +1358,9 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
         openBtn.type = 'button'
         openBtn.className = 'sm ghost'
         openBtn.textContent = 'Open URL'
+        const openIcon = createIcon('externalLink', 12)
+        openIcon.style.order = '-1'
+        openBtn.append(openIcon)
         openBtn.addEventListener('click', async () => {
           try {
             await orca.host.call('shell.openExternal', { url: pendingPkce.authorizeUrl })
@@ -1406,6 +1373,9 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
         cpBtn.type = 'button'
         cpBtn.className = 'sm ghost'
         cpBtn.textContent = 'Copy URL'
+        const cpIcon = createIcon('copy', 12)
+        cpIcon.style.order = '-1'
+        cpBtn.append(cpIcon)
         cpBtn.addEventListener('click', async () => {
           await copyText(pendingPkce.authorizeUrl)
           showToast('Authorize URL copied to clipboard', 'ok')
@@ -1418,6 +1388,9 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
       fetchBtn.type = 'button'
       fetchBtn.className = 'sm'
       fetchBtn.textContent = 'Fetch Token Now'
+      const fetchIcon = createIcon('key', 13)
+      fetchIcon.style.order = '-1'
+      fetchBtn.append(fetchIcon)
       fetchBtn.disabled = locked
       fetchBtn.addEventListener('click', async () => {
         tokenFetchAbortByScope.get(opts.scopeId)?.abort()
@@ -1444,6 +1417,8 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           if (abort.signal.aborted || tokenFetchAbortByScope.get(opts.scopeId) !== abort) return
           oauthStatusMap.set(opts.scopeId, {
             expiresAt: tok.expiresAt,
+            expiresIn: tok.expiresIn,
+            fetchedAt: Date.now(),
             scope: tok.scope
           })
           showToast(
@@ -1467,16 +1442,72 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
 
     const tokInfo = oauthStatusMap.get(opts.scopeId)
     if (tokInfo?.expiresAt) {
-      const remMin = Math.max(0, Math.round((tokInfo.expiresAt - Date.now()) / 60_000))
+      const remSec = Math.floor((tokInfo.expiresAt - Date.now()) / 1000)
+      const expired = remSec <= 0
+      const totalSec =
+        tokInfo.expiresIn && tokInfo.expiresIn > 0
+          ? tokInfo.expiresIn
+          : tokInfo.fetchedAt && tokInfo.expiresAt > tokInfo.fetchedAt
+            ? Math.max(60, Math.round((tokInfo.expiresAt - tokInfo.fetchedAt) / 1000))
+            : 3600
+      const pctLeft = expired ? 0 : Math.min(100, Math.max(3, (remSec / totalSec) * 100))
+      const toneClass = expired ? 'is-err' : pctLeft < 20 ? 'is-warn' : 'is-ok'
+
+      const ttlCard = document.createElement('div')
+      ttlCard.className = 'oauth-ttl-card inline-result'
+
+      const ttlHead = document.createElement('div')
+      ttlHead.className = 'row wrap'
+
       const statusB = document.createElement('span')
-      statusB.className = `badge ${remMin > 0 ? 'st-2xx' : 'st-4xx'}`
-      statusB.textContent = remMin > 0 ? `Token cached · ${remMin}m left` : 'Token expired'
-      fetchRow.append(statusB)
+      statusB.className = `badge ${expired ? 'st-5xx' : pctLeft < 20 ? 'st-4xx' : 'st-2xx'}`
+      statusB.append(
+        createIcon(expired ? 'xCircle' : pctLeft < 20 ? 'alertTriangle' : 'checkCircle', 11)
+      )
+      const statusTxt = document.createElement('span')
+      statusTxt.textContent = expired
+        ? 'Token expired'
+        : `Token cached · ${formatJwtDuration(remSec)} left`
+      statusB.append(statusTxt)
+      ttlHead.append(statusB)
+
+      if (tokInfo.scope) {
+        const sc = document.createElement('span')
+        sc.className = 'mono muted truncate'
+        sc.style.fontSize = '0.75rem'
+        sc.title = `Scope: ${tokInfo.scope}`
+        sc.textContent = `scope: ${tokInfo.scope}`
+        ttlHead.append(sc)
+      }
+
+      const track = document.createElement('div')
+      track.className = 'tls-bar-track'
+      track.setAttribute('role', 'progressbar')
+      track.setAttribute('aria-label', 'OAuth 2.0 token time remaining')
+      track.setAttribute('aria-valuemin', '0')
+      track.setAttribute('aria-valuemax', '100')
+      track.setAttribute('aria-valuenow', String(Math.round(pctLeft)))
+      const fill = document.createElement('div')
+      fill.className = `tls-bar-fill ${toneClass}`
+      fill.style.inlineSize = `${pctLeft.toFixed(1)}%`
+      track.append(fill)
+
+      ttlCard.append(ttlHead, track)
+      wrap.append(ttlCard)
     }
 
     updateRawWarn(liveOa.clientSecret, liveOa.refreshToken)
     wrap.append(rawWarn)
   } else if (auth.type === 'aws-sigv4') {
+    const awsHead = document.createElement('div')
+    awsHead.className = 'row muted'
+    awsHead.style.fontSize = '0.75rem'
+    awsHead.append(createIcon('cloud', 13))
+    const awsHeadTxt = document.createElement('span')
+    awsHeadTxt.textContent = 'AWS Signature Version 4 (HMAC-SHA256 canonical signing)'
+    awsHead.append(awsHeadTxt)
+    wrap.append(awsHead)
+
     let liveAws: Extract<AuthConfig, { type: 'aws-sigv4' }> = { ...auth }
     const syncAws = (
       patch: Partial<Extract<AuthConfig, { type: 'aws-sigv4' }>>,
@@ -1575,6 +1606,15 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
     updateRawWarn(liveAws.secretAccessKey, liveAws.sessionToken)
     wrap.append(akField.group, skGrp, stGrp, geoRow, unsRow, rawWarn)
   } else if (auth.type === 'digest') {
+    const digHead = document.createElement('div')
+    digHead.className = 'row muted'
+    digHead.style.fontSize = '0.75rem'
+    digHead.append(createIcon('shield', 13))
+    const digHeadTxt = document.createElement('span')
+    digHeadTxt.textContent = 'RFC 7616 HTTP Digest Challenge-Response'
+    digHead.append(digHeadTxt)
+    wrap.append(digHead)
+
     let liveDigest: Extract<AuthConfig, { type: 'digest' }> = { ...auth }
     const syncDigest = (
       patch: Partial<Extract<AuthConfig, { type: 'digest' }>>,
@@ -1636,6 +1676,15 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
     updateRawWarn(liveDigest.password)
     wrap.append(userField.group, pg, algGrp, rawWarn)
   } else if (auth.type === 'oauth1') {
+    const o1Head = document.createElement('div')
+    o1Head.className = 'row muted'
+    o1Head.style.fontSize = '0.75rem'
+    o1Head.append(createIcon('shieldCheck', 13))
+    const o1HeadTxt = document.createElement('span')
+    o1HeadTxt.textContent = 'RFC 5849 OAuth 1.0a Request Signing'
+    o1Head.append(o1HeadTxt)
+    wrap.append(o1Head)
+
     let liveOAuth1: Extract<AuthConfig, { type: 'oauth1' }> = { ...auth }
     const syncOAuth1 = (
       patch: Partial<Extract<AuthConfig, { type: 'oauth1' }>>,

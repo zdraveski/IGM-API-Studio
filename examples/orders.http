@@ -1,0 +1,84 @@
+# API Studio Starter Kit — Acme Orders API
+# Quick start: Click "Demo Mock" in the API Studio sidebar (sets Env: demo with {{baseUrl}}),
+# or load examples/openapi.yaml via Mock -> Generate from OpenAPI for all 6 Orders routes.
+# To target a standalone server on 127.0.0.1:4510, enable @baseUrl below.
+
+# @var-disabled baseUrl = http://127.0.0.1:4510
+
+# @auth-default bearer {{API_TOKEN}}
+
+### Health check
+# @expect status 200
+# @expect json $.status == healthy
+# @auth none
+GET {{baseUrl}}/health
+Accept: application/json
+
+### List orders
+# @expect status 200
+# @expect time < 2000
+# @retry 2 250ms
+GET {{baseUrl}}/api/orders?status=pending&limit=10
+Accept: application/json
+
+### Create order
+# @expect status 201
+# @expect json $.id exists
+# @set orderId = $.id
+# @pre-script
+const traceId = `ord-${Date.now()}`
+req.headers['X-Trace-Id'] = traceId
+env.set('lastTraceId', traceId)
+# @end-script
+# @post-script
+const data = res.json()
+assert(res.status === 201 || res.status === 200, 'Expected 201 Created or 200 OK')
+if (data && data.id) {
+  env.set('orderId', String(data.id))
+}
+# @end-script
+POST {{baseUrl}}/api/orders
+Accept: application/json
+Content-Type: application/json
+Idempotency-Key: {{$uuid}}
+
+{
+  "requestId": "{{$uuid}}",
+  "customerEmail": "ada.lovelace@example.com",
+  "currency": "USD",
+  "items": [
+    {
+      "sku": "ORCA-PRO-01",
+      "quantity": 2,
+      "unitPriceCents": 4900
+    }
+  ],
+  "createdAt": "{{$isoTimestamp}}"
+}
+
+### Get order by ID
+# @path id = 42
+# @expect status 200
+# @expect json $.id == 42
+GET {{baseUrl}}/api/orders/:id
+Accept: application/json
+
+### Confirm created order
+# @path id = {{orderId}}
+# @expect status 200
+# @expect json $.status == confirmed
+PATCH {{baseUrl}}/api/orders/:id
+Accept: application/json
+Content-Type: application/json
+
+{
+  "status": "confirmed",
+  "updatedAt": "{{$isoTimestamp}}"
+}
+
+### Cancel order
+# @path id = {{orderId}}
+# @expect status 200
+# @expect json $.status == cancelled
+DELETE {{baseUrl}}/api/orders/:id
+Accept: application/json

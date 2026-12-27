@@ -1,0 +1,37 @@
+# @endpoint {{baseUrl}}/graphql
+# @auth bearer {{API_TOKEN}}
+# @header X-Client: api-studio-starter
+# @variables {"id":"42","input":{"customerEmail":"ada.lovelace@example.com","currency":"USD","items":[{"sku":"ORCA-PRO-01","quantity":2,"unitPriceCents":4900}]}}
+
+query GetOrder($id: ID!) {
+  order(id: $id) {
+    id
+    status
+    customerEmail
+    currency
+    totalCents
+    createdAt
+    items {
+      sku
+      quantity
+      unitPriceCents
+    }
+  }
+}
+
+mutation CreateOrder($input: CreateOrderInput!) {
+  createOrder(input: $input) {
+    id
+    status
+    totalCents
+    createdAt
+  }
+}
+
+subscription OrderUpdated($id: ID!) {
+  orderUpdated(id: $id) {
+    id
+    status
+    updatedAt
+  }
+}

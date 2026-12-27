@@ -1,4 +1,5 @@
 import { diffLines, tryFormatJson } from './diff'
+import { explainHttpStatus } from './graphics'
 import { type IconName, createIcon } from './icons'
 import { copyText, formatTimeAgo, showToast, statusClass } from './styles'
 import type {
@@ -721,9 +722,252 @@ export function renderTimingWaterfall(timing: TimingBreakdown): HTMLDivElement {
   return wf
 }
 
+const copyFeedbackState = new WeakMap<
+  HTMLButtonElement,
+  {
+    timer: number
+    origNodes: Node[]
+    hadIconOnly: boolean
+  }
+>()
+
 /**
- * Shared Diff View with symmetric redacted text, +N/-M stats, DocumentFragment batching,
- * below-fold content-visibility deferral, and explicit truncation banner.
+ * Copies text to clipboard and provides immediate tactile checkmark feedback
+ * inside the clicked button for 1500ms before cleanly restoring its original content.
+ */
+export async function copyWithFeedback(
+  btn: HTMLButtonElement,
+  text: string,
+  toastLabel?: string
+): Promise<void> {
+  const ok = await copyText(text)
+  if (!ok) {
+    showToast('Could not copy to clipboard', 'warn')
+    return
+  }
+  if (toastLabel) {
+    showToast(toastLabel, 'ok')
+  }
+
+  const existing = copyFeedbackState.get(btn)
+  let origNodes: Node[]
+  if (existing) {
+    window.clearTimeout(existing.timer)
+    origNodes = existing.origNodes
+  } else {
+    origNodes = Array.from(btn.childNodes)
+  }
+
+  const firstSvg = origNodes.find((n): n is SVGSVGElement => n instanceof SVGSVGElement)
+  const iconSize = Number(firstSvg?.getAttribute('width')) || 13
+  const hadIconOnly = origNodes.every((n) => n instanceof SVGSVGElement)
+
+  btn.classList.add('is-copied', 'btn-copied')
+  btn.textContent = ''
+  if (hadIconOnly) {
+    btn.append(createIcon('check', iconSize))
+  } else {
+    let replacedIcon = false
+    for (const node of origNodes) {
+      if (!replacedIcon && node instanceof SVGSVGElement) {
+        btn.append(createIcon('check', iconSize))
+        replacedIcon = true
+      } else {
+        btn.append(node.cloneNode(true))
+      }
+    }
+    if (!replacedIcon) {
+      btn.prepend(createIcon('check', iconSize))
+    }
+  }
+
+  const timer = window.setTimeout(() => {
+    copyFeedbackState.delete(btn)
+    btn.classList.remove('is-copied', 'btn-copied')
+    if (btn.isConnected) {
+      btn.textContent = ''
+      for (const node of origNodes) btn.append(node)
+    }
+  }, 1500)
+
+  copyFeedbackState.set(btn, { timer, origNodes, hadIconOnly })
+}
+
+/**
+ * Interactive HTTP status badge (`200 OK`, `401 Unauthorized`, etc.) with a native
+ * `[popover="auto"]` explainer card (RFC title, explanation, debug hint, and optional
+ * 1-click "Debug with Agent" action for 4xx/5xx/network errors).
+ */
+export function renderHttpStatusBadgeWithExplainer(
+  status: number,
+  statusText: string,
+  opts?: { onDebugWithAgent?: () => void }
+): HTMLSpanElement {
+  const wrap = document.createElement('span')
+  wrap.className = 'status-explainer-wrap'
+
+  const info = explainHttpStatus(status)
+  const badgeInfo = formatStatusBadge({ status, statusText })
+  const popId = nextUid('status-pop')
+
+  const trigger = document.createElement('button')
+  trigger.type = 'button'
+  trigger.className = `badge status-badge-btn ${badgeInfo.className}`
+  trigger.setAttribute('aria-expanded', 'false')
+  trigger.setAttribute('aria-controls', popId)
+  trigger.title = `${badgeInfo.label} — click for status explanation`
+
+  const lbl = document.createElement('span')
+  lbl.textContent = badgeInfo.label
+  trigger.append(lbl, createIcon('info', 11))
+
+  const pop = document.createElement('div')
+  pop.id = popId
+  pop.className = 'status-explainer-pop'
+  const supportsPopover = Object.hasOwn(HTMLElement.prototype, 'popover')
+  if (supportsPopover) {
+    pop.setAttribute('popover', 'auto')
+  } else {
+    pop.hidden = true
+  }
+
+  const head = document.createElement('div')
+  head.className = 'row wrap'
+  const codePill = document.createElement('span')
+  codePill.className = `badge ${badgeInfo.className}`
+  codePill.textContent = status === 0 ? 'ERR' : String(status)
+  const titleEl = document.createElement('strong')
+  titleEl.className = 'grow'
+  titleEl.textContent = info.title
+  head.append(codePill, titleEl)
+
+  const detailEl = document.createElement('p')
+  detailEl.className = 'status-explainer-detail'
+  detailEl.textContent = info.detail
+
+  const hintBox = document.createElement('div')
+  hintBox.className = 'inline-result'
+  const hintRow = document.createElement('div')
+  hintRow.className = 'row'
+  hintRow.style.alignItems = 'flex-start'
+  hintRow.append(createIcon('compass', 13))
+  const hintTxt = document.createElement('span')
+  hintTxt.className = 'grow'
+  hintTxt.style.fontSize = '0.75rem'
+  hintTxt.textContent = info.hint
+  hintRow.append(hintTxt)
+  hintBox.append(hintRow)
+
+  pop.append(head, detailEl, hintBox)
+
+  const isOpen = (): boolean => {
+    if (supportsPopover) {
+      try {
+        return pop.matches(':popover-open')
+      } catch {
+        return !pop.hidden
+      }
+    }
+    return !pop.hidden
+  }
+
+  const hidePop = () => {
+    if (supportsPopover) {
+      try {
+        if (isOpen()) (pop as HTMLElement & { hidePopover: () => void }).hidePopover()
+      } catch {
+        // ignore
+      }
+    } else {
+      pop.hidden = true
+      trigger.setAttribute('aria-expanded', 'false')
+    }
+  }
+
+  const supportsAnchor =
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('position-area', 'block-end')
+
+  const positionFallback = () => {
+    if (supportsAnchor) return
+    const rect = trigger.getBoundingClientRect()
+    const popW = Math.min(310, Math.max(240, window.innerWidth - 16))
+    const popH = Math.max(pop.offsetHeight || 150, 120)
+    let left = rect.left
+    if (left + popW > window.innerWidth - 8) left = Math.max(8, window.innerWidth - popW - 8)
+    let top = rect.bottom + 6
+    if (top + popH > window.innerHeight - 8 && rect.top - popH - 6 >= 8) {
+      top = rect.top - popH - 6
+    }
+    pop.style.position = 'fixed'
+    pop.style.left = `${Math.round(left)}px`
+    pop.style.top = `${Math.round(top)}px`
+    pop.style.margin = '0'
+  }
+
+  if ((status >= 400 || status === 0) && opts?.onDebugWithAgent) {
+    const actions = document.createElement('div')
+    actions.className = 'row'
+    actions.style.justifyContent = 'flex-end'
+    const debugBtn = document.createElement('button')
+    debugBtn.type = 'button'
+    debugBtn.className = 'sm primary'
+    debugBtn.append(createIcon('sparkle', 13))
+    const dTxt = document.createElement('span')
+    dTxt.textContent = 'Debug with Agent'
+    debugBtn.append(dTxt)
+    debugBtn.addEventListener('click', () => {
+      hidePop()
+      opts.onDebugWithAgent?.()
+    })
+    actions.append(debugBtn)
+    pop.append(actions)
+  }
+
+  if (supportsPopover) {
+    pop.addEventListener('toggle', (ev) => {
+      const open = (ev as ToggleEvent).newState === 'open'
+      trigger.setAttribute('aria-expanded', String(open))
+      if (open) positionFallback()
+    })
+  } else {
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && isOpen()) {
+        hidePop()
+        trigger.focus({ preventScroll: true })
+      }
+    })
+  }
+
+  trigger.addEventListener('click', () => {
+    if (isOpen()) {
+      hidePop()
+      return
+    }
+    if (supportsPopover) {
+      try {
+        ;(pop as HTMLElement & { showPopover: (o?: { source?: Element }) => void }).showPopover({
+          source: trigger
+        })
+      } catch {
+        ;(pop as HTMLElement & { showPopover: () => void }).showPopover()
+      }
+      positionFallback()
+    } else {
+      pop.hidden = false
+      trigger.setAttribute('aria-expanded', 'true')
+      positionFallback()
+    }
+  })
+
+  wrap.append(trigger, pop)
+  return wrap
+}
+
+/**
+ * Shared Diff View with symmetric redacted text, +N/-M stats, hunk jump controls,
+ * DocumentFragment batching, below-fold content-visibility deferral, and explicit truncation banner.
  */
 export function renderDiffView(opts: {
   leftBody: string
@@ -740,27 +984,39 @@ export function renderDiffView(opts: {
   const adds = lines.filter((l) => l.type === 'add').length
   const rems = lines.filter((l) => l.type === 'remove').length
 
+  // Identify contiguous change hunks for Prev / Next Change navigation
+  const hunkStarts: number[] = []
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].type !== 'equal' && (i === 0 || lines[i - 1].type === 'equal')) {
+      hunkStarts.push(i)
+    }
+  }
+
   const stats = document.createElement('div')
   stats.className = 'row wrap'
   const addB = document.createElement('span')
   addB.className = 'badge st-2xx'
-  addB.textContent = `+${adds}`
+  addB.textContent = `+${adds} added`
   const remB = document.createElement('span')
   remB.className = 'badge st-5xx'
-  remB.textContent = `-${rems}`
+  remB.textContent = `-${rems} removed`
   const lbl = document.createElement('span')
-  lbl.className = 'muted'
+  lbl.className = 'muted grow'
   lbl.textContent = 'Comparing baseline → current (secrets redacted)'
   stats.append(addB, remB, lbl)
-  wrap.append(stats)
 
   const box = document.createElement('div')
   box.className = 'diff-box'
   if (opts.maxBlockSize) box.style.maxBlockSize = opts.maxBlockSize
 
   let limit = opts.maxLines ?? 600
+  let rowEls: HTMLDivElement[] = []
+  let activeHunkIdx = -1
+  let noticeEl: HTMLDivElement | null = null
+
   const renderRows = () => {
     box.textContent = ''
+    rowEls = []
     const frag = document.createDocumentFragment()
     const visible = lines.slice(0, limit)
     visible.forEach((l, i) => {
@@ -777,10 +1033,64 @@ export function renderDiffView(opts: {
       const code = document.createElement('span')
       code.textContent = l.text
       row.append(ln1, ln2, sign, code)
+      rowEls.push(row)
       frag.append(row)
     })
     box.append(frag)
   }
+
+  if (hunkStarts.length > 0) {
+    const navWrap = document.createElement('div')
+    navWrap.className = 'row'
+    navWrap.style.gap = '4px'
+
+    const hunkCounter = document.createElement('span')
+    hunkCounter.className = 'mono muted'
+    hunkCounter.style.fontSize = '0.75rem'
+    hunkCounter.textContent = `${hunkStarts.length} ${hunkStarts.length === 1 ? 'change' : 'changes'}`
+
+    const jumpToHunk = (nextHunk: number) => {
+      if (hunkStarts.length === 0) return
+      activeHunkIdx = (nextHunk + hunkStarts.length) % hunkStarts.length
+      const targetLine = hunkStarts[activeHunkIdx]
+      if (targetLine >= limit) {
+        limit = lines.length
+        renderRows()
+        if (noticeEl) {
+          noticeEl.remove()
+          noticeEl = null
+        }
+      }
+      for (const r of rowEls) r.classList.remove('diff-active-hunk')
+      const targetEl = rowEls[targetLine]
+      if (targetEl) {
+        targetEl.classList.add('diff-active-hunk')
+        targetEl.scrollIntoView({ block: 'center', behavior: 'auto' })
+      }
+      hunkCounter.textContent = `${activeHunkIdx + 1} / ${hunkStarts.length}`
+    }
+
+    const prevBtn = document.createElement('button')
+    prevBtn.type = 'button'
+    prevBtn.className = 'sm ghost icon-btn'
+    prevBtn.setAttribute('aria-label', 'Previous change')
+    prevBtn.title = 'Previous change'
+    prevBtn.append(createIcon('arrowUp', 12))
+    prevBtn.addEventListener('click', () => jumpToHunk(activeHunkIdx <= 0 ? hunkStarts.length - 1 : activeHunkIdx - 1))
+
+    const nextBtn = document.createElement('button')
+    nextBtn.type = 'button'
+    nextBtn.className = 'sm ghost icon-btn'
+    nextBtn.setAttribute('aria-label', 'Next change')
+    nextBtn.title = 'Next change'
+    nextBtn.append(createIcon('arrowDown', 12))
+    nextBtn.addEventListener('click', () => jumpToHunk(activeHunkIdx < 0 ? 0 : activeHunkIdx + 1))
+
+    navWrap.append(hunkCounter, prevBtn, nextBtn)
+    stats.append(navWrap)
+  }
+
+  wrap.append(stats)
   renderRows()
   wrap.append(box)
 
@@ -798,8 +1108,10 @@ export function renderDiffView(opts: {
       limit = lines.length
       renderRows()
       notice.remove()
+      noticeEl = null
     })
     notice.append(txt, moreBtn)
+    noticeEl = notice
     wrap.append(notice)
   }
 

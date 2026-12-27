@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (SECURITY.md)
+    url: https://github.com/zdraveski/IGM-API-Studio/blob/main/SECURITY.md
+    about: Do not open public issues for security vulnerabilities — follow our private disclosure policy in SECURITY.md.
+  - name: Orca Marketplace Listing
+    url: https://orca.dev/plugins/zdraveski/igm-api-studio
+    about: Install API Studio, view release screenshots, and explore plugin metadata on the Orca Marketplace.

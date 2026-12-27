@@ -14,15 +14,26 @@ import { CODEGEN_TARGETS, generateCodeSnippet } from '../shared/codegen'
 import { createCommandPalette, type CommandPaletteItem } from '../shared/command-palette'
 import { compareAgainstGolden, endpointContractKey } from '../shared/contract-diff'
 import { tryFormatJson } from '../shared/diff'
+import {
+  classifyEnvTone,
+  createEmptyStateGraphic,
+  createEnvDot,
+  createJwtAnatomyCard
+} from '../shared/graphics'
+import { openStudioGuideModal } from '../shared/guide-modal'
 import { createUndoHistory, resolveTemplate } from '../shared/http-parser'
-import { createIcon } from '../shared/icons'
+import { createIcon, createTabLabel, formatShortcut, type IconName } from '../shared/icons'
 import {
   enableTablistKeyboard,
   type JsonPathLeaf,
   renderHighlightedJson,
   syncTablistRoving
 } from '../shared/json-highlight'
-import { downloadResponseBody } from '../shared/response-preview'
+import {
+  detectJwtInResponse,
+  downloadResponseBody,
+  renderInteractiveJsonTree
+} from '../shared/response-preview'
 import {
   copyText,
   formatBytes,
@@ -43,22 +54,22 @@ import type {
 } from '../shared/types'
 import {
   confirmActionDialog,
+  copyWithFeedback,
   createCheckboxHitbox,
   createIconButton,
   createPopupMenu,
   createSplitResizer,
   debounce,
   detectGraphqlErrors,
-  formatStatusBadge,
   humanizeAgent,
   humanizeGoal,
   nextUid,
   openAgentHandoffDialog,
-  openShortcutsHelpDialog,
   plural,
   renderBootErrorCard,
   renderContractView,
   renderDiffView,
+  renderHttpStatusBadgeWithExplainer,
   wireDialogLightDismissFallback
 } from '../shared/ui-components'
 import { type GraphqlDocument, listGraphqlOperations, startGraphqlEditorSession } from './sync'
@@ -80,6 +91,20 @@ import {
 mountStudioStyles('GraphQL Studio — API Studio')
 
 const STARTER_QUERY_NORM = 'query{__typename}'
+const SPLIT_LAYOUT_KEY = 'api-studio.gqlSplitLayout'
+type SplitLayoutMode = 'horizontal' | 'vertical' | 'focus-res'
+
+function loadSplitLayout(): SplitLayoutMode {
+  try {
+    const saved = localStorage.getItem(SPLIT_LAYOUT_KEY)
+    if (saved === 'vertical' || saved === 'focus-res' || saved === 'horizontal') {
+      return saved
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  return 'horizontal'
+}
 
 let gqlDoc: GraphqlDocument = {
   endpoint: 'http://localhost:4000/graphql',
@@ -92,7 +117,9 @@ let undoStack = createUndoHistory(gqlDoc)
 let leftTab: 'query' | 'headers' | 'auth' | 'schema' = 'query'
 let rightTab: 'body' | 'headers' | 'timing' | 'diff' | 'contract' | 'subscriptions' = 'body'
 let narrowPane: 'request' | 'response' = 'request'
-let prettyJson = true
+let splitLayout: SplitLayoutMode = loadSplitLayout()
+let responseViewMode: 'pretty' | 'tree' | 'raw' = 'pretty'
+let jwtInspectResponseTs: number | null = null
 let responseSearch = ''
 let schemaFilter = ''
 let schemaSection: SchemaExplorerSection = 'all'
@@ -119,7 +146,9 @@ let subFeedRafId: number | null = null
 
 let epInpEl: HTMLInputElement | null = null
 let opSelEl: HTMLSelectElement | null = null
+let envDotSlotEl: HTMLSpanElement | null = null
 let envSelEl: HTMLSelectElement | null = null
+let prodPillEl: HTMLSpanElement | null = null
 let undoBtnEl: HTMLButtonElement | null = null
 let redoBtnEl: HTMLButtonElement | null = null
 let introBtnEl: HTMLButtonElement | null = null
@@ -165,6 +194,25 @@ rightPane.className = 'ed-pane ed-pane-res'
 rightPane.setAttribute('aria-label', 'GraphQL response inspector')
 split.append(leftPane, gqlSplitter, rightPane)
 
+function applySplitLayout(mode: SplitLayoutMode, persist = false): void {
+  splitLayout = mode
+  split.classList.toggle('layout-vertical', mode === 'vertical')
+  split.classList.toggle('layout-focus-res', mode === 'focus-res')
+  if (mode === 'focus-res') {
+    narrowPane = 'response'
+    split.dataset.narrowPane = narrowPane
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(SPLIT_LAYOUT_KEY, mode)
+    } catch {
+      // ignore storage restriction
+    }
+  }
+}
+
+applySplitLayout(splitLayout, false)
+
 function resolveSelectedOperationName(): string | undefined {
   const ops = listGraphqlOperations(gqlDoc.query)
   if (ops.length === 0) {
@@ -186,6 +234,25 @@ function isActiveOperationSubscription(): boolean {
     if (found) return found.kind === 'subscription'
   }
   return isSubscriptionOperation(gqlDoc.query, opName)
+}
+
+function isActiveOperationMutation(): boolean {
+  const ops = listGraphqlOperations(gqlDoc.query)
+  const opName = resolveSelectedOperationName()
+  if (opName) {
+    const found = ops.find((o) => o.name === opName)
+    if (found) return found.kind === 'mutation'
+  }
+  const stripped = gqlDoc.query.replace(/#[^\n]*/g, '')
+  return /^\s*mutation\b/.test(stripped)
+}
+
+function openGraphqlGuide(initialTab: 'protocols' | 'shortcuts' = 'protocols'): void {
+  openStudioGuideModal({
+    context: 'graphql-editor',
+    version: '2.0.1',
+    initialTab
+  })
 }
 
 function mergeSampleVariables(existingText: string, sampleVarsJson: string): string {
@@ -325,10 +392,12 @@ function openGqlCodegenDialog(): void {
   const cp = document.createElement('button')
   cp.type = 'button'
   cp.className = 'primary'
-  cp.textContent = 'Copy Code'
-  cp.addEventListener('click', async () => {
-    await copyText(out.textContent || '')
-    showToast(`Copied ${codegenLang} snippet`, 'ok')
+  cp.append(createIcon('copy', 13))
+  const cpLabel = document.createElement('span')
+  cpLabel.textContent = 'Copy Code'
+  cp.append(cpLabel)
+  cp.addEventListener('click', () => {
+    void copyWithFeedback(cp, out.textContent || '', `Copied ${codegenLang} snippet`)
   })
   const closeBtn = document.createElement('button')
   closeBtn.type = 'submit'
@@ -360,7 +429,7 @@ function buildGqlCommandItems(): CommandPaletteItem[] {
           : isSub
             ? 'Start GraphQL Subscription'
             : 'Send GraphQL Operation',
-      hint: 'Ctrl+Enter',
+      shortcut: 'Mod+Enter',
       icon: isSub ? 'radio' : 'play',
       run: () => void executePrimaryAction()
     },
@@ -368,7 +437,7 @@ function buildGqlCommandItems(): CommandPaletteItem[] {
       id: 'gql-introspect',
       group: 'Actions',
       label: introspecting ? 'Cancel Schema Introspection' : 'Introspect GraphQL Schema',
-      icon: 'globe',
+      icon: 'compass',
       keywords: ['schema', 'queries', 'mutations', 'subscriptions'],
       run: () => void runIntrospect()
     },
@@ -381,10 +450,26 @@ function buildGqlCommandItems(): CommandPaletteItem[] {
       run: () => openGqlCodegenDialog()
     },
     {
+      id: 'gql-guide',
+      group: 'Actions',
+      label: 'Open API Studio Guide',
+      icon: 'bookOpen',
+      keywords: ['help', 'docs', 'guide', 'protocols', 'quickstart', 'shortcuts'],
+      run: () => openGraphqlGuide('protocols')
+    },
+    {
+      id: 'gql-help',
+      group: 'Actions',
+      label: 'Shortcuts & Directive Reference',
+      icon: 'help',
+      keywords: ['keyboard', 'keys', 'security'],
+      run: () => openGraphqlGuide('shortcuts')
+    },
+    {
       id: 'gql-tab-schema',
       group: 'Navigation',
       label: 'Open Schema Explorer Tab',
-      icon: 'layers',
+      icon: 'bookOpen',
       run: () => {
         leftTab = 'schema'
         renderLeftPane()
@@ -394,7 +479,7 @@ function buildGqlCommandItems(): CommandPaletteItem[] {
       id: 'gql-tab-auth',
       group: 'Navigation',
       label: 'Open Auth Settings Tab',
-      icon: 'key',
+      icon: 'shield',
       run: () => {
         leftTab = 'auth'
         renderLeftPane()
@@ -404,7 +489,7 @@ function buildGqlCommandItems(): CommandPaletteItem[] {
       id: 'gql-tab-subs',
       group: 'Navigation',
       label: 'Open Live Subscriptions Feed',
-      icon: 'radio',
+      icon: 'zap',
       run: () => {
         rightTab = 'subscriptions'
         narrowPane = 'response'
@@ -414,11 +499,34 @@ function buildGqlCommandItems(): CommandPaletteItem[] {
       }
     },
     {
-      id: 'gql-help',
-      group: 'Actions',
-      label: 'Shortcuts & Directive Reference',
-      icon: 'help',
-      run: () => openShortcutsHelpDialog()
+      id: 'gql-layout-h',
+      group: 'Layout',
+      label: 'Layout: Horizontal Split',
+      icon: 'splitHorizontal',
+      run: () => {
+        applySplitLayout('horizontal', true)
+        renderTopBar()
+      }
+    },
+    {
+      id: 'gql-layout-v',
+      group: 'Layout',
+      label: 'Layout: Vertical Stack',
+      icon: 'splitVertical',
+      run: () => {
+        applySplitLayout('vertical', true)
+        renderTopBar()
+      }
+    },
+    {
+      id: 'gql-layout-res',
+      group: 'Layout',
+      label: 'Layout: Focus Response Pane',
+      icon: 'maximize',
+      run: () => {
+        applySplitLayout('focus-res', true)
+        renderTopBar()
+      }
     }
   ]
 
@@ -461,7 +569,7 @@ function buildGqlCommandItems(): CommandPaletteItem[] {
       label: `Switch Environment: ${env.name}`,
       badge: isActive ? 'Active' : env.source,
       badgeClass: isActive ? 'st-2xx' : 'm-HEAD',
-      icon: 'table',
+      tone: classifyEnvTone(env.name),
       run: async () => {
         await orca.plugin.request('env.select', { name: env.name })
         if (workspace) workspace = { ...workspace, activeEnv: env.name }
@@ -527,8 +635,7 @@ async function insertSchemaSnippet(
   if (currentNorm && currentNorm !== STARTER_QUERY_NORM) {
     const ok = await confirmActionDialog({
       title: `Replace query with ${fieldName}?`,
-      message:
-        'Your current GraphQL operation will be replaced. You can undo with Ctrl+Z if needed.',
+      message: `Your current GraphQL operation will be replaced. You can undo with ${formatShortcut('Mod+Z')} if needed.`,
       confirmLabel: 'Replace Operation'
     })
     if (!ok) return
@@ -584,6 +691,11 @@ function updateUrlPreview(): void {
 }
 
 function updateTopBarControls(): void {
+  const activeEnv = workspace?.activeEnv || 'default'
+  const isProd = classifyEnvTone(activeEnv) === 'prod'
+  const isMutation = isActiveOperationMutation()
+  const modEnterLabel = formatShortcut('Mod+Enter')
+
   if (opSelEl) {
     const ops = listGraphqlOperations(gqlDoc.query)
     const activeOp = resolveSelectedOperationName()
@@ -602,18 +714,28 @@ function updateTopBarControls(): void {
       opSelEl.style.display = 'none'
     }
   }
+  if (envDotSlotEl) {
+    envDotSlotEl.textContent = ''
+    envDotSlotEl.append(createEnvDot(activeEnv))
+  }
   if (envSelEl) {
     const envNames = workspace?.environments.map((e) => e.name) || ['default']
-    const active = workspace?.activeEnv || 'default'
-    if (!envNames.includes(active)) envNames.unshift(active)
+    if (!envNames.includes(activeEnv)) envNames.unshift(activeEnv)
     envSelEl.textContent = ''
     for (const name of envNames) {
       const opt = document.createElement('option')
       opt.value = name
       opt.textContent = `Env: ${name}`
-      opt.selected = name === active
+      opt.selected = name === activeEnv
       envSelEl.append(opt)
     }
+    envSelEl.classList.toggle('env-prod-guard', isProd)
+  }
+  if (epInpEl) {
+    epInpEl.classList.toggle('env-prod-guard', isProd && isMutation)
+  }
+  if (prodPillEl) {
+    prodPillEl.style.display = isProd && isMutation ? '' : 'none'
   }
   if (introBtnEl) {
     introBtnEl.textContent = introspecting ? 'Cancel Introspect' : 'Introspect'
@@ -640,11 +762,14 @@ function updateTopBarControls(): void {
     } else if (isSubOp) {
       sendBtnEl.className = 'primary'
       sendBtnEl.textContent = 'Subscribe'
-      sendBtnEl.title = 'Start GraphQL subscription (Ctrl/Cmd + Enter)'
+      sendBtnEl.title = `Start GraphQL subscription (${modEnterLabel})`
     } else {
-      sendBtnEl.className = 'primary'
+      sendBtnEl.className = isProd && isMutation ? 'danger-solid' : 'primary'
       sendBtnEl.textContent = 'Send'
-      sendBtnEl.title = 'Send GraphQL operation (Ctrl/Cmd + Enter)'
+      sendBtnEl.title =
+        isProd && isMutation
+          ? `Send GraphQL mutation to PROD (${modEnterLabel})`
+          : `Send GraphQL operation (${modEnterLabel})`
     }
   }
   syncUndoButtons()
@@ -762,6 +887,7 @@ async function sendQuery(): Promise<void> {
   }
 
   pickedGqlLeaf = null
+  jwtInspectResponseTs = null
   sending = true
   activeAbort = new AbortController()
   narrowPane = 'response'
@@ -841,7 +967,10 @@ function renderTopBar(): void {
 
   const badge = document.createElement('span')
   badge.className = 'badge m-PATCH'
-  badge.textContent = 'GQL'
+  badge.append(createIcon('graphql', 12))
+  const badgeTxt = document.createElement('span')
+  badgeTxt.textContent = 'GQL'
+  badge.append(badgeTxt)
 
   if (isReadOnly) {
     const ro = document.createElement('span')
@@ -886,6 +1015,16 @@ function renderTopBar(): void {
     }
   })
 
+  const envWrap = document.createElement('span')
+  envWrap.className = 'row'
+  envWrap.style.gap = '5px'
+  envWrap.style.flex = 'none'
+
+  const envDotSlot = document.createElement('span')
+  envDotSlot.style.display = 'inline-flex'
+  envDotSlot.style.alignItems = 'center'
+  envDotSlotEl = envDotSlot
+
   const envSel = document.createElement('select')
   envSel.setAttribute('aria-label', 'Active environment')
   envSelEl = envSel
@@ -894,18 +1033,72 @@ function renderTopBar(): void {
     try {
       await orca.plugin.request('env.select', { name: targetEnv })
       if (workspace) workspace = { ...workspace, activeEnv: targetEnv }
-      updateUrlPreview()
+      updateTopBarControls()
       showToast(`Switched environment to ${targetEnv}`, 'ok')
     } catch (err) {
       envSel.value = workspace?.activeEnv || 'default'
+      updateTopBarControls()
       showToast(err instanceof Error ? err.message : 'Failed to switch environment', 'err')
     }
   })
+  envWrap.append(envDotSlot, envSel)
+
+  const prodPill = document.createElement('span')
+  prodPill.className = 'prod-danger-pill'
+  prodPill.title = 'Production environment — executing a GraphQL mutation'
+  prodPill.style.display = 'none'
+  prodPill.append(createIcon('alertTriangle', 11))
+  const prodPillTxt = document.createElement('span')
+  prodPillTxt.textContent = 'PROD'
+  prodPill.append(prodPillTxt)
+  prodPillEl = prodPill
+
+  const layoutSeg = document.createElement('div')
+  layoutSeg.className = 'segmented'
+  layoutSeg.setAttribute('role', 'group')
+  layoutSeg.setAttribute('aria-label', 'Split pane layout')
+  const layoutChoices: { id: SplitLayoutMode; icon: IconName; label: string; title: string }[] = [
+    {
+      id: 'horizontal',
+      icon: 'splitHorizontal',
+      label: 'Horizontal split layout',
+      title: 'Side-by-side split'
+    },
+    {
+      id: 'vertical',
+      icon: 'splitVertical',
+      label: 'Vertical split layout',
+      title: 'Stacked vertical split'
+    },
+    {
+      id: 'focus-res',
+      icon: 'maximize',
+      label: 'Focus response pane',
+      title: 'Focus response pane'
+    }
+  ]
+  const layoutBtns: { id: SplitLayoutMode; btn: HTMLButtonElement }[] = []
+  for (const choice of layoutChoices) {
+    const lb = document.createElement('button')
+    lb.type = 'button'
+    lb.setAttribute('aria-label', choice.label)
+    lb.setAttribute('aria-pressed', String(splitLayout === choice.id))
+    lb.title = choice.title
+    lb.append(createIcon(choice.icon, 13))
+    lb.addEventListener('click', () => {
+      applySplitLayout(choice.id, true)
+      for (const item of layoutBtns) {
+        item.btn.setAttribute('aria-pressed', String(item.id === splitLayout))
+      }
+    })
+    layoutBtns.push({ id: choice.id, btn: lb })
+    layoutSeg.append(lb)
+  }
 
   const undoBtn = createIconButton({
     icon: 'undo',
     label: 'Undo',
-    title: 'Undo (Ctrl/Cmd + Z)',
+    title: `Undo (${formatShortcut('Mod+Z')})`,
     onClick: () => {
       if (isReadOnly) return
       const prev = undoStack.undo()
@@ -921,7 +1114,7 @@ function renderTopBar(): void {
   const redoBtn = createIconButton({
     icon: 'redo',
     label: 'Redo',
-    title: 'Redo (Ctrl/Cmd + Shift + Z)',
+    title: `Redo (${formatShortcut('Mod+Shift+Z')})`,
     onClick: () => {
       if (isReadOnly) return
       const next = undoStack.redo()
@@ -934,28 +1127,33 @@ function renderTopBar(): void {
   })
   redoBtnEl = redoBtn
 
+  const modKLabel = formatShortcut('Mod+K')
   const cmdBtn = document.createElement('button')
   cmdBtn.type = 'button'
   cmdBtn.className = 'sm cmd-trigger'
-  cmdBtn.setAttribute('aria-label', 'Open Command Palette (Ctrl/Cmd + K)')
-  cmdBtn.title = 'Command Palette (Ctrl/Cmd + K)'
+  cmdBtn.setAttribute('aria-label', `Open Command Palette (${modKLabel})`)
+  cmdBtn.title = `Command Palette (${modKLabel})`
   cmdBtn.append(createIcon('command', 13))
   const cmdKbd = document.createElement('kbd')
-  cmdKbd.textContent = 'K'
+  cmdKbd.textContent = modKLabel
   cmdBtn.append(cmdKbd)
   cmdBtn.addEventListener('click', () => gqlCommandPalette.open())
 
   const codeBtn = document.createElement('button')
   codeBtn.type = 'button'
   codeBtn.className = 'sm ghost'
-  codeBtn.textContent = 'Code'
+  codeBtn.append(createIcon('code', 13))
+  const codeTxt = document.createElement('span')
+  codeTxt.textContent = 'Code'
+  codeBtn.append(codeTxt)
   codeBtn.title = 'Generate 14-language GraphQL client snippet'
   codeBtn.addEventListener('click', () => openGqlCodegenDialog())
 
   const helpBtn = createIconButton({
     icon: 'help',
-    label: 'Keyboard shortcuts and help',
-    onClick: () => openShortcutsHelpDialog()
+    label: 'Open API Studio Guide',
+    title: 'API Studio Guide & Shortcuts',
+    onClick: () => openGraphqlGuide('protocols')
   })
 
   const introBtn = document.createElement('button')
@@ -968,7 +1166,20 @@ function renderTopBar(): void {
   sendBtnEl = sendBtn
   sendBtn.addEventListener('click', () => void executePrimaryAction())
 
-  row.append(epInp, opSel, cmdBtn, envSel, undoBtn, redoBtn, codeBtn, helpBtn, introBtn, sendBtn)
+  row.append(
+    epInp,
+    opSel,
+    cmdBtn,
+    envWrap,
+    prodPill,
+    layoutSeg,
+    undoBtn,
+    redoBtn,
+    codeBtn,
+    helpBtn,
+    introBtn,
+    sendBtn
+  )
 
   const previewEl = document.createElement('div')
   previewEl.className = 'url-preview'
@@ -1018,13 +1229,20 @@ function renderLeftPane(): void {
   const schemaOpCount = schema
     ? schema.queries.length + schema.mutations.length + (schema.subscriptions?.length || 0)
     : 0
-  const tabs: { id: typeof leftTab; label: string }[] = [
-    { id: 'query', label: 'Query & Variables' },
-    { id: 'headers', label: `Headers (${gqlDoc.headers.filter((h) => h.enabled).length})` },
-    { id: 'auth', label: `Auth${authCfg.type !== 'none' ? ` · ${authSchemeLabel(authCfg)}` : ''}` },
+  const tabs: { id: typeof leftTab; icon: IconName; label: string; count?: string | number }[] = [
+    { id: 'query', icon: 'graphql', label: 'Query & Variables' },
+    { id: 'headers', icon: 'list', label: 'Headers', count: gqlDoc.headers.filter((h) => h.enabled).length },
+    {
+      id: 'auth',
+      icon: 'shield',
+      label: 'Auth',
+      count: authCfg.type !== 'none' ? authSchemeLabel(authCfg) : undefined
+    },
     {
       id: 'schema',
-      label: schema ? `Schema (${schemaOpCount})` : 'Schema'
+      icon: 'bookOpen',
+      label: 'Schema',
+      count: schema ? schemaOpCount : undefined
     }
   ]
   for (const t of tabs) {
@@ -1033,7 +1251,7 @@ function renderLeftPane(): void {
     btn.id = `gql-left-${t.id}`
     btn.setAttribute('role', 'tab')
     btn.setAttribute('aria-selected', String(t.id === leftTab))
-    btn.textContent = t.label
+    btn.append(createTabLabel(t.icon, t.label, t.count))
     if (t.id === 'headers') headersTabBtnRef.el = btn
     btn.addEventListener('click', () => {
       leftTab = t.id
@@ -1166,7 +1384,10 @@ function renderLeftPane(): void {
         )
         commit({ ...gqlDoc, headers: nextHeaders }, true, coalesce)
         if (headersTabBtnRef.el) {
-          headersTabBtnRef.el.textContent = `Headers (${nextHeaders.filter((x) => x.enabled).length})`
+          headersTabBtnRef.el.textContent = ''
+          headersTabBtnRef.el.append(
+            createTabLabel('list', 'Headers', nextHeaders.filter((x) => x.enabled).length)
+          )
         }
       }
       cb.addEventListener('change', () => sync(0))
@@ -1235,6 +1456,19 @@ function renderLeftPane(): void {
   syncTablistRoving(tablist)
 }
 
+function populateSubscriptionsTabButton(btn: HTMLButtonElement): void {
+  btn.textContent = ''
+  const count = subState.events.length > 0 ? subState.events.length : undefined
+  btn.append(createTabLabel('zap', 'Subscriptions', count))
+  if (subState.activeSubId) {
+    const dot = document.createElement('span')
+    dot.className = 'live-pulse-dot'
+    dot.setAttribute('aria-hidden', 'true')
+    dot.title = 'Live subscription active'
+    btn.append(dot)
+  }
+}
+
 function renderRightPane(): void {
   rightPane.textContent = ''
   resSearchInputEl = null
@@ -1277,22 +1511,31 @@ function renderRightPane(): void {
       rightPane.append(subWrap)
       return
     }
-    const e = document.createElement('div')
-    e.className = 'empty-state'
-    const strong = document.createElement('strong')
-    strong.textContent = 'GraphQL Studio Ready'
-    const span = document.createElement('span')
-    span.append(document.createTextNode('Press Send or '))
-    const kbd = document.createElement('kbd')
-    kbd.textContent = 'Ctrl / Cmd + Enter'
-    span.append(
-      kbd,
-      document.createTextNode(
-        ' to execute, Subscribe for live streams, or click Introspect to browse Queries, Mutations, Subscriptions & Types.'
-      )
-    )
-    e.append(strong, span)
-    rightPane.append(e)
+    const emptyGraphic = createEmptyStateGraphic('response', {
+      title: 'Ready to execute GraphQL',
+      subtitle:
+        'Send a query or mutation, introspect __schema for 1-click operation generation, or stream live graphql-transport-ws subscriptions.',
+      hint: formatShortcut('Mod+Enter'),
+      actions: [
+        {
+          label: 'Send Operation',
+          icon: 'send',
+          primary: true,
+          onClick: () => void executePrimaryAction()
+        },
+        {
+          label: 'Introspect Schema',
+          icon: 'compass',
+          onClick: () => void runIntrospect()
+        },
+        {
+          label: 'Open Guide',
+          icon: 'bookOpen',
+          onClick: () => openGraphqlGuide('protocols')
+        }
+      ]
+    })
+    rightPane.append(emptyGraphic)
     return
   }
 
@@ -1305,13 +1548,9 @@ function renderRightPane(): void {
   const line1 = document.createElement('div')
   line1.className = 'row wrap'
 
-  const stInfo = formatStatusBadge(r)
-  const stBadge = document.createElement('span')
-  stBadge.className = `badge ${gqlErrors.length > 0 ? 'st-5xx' : stInfo.className}`
-  stBadge.textContent =
-    gqlErrors.length > 0
-      ? `${r.status} · ${plural(gqlErrors.length, 'GraphQL error')}`
-      : stInfo.label
+  const statusExplainer = renderHttpStatusBadgeWithExplainer(r.status, r.statusText, {
+    onDebugWithAgent: () => stageAgentHandoff('debug')
+  })
 
   const timingTrigger = renderTimingPopoverTrigger(r)
   const sizeSpan = document.createElement('span')
@@ -1361,7 +1600,17 @@ function renderRightPane(): void {
       }
     ]
   })
-  line1.append(stBadge, timingTrigger, sizeSpan, spacer, agentMenu.wrap)
+  line1.append(statusExplainer)
+  if (gqlErrors.length > 0) {
+    const gqlErrPill = document.createElement('span')
+    gqlErrPill.className = 'badge st-5xx'
+    gqlErrPill.append(createIcon('alertTriangle', 11))
+    const gqlErrTxt = document.createElement('span')
+    gqlErrTxt.textContent = plural(gqlErrors.length, 'GraphQL error')
+    gqlErrPill.append(gqlErrTxt)
+    line1.append(gqlErrPill)
+  }
+  line1.append(timingTrigger, sizeSpan, spacer, agentMenu.wrap)
   head.append(line1)
 
   const opName = resolveSelectedOperationName() || extractOperationName(gqlDoc.query)
@@ -1374,30 +1623,32 @@ function renderRightPane(): void {
   tablist.className = 'tablist'
   tablist.setAttribute('role', 'tablist')
   tablist.setAttribute('aria-label', 'GraphQL response views')
-  const subLabel = subState.activeSubId
-    ? `Subscriptions (${subState.events.length} · Live)`
-    : subState.events.length > 0
-      ? `Subscriptions (${subState.events.length})`
-      : 'Subscriptions'
-  const rTabs: { id: typeof rightTab; label: string; icon?: 'check' | 'alert' }[] = [
-    { id: 'body', label: 'Body' },
-    { id: 'headers', label: `Headers (${Object.keys(r.headers).length})` },
-    { id: 'timing', label: 'Timing' },
-    { id: 'diff', label: 'Diff' },
+  const rTabs: {
+    id: typeof rightTab
+    icon: IconName
+    label: string
+    count?: string | number
+    statusIcon?: 'check' | 'alert'
+  }[] = [
+    { id: 'body', icon: 'code', label: 'Body' },
+    { id: 'headers', icon: 'list', label: 'Headers', count: Object.keys(r.headers).length },
+    { id: 'timing', icon: 'clock', label: 'Timing' },
+    { id: 'diff', icon: 'gitCompare', label: 'Diff' },
     {
       id: 'contract',
-      label: contractReport
-        ? contractReport.breakingCount > 0
-          ? `Contract (${contractReport.breakingCount})`
-          : 'Contract'
-        : 'Contract',
-      icon: contractReport
+      icon: 'fileCheck',
+      label: 'Contract',
+      count:
+        contractReport && contractReport.breakingCount > 0
+          ? contractReport.breakingCount
+          : undefined,
+      statusIcon: contractReport
         ? contractReport.breakingCount > 0
           ? 'alert'
           : 'check'
         : undefined
     },
-    { id: 'subscriptions', label: subLabel }
+    { id: 'subscriptions', icon: 'zap', label: 'Subscriptions' }
   ]
   for (const t of rTabs) {
     const btn = document.createElement('button')
@@ -1405,10 +1656,12 @@ function renderRightPane(): void {
     btn.id = `gql-right-${t.id}`
     btn.setAttribute('role', 'tab')
     btn.setAttribute('aria-selected', String(t.id === rightTab))
-    const txt = document.createElement('span')
-    txt.textContent = t.label
-    btn.append(txt)
-    if (t.icon) btn.append(createIcon(t.icon, 12))
+    if (t.id === 'subscriptions') {
+      populateSubscriptionsTabButton(btn)
+    } else {
+      btn.append(createTabLabel(t.icon, t.label, t.count))
+      if (t.statusIcon) btn.append(createIcon(t.statusIcon, 12))
+    }
     btn.addEventListener('click', () => {
       rightTab = t.id
       renderRightPane()
@@ -1470,37 +1723,113 @@ function renderRightPane(): void {
       bodyWrap.append(trunc)
     }
 
+    const detectedJwt = detectJwtInResponse(r.body, r.headers)
+    if (detectedJwt) {
+      const jwtBanner = document.createElement('div')
+      jwtBanner.className = 'inline-result'
+
+      const jwtRow = document.createElement('div')
+      jwtRow.className = 'row wrap'
+      jwtRow.append(createIcon('key', 13))
+
+      const jwtTag = document.createElement('span')
+      jwtTag.className = 'badge m-PATCH'
+      jwtTag.textContent = 'JWT'
+
+      const jwtMsg = document.createElement('span')
+      jwtMsg.className = 'mono truncate grow'
+      jwtMsg.style.fontSize = '0.75rem'
+      jwtMsg.textContent = `JWT detected in ${detectedJwt.source}`
+      jwtMsg.title = `JWT detected in ${detectedJwt.source}`
+
+      const inspectBtn = document.createElement('button')
+      inspectBtn.type = 'button'
+      inspectBtn.className = 'sm'
+
+      const jwtCardSlot = document.createElement('div')
+      let expanded = jwtInspectResponseTs === r.timestamp
+
+      const syncJwtCard = () => {
+        inspectBtn.setAttribute('aria-expanded', String(expanded))
+        inspectBtn.textContent = ''
+        inspectBtn.append(createIcon(expanded ? 'chevronUp' : 'eye', 12))
+        const lbl = document.createElement('span')
+        lbl.textContent = expanded ? 'Hide JWT' : 'Inspect JWT'
+        inspectBtn.append(lbl)
+        jwtCardSlot.textContent = ''
+        if (expanded) {
+          jwtCardSlot.append(createJwtAnatomyCard(detectedJwt.decoded, detectedJwt.token))
+        }
+      }
+      inspectBtn.addEventListener('click', () => {
+        expanded = !expanded
+        jwtInspectResponseTs = expanded ? r.timestamp : null
+        syncJwtCard()
+      })
+      syncJwtCard()
+
+      jwtRow.append(jwtTag, jwtMsg, inspectBtn)
+      jwtBanner.append(jwtRow, jwtCardSlot)
+      bodyWrap.append(jwtBanner)
+    }
+
+    const jsonFmt = tryFormatJson(r.body)
+    const activeViewMode: 'pretty' | 'tree' | 'raw' =
+      responseViewMode === 'tree' && !jsonFmt.isJson ? 'pretty' : responseViewMode
+    const displayBody = activeViewMode === 'raw' ? r.body : jsonFmt.formatted
+
     const tools = document.createElement('div')
     tools.className = 'row wrap'
     const fmtSeg = document.createElement('div')
     fmtSeg.className = 'segmented'
+
     const prettyBtn = document.createElement('button')
     prettyBtn.type = 'button'
-    prettyBtn.setAttribute('aria-pressed', String(prettyJson))
+    prettyBtn.setAttribute('aria-pressed', String(activeViewMode === 'pretty'))
     prettyBtn.textContent = 'Pretty'
     prettyBtn.addEventListener('click', () => {
-      if (prettyJson) return
-      prettyJson = true
+      if (responseViewMode === 'pretty') return
+      responseViewMode = 'pretty'
       renderRightPane()
     })
+
+    const treeBtn = document.createElement('button')
+    treeBtn.type = 'button'
+    treeBtn.setAttribute('aria-pressed', String(activeViewMode === 'tree'))
+    treeBtn.disabled = !jsonFmt.isJson
+    treeBtn.title = jsonFmt.isJson
+      ? 'Interactive collapsible JSON tree'
+      : 'Response body is not valid JSON'
+    treeBtn.append(createIcon('tree', 12))
+    const treeLbl = document.createElement('span')
+    treeLbl.textContent = 'Tree'
+    treeBtn.append(treeLbl)
+    treeBtn.addEventListener('click', () => {
+      if (!jsonFmt.isJson || responseViewMode === 'tree') return
+      responseViewMode = 'tree'
+      renderRightPane()
+    })
+
     const rawBtn = document.createElement('button')
     rawBtn.type = 'button'
-    rawBtn.setAttribute('aria-pressed', String(!prettyJson))
+    rawBtn.setAttribute('aria-pressed', String(activeViewMode === 'raw'))
     rawBtn.textContent = 'Raw'
     rawBtn.addEventListener('click', () => {
-      if (!prettyJson) return
-      prettyJson = false
+      if (responseViewMode === 'raw') return
+      responseViewMode = 'raw'
       renderRightPane()
     })
-    fmtSeg.append(prettyBtn, rawBtn)
+    fmtSeg.append(prettyBtn, treeBtn, rawBtn)
 
     const copyBtn = document.createElement('button')
     copyBtn.type = 'button'
     copyBtn.className = 'sm ghost'
-    copyBtn.textContent = 'Copy'
-    copyBtn.addEventListener('click', async () => {
-      await copyText(r.body)
-      showToast('Response body copied', 'ok')
+    copyBtn.append(createIcon('copy', 12))
+    const cpBodyTxt = document.createElement('span')
+    cpBodyTxt.textContent = 'Copy'
+    copyBtn.append(cpBodyTxt)
+    copyBtn.addEventListener('click', () => {
+      void copyWithFeedback(copyBtn, displayBody, 'Response body copied')
     })
 
     const dlBtn = document.createElement('button')
@@ -1511,92 +1840,107 @@ function renderRightPane(): void {
     dlTxt.textContent = 'Download'
     dlBtn.append(dlTxt)
     dlBtn.addEventListener('click', () => {
-      const bodyOut = prettyJson ? tryFormatJson(r.body).formatted : r.body
-      void downloadResponseBody(bodyOut, r.contentType || 'application/json', 'graphql-response.json', false)
+      void downloadResponseBody(
+        displayBody,
+        r.contentType || 'application/json',
+        'graphql-response.json',
+        false
+      )
     })
 
-    const searchInp = document.createElement('input')
-    searchInp.type = 'search'
-    searchInp.placeholder = 'Filter response lines…'
-    searchInp.setAttribute('aria-label', 'Filter response lines')
-    searchInp.value = responseSearch
-    searchInp.style.flex = '1 1 120px'
-    resSearchInputEl = searchInp
-    tools.append(fmtSeg, copyBtn, dlBtn, searchInp)
-    bodyWrap.append(tools)
+    tools.append(fmtSeg, copyBtn, dlBtn)
 
-    const fullText = prettyJson ? tryFormatJson(r.body).formatted : r.body
-    const cachedLines = fullText.split('\n')
-
-    const pickSlot = document.createElement('div')
-    const renderPickBar = () => {
-      pickSlot.textContent = ''
-      if (!pickedGqlLeaf) return
-      const leaf = pickedGqlLeaf
-      const bar = document.createElement('div')
-      bar.className = 'json-action-bar'
-      const code = document.createElement('code')
-      code.className = 'mono truncate grow'
-      code.textContent = `${leaf.path} = ${leaf.displayValue.slice(0, 32)}`
-      const cpPath = document.createElement('button')
-      cpPath.type = 'button'
-      cpPath.className = 'sm'
-      cpPath.textContent = 'Copy Path'
-      cpPath.addEventListener('click', async () => {
-        await copyText(leaf.path)
-        showToast(`Copied ${leaf.path}`, 'ok')
-      })
-      const cpVal = document.createElement('button')
-      cpVal.type = 'button'
-      cpVal.className = 'sm ghost'
-      cpVal.textContent = 'Copy Value'
-      cpVal.addEventListener('click', async () => {
-        await copyText(leaf.displayValue)
-        showToast('Copied field value', 'ok')
-      })
-      const closeBtn = createIconButton({
-        icon: 'close',
-        label: 'Close selected JSON field',
-        onClick: () => {
+    if (activeViewMode === 'tree' && jsonFmt.isJson) {
+      bodyWrap.append(tools)
+      const treeEl = renderInteractiveJsonTree(displayBody, {
+        onCopyPath: () => {
           pickedGqlLeaf = null
-          renderPickBar()
         }
       })
-      bar.append(code, cpPath, cpVal, closeBtn)
-      pickSlot.append(bar)
-    }
-    renderPickBar()
-    bodyWrap.append(pickSlot)
+      const treeSearch = treeEl.querySelector<HTMLInputElement>('input[type="search"]')
+      if (treeSearch) resSearchInputEl = treeSearch
+      bodyWrap.append(treeEl)
+    } else {
+      const searchInp = document.createElement('input')
+      searchInp.type = 'search'
+      searchInp.placeholder = 'Filter response lines…'
+      searchInp.setAttribute('aria-label', 'Filter response lines')
+      searchInp.value = responseSearch
+      searchInp.style.flex = '1 1 120px'
+      resSearchInputEl = searchInp
+      tools.append(searchInp)
+      bodyWrap.append(tools)
 
-    const pre = document.createElement('pre')
-    pre.className = 'code-view'
-    pre.style.flex = '1 1 auto'
+      const cachedLines = displayBody.split('\n')
 
-    const renderBodyPre = () => {
-      const q = responseSearch.trim().toLowerCase()
-      if (!q) {
-        renderHighlightedJson(
-          pre,
-          fullText,
-          prettyJson
-            ? (leaf) => {
-                pickedGqlLeaf = leaf
-                renderPickBar()
-              }
-            : undefined
-        )
-        return
+      const pickSlot = document.createElement('div')
+      const renderPickBar = () => {
+        pickSlot.textContent = ''
+        if (!pickedGqlLeaf) return
+        const leaf = pickedGqlLeaf
+        const bar = document.createElement('div')
+        bar.className = 'json-action-bar'
+        const code = document.createElement('code')
+        code.className = 'mono truncate grow'
+        code.textContent = `${leaf.path} = ${leaf.displayValue.slice(0, 32)}`
+        const cpPath = document.createElement('button')
+        cpPath.type = 'button'
+        cpPath.className = 'sm'
+        cpPath.textContent = 'Copy Path'
+        cpPath.addEventListener('click', () => {
+          void copyWithFeedback(cpPath, leaf.path, `Copied ${leaf.path}`)
+        })
+        const cpVal = document.createElement('button')
+        cpVal.type = 'button'
+        cpVal.className = 'sm ghost'
+        cpVal.textContent = 'Copy Value'
+        cpVal.addEventListener('click', () => {
+          void copyWithFeedback(cpVal, leaf.displayValue, 'Copied field value')
+        })
+        const closeBtn = createIconButton({
+          icon: 'close',
+          label: 'Close selected JSON field',
+          onClick: () => {
+            pickedGqlLeaf = null
+            renderPickBar()
+          }
+        })
+        bar.append(code, cpPath, cpVal, closeBtn)
+        pickSlot.append(bar)
       }
-      const matching = cachedLines.filter((line) => line.toLowerCase().includes(q)).join('\n')
-      pre.textContent = matching || `No lines matching "${responseSearch}".`
-    }
-    const debouncedBodyFilter = debounce(() => {
-      responseSearch = searchInp.value
+      renderPickBar()
+      bodyWrap.append(pickSlot)
+
+      const pre = document.createElement('pre')
+      pre.className = 'code-view'
+      pre.style.flex = '1 1 auto'
+
+      const renderBodyPre = () => {
+        const q = responseSearch.trim().toLowerCase()
+        if (!q) {
+          renderHighlightedJson(
+            pre,
+            displayBody,
+            activeViewMode === 'pretty'
+              ? (leaf) => {
+                  pickedGqlLeaf = leaf
+                  renderPickBar()
+                }
+              : undefined
+          )
+          return
+        }
+        const matching = cachedLines.filter((line) => line.toLowerCase().includes(q)).join('\n')
+        pre.textContent = matching || `No lines matching "${responseSearch}".`
+      }
+      const debouncedBodyFilter = debounce(() => {
+        responseSearch = searchInp.value
+        renderBodyPre()
+      }, 160)
+      searchInp.addEventListener('input', debouncedBodyFilter)
       renderBodyPre()
-    }, 160)
-    searchInp.addEventListener('input', debouncedBodyFilter)
-    renderBodyPre()
-    bodyWrap.append(pre)
+      bodyWrap.append(pre)
+    }
   } else if (rightTab === 'headers') {
     if (r.redirects.length > 0) {
       const redBox = document.createElement('div')
@@ -1820,15 +2164,11 @@ async function boot(): Promise<void> {
         subFeedRafId = window.requestAnimationFrame(() => {
           subFeedRafId = null
           updateTopBarControls()
-          const subTabLabelEl = rightPane.querySelector<HTMLSpanElement>(
-            '#gql-right-subscriptions span'
+          const subTabBtn = rightPane.querySelector<HTMLButtonElement>(
+            '#gql-right-subscriptions'
           )
-          if (subTabLabelEl) {
-            subTabLabelEl.textContent = subState.activeSubId
-              ? `Subscriptions (${subState.events.length} · Live)`
-              : subState.events.length > 0
-                ? `Subscriptions (${subState.events.length})`
-                : 'Subscriptions'
+          if (subTabBtn) {
+            populateSubscriptionsTabButton(subTabBtn)
           }
           if (rightTab === 'subscriptions' || !lastResponse) {
             if (!refreshGraphqlSubFeedInPlace()) {

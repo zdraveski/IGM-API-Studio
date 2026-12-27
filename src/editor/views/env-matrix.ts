@@ -1,4 +1,5 @@
 import '../../protocol'
+import { createEnvDot } from '../../shared/graphics'
 import { createIcon } from '../../shared/icons'
 import { showToast } from '../../shared/styles'
 import type { AuthConfig, HttpDocument, WorkspaceSnapshot } from '../../shared/types'
@@ -13,6 +14,7 @@ import {
 export interface EnvMatrixDialogOptions {
   doc: HttpDocument
   workspace: WorkspaceSnapshot | null
+  focusVar?: string
   onWorkspaceUpdated?: () => void | Promise<void>
 }
 
@@ -441,9 +443,12 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
     }
   })
 
-  const renderGrid = (focusVarKey?: string, focusEnvName?: string) => {
+  let pendingFocusAction: (() => void) | null = null
+
+  const renderGrid = (focusVarKey?: string, focusEnvName?: string, highlightTarget = false) => {
     warnSlot.textContent = ''
     tableSlot.textContent = ''
+    pendingFocusAction = null
 
     const unresolved = computeUnresolved()
     const unresolvedSet = new Set(unresolved)
@@ -515,7 +520,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
       const nameSpan = document.createElement('span')
       nameSpan.className = 'mono'
       nameSpan.textContent = col.name
-      colHead.append(nameSpan)
+      colHead.append(createEnvDot(col.name), nameSpan)
 
       if (col.isActive) {
         const ab = document.createElement('span')
@@ -576,6 +581,8 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
     const tbody = document.createElement('tbody')
     const gridRows: HTMLElement[][] = []
     let inputToFocus: HTMLInputElement | null = null
+    let rowToHighlight: HTMLTableRowElement | null = null
+    let cellToFocus: HTMLElement | null = null
     let rowIdx = 0
 
     for (const key of allKeys) {
@@ -583,6 +590,14 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
       tr.setAttribute('role', 'row')
       if (rowIdx >= 40) tr.className = 'cv-row'
       rowIdx += 1
+      const isFocusedRow = Boolean(focusVarKey && key === focusVarKey)
+      if (isFocusedRow) {
+        rowToHighlight = tr
+        if (highlightTarget) {
+          tr.style.background = 'var(--as-info-bg)'
+          tr.style.boxShadow = 'inset 0 0 0 2px var(--as-primary)'
+        }
+      }
 
       const rowCells: HTMLElement[] = []
 
@@ -645,7 +660,10 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
               td.focus()
             }
           })
-          if (focusVarKey === key && focusEnvName === col.name) {
+          if (
+            focusVarKey === key &&
+            (focusEnvName ? focusEnvName === col.name : col.isActive || !inputToFocus)
+          ) {
             inputToFocus = inp
           }
           td.append(inp)
@@ -670,6 +688,10 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
           td.append(cellBox)
         }
 
+        if (isFocusedRow && (col.isActive || !cellToFocus)) {
+          cellToFocus = td
+        }
+
         rowCells.push(td)
         tr.append(td)
       }
@@ -684,6 +706,14 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
       tr.setAttribute('role', 'row')
       if (rowIdx >= 40) tr.className = 'cv-row'
       rowIdx += 1
+      const isFocusedSecret = Boolean(focusVarKey && secKey === focusVarKey)
+      if (isFocusedSecret) {
+        rowToHighlight = tr
+        if (highlightTarget) {
+          tr.style.background = 'var(--as-info-bg)'
+          tr.style.boxShadow = 'inset 0 0 0 2px var(--as-primary)'
+        }
+      }
 
       const rowCells: HTMLElement[] = []
 
@@ -712,6 +742,9 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
         mask.textContent = '••••'
         mask.setAttribute('aria-label', `Encrypted secret ${secKey}`)
         td.append(mask)
+        if (isFocusedSecret && !cellToFocus) {
+          cellToFocus = td
+        }
         rowCells.push(td)
         tr.append(td)
       }
@@ -797,9 +830,37 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
     wrapper.append(table)
     tableSlot.append(wrapper)
 
-    if (inputToFocus) {
-      inputToFocus.focus()
-      inputToFocus.select()
+    const targetIsUnresolved = Boolean(
+      focusVarKey &&
+        (unresolvedSet.has(focusVarKey) ||
+          (!rowToHighlight && !visibleSecrets.includes(focusVarKey)))
+    )
+
+    const applyFocus = () => {
+      if (rowToHighlight) {
+        rowToHighlight.scrollIntoView({ block: 'center', behavior: 'auto' })
+      }
+      if (inputToFocus) {
+        inputToFocus.focus()
+        inputToFocus.select()
+      } else if (focusVarKey && targetIsUnresolved) {
+        addVarBar.style.display = ''
+        newKeyInp.value = focusVarKey
+        newValInp.focus()
+        newValInp.select()
+      } else if (cellToFocus) {
+        if (gridRows[0]?.[0] && gridRows[0][0] !== cellToFocus) {
+          gridRows[0][0].tabIndex = -1
+        }
+        cellToFocus.tabIndex = 0
+        cellToFocus.focus()
+      }
+    }
+
+    if (dlg.open) {
+      applyFocus()
+    } else if (focusVarKey) {
+      pendingFocusAction = applyFocus
     }
   }
 
@@ -829,8 +890,15 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
     }
   })
 
-  renderGrid()
+  const initialFocusVar = opts.focusVar?.trim() || undefined
+  renderGrid(initialFocusVar, undefined, Boolean(initialFocusVar))
   syncSaveBtn()
   document.body.append(dlg)
   dlg.showModal()
+  if (pendingFocusAction) {
+    ;(pendingFocusAction as () => void)()
+    pendingFocusAction = null
+  }
 }
+
+export const openEnvMatrixModal = openEnvMatrixDialog

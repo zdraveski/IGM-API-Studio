@@ -11,6 +11,11 @@ import {
   type RunReportItem,
   type SuiteRunReport
 } from '../../shared/dataset-runner'
+import {
+  createDependencyDagSvg,
+  createLatencySparkBar,
+  createPassRateDonut
+} from '../../shared/graphics'
 import { createIcon } from '../../shared/icons'
 import { enableTablistKeyboard, syncTablistRoving } from '../../shared/json-highlight'
 import { copyText, showToast, statusClass } from '../../shared/styles'
@@ -211,6 +216,10 @@ function renderSummaryAndExportBar(opts: {
   const stats = computeRunSummaryStats(opts.report.items)
   const metricsRow = document.createElement('div')
   metricsRow.className = 'row wrap'
+  metricsRow.style.alignItems = 'center'
+
+  const skipped = Math.max(0, opts.report.total - stats.passed - stats.failed)
+  metricsRow.append(createPassRateDonut(stats.passed, stats.failed, skipped))
 
   const addChip = (label: string, className: string) => {
     const b = document.createElement('span')
@@ -262,7 +271,8 @@ function renderSummaryAndExportBar(opts: {
 function buildRunResultRow(
   item: RunReportItem,
   idx: number,
-  hasRows: boolean
+  hasRows: boolean,
+  maxLatencyMs: number
 ): HTMLTableRowElement {
   const tr = document.createElement('tr')
   if (idx >= 40) tr.className = 'cv-row'
@@ -317,7 +327,14 @@ function buildRunResultRow(
 
   const tdLat = document.createElement('td')
   tdLat.className = 'mono muted'
-  tdLat.textContent = `${Math.round(item.latencyMs)} ms`
+  const latWrap = document.createElement('span')
+  latWrap.className = 'row'
+  latWrap.style.gap = '6px'
+  latWrap.style.alignItems = 'center'
+  const latVal = document.createElement('span')
+  latVal.textContent = `${Math.round(item.latencyMs)} ms`
+  latWrap.append(latVal, createLatencySparkBar(item.latencyMs, maxLatencyMs))
+  tdLat.append(latWrap)
   tr.append(tdLat)
 
   const tdDet = document.createElement('td')
@@ -361,6 +378,7 @@ function createIncrementalResultsController(
   let tbodyEl: HTMLTableSectionElement | null = null
   let mountedHasRows = false
   let renderedCount = 0
+  let currentMaxLatency = 1
 
   const renderFull = (report: SuiteRunReport | null, running: boolean) => {
     host.textContent = ''
@@ -368,7 +386,10 @@ function createIncrementalResultsController(
     capEl = null
     tbodyEl = null
     renderedCount = 0
+    currentMaxLatency = 1
     if (!report || report.items.length === 0) return
+
+    currentMaxLatency = Math.max(1, ...report.items.map((it) => it.latencyMs || 0))
 
     summarySlot = document.createElement('div')
     summarySlot.append(renderSummaryAndExportBar({ report, prefix, running }))
@@ -404,7 +425,7 @@ function createIncrementalResultsController(
     tbodyEl = document.createElement('tbody')
     const frag = document.createDocumentFragment()
     report.items.forEach((item, idx) => {
-      frag.append(buildRunResultRow(item, idx, mountedHasRows))
+      frag.append(buildRunResultRow(item, idx, mountedHasRows, currentMaxLatency))
     })
     tbodyEl.append(frag)
     renderedCount = report.items.length
@@ -422,7 +443,8 @@ function createIncrementalResultsController(
       !capEl ||
       !tbodyEl.isConnected ||
       (itemHasRow && !mountedHasRows) ||
-      renderedCount !== report.items.length - 1
+      renderedCount !== report.items.length - 1 ||
+      (item.latencyMs || 0) > currentMaxLatency
     ) {
       renderFull(report, running)
       return
@@ -430,7 +452,7 @@ function createIncrementalResultsController(
     summarySlot.textContent = ''
     summarySlot.append(renderSummaryAndExportBar({ report, prefix, running }))
     capEl.textContent = `${caption} (${plural(report.items.length, 'result')})`
-    tbodyEl.append(buildRunResultRow(item, renderedCount, mountedHasRows))
+    tbodyEl.append(buildRunResultRow(item, renderedCount, mountedHasRows, currentMaxLatency))
     renderedCount += 1
   }
 
@@ -1006,6 +1028,54 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       panelHost.append(empty)
       return
     }
+
+    // Visual Dependency Chain SVG DAG above the per-request cards
+    const chainStatusByKey = new Map<string, 'pass' | 'fail'>()
+    if (chainReport) {
+      for (const it of chainReport.items) {
+        chainStatusByKey.set(`${it.method.toUpperCase()}::${it.requestName}`, it.passed ? 'pass' : 'fail')
+      }
+    }
+    const dagNodes = depGraph.map((node) => {
+      const st = chainStatusByKey.get(`${node.method.toUpperCase()}::${node.name}`)
+      return {
+        id: node.id,
+        index: node.index,
+        name: node.name || `Request ${node.index + 1}`,
+        method: node.method,
+        ...(st ? { status: st } : {})
+      }
+    })
+    const edgeVarMap = new Map<string, { from: number; to: number; vars: string[] }>()
+    for (const node of depGraph) {
+      for (const consumedVar of node.consumes) {
+        let producerIdx = -1
+        for (let j = node.index - 1; j >= 0; j--) {
+          if (depGraph[j]?.produces.includes(consumedVar)) {
+            producerIdx = depGraph[j].index
+            break
+          }
+        }
+        if (producerIdx < 0) {
+          for (const upIdx of node.upstreamIndices) {
+            if (depGraph[upIdx]?.produces.includes(consumedVar)) {
+              producerIdx = depGraph[upIdx].index
+              break
+            }
+          }
+        }
+        if (producerIdx >= 0 && producerIdx !== node.index) {
+          const edgeKey = `${producerIdx}->${node.index}`
+          const existing = edgeVarMap.get(edgeKey)
+          if (existing) {
+            if (!existing.vars.includes(consumedVar)) existing.vars.push(consumedVar)
+          } else {
+            edgeVarMap.set(edgeKey, { from: producerIdx, to: node.index, vars: [consumedVar] })
+          }
+        }
+      }
+    }
+    panelHost.append(createDependencyDagSvg(dagNodes, Array.from(edgeVarMap.values())))
 
     const list = document.createElement('div')
     list.className = 'stack-sm'

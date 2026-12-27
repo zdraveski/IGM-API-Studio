@@ -1,6 +1,6 @@
 import '../../protocol'
 import { tryFormatJson } from '../../shared/diff'
-import { createIcon } from '../../shared/icons'
+import { createIcon, createTabLabel, type IconName } from '../../shared/icons'
 import {
   enableTablistKeyboard,
   renderHighlightedJson,
@@ -14,8 +14,9 @@ import {
   redactUrl,
   SENSITIVE_HEADER_RE
 } from '../../shared/redaction'
-import { copyText, showToast } from '../../shared/styles'
+import { showToast } from '../../shared/styles'
 import {
+  copyWithFeedback,
   createCheckboxHitbox,
   debounce,
   nextUid,
@@ -515,18 +516,23 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
 
   if (!state.discoveredUrl) {
     const empty = document.createElement('div')
-    empty.className = 'empty-state card'
-    empty.append(createIcon('layers', 20))
+    empty.className = 'empty-state empty-illustrated card'
+    empty.append(createIcon('mcp', 24))
     const strong = document.createElement('strong')
+    strong.className = 'empty-title'
     strong.textContent = 'MCP Streamable HTTP Studio'
-    const desc = document.createElement('span')
+    const desc = document.createElement('p')
+    desc.className = 'empty-subtitle'
     desc.textContent =
       'Discover tools, resources, and prompts from any JSON-RPC 2.0 MCP HTTP server, invoke tools with auto-generated typed forms, or export a .http smoke suite.'
     const discBtn = document.createElement('button')
     discBtn.type = 'button'
     discBtn.className = 'sm primary'
     discBtn.disabled = state.busy || !targetUrl
-    discBtn.textContent = state.busy ? 'Connecting…' : 'Discover MCP Server'
+    discBtn.append(createIcon(state.busy ? 'spinner' : 'zap', 13))
+    const discTxt = document.createElement('span')
+    discTxt.textContent = state.busy ? 'Connecting…' : 'Discover MCP Server'
+    discBtn.append(discTxt)
     discBtn.addEventListener('click', () => void discoverMcpStudio(opts))
     empty.append(strong, desc, discBtn)
     root.append(empty)
@@ -542,7 +548,7 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
   sHead.className = 'row wrap'
   const srvBadge = document.createElement('span')
   srvBadge.className = 'badge st-2xx'
-  srvBadge.append(createIcon('checkCircle', 11))
+  srvBadge.append(createIcon('mcp', 12))
   const srvTxt = document.createElement('span')
   srvTxt.textContent = state.serverInfo || 'Connected'
   srvBadge.append(srvTxt)
@@ -586,10 +592,10 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
   tablist.className = 'tablist'
   tablist.setAttribute('role', 'tablist')
   tablist.setAttribute('aria-label', 'MCP capabilities')
-  const tabs: { id: McpStudioSubTab; label: string }[] = [
-    { id: 'tools', label: `Tools (${state.tools.length})` },
-    { id: 'resources', label: `Resources (${state.resources.length})` },
-    { id: 'prompts', label: `Prompts (${state.prompts.length})` }
+  const tabs: { id: McpStudioSubTab; icon: IconName; label: string; count: number }[] = [
+    { id: 'tools', icon: 'zap', label: 'Tools', count: state.tools.length },
+    { id: 'resources', icon: 'file', label: 'Resources', count: state.resources.length },
+    { id: 'prompts', icon: 'bookOpen', label: 'Prompts', count: state.prompts.length }
   ]
   for (const t of tabs) {
     const btn = document.createElement('button')
@@ -597,7 +603,7 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
     btn.id = `mcp-subtab-${t.id}`
     btn.setAttribute('role', 'tab')
     btn.setAttribute('aria-selected', String(state.subTab === t.id))
-    btn.textContent = t.label
+    btn.append(createTabLabel(t.icon, t.label, t.count))
     btn.addEventListener('click', () => {
       state.subTab = t.id
       opts.onRequestRerender()
@@ -715,7 +721,7 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
           btn.type = 'button'
           btn.className = `list-item${isSel ? ' active' : ''}${idx >= 40 ? ' cv-row' : ''}`
           if (isSel) btn.setAttribute('aria-current', 'true')
-          btn.append(createIcon('code', 13))
+          btn.append(createIcon('zap', 13))
           const nm = document.createElement('span')
           nm.className = 'mono truncate grow'
           nm.textContent = tool.name
@@ -752,6 +758,7 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
 
         const fHead = document.createElement('div')
         fHead.className = 'row wrap'
+        fHead.append(createIcon('zap', 14))
         const tName = document.createElement('strong')
         tName.className = 'mono grow truncate'
         tName.textContent = activeTool.name
@@ -1275,16 +1282,20 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
           const info = document.createElement('div')
           info.className = 'grow'
           info.style.minInlineSize = '0'
+          const nameRow = document.createElement('div')
+          nameRow.className = 'row'
+          nameRow.append(createIcon('file', 13))
           const nameEl = document.createElement('div')
-          nameEl.className = 'mono truncate'
+          nameEl.className = 'mono truncate grow'
           nameEl.style.fontWeight = '600'
           nameEl.title = resItem.uri
           nameEl.textContent = resItem.name || resItem.uri
+          nameRow.append(nameEl)
           const uriEl = document.createElement('div')
           uriEl.className = 'mono muted truncate'
           uriEl.style.fontSize = '0.75rem'
           uriEl.textContent = resItem.uri
-          info.append(nameEl, uriEl)
+          info.append(nameRow, uriEl)
 
           if (resItem.mimeType) {
             const mt = document.createElement('span')
@@ -1298,9 +1309,12 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
           const readBtn = document.createElement('button')
           readBtn.type = 'button'
           readBtn.className = 'sm'
-          readBtn.textContent = 'Read'
           readBtn.disabled = state.busy
           readBtn.setAttribute('aria-label', `Read resource ${resItem.name || resItem.uri}`)
+          readBtn.append(createIcon('play', 11))
+          const readTxt = document.createElement('span')
+          readTxt.textContent = 'Read'
+          readBtn.append(readTxt)
           readBtn.addEventListener('click', () =>
             void invokeRpc(
               'resources/read',
@@ -1327,10 +1341,15 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
       panel.append(e)
     } else {
       const pSelId = nextUid('mcp-prompt')
+      const pLblRow = document.createElement('div')
+      pLblRow.className = 'row'
+      pLblRow.append(createIcon('bookOpen', 13))
       const pLbl = document.createElement('label')
       pLbl.htmlFor = pSelId
       pLbl.className = 'field-label'
+      pLbl.style.margin = '0'
       pLbl.textContent = 'Prompt'
+      pLblRow.append(pLbl)
       const pSel = document.createElement('select')
       pSel.id = pSelId
       pSel.className = 'mono'
@@ -1345,7 +1364,7 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
         state.selectedPrompt = pSel.value
         opts.onRequestRerender()
       })
-      panel.append(pLbl, pSel)
+      panel.append(pLblRow, pSel)
 
       const activePrompt =
         state.prompts.find((p) => p.name === state.selectedPrompt) || state.prompts[0]
@@ -1397,7 +1416,10 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
         getBtn.className = 'sm primary'
         getBtn.style.alignSelf = 'flex-start'
         getBtn.disabled = state.busy
-        getBtn.textContent = state.busy ? 'Loading…' : `Get Prompt: ${activePrompt.name}`
+        getBtn.append(createIcon(state.busy ? 'spinner' : 'play', 12))
+        const getTxt = document.createElement('span')
+        getTxt.textContent = state.busy ? 'Loading…' : `Get Prompt: ${activePrompt.name}`
+        getBtn.append(getTxt)
         getBtn.addEventListener('click', () => {
           for (const arg of activePrompt.arguments || []) {
             if (arg.required && !(pArgs?.[arg.name] || '').trim()) {
@@ -1446,8 +1468,16 @@ function renderResultCard(state: McpStudioState, onRerender: () => void): HTMLDi
   const oTitle = document.createElement('strong')
   oTitle.className = 'truncate grow'
   oTitle.style.fontSize = '0.78rem'
-  oTitle.textContent = `${state.lastActionLabel || 'MCP Result'} (${state.lastLatencyMs} ms)`
-  oHead.append(stB, oTitle)
+  oTitle.textContent = state.lastActionLabel || 'MCP Result'
+
+  const latBadge = document.createElement('span')
+  latBadge.className = 'badge m-HEAD'
+  latBadge.append(createIcon('clock', 11))
+  const latTxt = document.createElement('span')
+  latTxt.textContent = `${state.lastLatencyMs} ms`
+  latBadge.append(latTxt)
+
+  oHead.append(stB, oTitle, latBadge)
 
   if (state.lastTextPreview) {
     const seg = document.createElement('div')
@@ -1479,13 +1509,12 @@ function renderResultCard(state: McpStudioState, onRerender: () => void): HTMLDi
   const cpTxt = document.createElement('span')
   cpTxt.textContent = 'Copy'
   cpOut.append(cpTxt)
-  cpOut.addEventListener('click', async () => {
+  cpOut.addEventListener('click', () => {
     const text =
       state.lastTextPreview && state.resultViewMode === 'rendered'
         ? state.lastTextPreview
         : state.lastOutput
-    await copyText(text)
-    showToast('MCP output copied', 'ok')
+    void copyWithFeedback(cpOut, text, 'MCP output copied')
   })
   oHead.append(cpOut)
 

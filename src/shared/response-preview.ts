@@ -1,6 +1,6 @@
 import { createIcon } from './icons'
 import { copyText, formatBytes, showToast } from './styles'
-import { debounce, nextUid, renderTruncationNotice } from './ui-components'
+import { copyWithFeedback, debounce, nextUid, renderTruncationNotice } from './ui-components'
 
 export interface JsonPathEvalResult {
   ok: boolean
@@ -1318,4 +1318,704 @@ export async function downloadResponseBody(
   } finally {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
+}
+
+export interface DetectedResponseJwt {
+  token: string
+  source: string
+  decoded: {
+    header: Record<string, unknown>
+    payload: Record<string, unknown>
+    signature: string
+    expired?: boolean
+    expiresInSec?: number
+    alg?: string
+  }
+}
+
+const JWT_SEGMENT_RE = /^[A-Za-z0-9_-]{4,}$/
+const MAX_JWT_SCAN_BODY_CHARS = 512_000
+const MAX_JWT_TOKEN_CHARS = 16_384
+const MAX_JWT_SCAN_DEPTH = 4
+const MAX_JWT_SCAN_VISITED = 400
+const PRIORITY_JWT_KEYS = new Set([
+  'access_token',
+  'accesstoken',
+  'id_token',
+  'idtoken',
+  'token',
+  'jwt',
+  'auth_token',
+  'authtoken',
+  'bearer',
+  'refresh_token',
+  'refreshtoken'
+])
+const PRIORITY_JWT_HEADERS = new Set([
+  'authorization',
+  'x-access-token',
+  'x-auth-token',
+  'x-jwt',
+  'x-id-token',
+  'set-cookie'
+])
+
+function decodeBase64UrlToUtf8(seg: string): string | null {
+  if (!JWT_SEGMENT_RE.test(seg)) return null
+  const padded = seg.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (seg.length % 4)) % 4)
+  try {
+    const bin = atob(padded)
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+  } catch {
+    return null
+  }
+}
+
+function tryDecodeStrictJwt(rawCandidate: string): DetectedResponseJwt['decoded'] & { token: string } | null {
+  const cleaned = rawCandidate.trim().replace(/^Bearer\s+/i, '').trim()
+  if (!cleaned || cleaned.length > MAX_JWT_TOKEN_CHARS || cleaned.includes(' ')) return null
+  const parts = cleaned.split('.')
+  if (parts.length !== 3) return null
+  const [hSeg, pSeg, sigSeg] = parts
+  if (!JWT_SEGMENT_RE.test(hSeg) || !JWT_SEGMENT_RE.test(pSeg) || !JWT_SEGMENT_RE.test(sigSeg)) {
+    return null
+  }
+  const hTxt = decodeBase64UrlToUtf8(hSeg)
+  const pTxt = decodeBase64UrlToUtf8(pSeg)
+  if (!hTxt || !pTxt) return null
+  try {
+    const header: unknown = JSON.parse(hTxt)
+    const payload: unknown = JSON.parse(pTxt)
+    if (!isPlainRecord(header) || !isPlainRecord(payload)) return null
+    const hasJwtHeaderHint =
+      typeof header.alg === 'string' ||
+      typeof header.typ === 'string' ||
+      typeof header.kid === 'string'
+    if (!hasJwtHeaderHint) return null
+
+    const alg = typeof header.alg === 'string' ? header.alg : undefined
+    const expiresInSec =
+      typeof payload.exp === 'number' && Number.isFinite(payload.exp)
+        ? Math.floor(payload.exp - Date.now() / 1000)
+        : undefined
+    const expired = expiresInSec !== undefined ? expiresInSec <= 0 : undefined
+
+    return {
+      token: cleaned,
+      header,
+      payload,
+      signature: sigSeg,
+      ...(alg !== undefined ? { alg } : {}),
+      ...(expiresInSec !== undefined ? { expiresInSec } : {}),
+      ...(expired !== undefined ? { expired } : {})
+    }
+  } catch {
+    return null
+  }
+}
+
+function extractJwtFromHeaderValue(val: string): ReturnType<typeof tryDecodeStrictJwt> {
+  const direct = tryDecodeStrictJwt(val)
+  if (direct) return direct
+  // Scan Set-Cookie / key=value pairs without backtracking regexes
+  for (const part of val.split(/[;,\s]+/)) {
+    const eq = part.indexOf('=')
+    const candidate = eq >= 0 ? part.slice(eq + 1) : part
+    if (candidate.includes('.')) {
+      const hit = tryDecodeStrictJwt(candidate)
+      if (hit) return hit
+    }
+  }
+  return null
+}
+
+/**
+ * Safely scans response headers and top-level/nested JSON response fields for a valid
+ * RFC 7515 3-segment JWT. Caps scan depth, node visits, and body size for safety.
+ */
+export function detectJwtInResponse(
+  body: string,
+  headers?: Record<string, string>
+): DetectedResponseJwt | null {
+  // 1. Scan response headers (priority auth headers first)
+  if (headers && typeof headers === 'object') {
+    const entries = Object.entries(headers)
+    const prioritized = [
+      ...entries.filter(([k]) => PRIORITY_JWT_HEADERS.has(k.toLowerCase())),
+      ...entries.filter(([k]) => !PRIORITY_JWT_HEADERS.has(k.toLowerCase()))
+    ]
+    for (const [k, v] of prioritized) {
+      if (typeof v !== 'string' || v.length < 16 || v.length > MAX_JWT_TOKEN_CHARS * 2) continue
+      const hit = extractJwtFromHeaderValue(v)
+      if (hit) {
+        const { token, ...decoded } = hit
+        return { token, source: `header:${k}`, decoded }
+      }
+    }
+  }
+
+  // 2. Scan response body
+  if (typeof body !== 'string' || !body.trim()) return null
+  const trimmed = body.trim()
+
+  if (trimmed.length <= MAX_JWT_TOKEN_CHARS && !trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+    const direct = tryDecodeStrictJwt(trimmed)
+    if (direct) {
+      const { token, ...decoded } = direct
+      return { token, source: 'response body', decoded }
+    }
+    return null
+  }
+
+  if (trimmed.length > MAX_JWT_SCAN_BODY_CHARS) return null
+  if (trimmed[0] !== '{' && trimmed[0] !== '[') return null
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(trimmed)
+  } catch {
+    return null
+  }
+
+  let visited = 0
+  let fallbackHit: DetectedResponseJwt | null = null
+
+  const walk = (node: unknown, curPath: string, depth: number): DetectedResponseJwt | null => {
+    if (depth > MAX_JWT_SCAN_DEPTH || visited >= MAX_JWT_SCAN_VISITED) return null
+    visited += 1
+    if (typeof node === 'string') {
+      if (node.length >= 20 && node.length <= MAX_JWT_TOKEN_CHARS && node.includes('.')) {
+        const hit = tryDecodeStrictJwt(node)
+        if (hit) {
+          const { token, ...decoded } = hit
+          return { token, source: curPath, decoded }
+        }
+      }
+      return null
+    }
+    if (Array.isArray(node)) {
+      const cap = Math.min(node.length, 20)
+      for (let i = 0; i < cap; i++) {
+        if (visited >= MAX_JWT_SCAN_VISITED) break
+        const found = walk(node[i], `${curPath}[${i}]`, depth + 1)
+        if (found) return found
+      }
+      return null
+    }
+    if (isPlainRecord(node)) {
+      const keys = Object.keys(node).filter((k) => !FORBIDDEN_KEYS.has(k))
+      const priorityKeys = keys.filter((k) => PRIORITY_JWT_KEYS.has(k.toLowerCase()))
+      const otherKeys = keys.filter((k) => !PRIORITY_JWT_KEYS.has(k.toLowerCase()))
+      for (const k of priorityKeys) {
+        if (visited >= MAX_JWT_SCAN_VISITED) break
+        const nextPath = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
+          ? `${curPath}.${k}`
+          : `${curPath}[${JSON.stringify(k)}]`
+        const val = node[k]
+        if (typeof val === 'string') {
+          const hit = tryDecodeStrictJwt(val)
+          if (hit) {
+            const { token, ...decoded } = hit
+            return { token, source: nextPath, decoded }
+          }
+        } else {
+          const found = walk(val, nextPath, depth + 1)
+          if (found) return found
+        }
+      }
+      for (const k of otherKeys) {
+        if (visited >= MAX_JWT_SCAN_VISITED) break
+        const nextPath = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
+          ? `${curPath}.${k}`
+          : `${curPath}[${JSON.stringify(k)}]`
+        const found = walk(node[k], nextPath, depth + 1)
+        if (found) {
+          if (!fallbackHit) fallbackHit = found
+          return found
+        }
+      }
+    }
+    return null
+  }
+
+  return walk(parsed, '$', 0) || fallbackHit
+}
+
+export interface InteractiveJsonTreeOptions {
+  onCopyPath?: (jsonPath: string) => void
+  onAddCapture?: (jsonPath: string, suggestedVar: string) => void
+  onAddAssert?: (jsonPath: string, sampleValue: unknown) => void
+  onOpenUrl?: (url: string) => void
+}
+
+const COLOR_HEX_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/
+const COLOR_RGB_RE =
+  /^rgba?\(\s*(?:\d{1,3}%?\s*,\s*){2}\d{1,3}%?(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i
+const COLOR_HSL_RE =
+  /^hsla?\(\s*\d{1,3}(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i
+const ISO_DATE_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/
+const HTTP_URL_RE = /^https?:\/\/[^\s"'<>]+$/i
+const TREE_NODE_CHUNK = 1500
+
+function isSafeCssColor(val: string): boolean {
+  const t = val.trim()
+  if (t.length > 48) return false
+  return COLOR_HEX_RE.test(t) || COLOR_RGB_RE.test(t) || COLOR_HSL_RE.test(t)
+}
+
+function formatRelativeDateInfo(tsMs: number): { short: string; full: string } | null {
+  if (!Number.isFinite(tsMs)) return null
+  const date = new Date(tsMs)
+  if (Number.isNaN(date.getTime())) return null
+  const diffSec = Math.round((tsMs - Date.now()) / 1000)
+  const abs = Math.abs(diffSec)
+  let short: string
+  if (abs < 5) {
+    short = 'now'
+  } else {
+    try {
+      const rtf = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto', style: 'narrow' })
+      if (abs < 60) short = rtf.format(diffSec, 'second')
+      else if (abs < 3600) short = rtf.format(Math.round(diffSec / 60), 'minute')
+      else if (abs < 86400) short = rtf.format(Math.round(diffSec / 3600), 'hour')
+      else if (abs < 86400 * 365) short = rtf.format(Math.round(diffSec / 86400), 'day')
+      else short = rtf.format(Math.round(diffSec / (86400 * 365)), 'year')
+    } catch {
+      const dir = diffSec >= 0 ? 'in ' : ''
+      const suffix = diffSec < 0 ? ' ago' : ''
+      if (abs < 60) short = `${dir}${abs}s${suffix}`
+      else if (abs < 3600) short = `${dir}${Math.round(abs / 60)}m${suffix}`
+      else if (abs < 86400) short = `${dir}${Math.round(abs / 3600)}h${suffix}`
+      else short = `${dir}${Math.round(abs / 86400)}d${suffix}`
+    }
+  }
+  return { short, full: `${date.toLocaleString()} (${date.toISOString()})` }
+}
+
+function detectDateDecorator(val: unknown): { short: string; full: string } | null {
+  if (typeof val === 'string' && val.length >= 17 && val.length <= 40 && ISO_DATE_RE.test(val)) {
+    return formatRelativeDateInfo(Date.parse(val))
+  }
+  if (typeof val === 'number' && Number.isInteger(val)) {
+    if (val >= 1_500_000_000 && val <= 2_200_000_000) {
+      return formatRelativeDateInfo(val * 1000)
+    }
+    if (val >= 1_500_000_000_000 && val <= 2_200_000_000_000) {
+      return formatRelativeDateInfo(val)
+    }
+  }
+  return null
+}
+
+function suggestTreeVarName(jsonPath: string): string {
+  const segs = jsonPath
+    .replace(/^\$\.?/, '')
+    .replace(/\[\d+\]/g, '')
+    .split('.')
+    .filter(Boolean)
+  const raw = segs[segs.length - 1] || 'value'
+  const clean = raw.replace(/[^A-Za-z0-9_]/g, '_')
+  return /^[A-Za-z_]/.test(clean) ? clean : `v_${clean}`
+}
+
+function countJsonNodes(val: unknown, cap = 50_000): { count: number; capped: boolean } {
+  let count = 0
+  let capped = false
+  const stack: unknown[] = [val]
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    count += 1
+    if (count >= cap) {
+      capped = true
+      break
+    }
+    if (Array.isArray(cur)) {
+      for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i])
+    } else if (isPlainRecord(cur)) {
+      const vals = Object.values(cur)
+      for (let i = vals.length - 1; i >= 0; i--) stack.push(vals[i])
+    }
+  }
+  return { count, capped }
+}
+
+function formatChildJsonPath(parentPath: string, key: string | number): string {
+  if (typeof key === 'number') return `${parentPath}[${key}]`
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key)
+    ? `${parentPath}.${key}`
+    : `${parentPath}[${JSON.stringify(key)}]`
+}
+
+function subtreeMatchesFilter(
+  node: unknown,
+  path: string,
+  keyLabel: string,
+  queryLow: string,
+  budget: { remaining: number }
+): boolean {
+  if (budget.remaining <= 0) return false
+  budget.remaining -= 1
+  if (
+    path.toLowerCase().includes(queryLow) ||
+    keyLabel.toLowerCase().includes(queryLow)
+  ) {
+    return true
+  }
+  if (node === null || typeof node !== 'object') {
+    return String(node).toLowerCase().includes(queryLow)
+  }
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i++) {
+      if (budget.remaining <= 0) break
+      if (subtreeMatchesFilter(node[i], `${path}[${i}]`, `[${i}]`, queryLow, budget)) {
+        return true
+      }
+    }
+    return false
+  }
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (FORBIDDEN_KEYS.has(k)) continue
+    if (budget.remaining <= 0) break
+    if (subtreeMatchesFilter(v, formatChildJsonPath(path, k), k, queryLow, budget)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Interactive collapsible JSON Tree explorer with toolbar (`Expand All`, `Collapse All`,
+ * `Depth 2`, node count, quick filter), smart inline decorators (color swatches, relative
+ * timestamps, clickable URLs), per-node actions (`Copy Path`, `+ Set`, `+ Expect`), and
+ * a safe 1,500-node render cap with incremental `"Show more…"`.
+ */
+export function renderInteractiveJsonTree(
+  rawBody: string,
+  opts?: InteractiveJsonTreeOptions
+): HTMLDivElement {
+  const wrap = document.createElement('div')
+  wrap.className = 'json-tree stack-sm'
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse((rawBody || '').trim())
+  } catch {
+    const notice = document.createElement('div')
+    notice.className = 'inline-result muted'
+    notice.textContent = 'Response body is not valid JSON — switch to Pretty/Raw to inspect.'
+    wrap.append(notice)
+    return wrap
+  }
+
+  const totalInfo = countJsonNodes(parsed)
+  let defaultExpandDepth = 2
+  let maxRendered = TREE_NODE_CHUNK
+  let filterQuery = ''
+  const expandedOverrides = new Map<string, boolean>()
+
+  // Toolbar
+  const toolbar = document.createElement('div')
+  toolbar.className = 'jt-toolbar row wrap'
+
+  const expandBtn = document.createElement('button')
+  expandBtn.type = 'button'
+  expandBtn.className = 'sm ghost'
+  expandBtn.textContent = 'Expand All'
+
+  const collapseBtn = document.createElement('button')
+  collapseBtn.type = 'button'
+  collapseBtn.className = 'sm ghost'
+  collapseBtn.textContent = 'Collapse All'
+
+  const depth2Btn = document.createElement('button')
+  depth2Btn.type = 'button'
+  depth2Btn.className = 'sm ghost'
+  depth2Btn.textContent = 'Depth 2'
+
+  const countBadge = document.createElement('span')
+  countBadge.className = 'badge m-HEAD'
+  countBadge.textContent = `${totalInfo.count.toLocaleString()}${totalInfo.capped ? '+' : ''} nodes`
+
+  const filterInput = document.createElement('input')
+  filterInput.type = 'search'
+  filterInput.className = 'grow'
+  filterInput.style.minInlineSize = '120px'
+  filterInput.placeholder = 'Filter path, key, or value…'
+  filterInput.setAttribute('aria-label', 'Filter JSON tree nodes')
+
+  toolbar.append(expandBtn, collapseBtn, depth2Btn, countBadge, filterInput)
+  wrap.append(toolbar)
+
+  const treeHost = document.createElement('div')
+  treeHost.className = 'jt-body scroll'
+  treeHost.setAttribute('role', 'tree')
+  treeHost.setAttribute('aria-label', 'JSON response tree')
+  wrap.append(treeHost)
+
+  const footerSlot = document.createElement('div')
+  wrap.append(footerSlot)
+
+  const isExpanded = (path: string, depth: number): boolean => {
+    if (filterQuery) return true
+    const override = expandedOverrides.get(path)
+    if (override !== undefined) return override
+    return depth < defaultExpandDepth
+  }
+
+  const buildActionButtons = (jsonPath: string, value: unknown, isLeaf: boolean): HTMLSpanElement => {
+    const actions = document.createElement('span')
+    actions.className = 'jt-actions'
+
+    const cpBtn = document.createElement('button')
+    cpBtn.type = 'button'
+    cpBtn.className = 'sm ghost'
+    cpBtn.title = `Copy JSONPath ${jsonPath}`
+    cpBtn.setAttribute('aria-label', `Copy path ${jsonPath}`)
+    cpBtn.append(createIcon('copy', 11))
+    const cpTxt = document.createElement('span')
+    cpTxt.textContent = 'Path'
+    cpBtn.append(cpTxt)
+    cpBtn.addEventListener('click', (e) => {
+      e.stopPropagation()
+      void copyWithFeedback(cpBtn, jsonPath, `Copied ${jsonPath}`)
+      opts?.onCopyPath?.(jsonPath)
+    })
+    actions.append(cpBtn)
+
+    if (opts?.onAddCapture && jsonPath !== '$') {
+      const setBtn = document.createElement('button')
+      setBtn.type = 'button'
+      setBtn.className = 'sm ghost'
+      setBtn.title = `Add # @set capture for ${jsonPath}`
+      setBtn.setAttribute('aria-label', `Add capture for ${jsonPath}`)
+      setBtn.textContent = '+ Set'
+      setBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        opts.onAddCapture?.(jsonPath, suggestTreeVarName(jsonPath))
+      })
+      actions.append(setBtn)
+    }
+
+    if (isLeaf && opts?.onAddAssert && jsonPath !== '$') {
+      const expBtn = document.createElement('button')
+      expBtn.type = 'button'
+      expBtn.className = 'sm ghost'
+      expBtn.title = `Add # @expect assertion for ${jsonPath}`
+      expBtn.setAttribute('aria-label', `Add assertion for ${jsonPath}`)
+      expBtn.textContent = '+ Expect'
+      expBtn.addEventListener('click', (e) => {
+        e.stopPropagation()
+        opts.onAddAssert?.(jsonPath, value)
+      })
+      actions.append(expBtn)
+    }
+
+    return actions
+  }
+
+  const renderTree = () => {
+    treeHost.textContent = ''
+    footerSlot.textContent = ''
+    const frag = document.createDocumentFragment()
+    let renderedCount = 0
+    let hitCap = false
+    const qLow = filterQuery.trim().toLowerCase()
+
+    const renderNode = (
+      node: unknown,
+      keyLabel: string,
+      path: string,
+      depth: number
+    ) => {
+      if (renderedCount >= maxRendered) {
+        hitCap = true
+        return
+      }
+      if (qLow && !subtreeMatchesFilter(node, path, keyLabel, qLow, { remaining: 2500 })) {
+        return
+      }
+
+      renderedCount += 1
+      const isArr = Array.isArray(node)
+      const isObj = !isArr && isPlainRecord(node)
+      const isContainer = isArr || isObj
+
+      const row = document.createElement('div')
+      row.className = renderedCount > 60 ? 'jt-row cv-row' : 'jt-row'
+      row.setAttribute('role', 'treeitem')
+      row.style.paddingInlineStart = `${depth * 16 + 6}px`
+
+      if (isContainer) {
+        const entries: Array<[string | number, unknown]> = isArr
+          ? (node as unknown[]).map((v, i) => [i, v])
+          : Object.entries(node as Record<string, unknown>).filter(([k]) => !FORBIDDEN_KEYS.has(k))
+        const expanded = entries.length > 0 && isExpanded(path, depth)
+        row.setAttribute('aria-expanded', String(expanded))
+
+        const toggle = document.createElement('button')
+        toggle.type = 'button'
+        toggle.className = 'jt-toggle'
+        toggle.setAttribute('aria-expanded', String(expanded))
+        toggle.setAttribute('aria-label', `${expanded ? 'Collapse' : 'Expand'} ${keyLabel || 'root'}`)
+        toggle.disabled = entries.length === 0
+        toggle.append(createIcon(expanded ? 'chevronDown' : 'chevronRight', 12))
+        toggle.addEventListener('click', () => {
+          expandedOverrides.set(path, !expanded)
+          renderTree()
+        })
+        row.append(toggle)
+
+        const keyEl = document.createElement('span')
+        keyEl.className = 'jt-key'
+        keyEl.textContent = keyLabel
+        row.append(keyEl)
+
+        const summary = document.createElement('span')
+        summary.className = 'jt-summary'
+        summary.textContent = isArr ? `Array(${entries.length})` : `Object(${entries.length})`
+        row.append(summary)
+
+        row.append(buildActionButtons(path, node, false))
+        frag.append(row)
+
+        if (expanded) {
+          for (const [childKey, childVal] of entries) {
+            if (renderedCount >= maxRendered) {
+              hitCap = true
+              break
+            }
+            const nextPath = formatChildJsonPath(path, childKey)
+            const childLabel = typeof childKey === 'number' ? `[${childKey}]` : childKey
+            renderNode(childVal, childLabel, nextPath, depth + 1)
+          }
+        }
+      } else {
+        const spacer = document.createElement('span')
+        spacer.className = 'jt-leaf-pad'
+        spacer.setAttribute('aria-hidden', 'true')
+        row.append(spacer)
+
+        if (keyLabel) {
+          const keyEl = document.createElement('span')
+          keyEl.className = 'jt-key'
+          keyEl.textContent = `${keyLabel}:`
+          row.append(keyEl)
+        }
+
+        // Smart decorators for leaf values
+        if (typeof node === 'string' && isSafeCssColor(node)) {
+          const swatch = document.createElement('span')
+          swatch.className = 'jt-swatch'
+          swatch.style.backgroundColor = node.trim()
+          swatch.title = `Color swatch: ${node.trim()}`
+          swatch.setAttribute('aria-hidden', 'true')
+          row.append(swatch)
+        }
+
+        if (typeof node === 'string' && HTTP_URL_RE.test(node)) {
+          const urlBtn = document.createElement('button')
+          urlBtn.type = 'button'
+          urlBtn.className = 'jt-url-btn'
+          urlBtn.title = opts?.onOpenUrl ? `Open ${node} as New Request` : `Copy ${node}`
+          const urlTxt = document.createElement('span')
+          urlTxt.className = 'truncate'
+          urlTxt.textContent = JSON.stringify(node)
+          urlBtn.append(urlTxt, createIcon('externalLink', 11))
+          urlBtn.addEventListener('click', (e) => {
+            e.stopPropagation()
+            if (opts?.onOpenUrl) opts.onOpenUrl(node)
+            else void copyText(node).then(() => showToast('URL copied to clipboard', 'ok'))
+          })
+          row.append(urlBtn)
+        } else {
+          const valEl = document.createElement('span')
+          valEl.className =
+            typeof node === 'string'
+              ? 'jt-val tok-str'
+              : typeof node === 'number'
+                ? 'jt-val tok-num'
+                : typeof node === 'boolean'
+                  ? 'jt-val tok-bool'
+                  : 'jt-val tok-null'
+          const serialized = JSON.stringify(node)
+          valEl.textContent =
+            serialized.length > 180 ? `${serialized.slice(0, 178)}…"` : serialized
+          if (serialized.length > 180) valEl.title = serialized
+          row.append(valEl)
+        }
+
+        const dateInfo = detectDateDecorator(node)
+        if (dateInfo) {
+          const datePill = document.createElement('span')
+          datePill.className = 'jt-meta-pill'
+          datePill.title = dateInfo.full
+          datePill.textContent = dateInfo.short
+          row.append(datePill)
+        }
+
+        row.append(buildActionButtons(path, node, true))
+        frag.append(row)
+      }
+    }
+
+    renderNode(parsed, '$', '$', 0)
+
+    if (renderedCount === 0) {
+      const empty = document.createElement('div')
+      empty.className = 'empty-state'
+      empty.style.padding = '16px 10px'
+      empty.textContent = `No JSON nodes matching "${filterQuery}".`
+      treeHost.append(empty)
+    } else {
+      treeHost.append(frag)
+    }
+
+    if (hitCap) {
+      const footRow = document.createElement('div')
+      footRow.className = 'row wrap'
+      const note = document.createElement('span')
+      note.className = 'muted'
+      note.style.fontSize = '0.75rem'
+      note.textContent = `Rendered ${renderedCount.toLocaleString()} nodes (capped for fast interaction).`
+      const moreBtn = document.createElement('button')
+      moreBtn.type = 'button'
+      moreBtn.className = 'sm ghost'
+      moreBtn.textContent = `Show more (+${TREE_NODE_CHUNK.toLocaleString()})…`
+      moreBtn.addEventListener('click', () => {
+        maxRendered += TREE_NODE_CHUNK
+        renderTree()
+      })
+      footRow.append(note, moreBtn)
+      footerSlot.append(footRow)
+    }
+  }
+
+  expandBtn.addEventListener('click', () => {
+    expandedOverrides.clear()
+    defaultExpandDepth = 64
+    renderTree()
+  })
+  collapseBtn.addEventListener('click', () => {
+    expandedOverrides.clear()
+    defaultExpandDepth = 1
+    renderTree()
+  })
+  depth2Btn.addEventListener('click', () => {
+    expandedOverrides.clear()
+    defaultExpandDepth = 2
+    renderTree()
+  })
+
+  const debouncedFilter = debounce(() => {
+    filterQuery = filterInput.value
+    maxRendered = TREE_NODE_CHUNK
+    renderTree()
+  }, 120)
+  filterInput.addEventListener('input', debouncedFilter)
+
+  renderTree()
+  return wrap
 }

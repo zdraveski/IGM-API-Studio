@@ -262,7 +262,7 @@ addUnitCheck('env-loader-security-and-scanners', async () => {
   await withTempWorkspace(async (wsDir) => {
     await withTempWorkspace(async (outsideDir) => {
       // Expanded safeWriteWorkspaceFile extensions + containment
-      for (const ext of ['.json', '.xml', '.md', '.html', '.graphql', '.gql', '.http', '.rest', '.mjs', '.yml', '.yaml']) {
+      for (const ext of ['.json', '.xml', '.md', '.html', '.graphql', '.gql', '.proto', '.http', '.rest', '.mjs', '.yml', '.yaml']) {
         const rel = envLoader.safeWriteWorkspaceFile(wsDir, `exports/out${ext}`, `sample ${ext}`, true)
         assert.equal(rel, `exports/out${ext}`)
       }
@@ -294,7 +294,7 @@ addUnitCheck('env-loader-security-and-scanners', async () => {
       const protos = envLoader.scanWorkspaceProtoFiles(wsDir)
       assert.deepEqual(
         protos.map((p) => p.relativePath),
-        ['d1/d2/d3/d4/d5/d6/ok6.proto', 'z.proto']
+        ['d1/d2/d3/d4/d5/d6/ok6.proto', 'exports/out.proto', 'z.proto']
       )
       assert.equal(protos[0].name, 'ok6.proto')
       assert.ok(path.isAbsolute(protos[0].fullPath))

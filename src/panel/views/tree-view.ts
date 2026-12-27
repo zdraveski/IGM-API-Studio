@@ -1,5 +1,6 @@
 import '../../protocol'
-import { createIcon } from '../../shared/icons'
+import { createEmptyStateGraphic } from '../../shared/graphics'
+import { createIcon, type IconName } from '../../shared/icons'
 import { showToast } from '../../shared/styles'
 import type {
   WorkspaceGraphqlFile,
@@ -25,6 +26,9 @@ export interface WorkspaceTreeOptions {
   onSendRequest?: (relativePath: string, requestIndex: number) => void | Promise<void>
   onOpenGraphqlFile?: (relativePath: string, operationName?: string) => void | Promise<void>
   onOpenProtoFile?: (relativePath: string) => void | Promise<void>
+  onLaunchSandbox?: () => void | Promise<void>
+  onNewHttp?: () => void | Promise<void>
+  onOpenGuide?: () => void
 }
 
 export function createWorkspaceTreeState(): WorkspaceTreeState {
@@ -96,14 +100,41 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
   const totalCount = httpFiles.length + gqlFiles.length + protoFiles.length
 
   if (totalCount === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'empty-state card'
-    const strong = document.createElement('strong')
-    strong.textContent = 'No API files in workspace yet'
-    const span = document.createElement('span')
-    span.textContent =
-      'Create a .http, .graphql, or .proto file, or scan workspace routes to populate the explorer.'
-    empty.append(strong, span)
+    const actions: Array<{
+      label: string
+      icon?: IconName
+      primary?: boolean
+      onClick: () => void
+    }> = []
+    if (opts.onLaunchSandbox) {
+      actions.push({
+        label: 'Launch Sandbox',
+        icon: 'rocket',
+        primary: true,
+        onClick: () => void opts.onLaunchSandbox?.()
+      })
+    }
+    if (opts.onNewHttp) {
+      actions.push({
+        label: 'New .http File',
+        icon: 'plus',
+        onClick: () => void opts.onNewHttp?.()
+      })
+    }
+    if (opts.onOpenGuide) {
+      actions.push({
+        label: 'Open Guide',
+        icon: 'bookOpen',
+        onClick: () => opts.onOpenGuide?.()
+      })
+    }
+    const empty = createEmptyStateGraphic('workspace', {
+      title: 'Your Git-native API workbench',
+      subtitle:
+        'Create a .http collection, scan repo routes, or launch a live local sandbox in 1 click.',
+      ...(actions.length > 0 ? { actions } : {})
+    })
+    empty.classList.add('card')
     root.append(empty)
     return root
   }
@@ -346,7 +377,10 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
 
       const hBadge = document.createElement('span')
       hBadge.className = 'badge tree-kind m-GET'
-      hBadge.textContent = 'HTTP'
+      hBadge.append(createIcon('http', 12))
+      const hTxt = document.createElement('span')
+      hTxt.textContent = 'HTTP'
+      hBadge.append(hTxt)
 
       const lbl = document.createElement('span')
       lbl.className = 'tree-label mono'
@@ -469,7 +503,10 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
 
       const gBadge = document.createElement('span')
       gBadge.className = 'badge tree-kind m-PATCH'
-      gBadge.textContent = 'GQL'
+      gBadge.append(createIcon('graphql', 12))
+      const gTxt = document.createElement('span')
+      gTxt.textContent = 'GQL'
+      gBadge.append(gTxt)
 
       const lbl = document.createElement('span')
       lbl.className = 'tree-label mono'
@@ -569,7 +606,10 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
 
       const pBadge = document.createElement('span')
       pBadge.className = 'badge tree-kind m-PUT'
-      pBadge.textContent = 'gRPC'
+      pBadge.append(createIcon('grpc', 12))
+      const pTxt = document.createElement('span')
+      pTxt.textContent = 'gRPC'
+      pBadge.append(pTxt)
 
       const lbl = document.createElement('span')
       lbl.className = 'tree-label mono'

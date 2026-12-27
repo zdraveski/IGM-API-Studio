@@ -17,6 +17,14 @@ import { compareAgainstGolden, endpointContractKey } from '../shared/contract-di
 import { getUpstreamChainIndices } from '../shared/dataset-runner'
 import { tryFormatJson } from '../shared/diff'
 import {
+  classifyEnvTone,
+  createBenchmarkVisuals,
+  createEmptyStateGraphic,
+  createEnvDot,
+  createJwtAnatomyCard
+} from '../shared/graphics'
+import { openStudioGuideModal, type StudioGuideTab } from '../shared/guide-modal'
+import {
   applyPathParams,
   buildUrlWithParams,
   createEmptyRequest,
@@ -27,7 +35,7 @@ import {
   resolveEffectiveAuth,
   resolveTemplate
 } from '../shared/http-parser'
-import { createIcon } from '../shared/icons'
+import { createIcon, createTabLabel, formatShortcut, type IconName } from '../shared/icons'
 import {
   exportToHar12,
   exportToOpenApi31,
@@ -49,10 +57,12 @@ import {
 import { redactTextSecrets, redactUrl } from '../shared/redaction'
 import {
   createResponseSearchBar,
+  detectJwtInResponse,
   downloadResponseBody,
   evaluateJsonPathExpression,
   parseCsvPreviewRows,
   renderHexDumpView,
+  renderInteractiveJsonTree,
   renderSandboxedHtmlPreview,
   renderSortableDataTable,
   type ResponseSearchBarElement
@@ -82,21 +92,21 @@ import type {
   WorkspaceSnapshot
 } from '../shared/types'
 import {
+  copyWithFeedback,
   createCheckboxHitbox,
   createIconButton,
   createPopupMenu,
   createSplitResizer,
   debounce,
-  formatStatusBadge,
   humanizeAgent,
   humanizeGoal,
   nextUid,
   openAgentHandoffDialog,
-  openShortcutsHelpDialog,
   plural,
   renderBootErrorCard,
   renderContractView,
   renderDiffView,
+  renderHttpStatusBadgeWithExplainer,
   renderTruncationNotice
 } from '../shared/ui-components'
 import { startHttpEditorSession } from './sync'
@@ -115,7 +125,22 @@ const METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 
 
 type ReqTab = 'params' | 'headers' | 'auth' | 'body' | 'tests'
 type ResTab = 'body' | 'headers' | 'timing' | 'tests' | 'diff' | 'contract' | 'benchmark'
-type ResBodyMode = 'pretty' | 'raw' | 'preview' | 'table' | 'hex'
+type ResBodyMode = 'pretty' | 'tree' | 'raw' | 'preview' | 'table' | 'hex'
+type EditorLayoutMode = 'horizontal' | 'vertical' | 'focus-res'
+
+const LAYOUT_STORAGE_KEY = 'api-studio.httpLayout'
+const VAR_TOKEN_RE = /\{\{\s*([A-Za-z0-9_.$: -]+?)\s*\}\}/g
+const SENSITIVE_VAR_RE = /(secret|token|key|password|passwd|auth|credential|private)/i
+
+function loadSavedLayoutMode(): EditorLayoutMode {
+  try {
+    const raw = localStorage.getItem(LAYOUT_STORAGE_KEY)
+    if (raw === 'vertical' || raw === 'focus-res' || raw === 'horizontal') return raw
+  } catch {
+    // ignore storage errors
+  }
+  return 'horizontal'
+}
 
 let httpDoc: HttpDocument = { preamble: [], variables: [], requests: [createEmptyRequest(1)] }
 let undoStack = createUndoHistory(httpDoc)
@@ -123,9 +148,11 @@ let selectedReqIdx = 0
 let reqTab: ReqTab = 'headers'
 let resTab: ResTab = 'body'
 let narrowPane: 'request' | 'response' = 'request'
+let layoutMode: EditorLayoutMode = loadSavedLayoutMode()
 let resBodyMode: ResBodyMode = 'pretty'
 let resJsonPathQuery = ''
 let binaryShowHex = false
+let jwtInspectorOpenIds = new Set<string>()
 let railFilter = ''
 let sendingReqId: string | null = null
 let runningAll = false
@@ -249,10 +276,15 @@ interface CollectionRunSummary {
 let lastCollectionRun: CollectionRunSummary | null = null
 
 let envSelEl: HTMLSelectElement | null = null
+let envDotSlotEl: HTMLSpanElement | null = null
+let prodDangerPillEl: HTMLSpanElement | null = null
+let protocolBadgeEl: HTMLSpanElement | null = null
+let varChipsBarEl: HTMLDivElement | null = null
 let envMatrixBtnEl: HTMLButtonElement | null = null
 let undoBtnEl: HTMLButtonElement | null = null
 let redoBtnEl: HTMLButtonElement | null = null
 let sendBtnEl: HTMLButtonElement | null = null
+let sendSplitMenuTriggerEl: HTMLButtonElement | null = null
 let urlInputEl: HTMLInputElement | null = null
 let urlPreviewEl: HTMLDivElement | null = null
 let introspectBtnEl: HTMLButtonElement | null = null
@@ -296,6 +328,24 @@ const split = document.createElement('div')
 split.className = 'ed-split'
 split.dataset.narrowPane = narrowPane
 main.append(topBar, split)
+
+function applyLayoutMode(next: EditorLayoutMode, persist = true): void {
+  layoutMode = next
+  split.classList.toggle('layout-vertical', next === 'vertical')
+  split.classList.toggle('layout-focus-res', next === 'focus-res')
+  if (next === 'focus-res') {
+    narrowPane = 'response'
+    split.dataset.narrowPane = narrowPane
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(LAYOUT_STORAGE_KEY, next)
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+applyLayoutMode(layoutMode, false)
 
 const reqPane = document.createElement('section')
 reqPane.className = 'ed-pane ed-pane-req'
@@ -462,9 +512,8 @@ function openCodegenDialog(): void {
   }
   codeLangSel.onchange = update
   codeMaskCb.onchange = update
-  codeCopyBtn.onclick = async () => {
-    await copyText(codeOut.textContent || '')
-    showToast(`Copied ${codegenLang} snippet`, 'ok')
+  codeCopyBtn.onclick = () => {
+    void copyWithFeedback(codeCopyBtn, codeOut.textContent || '', `Copied ${codegenLang} snippet`)
   }
   update()
   codeDialog.showModal()
@@ -509,10 +558,189 @@ async function exportSuiteFormat(kind: 'openapi' | 'postman' | 'har'): Promise<v
   }
 }
 
-function openEditorEnvMatrix(): void {
+function buildActiveCurlSnippet(): string {
+  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const vars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
+  return generateCodeSnippet('curl', activeRequest(), vars, httpDoc.defaultAuth, {
+    maskSecrets: true
+  })
+}
+
+function insertGuideSnippetIntoActiveRequest(snippet: string, label: string): void {
+  if (isReadOnly || runningAll) {
+    showToast('Document is read-only or currently running.', 'warn')
+    return
+  }
+  const trimmed = snippet.trim()
+  if (!trimmed) return
+
+  // File-level # @auth-default
+  const authDefMatch = trimmed.match(/^#\s*@auth-default\s+bearer\s+(.+)$/i)
+  if (authDefMatch) {
+    commitDoc({
+      ...httpDoc,
+      defaultAuth: { type: 'bearer', token: authDefMatch[1].trim() }
+    })
+    showFileAuth = true
+    render()
+    showToast(`Applied "${label}" as file default auth`, 'ok')
+    return
+  }
+
+  // Sandboxed pre/post script blocks
+  const preMatch = trimmed.match(/^#\s*@pre-script\s*\n([\s\S]*?)(?:\n#\s*@end-script\s*)?$/i)
+  if (preMatch) {
+    const code = preMatch[1].trim()
+    updateActiveRequest((r) => ({
+      ...r,
+      preScript: r.preScript?.trim() ? `${r.preScript.trimEnd()}\n${code}` : code
+    }))
+    reqTab = 'tests'
+    render()
+    showToast(`Inserted "${label}" into # @pre-script`, 'ok')
+    return
+  }
+  const postMatch = trimmed.match(/^#\s*@post-script\s*\n([\s\S]*?)(?:\n#\s*@end-script\s*)?$/i)
+  if (postMatch) {
+    const code = postMatch[1].trim()
+    updateActiveRequest((r) => ({
+      ...r,
+      postScript: r.postScript?.trim() ? `${r.postScript.trimEnd()}\n${code}` : code
+    }))
+    reqTab = 'tests'
+    render()
+    showToast(`Inserted "${label}" into # @post-script`, 'ok')
+    return
+  }
+
+  // Line-by-line directive insertion (# @expect, # @set, # @path, # @sleep, # @retry, < binary)
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const hasDirective = lines.some((line) =>
+    /^(?:#\s*@(?:expect|set|path|sleep|retry)\b|<\s+\S)/i.test(line)
+  )
+
+  if (hasDirective) {
+    let targetTab: ReqTab | null = null
+    updateActiveRequest((r) => {
+      const next = { ...r }
+      for (const line of lines) {
+        const expM = line.match(/^#\s*@expect\s+(.+)$/i)
+        if (expM) {
+          next.expects = [...next.expects, parseExpectRule(expM[1].trim())]
+          targetTab = 'tests'
+          continue
+        }
+        const setM = line.match(/^#\s*@set\s+([A-Za-z_][A-Za-z0-9_.-]*)\s*=\s*(.+)$/i)
+        if (setM) {
+          const varName = setM[1].trim()
+          const jsonPath = setM[2].trim()
+          next.captures = [
+            ...(next.captures || []),
+            { raw: `${varName} = ${jsonPath}`, varName, jsonPath }
+          ]
+          targetTab = 'tests'
+          continue
+        }
+        const pathM = line.match(/^#\s*@path\s+([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(.*)$/i)
+        if (pathM) {
+          const key = pathM[1].trim()
+          const value = pathM[2].trim()
+          const existing = (next.pathParams || []).filter((p) => p.key.trim() !== key)
+          next.pathParams = [...existing, { key, value, enabled: true }]
+          targetTab = 'params'
+          continue
+        }
+        const sleepM = line.match(/^#\s*@sleep\s+(\d+)\s*(ms|s)?$/i)
+        if (sleepM) {
+          const rawN = Number(sleepM[1])
+          next.sleepMs = sleepM[2]?.toLowerCase() === 's' ? rawN * 1000 : rawN
+          targetTab = 'tests'
+          continue
+        }
+        const retryM = line.match(/^#\s*@retry\s+(\d+)(?:\s+(\d+)\s*(ms|s)?)?$/i)
+        if (retryM) {
+          next.retryCount = Math.min(10, Math.max(1, Number(retryM[1])))
+          if (retryM[2]) {
+            const d = Number(retryM[2])
+            next.retryDelayMs = retryM[3]?.toLowerCase() === 's' ? d * 1000 : d
+          }
+          targetTab = 'tests'
+          continue
+        }
+        const binM = line.match(/^<\s+(.+)$/)
+        if (binM) {
+          next.bodyKind = 'binary'
+          next.binaryFilePath = binM[1].trim()
+          targetTab = 'body'
+          continue
+        }
+      }
+      return next
+    })
+    if (targetTab) reqTab = targetTab
+    render()
+    showToast(`Inserted "${label}" into active request`, 'ok')
+    return
+  }
+
+  // Dynamic {{$helper}} insertion
+  let headerKey = 'X-Dynamic-Value'
+  let headerVal = trimmed
+  if (trimmed.startsWith('{{$jwt')) {
+    headerKey = 'Authorization'
+    headerVal = `Bearer ${trimmed}`
+  } else if (trimmed.startsWith('{{$hmac')) {
+    headerKey = 'X-Signature'
+  } else if (trimmed.startsWith('{{$uuid')) {
+    headerKey = 'Idempotency-Key'
+  } else if (trimmed.startsWith('{{$timestamp') || trimmed.startsWith('{{$isoTimestamp')) {
+    headerKey = 'X-Timestamp'
+  } else if (trimmed.startsWith('{{$sha256')) {
+    headerKey = 'X-Content-SHA256'
+  }
+
+  if (reqTab === 'body' && (activeRequest().bodyKind || 'raw') === 'raw') {
+    updateActiveRequest((r) => ({
+      ...r,
+      body: r.body ? `${r.body}\n${trimmed}` : trimmed
+    }))
+    render()
+    showToast(`Inserted "${label}" into request body`, 'ok')
+    return
+  }
+
+  updateActiveRequest((r) => ({
+    ...r,
+    headers: [
+      ...r.headers.filter((h) => h.key.trim().toLowerCase() !== headerKey.toLowerCase()),
+      { key: headerKey, value: headerVal, enabled: true }
+    ]
+  }))
+  reqTab = 'headers'
+  render()
+  showToast(`Inserted "${label}" as ${headerKey} header`, 'ok')
+}
+
+function openEditorGuideModal(initialTab?: StudioGuideTab): void {
+  openStudioGuideModal({
+    context: 'http-editor',
+    version: '2.0.1',
+    ...(initialTab ? { initialTab } : {}),
+    onInsertSnippet: (snippet, label) => insertGuideSnippetIntoActiveRequest(snippet, label),
+    onJumpToView: (target) => {
+      if (target === 'matrix') openEditorEnvMatrix()
+    }
+  })
+}
+
+function openEditorEnvMatrix(focusVar?: string): void {
   openEnvMatrixDialog({
     doc: httpDoc,
     workspace,
+    ...(focusVar ? { focusVar } : {}),
     onWorkspaceUpdated: async () => {
       try {
         workspace = await orca.plugin.request('workspace.snapshot', { refresh: true })
@@ -625,9 +853,18 @@ function buildEditorCommandItems(): CommandPaletteItem[] {
       id: 'act-send',
       group: 'Actions',
       label: 'Send Active Request',
-      hint: 'Ctrl+Enter',
+      shortcut: 'Mod+Enter',
       icon: 'play',
       run: () => void sendCurrentRequest()
+    },
+    {
+      id: 'act-guide',
+      group: 'Help',
+      label: 'Open API Studio Guide',
+      icon: 'bookOpen',
+      shortcut: 'Mod+?',
+      keywords: ['docs', 'quickstart', 'directives', 'helpers', 'shortcuts', 'help'],
+      run: () => openEditorGuideModal()
     },
     ...(chainIndices.length > 1
       ? [
@@ -766,6 +1003,7 @@ function buildEditorCommandItems(): CommandPaletteItem[] {
       id: `env:${env.name}`,
       group: 'Environments',
       label: `Switch Environment: ${env.name}`,
+      tone: classifyEnvTone(env.name),
       badge: isActive ? 'Active' : env.source,
       badgeClass: isActive ? 'st-2xx' : 'm-HEAD',
       icon: 'table',
@@ -922,11 +1160,11 @@ function openCiExportDialog(): void {
   copyBtn.type = 'button'
   copyBtn.className = 'primary'
   copyBtn.textContent = 'Copy'
-  copyBtn.addEventListener('click', async () => {
-    await copyText(pre.textContent || '')
-    showToast(
-      activeView === 'script' ? 'CI test script copied' : 'GitHub Actions workflow copied',
-      'ok'
+  copyBtn.addEventListener('click', () => {
+    void copyWithFeedback(
+      copyBtn,
+      pre.textContent || '',
+      activeView === 'script' ? 'CI test script copied' : 'GitHub Actions workflow copied'
     )
   })
   const closeBtn = document.createElement('button')
@@ -974,9 +1212,222 @@ function syncHistoryButtons(): void {
   if (redoBtnEl) redoBtnEl.disabled = isReadOnly || runningAll || !undoStack.canRedo()
 }
 
-function updateUrlPreview(): void {
-  if (!urlPreviewEl) return
+function isDestructiveMethod(method: HttpMethod): boolean {
+  return method === 'DELETE' || method === 'PUT' || method === 'PATCH'
+}
+
+function syncProdGuard(): void {
+  const activeEnv = workspace?.activeEnv || 'default'
+  const isProd = classifyEnvTone(activeEnv) === 'prod'
+  if (envDotSlotEl) {
+    envDotSlotEl.textContent = ''
+    envDotSlotEl.append(createEnvDot(activeEnv))
+  }
+  if (envSelEl) {
+    envSelEl.classList.toggle('env-prod-guard', isProd)
+  }
+  if (prodDangerPillEl) {
+    prodDangerPillEl.hidden = !(isProd && isDestructiveMethod(activeRequest().method))
+  }
+}
+
+function updateProtocolBadge(resolvedUrl: string): void {
+  if (!protocolBadgeEl) return
+  const isHttps = /^https:\/\//i.test(resolvedUrl.trim())
+  protocolBadgeEl.textContent = ''
+  protocolBadgeEl.className = isHttps ? 'badge st-2xx' : 'badge m-HEAD'
+  if (isHttps) {
+    protocolBadgeEl.append(createIcon('lock', 11))
+    const txt = document.createElement('span')
+    txt.textContent = 'HTTPS'
+    protocolBadgeEl.append(txt)
+    protocolBadgeEl.title = 'Encrypted HTTPS endpoint'
+  } else {
+    protocolBadgeEl.textContent = 'HTTP'
+    protocolBadgeEl.title = 'Unencrypted HTTP endpoint'
+  }
+}
+
+function collectRequestVarNames(req: HttpRequestBlock): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const scan = (text?: string) => {
+    if (!text || !text.includes('{{')) return
+    VAR_TOKEN_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = VAR_TOKEN_RE.exec(text)) !== null) {
+      const raw = m[1].trim()
+      if (!raw || seen.has(raw)) continue
+      seen.add(raw)
+      out.push(raw)
+    }
+  }
+
+  scan(req.url)
+  for (const p of req.pathParams || []) {
+    if (p.enabled) scan(p.value)
+  }
+  for (const h of req.headers) {
+    if (h.enabled) {
+      scan(h.key)
+      scan(h.value)
+    }
+  }
+  scan(req.body)
+  scan(req.binaryFilePath)
+  for (const f of req.formFields || []) {
+    if (f.enabled) {
+      scan(f.key)
+      scan(f.value)
+    }
+  }
+  const effAuth = resolveEffectiveAuth(req.auth, httpDoc.defaultAuth)
+  if (effAuth.type === 'bearer') {
+    scan(effAuth.token)
+  } else if (effAuth.type === 'basic' || effAuth.type === 'digest') {
+    scan(effAuth.username)
+    scan(effAuth.password)
+  } else if (effAuth.type === 'apikey') {
+    scan(effAuth.key)
+    scan(effAuth.value)
+  } else if (effAuth.type === 'oauth2') {
+    scan(effAuth.tokenUrl)
+    scan(effAuth.authUrl)
+    scan(effAuth.deviceAuthUrl)
+    scan(effAuth.redirectUri)
+    scan(effAuth.clientId)
+    scan(effAuth.clientSecret)
+    scan(effAuth.refreshToken)
+    scan(effAuth.scope)
+    scan(effAuth.audience)
+  } else if (effAuth.type === 'aws-sigv4') {
+    scan(effAuth.accessKeyId)
+    scan(effAuth.secretAccessKey)
+    scan(effAuth.sessionToken)
+    scan(effAuth.region)
+    scan(effAuth.service)
+  } else if (effAuth.type === 'oauth1') {
+    scan(effAuth.consumerKey)
+    scan(effAuth.consumerSecret)
+    scan(effAuth.token)
+    scan(effAuth.tokenSecret)
+  }
+  return out
+}
+
+function updateVarChipsBar(): void {
+  if (!varChipsBarEl) return
+  varChipsBarEl.textContent = ''
   const req = activeRequest()
+  const vars = collectRequestVarNames(req)
+  if (vars.length === 0) {
+    varChipsBarEl.style.display = 'none'
+    return
+  }
+
+  varChipsBarEl.style.display = ''
+  const activeEnv = workspace?.activeEnv || 'default'
+  const envProfile = workspace?.environments.find((e) => e.name === activeEnv)
+  const envVars = envProfile?.variables || {}
+  const fileVars = new Map<string, string>()
+  for (const v of httpDoc.variables) {
+    if (v.enabled && v.key.trim()) fileVars.set(v.key.trim(), v.value)
+  }
+  const pathParamKeys = new Set(
+    (req.pathParams || []).filter((p) => p.enabled && p.key.trim()).map((p) => p.key.trim())
+  )
+  const secretSet = new Set(workspace?.secretKeys || [])
+
+  const safePreview = (name: string, val: string): string => {
+    if (SENSITIVE_VAR_RE.test(name)) return '••••'
+    const flat = val.replace(/\s+/g, ' ').trim()
+    return flat.length > 36 ? `${flat.slice(0, 35)}…` : flat || '(empty)'
+  }
+
+  const MAX_CHIPS = 24
+  const visible = vars.slice(0, MAX_CHIPS)
+  const frag = document.createDocumentFragment()
+
+  for (const varName of visible) {
+    const isDynamic = varName.startsWith('$')
+    const btn = document.createElement('button')
+    btn.type = 'button'
+
+    let iconName: IconName = 'alertTriangle'
+    let chipClass = 'var-chip var-chip-missing'
+    let chipText = varName
+    let tooltip = `Unresolved {{${varName}}} — click to add in Environment Matrix`
+
+    if (isDynamic) {
+      iconName = 'zap'
+      chipClass = 'var-chip var-chip-dyn'
+      chipText = varName.length > 22 ? `${varName.slice(0, 21)}…` : varName
+      tooltip = `Dynamic helper {{${varName}}} — generated fresh on each send`
+    } else if (secretSet.has(varName)) {
+      iconName = 'lock'
+      chipClass = 'var-chip var-chip-secret'
+      chipText = `${varName} · ••••`
+      tooltip = `Keyring Secret {{${varName}}} = •••• (value hidden). Click to inspect in Environment Matrix.`
+    } else if (Object.prototype.hasOwnProperty.call(chainedVars, varName)) {
+      iconName = 'file'
+      chipClass = 'var-chip var-chip-file'
+      tooltip = `Captured var {{${varName}}} = ${safePreview(varName, chainedVars[varName])} — click to open Environment Matrix`
+    } else if (fileVars.has(varName)) {
+      iconName = 'file'
+      chipClass = 'var-chip var-chip-file'
+      tooltip = `File @var {{${varName}}} = ${safePreview(varName, fileVars.get(varName) || '')} — click to open Environment Matrix`
+    } else if (Object.prototype.hasOwnProperty.call(envVars, varName)) {
+      iconName = 'layers'
+      chipClass = 'var-chip var-chip-env'
+      tooltip = `Env (${activeEnv}) {{${varName}}} = ${safePreview(varName, envVars[varName])} — click to edit in Environment Matrix`
+    } else if (pathParamKeys.has(varName)) {
+      iconName = 'sliders'
+      chipClass = 'var-chip var-chip-file'
+      tooltip = `Path param {{${varName}}} — click to inspect in Environment Matrix`
+    }
+
+    btn.className = chipClass
+    btn.title = tooltip
+    btn.setAttribute('aria-label', tooltip)
+    btn.append(createIcon(iconName, 11))
+    const labelSpan = document.createElement('span')
+    labelSpan.textContent = chipText
+    btn.append(labelSpan)
+
+    if (isDynamic) {
+      btn.addEventListener('click', () => {
+        showToast(`{{${varName}}} is evaluated dynamically when sending`, 'info')
+      })
+    } else {
+      btn.addEventListener('click', () => {
+        openEditorEnvMatrix(varName)
+      })
+    }
+    frag.append(btn)
+  }
+
+  if (vars.length > MAX_CHIPS) {
+    const more = document.createElement('span')
+    more.className = 'muted mono'
+    more.style.fontSize = '0.72rem'
+    more.textContent = `+${vars.length - MAX_CHIPS} more`
+    frag.append(more)
+  }
+
+  varChipsBarEl.append(frag)
+}
+
+function updateUrlPreview(): void {
+  const req = activeRequest()
+  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const previewVars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
+  const withPathParams = applyPathParams(req.url, req.pathParams, previewVars)
+  const resolvedPreview = resolveTemplate(withPathParams, previewVars)
+
+  updateProtocolBadge(resolvedPreview || req.url)
+  updateVarChipsBar()
+
+  if (!urlPreviewEl) return
   urlPreviewEl.textContent = ''
   const pathNames = extractPathParams(req.url)
   if (!req.url.includes('{{') && pathNames.length === 0) {
@@ -984,10 +1435,6 @@ function updateUrlPreview(): void {
     urlPreviewEl.classList.remove('has-unresolved')
     return
   }
-  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
-  const previewVars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
-  const withPathParams = applyPathParams(req.url, req.pathParams, previewVars)
-  const resolvedPreview = resolveTemplate(withPathParams, previewVars)
   const secretSet = new Set(workspace?.secretKeys || [])
   const remainingVars = [...resolvedPreview.matchAll(/\{\{\s*([^}]+?)\s*\}\}/g)].map((m) =>
     m[1].trim()
@@ -1019,9 +1466,8 @@ function updateUrlPreview(): void {
     warnings.length > 0
       ? `Resolved → ${resolvedPreview} (${warnings.join('; ')})`
       : `Resolved → ${resolvedPreview}`
-  copyUrlBtn.addEventListener('click', async () => {
-    await copyText(resolvedPreview)
-    showToast('Resolved URL copied', 'ok')
+  copyUrlBtn.addEventListener('click', () => {
+    void copyWithFeedback(copyUrlBtn, resolvedPreview, 'Resolved URL copied')
   })
   urlPreviewEl.append(copyUrlBtn)
 }
@@ -1059,6 +1505,7 @@ function syncEnvDropdown(): void {
     opt.selected = name === active
     envSelEl.append(opt)
   }
+  syncProdGuard()
   syncEnvMatrixButton()
   updateUrlPreview()
 }
@@ -1067,11 +1514,19 @@ function syncSendButton(): void {
   if (!sendBtnEl) return
   const isSendingActive = sendingReqId !== null && sendingReqId === activeRequest().id
   sendBtnEl.className = isSendingActive ? 'danger' : 'primary'
-  sendBtnEl.textContent = isSendingActive ? 'Cancel' : 'Send'
+  sendBtnEl.textContent = ''
+  sendBtnEl.append(createIcon(isSendingActive ? 'spinner' : 'play', 13))
+  const sendTxt = document.createElement('span')
+  sendTxt.textContent = isSendingActive ? 'Cancel' : 'Send'
+  sendBtnEl.append(sendTxt)
   sendBtnEl.title = isSendingActive
     ? 'Cancel in-flight request'
-    : 'Send request (Ctrl/Cmd + Enter)'
+    : `Send request (${formatShortcut('Mod+Enter')})`
   sendBtnEl.disabled = runningAll || (sendingReqId !== null && !isSendingActive)
+  if (sendSplitMenuTriggerEl) {
+    sendSplitMenuTriggerEl.className = isSendingActive ? 'danger' : 'primary'
+    sendSplitMenuTriggerEl.disabled = runningAll
+  }
 }
 
 function normalizeDocAndSelection(prevReqId?: string): void {
@@ -1178,7 +1633,7 @@ function serializeGraphqlBody(
   return { json: JSON.stringify(obj, null, 2), varsError }
 }
 
-function getBodyTabLabel(req: HttpRequestBlock): string {
+function getBodyTabKindBadge(req: HttpRequestBlock): string | undefined {
   const kind = req.bodyKind || 'raw'
   const hasContent =
     Boolean(req.body.trim()) ||
@@ -1187,18 +1642,16 @@ function getBodyTabLabel(req: HttpRequestBlock): string {
       (kind === 'form' || kind === 'multipart') &&
         req.formFields?.some((f) => f.enabled && f.key.trim())
     )
-  if (!hasContent) return 'Body'
-  const suffix =
-    kind === 'form'
-      ? 'Form'
-      : kind === 'multipart'
-        ? 'Multipart'
-        : kind === 'binary'
-          ? 'Binary'
-          : kind === 'graphql'
-            ? 'GQL'
-            : 'Raw'
-  return `Body (${suffix})`
+  if (!hasContent) return undefined
+  return kind === 'form'
+    ? 'Form'
+    : kind === 'multipart'
+      ? 'Multipart'
+      : kind === 'binary'
+        ? 'Binary'
+        : kind === 'graphql'
+          ? 'GQL'
+          : 'Raw'
 }
 
 function checkRawJsonLint(
@@ -1991,6 +2444,7 @@ function renderRail(): void {
         ]
       })
       renderRail()
+      updateUrlPreview()
     })
     box.append(addVar)
     varBar.append(box)
@@ -2063,13 +2517,24 @@ function renderTopBar(): void {
   const cmdBtn = document.createElement('button')
   cmdBtn.type = 'button'
   cmdBtn.className = 'sm cmd-trigger'
-  cmdBtn.setAttribute('aria-label', 'Open Command Palette (Ctrl/Cmd + K)')
-  cmdBtn.title = 'Command Palette (Ctrl/Cmd + K)'
+  const cmdShortcut = formatShortcut('Mod+K')
+  cmdBtn.setAttribute('aria-label', `Open Command Palette (${cmdShortcut})`)
+  cmdBtn.title = `Command Palette (${cmdShortcut})`
   cmdBtn.append(createIcon('command', 13))
   const cmdKbd = document.createElement('kbd')
-  cmdKbd.textContent = 'K'
+  cmdKbd.textContent = cmdShortcut
   cmdBtn.append(cmdKbd)
   cmdBtn.addEventListener('click', () => editorCommandPalette.open())
+
+  const envWrap = document.createElement('span')
+  envWrap.className = 'row'
+  envWrap.style.gap = '5px'
+  envWrap.style.alignItems = 'center'
+
+  const envDotSlot = document.createElement('span')
+  envDotSlot.style.display = 'inline-flex'
+  envDotSlot.style.alignItems = 'center'
+  envDotSlotEl = envDotSlot
 
   const envSel = document.createElement('select')
   envSel.setAttribute('aria-label', 'Active environment')
@@ -2080,14 +2545,17 @@ function renderTopBar(): void {
     try {
       await orca.plugin.request('env.select', { name: targetEnv })
       if (workspace) workspace = { ...workspace, activeEnv: targetEnv }
+      syncProdGuard()
       syncEnvMatrixButton()
       updateUrlPreview()
       showToast(`Switched environment to ${targetEnv}`, 'ok')
     } catch (err) {
       envSel.value = workspace?.activeEnv || 'default'
+      syncProdGuard()
       showToast(err instanceof Error ? err.message : 'Failed to switch environment', 'err')
     }
   })
+  envWrap.append(envDotSlot, envSel)
 
   const envMatrixBtn = document.createElement('button')
   envMatrixBtn.type = 'button'
@@ -2095,10 +2563,43 @@ function renderTopBar(): void {
   envMatrixBtnEl = envMatrixBtn
   envMatrixBtn.addEventListener('click', () => openEditorEnvMatrix())
 
+  // Split-pane layout toggle: Horizontal | Vertical | Focus Response
+  const layoutSeg = document.createElement('div')
+  layoutSeg.className = 'segmented'
+  layoutSeg.setAttribute('role', 'group')
+  layoutSeg.setAttribute('aria-label', 'Editor pane layout')
+  const layoutChoices: Array<{ id: EditorLayoutMode; icon: IconName; label: string }> = [
+    { id: 'horizontal', icon: 'splitHorizontal', label: 'Horizontal split (side by side)' },
+    { id: 'vertical', icon: 'splitVertical', label: 'Vertical split (top and bottom)' },
+    { id: 'focus-res', icon: 'maximize', label: 'Focus response pane' }
+  ]
+  for (const choice of layoutChoices) {
+    const lb = document.createElement('button')
+    lb.type = 'button'
+    lb.className = 'icon-btn'
+    lb.setAttribute('aria-label', choice.label)
+    lb.setAttribute('aria-pressed', String(layoutMode === choice.id))
+    lb.title = choice.label
+    lb.append(createIcon(choice.icon, 13))
+    lb.addEventListener('click', () => {
+      if (layoutMode === choice.id) return
+      applyLayoutMode(choice.id, true)
+      renderTopBar()
+    })
+    layoutSeg.append(lb)
+  }
+
+  const guideBtn = createIconButton({
+    icon: 'help',
+    label: 'Open API Studio Guide',
+    title: `API Studio Guide (${formatShortcut('Mod+?')})`,
+    onClick: () => openEditorGuideModal()
+  })
+
   const undoBtn = createIconButton({
     icon: 'undo',
     label: 'Undo',
-    title: 'Undo (Ctrl/Cmd + Z)',
+    title: `Undo (${formatShortcut('Mod+Z')})`,
     onClick: () => {
       if (isReadOnly || runningAll) return
       const prevId = activeRequest().id
@@ -2115,7 +2616,7 @@ function renderTopBar(): void {
   const redoBtn = createIconButton({
     icon: 'redo',
     label: 'Redo',
-    title: 'Redo (Ctrl/Cmd + Shift + Z)',
+    title: `Redo (${formatShortcut('Mod+Shift+Z')})`,
     onClick: () => {
       if (isReadOnly || runningAll) return
       const prevId = activeRequest().id
@@ -2132,7 +2633,7 @@ function renderTopBar(): void {
   const overflowMenu = createPopupMenu({
     triggerIcon: 'moreHorizontal',
     triggerAriaLabel: 'More request actions',
-    triggerTitle: 'Generate code, duplicate, delete, or view shortcuts',
+    triggerTitle: 'Generate code, duplicate, delete, or view guide',
     triggerClass: 'ghost icon-btn',
     items: [
       {
@@ -2194,9 +2695,9 @@ function renderTopBar(): void {
       },
       { kind: 'separator' },
       {
-        label: 'Shortcuts & Directives',
-        icon: 'help',
-        onSelect: () => openShortcutsHelpDialog()
+        label: 'API Studio Guide & Shortcuts',
+        icon: 'bookOpen',
+        onSelect: () => openEditorGuideModal('shortcuts')
       },
       { kind: 'separator' },
       {
@@ -2222,17 +2723,20 @@ function renderTopBar(): void {
           pruneStaleRequestState()
           restoreMatchingResponse()
           render()
-          showToast(`Deleted "${removed.name || removed.url}" — press Ctrl+Z to undo`, 'info')
+          showToast(
+            `Deleted "${removed.name || removed.url}" — press ${formatShortcut('Mod+Z')} to undo`,
+            'info'
+          )
         }
       }
     ]
   })
 
-  row1.append(cmdBtn, envSel, envMatrixBtn, undoBtn, redoBtn, overflowMenu.wrap)
+  row1.append(cmdBtn, envWrap, envMatrixBtn, layoutSeg, guideBtn, undoBtn, redoBtn, overflowMenu.wrap)
 
-  // Row 2: Colored Method + URL + Single Primary Send CTA
+  // Row 2: Unified IDE Request Capsule (.req-capsule)
   const row2 = document.createElement('div')
-  row2.className = 'row'
+  row2.className = 'req-capsule'
 
   const methodSel = document.createElement('select')
   methodSel.setAttribute('aria-label', 'HTTP method')
@@ -2249,8 +2753,29 @@ function renderTopBar(): void {
     const m = methodSel.value as HttpMethod
     methodSel.className = `method-sel m-${m}`
     updateActiveRequest((r) => ({ ...r, method: m }))
+    syncProdGuard()
     renderRail()
   })
+
+  const prodPill = document.createElement('span')
+  prodPill.className = 'prod-danger-pill'
+  prodPill.setAttribute('role', 'status')
+  prodPill.style.alignSelf = 'center'
+  prodPill.style.marginInline = '4px'
+  prodPill.title = 'Destructive method targeting a Production environment'
+  prodPill.append(createIcon('alertTriangle', 11))
+  const prodPillTxt = document.createElement('span')
+  prodPillTxt.textContent = 'PROD · Live'
+  prodPill.append(prodPillTxt)
+  prodPill.hidden = true
+  prodDangerPillEl = prodPill
+
+  const protoBadge = document.createElement('span')
+  protoBadge.className = 'badge m-HEAD'
+  protoBadge.style.alignSelf = 'center'
+  protoBadge.style.marginInlineStart = '4px'
+  protoBadge.style.flex = 'none'
+  protocolBadgeEl = protoBadge
 
   const urlInput = document.createElement('input')
   urlInput.type = 'text'
@@ -2285,16 +2810,82 @@ function renderTopBar(): void {
     }
   })
 
+  const copyCurlBtn = createIconButton({
+    icon: 'copy',
+    label: 'Copy request as cURL',
+    title: 'Copy as cURL (secrets masked)',
+    onClick: () => {
+      void copyWithFeedback(copyCurlBtn, buildActiveCurlSnippet(), 'cURL copied (secrets masked)')
+    }
+  })
+  copyCurlBtn.style.alignSelf = 'center'
+  copyCurlBtn.style.marginInlineEnd = '2px'
+
+  const sendSplit = document.createElement('div')
+  sendSplit.className = 'send-split'
+
   const sendBtn = document.createElement('button')
   sendBtn.type = 'button'
   sendBtnEl = sendBtn
   sendBtn.addEventListener('click', () => void sendCurrentRequest())
 
-  row2.append(methodSel, urlInput, sendBtn)
+  const sendMenu = createPopupMenu({
+    triggerIcon: 'chevronDown',
+    triggerAriaLabel: 'More send options',
+    triggerTitle: 'Send, Benchmark 10×, Run All in File, or Copy as cURL',
+    triggerClass: 'primary',
+    disabled: runningAll,
+    items: [
+      {
+        label: `Send (${formatShortcut('Mod+Enter')})`,
+        icon: 'play',
+        disabled: runningAll,
+        onSelect: () => void sendCurrentRequest()
+      },
+      {
+        label: 'Benchmark 10×',
+        icon: 'gauge',
+        disabled: runningAll,
+        onSelect: () => {
+          benchCount = 10
+          resTab = 'benchmark'
+          narrowPane = 'response'
+          split.dataset.narrowPane = narrowPane
+          renderTopBar()
+          void runBenchmarkForActiveRequest(10)
+        }
+      },
+      {
+        label: 'Run All in File',
+        icon: 'layers',
+        disabled: httpDoc.requests.length === 0,
+        onSelect: () => void runAllRequests()
+      },
+      { kind: 'separator' },
+      {
+        label: 'Copy as cURL',
+        icon: 'copy',
+        onSelect: async () => {
+          await copyText(buildActiveCurlSnippet())
+          showToast('cURL copied (secrets masked)', 'ok')
+        }
+      }
+    ]
+  })
+  sendMenu.wrap.classList.add('send-split-menu')
+  sendSplitMenuTriggerEl = sendMenu.trigger
+  sendSplit.append(sendBtn, sendMenu.wrap)
+
+  row2.append(methodSel, prodPill, protoBadge, urlInput, copyCurlBtn, sendSplit)
 
   const previewEl = document.createElement('div')
   previewEl.className = 'url-preview'
   urlPreviewEl = previewEl
+
+  const chipsBar = document.createElement('div')
+  chipsBar.className = 'var-chips-bar'
+  chipsBar.setAttribute('aria-label', 'Active request template variables')
+  varChipsBarEl = chipsBar
 
   // Narrow-viewport (<780px) Request / Response toggle so Response JSON gets full viewport height
   const narrowSwitch = document.createElement('div')
@@ -2319,7 +2910,7 @@ function renderTopBar(): void {
   }
   narrowSwitch.append(seg)
 
-  topBar.append(row1, row2, previewEl)
+  topBar.append(row1, row2, previewEl, chipsBar)
 
   const parseWarnings = httpDoc.parseWarnings || []
   if (parseWarnings.length > 0 && !dismissedParseWarnings) {
@@ -2367,36 +2958,50 @@ function renderRequestPane(): void {
   const hasScripts = Boolean(req.preScript?.trim() || req.postScript?.trim())
 
   const tabBtns = new Map<ReqTab, HTMLButtonElement>()
-  const tabs: { id: ReqTab; label: string }[] = [
-    { id: 'params', label: `Params (${detectedPathParams.length + parsedQuery.params.length})` },
-    { id: 'headers', label: `Headers (${req.headers.filter((h) => h.enabled).length})` },
-    {
-      id: 'auth',
-      label: `Auth${req.auth.type !== 'none' ? ` · ${authSchemeLabel(req.auth, httpDoc.defaultAuth)}` : ''}`
-    },
-    { id: 'body', label: getBodyTabLabel(req) },
-    {
-      id: 'tests',
-      label: `Tests (${req.expects.length + (req.captures?.length || 0)}${hasScripts ? ' · JS' : ''})`
+  const setReqTabButtonLabel = (btn: HTMLButtonElement, id: ReqTab, targetReq: HttpRequestBlock) => {
+    btn.textContent = ''
+    if (id === 'params') {
+      const cnt = extractPathParams(targetReq.url).length + parseQueryParams(targetReq.url).params.length
+      btn.append(createTabLabel('sliders', 'Params', cnt))
+    } else if (id === 'headers') {
+      btn.append(createTabLabel('list', 'Headers', targetReq.headers.filter((h) => h.enabled).length))
+    } else if (id === 'auth') {
+      btn.append(
+        createTabLabel(
+          'shield',
+          'Auth',
+          targetReq.auth.type !== 'none'
+            ? authSchemeLabel(targetReq.auth, httpDoc.defaultAuth)
+            : undefined
+        )
+      )
+    } else if (id === 'body') {
+      btn.append(createTabLabel('braces', 'Body', getBodyTabKindBadge(targetReq)))
+    } else {
+      const anyScript = Boolean(targetReq.preScript?.trim() || targetReq.postScript?.trim())
+      const cnt = targetReq.expects.length + (targetReq.captures?.length || 0)
+      btn.append(createTabLabel('flask', 'Tests', `${cnt}${anyScript ? ' · JS' : ''}`))
     }
-  ]
+  }
+  const tabIds: ReqTab[] = ['params', 'headers', 'auth', 'body', 'tests']
+  void hasScripts
 
   const tablist = document.createElement('div')
   tablist.className = 'tablist'
   tablist.setAttribute('role', 'tablist')
   tablist.setAttribute('aria-label', 'Request sections')
-  for (const t of tabs) {
+  for (const id of tabIds) {
     const btn = document.createElement('button')
     btn.type = 'button'
-    btn.id = `req-tab-${t.id}`
+    btn.id = `req-tab-${id}`
     btn.setAttribute('role', 'tab')
-    btn.setAttribute('aria-selected', String(t.id === reqTab))
-    btn.textContent = t.label
+    btn.setAttribute('aria-selected', String(id === reqTab))
+    setReqTabButtonLabel(btn, id, req)
     btn.addEventListener('click', () => {
-      reqTab = t.id
+      reqTab = id
       renderRequestPane()
     })
-    tabBtns.set(t.id, btn)
+    tabBtns.set(id, btn)
     tablist.append(btn)
   }
   enableTablistKeyboard(tablist)
@@ -2545,7 +3150,7 @@ function renderRequestPane(): void {
         if (urlInputEl) urlInputEl.value = nextUrl
         updateUrlPreview()
         const pb = tabBtns.get('params')
-        if (pb) pb.textContent = `Params (${detectedPathParams.length + params.length})`
+        if (pb) setReqTabButtonLabel(pb, 'params', activeRequest())
       }
       cb.addEventListener('change', () => {
         p.enabled = cb.checked
@@ -2582,6 +3187,49 @@ function renderRequestPane(): void {
     })
     content.append(add)
   } else if (reqTab === 'headers') {
+    const presetBar = document.createElement('div')
+    presetBar.className = 'preset-chips'
+    presetBar.setAttribute('aria-label', 'Quick header presets')
+
+    const headerPresets: Array<{ label: string; key: string; value: string }> = [
+      { label: '+ Accept: JSON', key: 'Accept', value: 'application/json' },
+      { label: '+ Content-Type: JSON', key: 'Content-Type', value: 'application/json' },
+      { label: '+ Idempotency-Key', key: 'Idempotency-Key', value: '{{$uuid}}' },
+      { label: '+ Cache-Control', key: 'Cache-Control', value: 'no-cache' },
+      { label: '+ X-Request-Id', key: 'X-Request-Id', value: '{{$uuid}}' }
+    ]
+    for (const preset of headerPresets) {
+      const chip = document.createElement('button')
+      chip.type = 'button'
+      chip.className = 'sm ghost'
+      chip.textContent = preset.label
+      chip.title = `Set ${preset.key}: ${preset.value}`
+      chip.disabled = locked
+      chip.addEventListener('click', () => {
+        if (locked) return
+        updateActiveRequest((r) => {
+          const targetLow = preset.key.toLowerCase()
+          let matched = false
+          const nextHeaders = r.headers.map((h) => {
+            if (h.key.trim().toLowerCase() === targetLow) {
+              matched = true
+              return { key: preset.key, value: preset.value, enabled: true }
+            }
+            return h
+          })
+          if (!matched) {
+            nextHeaders.push({ key: preset.key, value: preset.value, enabled: true })
+          }
+          return { ...r, headers: nextHeaders }
+        })
+        updateVarChipsBar()
+        renderRequestPane()
+        showToast(`Set ${preset.key}: ${preset.value}`, 'ok')
+      })
+      presetBar.append(chip)
+    }
+    content.append(presetBar)
+
     const grid = document.createElement('div')
     grid.className = 'kv-table'
     req.headers.forEach((h, idx) => {
@@ -2614,6 +3262,7 @@ function renderRequestPane(): void {
             ...r,
             headers: r.headers.filter((_, j) => j !== idx)
           }))
+          updateVarChipsBar()
           renderRequestPane()
           reqPane.querySelector<HTMLElement>('.add-row-btn')?.focus()
         }
@@ -2631,9 +3280,8 @@ function renderRequestPane(): void {
           coalesce
         )
         const hb = tabBtns.get('headers')
-        if (hb) {
-          hb.textContent = `Headers (${activeRequest().headers.filter((x) => x.enabled).length})`
-        }
+        if (hb) setReqTabButtonLabel(hb, 'headers', activeRequest())
+        updateVarChipsBar()
       }
       cb.addEventListener('change', () => updateHeader(0))
       k.addEventListener('input', () => updateHeader(450))
@@ -2656,22 +3304,7 @@ function renderRequestPane(): void {
       }))
       renderRequestPane()
     })
-    const jsonPreset = document.createElement('button')
-    jsonPreset.type = 'button'
-    jsonPreset.className = 'sm ghost'
-    jsonPreset.textContent = '+ JSON Content-Type'
-    jsonPreset.disabled = locked
-    jsonPreset.addEventListener('click', () => {
-      updateActiveRequest((r) => ({
-        ...r,
-        headers: [
-          ...r.headers.filter((x) => x.key.toLowerCase() !== 'content-type'),
-          { key: 'Content-Type', value: 'application/json', enabled: true }
-        ]
-      }))
-      renderRequestPane()
-    })
-    actions.append(add, jsonPreset)
+    actions.append(add)
     content.append(actions)
   } else if (reqTab === 'auth') {
     const targetReqId = req.id
@@ -2697,13 +3330,8 @@ function renderRequestPane(): void {
           commitDoc({ ...httpDoc, requests: nextReqs }, true, changeOpts?.coalesceMs ?? 450)
           if (activeRequest().id !== targetReqId) return
           const ab = tabBtns.get('auth')
-          if (ab) {
-            ab.textContent = `Auth${
-              nextAuth.type !== 'none'
-                ? ` · ${authSchemeLabel(nextAuth, httpDoc.defaultAuth)}`
-                : ''
-            }`
-          }
+          if (ab) setReqTabButtonLabel(ab, 'auth', activeRequest())
+          updateVarChipsBar()
           if (changeOpts?.rerender) renderRequestPane()
         },
         onRequestRerender: () => {
@@ -2853,7 +3481,8 @@ function renderRequestPane(): void {
       ta.addEventListener('input', () => {
         updateActiveRequest((r) => ({ ...r, body: ta.value }), false, 450)
         const bb = tabBtns.get('body')
-        if (bb) bb.textContent = getBodyTabLabel(activeRequest())
+        if (bb) setReqTabButtonLabel(bb, 'body', activeRequest())
+        updateVarChipsBar()
         refreshLint()
       })
 
@@ -2887,7 +3516,8 @@ function renderRequestPane(): void {
       binInp.addEventListener('input', () => {
         updateActiveRequest((r) => ({ ...r, binaryFilePath: binInp.value }), false, 450)
         const bb = tabBtns.get('body')
-        if (bb) bb.textContent = getBodyTabLabel(activeRequest())
+        if (bb) setReqTabButtonLabel(bb, 'body', activeRequest())
+        updateVarChipsBar()
       })
 
       const presetRow = document.createElement('div')
@@ -3024,6 +3654,7 @@ function renderRequestPane(): void {
             false,
             coalesce
           )
+          updateVarChipsBar()
         }
         cb.addEventListener('change', () => sync(0))
         k.addEventListener('input', () => sync(450))
@@ -3179,6 +3810,7 @@ function renderRequestPane(): void {
           false,
           coalesce
         )
+        updateVarChipsBar()
       }
       qTa.addEventListener('input', () => syncGql(450))
       vTa.addEventListener('input', () => syncGql(450))
@@ -3269,7 +3901,7 @@ function renderRequestPane(): void {
     const helpBtn = createIconButton({
       icon: 'help',
       label: 'View directive and shortcut reference',
-      onClick: () => openShortcutsHelpDialog()
+      onClick: () => openEditorGuideModal('directives')
     })
     noteRow.append(note, helpBtn)
     content.append(noteRow)
@@ -3667,11 +4299,7 @@ function renderRequestPane(): void {
             coalesceMs ?? 450
           )
           const tb = tabBtns.get('tests')
-          if (tb) {
-            const curR = activeRequest()
-            const anyScript = Boolean(curR.preScript?.trim() || curR.postScript?.trim())
-            tb.textContent = `Tests (${curR.expects.length + (curR.captures?.length || 0)}${anyScript ? ' · JS' : ''})`
-          }
+          if (tb) setReqTabButtonLabel(tb, 'tests', activeRequest())
         },
         { locked }
       )
@@ -3710,6 +4338,45 @@ function renderRequestPane(): void {
 
   reqPane.append(content)
   syncTablistRoving(tablist)
+}
+
+async function runBenchmarkForActiveRequest(countOverride?: number): Promise<void> {
+  const reqNow = activeRequest()
+  if (benchmarkingReqId === reqNow.id) {
+    activeBenchAbort?.abort()
+    return
+  }
+  if (benchmarkingReqId !== null) return
+  if (!reqNow.url.trim()) {
+    showToast('Enter a URL first.', 'warn')
+    return
+  }
+  const effectiveCount = countOverride ?? benchCount
+  benchmarkingReqId = reqNow.id
+  activeBenchAbort = new AbortController()
+  renderResponsePane()
+  try {
+    const bRes = await orca.plugin.request(
+      'http.benchmark',
+      {
+        request: reqNow,
+        ...(httpDoc.defaultAuth ? { defaultAuth: httpDoc.defaultAuth } : {}),
+        fileVariables: fileVarsMap(),
+        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {}),
+        count: effectiveCount,
+        concurrency: benchConcurrency
+      },
+      { signal: activeBenchAbort.signal, timeoutMs: 120_000 }
+    )
+    benchmarkByReqId.set(reqNow.id, bRes)
+    showToast(`Benchmark complete: ${bRes.rps} req/s (p95 ${bRes.p95Ms} ms)`, 'ok')
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Benchmark cancelled or failed', 'err')
+  } finally {
+    benchmarkingReqId = null
+    activeBenchAbort = null
+    renderResponsePane()
+  }
 }
 
 function renderBenchmarkPanel(content: HTMLElement): void {
@@ -3768,43 +4435,7 @@ function renderBenchmarkPanel(content: HTMLElement): void {
     runBench.textContent = 'Run Benchmark'
   }
   runBench.disabled = benchmarkingReqId !== null && !isBenchHere
-  runBench.addEventListener('click', async () => {
-    const reqNow = activeRequest()
-    if (benchmarkingReqId === reqNow.id) {
-      activeBenchAbort?.abort()
-      return
-    }
-    if (benchmarkingReqId !== null) return
-    if (!reqNow.url.trim()) {
-      showToast('Enter a URL first.', 'warn')
-      return
-    }
-    benchmarkingReqId = reqNow.id
-    activeBenchAbort = new AbortController()
-    renderResponsePane()
-    try {
-      const bRes = await orca.plugin.request(
-        'http.benchmark',
-        {
-          request: reqNow,
-          ...(httpDoc.defaultAuth ? { defaultAuth: httpDoc.defaultAuth } : {}),
-          fileVariables: fileVarsMap(),
-          ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {}),
-          count: benchCount,
-          concurrency: benchConcurrency
-        },
-        { signal: activeBenchAbort.signal, timeoutMs: 120_000 }
-      )
-      benchmarkByReqId.set(reqNow.id, bRes)
-      showToast(`Benchmark complete: ${bRes.rps} req/s (p95 ${bRes.p95Ms} ms)`, 'ok')
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Benchmark cancelled or failed', 'err')
-    } finally {
-      benchmarkingReqId = null
-      activeBenchAbort = null
-      renderResponsePane()
-    }
-  })
+  runBench.addEventListener('click', () => void runBenchmarkForActiveRequest())
   ctrl.append(cLbl, cInp, wLbl, wInp, runBench)
   content.append(ctrl)
 
@@ -3837,6 +4468,9 @@ function renderBenchmarkPanel(content: HTMLElement): void {
   const b = lastBenchmark
   const reqId = activeRequest().id
   const baseline = benchmarkBaselineByReqId.get(reqId)
+
+  // Visual Benchmark Analytics Suite (Histogram w/ P50/P95/P99 pins + Sparkline + Status Bar + Baseline Deltas)
+  content.append(createBenchmarkVisuals(b, baseline))
 
   const grid = document.createElement('div')
   grid.className = 'card'
@@ -4312,28 +4946,35 @@ function renderResponsePane(): void {
 
   const curRun = activeRun()
   if (!curRun && resTab !== 'benchmark' && resTab !== 'contract') {
-    const empty = document.createElement('div')
-    empty.className = 'empty-state'
-    const strong = document.createElement('strong')
-    strong.textContent = 'Ready to send'
-    const line1 = document.createElement('span')
-    line1.append(document.createTextNode('Press Send or '))
-    const kbd = document.createElement('kbd')
-    kbd.textContent = 'Ctrl / Cmd + Enter'
-    line1.append(kbd, document.createTextNode(' to execute via Node (zero CORS limits).'))
-    const line2 = document.createElement('span')
-    line2.textContent =
-      'Switch Body to GraphQL for schema introspection, or press Ctrl/Cmd + K for commands & runners.'
-    const benchShortcut = document.createElement('button')
-    benchShortcut.type = 'button'
-    benchShortcut.className = 'sm'
-    benchShortcut.textContent = 'Open Load Benchmark'
-    benchShortcut.addEventListener('click', () => {
-      resTab = 'benchmark'
-      renderResponsePane()
-    })
-    empty.append(strong, line1, line2, benchShortcut)
-    resPane.append(empty)
+    resPane.append(
+      createEmptyStateGraphic('response', {
+        title: 'Ready to send',
+        subtitle:
+          'Execute via Node (zero CORS limits) with live Timing Waterfall, JSON Tree, JWT anatomy, and GraphQL introspection.',
+        hint: formatShortcut('Mod+Enter'),
+        actions: [
+          {
+            label: 'Send Request',
+            icon: 'play',
+            primary: true,
+            onClick: () => void sendCurrentRequest()
+          },
+          {
+            label: 'Open Guide',
+            icon: 'bookOpen',
+            onClick: () => openEditorGuideModal()
+          },
+          {
+            label: 'Benchmark',
+            icon: 'gauge',
+            onClick: () => {
+              resTab = 'benchmark'
+              renderResponsePane()
+            }
+          }
+        ]
+      })
+    )
     return
   }
 
@@ -4369,22 +5010,42 @@ function renderResponsePane(): void {
   const lastEntry = curRun!.entry
   const r = curRun!.response
 
-  // Compact single-row Status + Timing + Single Contextual Agent Control
+  // Compact single-row Status Explainer + Timing Mini Bar + Size/Compression + Agent Control
   const metaBar = document.createElement('div')
   metaBar.className = 'pane-head'
 
   const line1 = document.createElement('div')
   line1.className = 'row wrap'
-  const stInfo = formatStatusBadge(r)
-  const st = document.createElement('span')
-  st.className = `badge ${stInfo.className}`
-  st.textContent = stInfo.label
+  const statusExplainer = renderHttpStatusBadgeWithExplainer(r.status, r.statusText, {
+    onDebugWithAgent: () => stageAgentHandoff('debug')
+  })
 
   const timingTrigger = renderTimingPopoverTrigger(r)
+
+  const headerEntries = Object.entries(r.headers || {})
+  const headersBytes = headerEntries.reduce((sum, [k, v]) => sum + k.length + v.length + 4, 0)
+  const contentEncoding =
+    headerEntries.find(([k]) => k.toLowerCase() === 'content-encoding')?.[1]?.trim() || ''
+
   const sizeTxt = document.createElement('span')
   sizeTxt.className = 'mono muted'
   sizeTxt.textContent = formatBytes(r.sizeBytes)
-  line1.append(st, timingTrigger, sizeTxt)
+  sizeTxt.title = `Body: ${formatBytes(r.sizeBytes)} · Headers: ${formatBytes(headersBytes)}${contentEncoding ? ` · Encoding: ${contentEncoding}` : ''}`
+  line1.append(statusExplainer, timingTrigger, sizeTxt)
+
+  if (contentEncoding) {
+    const encPill = document.createElement('span')
+    encPill.className = 'badge m-PUT'
+    encPill.textContent = contentEncoding
+    encPill.title = `Content-Encoding: ${contentEncoding} · Body ${formatBytes(r.sizeBytes)} vs Headers ${formatBytes(headersBytes)}`
+    line1.append(encPill)
+  } else if (headersBytes > 0) {
+    const hdrPill = document.createElement('span')
+    hdrPill.className = 'badge m-HEAD'
+    hdrPill.textContent = `Hdrs ${formatBytes(headersBytes)}`
+    hdrPill.title = `Response Headers: ${formatBytes(headersBytes)} · Response Body: ${formatBytes(r.sizeBytes)}`
+    line1.append(hdrPill)
+  }
 
   if (r.attempts && r.attempts > 1) {
     const attB = document.createElement('span')
@@ -4447,7 +5108,31 @@ function renderResponsePane(): void {
       }
     ]
   })
-  line1.append(agentMenu.wrap)
+  const copyBriefBtn = document.createElement('button')
+  copyBriefBtn.type = 'button'
+  copyBriefBtn.className = 'sm ghost'
+  copyBriefBtn.title = 'Copy secret-redacted Agent brief'
+  copyBriefBtn.setAttribute('aria-label', 'Copy secret-redacted Agent brief')
+  copyBriefBtn.append(createIcon('copy', 12))
+  const cbTxt = document.createElement('span')
+  cbTxt.textContent = 'Copy Brief'
+  copyBriefBtn.append(cbTxt)
+  copyBriefBtn.addEventListener('click', async () => {
+    copyBriefBtn.disabled = true
+    try {
+      const { prompt } = await orca.plugin.request('agent.buildBrief', {
+        goal: isErrorOutcome ? 'debug' : 'explain',
+        entry: lastEntry
+      })
+      await copyWithFeedback(copyBriefBtn, prompt, 'Secret-redacted Agent brief copied')
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to build brief', 'err')
+    } finally {
+      if (copyBriefBtn.isConnected) copyBriefBtn.disabled = false
+    }
+  })
+
+  line1.append(copyBriefBtn, agentMenu.wrap)
   metaBar.append(line1)
   resPane.append(metaBar)
 
@@ -4456,26 +5141,23 @@ function renderResponsePane(): void {
   const pinnedGolden = goldens.find((g) => g.key === reqKey)
   const contractReport = pinnedGolden ? compareAgainstGolden(pinnedGolden, r) : null
 
-  const tabs: { id: ResTab; label: string; icon?: 'check' | 'alert' }[] = [
-    { id: 'body', label: 'Body' },
-    { id: 'headers', label: `Headers (${Object.keys(r.headers).length})` },
-    { id: 'timing', label: 'Timing' },
-    { id: 'tests', label: `Tests (${r.assertions.length})` },
-    { id: 'diff', label: 'Diff' },
+  const tabs: { id: ResTab; label: string; icon: IconName; count?: string | number }[] = [
+    { id: 'body', label: 'Body', icon: 'code' },
+    { id: 'headers', label: 'Headers', icon: 'list', count: Object.keys(r.headers).length },
+    { id: 'timing', label: 'Timing', icon: 'clock' },
+    { id: 'tests', label: 'Tests', icon: 'checkCircle', count: r.assertions.length },
+    { id: 'diff', label: 'Diff', icon: 'gitCompare' },
     {
       id: 'contract',
-      label: contractReport
+      label: 'Contract',
+      icon: 'fileCheck',
+      count: contractReport
         ? contractReport.breakingCount > 0
-          ? `Contract (${contractReport.breakingCount})`
-          : 'Contract'
-        : 'Contract',
-      icon: contractReport
-        ? contractReport.breakingCount > 0
-          ? 'alert'
-          : 'check'
+          ? contractReport.breakingCount
+          : '✓'
         : undefined
     },
-    { id: 'benchmark', label: 'Benchmark' }
+    { id: 'benchmark', label: 'Benchmark', icon: 'gauge' }
   ]
   const tablist = document.createElement('div')
   tablist.className = 'tablist'
@@ -4487,12 +5169,7 @@ function renderResponsePane(): void {
     btn.id = `res-tab-${t.id}`
     btn.setAttribute('role', 'tab')
     btn.setAttribute('aria-selected', String(t.id === resTab))
-    const txt = document.createElement('span')
-    txt.textContent = t.label
-    btn.append(txt)
-    if (t.icon) {
-      btn.append(createIcon(t.icon, 12))
-    }
+    btn.append(createTabLabel(t.icon, t.label, t.count))
     btn.addEventListener('click', () => {
       resTab = t.id
       renderResponsePane()
@@ -4606,6 +5283,65 @@ function renderResponsePane(): void {
         content.append(trunc)
       }
 
+      // Auto-Detected JWT Banner + 1-click inline JWT Anatomy Card
+      const detectedJwt = detectJwtInResponse(r.body, r.headers)
+      if (detectedJwt) {
+        const entryKey = lastEntry.id || `${activeRequest().id}:${r.timestamp}`
+        const isOpen = jwtInspectorOpenIds.has(entryKey)
+        const jwtWrap = document.createElement('div')
+        jwtWrap.className = 'stack-sm'
+
+        const banner = document.createElement('div')
+        banner.className = 'card row wrap'
+        banner.style.padding = '6px 10px'
+        banner.append(createIcon('key', 13))
+        const msg = document.createElement('span')
+        msg.className = 'grow truncate'
+        msg.style.fontSize = '0.76rem'
+        msg.textContent = `JWT detected in ${detectedJwt.source}`
+        banner.append(msg)
+
+        if (detectedJwt.decoded.alg) {
+          const algB = document.createElement('span')
+          algB.className = 'badge m-PUT'
+          algB.textContent = detectedJwt.decoded.alg
+          banner.append(algB)
+        }
+        if (detectedJwt.decoded.expired !== undefined) {
+          const expB = document.createElement('span')
+          expB.className = `badge ${detectedJwt.decoded.expired ? 'st-5xx' : 'st-2xx'}`
+          expB.textContent = detectedJwt.decoded.expired ? 'Expired' : 'Valid'
+          banner.append(expB)
+        }
+
+        const cardSlot = document.createElement('div')
+        const toggleBtn = document.createElement('button')
+        toggleBtn.type = 'button'
+        toggleBtn.className = isOpen ? 'sm' : 'sm primary'
+        toggleBtn.setAttribute('aria-expanded', String(isOpen))
+        toggleBtn.textContent = isOpen ? 'Hide JWT' : 'Inspect JWT'
+
+        const syncJwtCard = (open: boolean) => {
+          cardSlot.textContent = ''
+          toggleBtn.setAttribute('aria-expanded', String(open))
+          toggleBtn.className = open ? 'sm' : 'sm primary'
+          toggleBtn.textContent = open ? 'Hide JWT' : 'Inspect JWT'
+          if (open) {
+            cardSlot.append(createJwtAnatomyCard(detectedJwt.decoded, detectedJwt.token))
+          }
+        }
+        toggleBtn.addEventListener('click', () => {
+          const nextOpen = !jwtInspectorOpenIds.has(entryKey)
+          if (nextOpen) jwtInspectorOpenIds.add(entryKey)
+          else jwtInspectorOpenIds.delete(entryKey)
+          syncJwtCard(nextOpen)
+        })
+        banner.append(toggleBtn)
+        jwtWrap.append(banner, cardSlot)
+        if (isOpen) syncJwtCard(true)
+        content.append(jwtWrap)
+      }
+
       const ctLow = (r.contentType || '').toLowerCase()
       const formattedJson = tryFormatJson(r.body)
       const isHtmlOrSvg =
@@ -4622,6 +5358,7 @@ function renderResponsePane(): void {
           : null
 
       let effectiveMode: ResBodyMode = resBodyMode
+      if (effectiveMode === 'tree' && !formattedJson.isJson) effectiveMode = 'pretty'
       if (effectiveMode === 'preview' && !isHtmlOrSvg) effectiveMode = 'pretty'
       if (effectiveMode === 'table' && !parsedTable) effectiveMode = 'pretty'
 
@@ -4630,8 +5367,9 @@ function renderResponsePane(): void {
 
       const fmtSeg = document.createElement('div')
       fmtSeg.className = 'segmented'
-      const modeChoices: { id: ResBodyMode; label: string }[] = [
+      const modeChoices: { id: ResBodyMode; label: string; icon?: IconName }[] = [
         { id: 'pretty', label: 'Pretty' },
+        ...(formattedJson.isJson ? [{ id: 'tree' as const, label: 'Tree', icon: 'tree' as const }] : []),
         { id: 'raw', label: 'Raw' },
         ...(isHtmlOrSvg ? [{ id: 'preview' as const, label: 'Preview' }] : []),
         ...(parsedTable ? [{ id: 'table' as const, label: 'Table' }] : []),
@@ -4641,7 +5379,10 @@ function renderResponsePane(): void {
         const b = document.createElement('button')
         b.type = 'button'
         b.setAttribute('aria-pressed', String(effectiveMode === m.id))
-        b.textContent = m.label
+        if (m.icon) b.append(createIcon(m.icon, 12))
+        const mTxt = document.createElement('span')
+        mTxt.textContent = m.label
+        b.append(mTxt)
         b.addEventListener('click', () => {
           if (effectiveMode === m.id) return
           resBodyMode = m.id
@@ -4653,10 +5394,12 @@ function renderResponsePane(): void {
       const copyBtn = document.createElement('button')
       copyBtn.type = 'button'
       copyBtn.className = 'sm ghost'
-      copyBtn.textContent = 'Copy'
-      copyBtn.addEventListener('click', async () => {
-        await copyText(r.body)
-        showToast('Response body copied', 'ok')
+      copyBtn.append(createIcon('copy', 12))
+      const cpLbl = document.createElement('span')
+      cpLbl.textContent = 'Copy'
+      copyBtn.append(cpLbl)
+      copyBtn.addEventListener('click', () => {
+        void copyWithFeedback(copyBtn, r.body, 'Response body copied')
       })
 
       const dlBtn = document.createElement('button')
@@ -4719,7 +5462,82 @@ function renderResponsePane(): void {
 
       content.append(tools)
 
-      if (effectiveMode === 'preview' && isHtmlOrSvg) {
+      if (effectiveMode === 'tree' && formattedJson.isJson) {
+        content.append(
+          renderInteractiveJsonTree(formattedJson.formatted, {
+            onAddCapture: (jsonPath, suggestedVar) => {
+              if (isReadOnly || runningAll) {
+                showToast('Document is read-only or currently running.', 'warn')
+                return
+              }
+              const capRaw = `${suggestedVar} = ${jsonPath}`
+              updateActiveRequest((item) => ({
+                ...item,
+                captures: [
+                  ...(item.captures || []),
+                  { raw: capRaw, varName: suggestedVar, jsonPath }
+                ]
+              }))
+              reqTab = 'tests'
+              renderRequestPane()
+              showToast(`Added # @set ${capRaw}`, 'ok')
+            },
+            onAddAssert: (jsonPath, sampleValue) => {
+              if (isReadOnly || runningAll) {
+                showToast('Document is read-only or currently running.', 'warn')
+                return
+              }
+              let ruleRaw: string
+              if (
+                sampleValue === null ||
+                sampleValue === undefined ||
+                typeof sampleValue === 'object'
+              ) {
+                ruleRaw = `json ${jsonPath} exists`
+              } else if (typeof sampleValue === 'string') {
+                const lit =
+                  sampleValue === '' || /\s/.test(sampleValue)
+                    ? JSON.stringify(sampleValue)
+                    : sampleValue
+                ruleRaw = `json ${jsonPath} == ${lit}`
+              } else {
+                ruleRaw = `json ${jsonPath} == ${String(sampleValue)}`
+              }
+              updateActiveRequest((item) => ({
+                ...item,
+                expects: [...item.expects, parseExpectRule(ruleRaw)]
+              }))
+              reqTab = 'tests'
+              renderRequestPane()
+              showToast(`Added # @expect ${ruleRaw}`, 'ok')
+            },
+            onOpenUrl: (url) => {
+              if (isReadOnly || runningAll) {
+                void copyText(url).then(() => showToast('URL copied to clipboard', 'ok'))
+                return
+              }
+              let reqName = url
+              try {
+                const parsed = new URL(url)
+                reqName = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : parsed.host
+              } catch {
+                // keep raw url as name
+              }
+              const created: HttpRequestBlock = {
+                ...createEmptyRequest(httpDoc.requests.length + 1),
+                name: reqName.slice(0, 48),
+                method: 'GET',
+                url
+              }
+              commitDoc({ ...httpDoc, requests: [...httpDoc.requests, created] })
+              selectedReqIdx = httpDoc.requests.length - 1
+              pickedJsonLeaf = null
+              render()
+              showToast(`Created GET request for ${url}`, 'ok')
+            }
+          })
+        )
+      } else if (effectiveMode === 'preview' && isHtmlOrSvg) {
         content.append(renderSandboxedHtmlPreview(r.body, r.contentType))
       } else if (effectiveMode === 'table' && parsedTable) {
         content.append(
@@ -4769,9 +5587,8 @@ function renderResponsePane(): void {
           jpCopyBtn.className = 'sm ghost'
           jpCopyBtn.textContent = 'Copy Matches'
           jpCopyBtn.style.display = 'none'
-          jpCopyBtn.addEventListener('click', async () => {
-            await copyText(currentDisplayText)
-            showToast('JSONPath matches copied', 'ok')
+          jpCopyBtn.addEventListener('click', () => {
+            void copyWithFeedback(jpCopyBtn, currentDisplayText, 'JSONPath matches copied')
           })
 
           const applyJsonPath = () => {
@@ -4910,9 +5727,8 @@ function renderResponsePane(): void {
           cpBtn.type = 'button'
           cpBtn.className = 'sm ghost'
           cpBtn.textContent = 'Copy Path'
-          cpBtn.addEventListener('click', async () => {
-            await copyText(leaf.path)
-            showToast(`Copied ${leaf.path}`, 'ok')
+          cpBtn.addEventListener('click', () => {
+            void copyWithFeedback(cpBtn, leaf.path, `Copied ${leaf.path}`)
           })
 
           const closePick = createIconButton({
@@ -4980,7 +5796,7 @@ function renderResponsePane(): void {
         .map(([k, v]) => `${k}: ${v}`)
         .join('\n') || '(no headers)'
     content.append(pre)
-    const sentWireEl = renderSentWireSection(r)
+    const sentWireEl = renderSentWireSection(r, activeRequest())
     if (sentWireEl) content.append(sentWireEl)
   } else if (resTab === 'timing') {
     content.append(renderTimingTab(r))
@@ -5117,7 +5933,10 @@ window.addEventListener('keydown', (e) => {
     return
   }
   if (curlDialog.open || codeDialog.open || document.querySelector('dialog[open]')) return
-  if (mod && e.key === 'Enter') {
+  if (mod && (e.key === '?' || (e.shiftKey && e.key === '/'))) {
+    e.preventDefault()
+    openEditorGuideModal()
+  } else if (mod && e.key === 'Enter') {
     e.preventDefault()
     void sendCurrentRequest()
   } else if (mod && e.key.toLowerCase() === 'l') {

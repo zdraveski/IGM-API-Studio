@@ -1,6 +1,7 @@
 import '../../protocol'
 import { tryFormatJson } from '../../shared/diff'
-import { createIcon } from '../../shared/icons'
+import { createEmptyStateGraphic } from '../../shared/graphics'
+import { createIcon, type IconName } from '../../shared/icons'
 import {
   enableTablistKeyboard,
   renderHighlightedJson,
@@ -13,7 +14,7 @@ import {
   type ProtoMethod,
   type ProtoSchema
 } from '../../shared/proto-parser'
-import { copyText, formatBytes, showToast } from '../../shared/styles'
+import { formatBytes, showToast } from '../../shared/styles'
 import type {
   GrpcCallResult,
   GrpcLoadedProto,
@@ -24,6 +25,7 @@ import type {
   WorkspaceSnapshot
 } from '../../shared/types'
 import {
+  copyWithFeedback,
   debounce,
   nextUid,
   parseHeaderLines,
@@ -109,11 +111,22 @@ function methodStreamMode(method: ProtoMethod): GrpcStreamMode {
   return 'unary'
 }
 
-function streamModeMeta(mode: GrpcStreamMode): { label: string; badgeClass: string } {
-  if (mode === 'server') return { label: 'Server', badgeClass: 'm-PUT' }
-  if (mode === 'client') return { label: 'Client', badgeClass: 'm-POST' }
-  if (mode === 'bidi') return { label: 'Bidi', badgeClass: 'm-PATCH' }
-  return { label: 'Unary', badgeClass: 'm-GET' }
+function streamModeMeta(mode: GrpcStreamMode): {
+  label: string
+  arrow: string
+  icon: IconName
+  badgeClass: string
+} {
+  if (mode === 'server') {
+    return { label: 'Server', arrow: '←', icon: 'arrowLeft', badgeClass: 'm-PUT' }
+  }
+  if (mode === 'client') {
+    return { label: 'Client', arrow: '→', icon: 'arrowRight', badgeClass: 'm-POST' }
+  }
+  if (mode === 'bidi') {
+    return { label: 'Bidi', arrow: '⇄', icon: 'arrowLeftRight', badgeClass: 'm-PATCH' }
+  }
+  return { label: 'Unary', arrow: '→', icon: 'arrowRight', badgeClass: 'm-GET' }
 }
 
 function formatFrameTime(ts: number): string {
@@ -201,9 +214,8 @@ function renderHexTable(rawHex: string): HTMLElement {
   const cpLbl = document.createElement('span')
   cpLbl.textContent = 'Copy Hex'
   cpBtn.append(cpLbl)
-  cpBtn.addEventListener('click', async () => {
-    await copyText(clean)
-    showToast('Wire hex copied', 'ok')
+  cpBtn.addEventListener('click', () => {
+    void copyWithFeedback(cpBtn, clean, 'Wire hex copied')
   })
   head.append(info, cpBtn)
   wrap.append(head)
@@ -909,9 +921,8 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         const cpSpan = document.createElement('span')
         cpSpan.textContent = 'Copy Preview'
         cpBtn.append(cpSpan)
-        cpBtn.addEventListener('click', async () => {
-          await copyText(ref.protoPreview)
-          showToast('Reconstructed .proto copied', 'ok')
+        cpBtn.addEventListener('click', () => {
+          void copyWithFeedback(cpBtn, ref.protoPreview, 'Reconstructed .proto copied')
         })
         const pre = document.createElement('pre')
         pre.className = 'code-view'
@@ -1025,7 +1036,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
       const o = document.createElement('option')
       o.value = m.name
       const mm = streamModeMeta(methodStreamMode(m))
-      o.textContent = `${m.name} (${mm.label})`
+      o.textContent = `${m.name} (${mm.label} ${mm.arrow})`
       o.selected = m.name === method.name
       mSel.append(o)
     }
@@ -1044,7 +1055,10 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
 
     const modeBadge = document.createElement('span')
     modeBadge.className = `badge ${modeMeta.badgeClass}`
-    modeBadge.textContent = modeMeta.label
+    modeBadge.append(createIcon(modeMeta.icon, 11))
+    const modeTxt = document.createElement('span')
+    modeTxt.textContent = `${modeMeta.label} ${modeMeta.arrow}`
+    modeBadge.append(modeTxt)
     modeBadge.title = `RPC stream mode: ${modeMeta.label}`
 
     selRow.append(svcSel, mSel, modeBadge)
@@ -1252,7 +1266,15 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
 
       const liveBadge = document.createElement('span')
       liveBadge.className = state.halfClosed ? 'badge st-3xx' : 'badge st-2xx'
-      liveBadge.textContent = state.halfClosed ? 'Half-Closed' : 'Stream Open'
+      if (!state.halfClosed) {
+        const dot = document.createElement('span')
+        dot.className = 'live-pulse-dot'
+        dot.setAttribute('aria-hidden', 'true')
+        liveBadge.append(dot)
+      }
+      const liveTxt = document.createElement('span')
+      liveTxt.textContent = state.halfClosed ? 'Half-Closed' : 'Stream Open'
+      liveBadge.append(liveTxt)
       actionRow.append(liveBadge)
     }
   }
@@ -1283,13 +1305,12 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
     const cpTxt = document.createElement('span')
     cpTxt.textContent = 'Copy JSON'
     cpResBtn.append(cpTxt)
-    cpResBtn.addEventListener('click', async () => {
+    cpResBtn.addEventListener('click', () => {
       const text =
         res.responseJson !== undefined
           ? JSON.stringify(res.responseJson, null, 2)
           : res.rawHex || res.error || ''
-      await copyText(text)
-      showToast('gRPC response copied', 'ok')
+      void copyWithFeedback(cpResBtn, text, 'gRPC response copied')
     })
 
     resHead.append(stBadge, lat, cpResBtn)
@@ -1478,25 +1499,25 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
       const kindBadge = document.createElement('span')
       if (frame.kind === 'sent') {
         kindBadge.className = 'badge m-POST'
-        kindBadge.textContent = 'OUT'
+        kindBadge.textContent = '→ OUT'
       } else if (frame.kind === 'message') {
         kindBadge.className = 'badge m-GET'
-        kindBadge.textContent = 'MSG'
+        kindBadge.textContent = '← IN'
       } else if (frame.kind === 'headers') {
         kindBadge.className = 'badge m-PUT'
-        kindBadge.textContent = 'HDR'
+        kindBadge.textContent = '◆ HDR'
       } else if (frame.kind === 'trailers') {
         kindBadge.className = 'badge m-PATCH'
-        kindBadge.textContent = 'TRL'
+        kindBadge.textContent = '■ TRAIL'
       } else if (frame.kind === 'error') {
         kindBadge.className = 'badge st-5xx'
-        kindBadge.textContent = 'ERR'
+        kindBadge.textContent = '✕ ERR'
       } else if (frame.kind === 'open') {
         kindBadge.className = 'badge st-2xx'
-        kindBadge.textContent = 'OPEN'
+        kindBadge.textContent = '● OPEN'
       } else {
         kindBadge.className = 'badge m-HEAD'
-        kindBadge.textContent = 'CLOSE'
+        kindBadge.textContent = '○ CLOSE'
       }
 
       const timeEl = document.createElement('span')
@@ -1570,15 +1591,22 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
       const filtered = ordered.filter((f) => matchesFrameFilter(f, q))
 
       if (filtered.length === 0) {
-        const empty = document.createElement('div')
-        empty.className = 'muted'
-        empty.dataset.emptyFeed = 'true'
-        empty.style.fontSize = '0.76rem'
-        empty.textContent =
-          state.streamFrames.length === 0
-            ? 'No stream frames yet. Click Open Stream to begin.'
-            : `No frames matching "${state.streamFilter}".`
-        feedList.append(empty)
+        if (state.streamFrames.length === 0) {
+          const empty = createEmptyStateGraphic('streams', {
+            title: 'No gRPC stream frames yet',
+            subtitle:
+              'Click Open Stream to start sending and receiving live Protobuf messages, headers, and trailers.'
+          })
+          empty.dataset.emptyFeed = 'true'
+          feedList.append(empty)
+        } else {
+          const empty = document.createElement('div')
+          empty.className = 'muted'
+          empty.dataset.emptyFeed = 'true'
+          empty.style.fontSize = '0.76rem'
+          empty.textContent = `No frames matching "${state.streamFilter}".`
+          feedList.append(empty)
+        }
         return
       }
 

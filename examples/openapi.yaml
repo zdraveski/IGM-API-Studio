@@ -1,0 +1,357 @@
+openapi: "3.1.0"
+info:
+  title: Acme Orders API
+  version: "2.0.0"
+  description: Starter OpenAPI 3.1 contract matching examples/orders.http for API Studio 2-way sync, live response validation, and 1-click local mocking.
+servers:
+  - url: http://127.0.0.1:4510
+    description: Local API Studio Demo Mock / Dev Server
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      tags:
+        - System
+      operationId: getHealth
+      summary: Health check
+      security: []
+      responses:
+        "200":
+          description: Service health status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+              example:
+                status: healthy
+                service: acme-orders
+                version: "2.0.0"
+  /api/orders:
+    get:
+      tags:
+        - Orders
+      operationId: listOrders
+      summary: List orders
+      parameters:
+        - name: status
+          in: query
+          required: false
+          example: pending
+          schema:
+            type: string
+            enum:
+              - pending
+              - confirmed
+              - shipped
+              - cancelled
+        - name: limit
+          in: query
+          required: false
+          example: 10
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        "200":
+          description: Paginated list of orders
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderListResponse"
+              example:
+                total: 1
+                items:
+                  - id: "42"
+                    status: pending
+                    customerEmail: ada.lovelace@example.com
+                    currency: USD
+                    totalCents: 9800
+                    items:
+                      - sku: ORCA-PRO-01
+                        quantity: 2
+                        unitPriceCents: 4900
+                    createdAt: "2026-12-27T12:00:00Z"
+    post:
+      tags:
+        - Orders
+      operationId: createOrder
+      summary: Create order
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          example: "{{$uuid}}"
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrderRequest"
+            example:
+              requestId: "550e8400-e29b-41d4-a716-446655440000"
+              customerEmail: ada.lovelace@example.com
+              currency: USD
+              items:
+                - sku: ORCA-PRO-01
+                  quantity: 2
+                  unitPriceCents: 4900
+              createdAt: "2026-12-27T12:00:00Z"
+      responses:
+        "201":
+          description: Created order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+              example:
+                id: "42"
+                status: pending
+                customerEmail: ada.lovelace@example.com
+                currency: USD
+                totalCents: 9800
+                items:
+                  - sku: ORCA-PRO-01
+                    quantity: 2
+                    unitPriceCents: 4900
+                createdAt: "2026-12-27T12:00:00Z"
+  /api/orders/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        example: "42"
+        schema:
+          type: string
+    get:
+      tags:
+        - Orders
+      operationId: getOrderById
+      summary: Get order by ID
+      responses:
+        "200":
+          description: Order details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+              example:
+                id: "42"
+                status: pending
+                customerEmail: ada.lovelace@example.com
+                currency: USD
+                totalCents: 9800
+                items:
+                  - sku: ORCA-PRO-01
+                    quantity: 2
+                    unitPriceCents: 4900
+                createdAt: "2026-12-27T12:00:00Z"
+        "404":
+          description: Order not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    patch:
+      tags:
+        - Orders
+      operationId: updateOrderStatus
+      summary: Confirm created order
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateOrderStatusRequest"
+            example:
+              status: confirmed
+              updatedAt: "2026-12-27T12:05:00Z"
+      responses:
+        "200":
+          description: Updated order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+              example:
+                id: "42"
+                status: confirmed
+                customerEmail: ada.lovelace@example.com
+                currency: USD
+                totalCents: 9800
+                items:
+                  - sku: ORCA-PRO-01
+                    quantity: 2
+                    unitPriceCents: 4900
+                createdAt: "2026-12-27T12:00:00Z"
+    delete:
+      tags:
+        - Orders
+      operationId: cancelOrder
+      summary: Cancel order
+      responses:
+        "200":
+          description: Cancelled order confirmation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderCancelResponse"
+              example:
+                id: "42"
+                status: cancelled
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  schemas:
+    HealthResponse:
+      type: object
+      required:
+        - status
+        - service
+        - version
+      properties:
+        status:
+          type: string
+          enum:
+            - healthy
+            - degraded
+        service:
+          type: string
+        version:
+          type: string
+    OrderItem:
+      type: object
+      required:
+        - sku
+        - quantity
+        - unitPriceCents
+      properties:
+        sku:
+          type: string
+        quantity:
+          type: integer
+          minimum: 1
+        unitPriceCents:
+          type: integer
+          minimum: 0
+    CreateOrderRequest:
+      type: object
+      required:
+        - customerEmail
+        - currency
+        - items
+      properties:
+        requestId:
+          type: string
+          format: uuid
+        customerEmail:
+          type: string
+          format: email
+        currency:
+          type: string
+          enum:
+            - USD
+            - EUR
+            - GBP
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrderItem"
+        createdAt:
+          type: string
+          format: date-time
+    UpdateOrderStatusRequest:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - pending
+            - confirmed
+            - shipped
+            - cancelled
+        updatedAt:
+          type: string
+          format: date-time
+    Order:
+      type: object
+      required:
+        - id
+        - status
+        - customerEmail
+        - currency
+        - totalCents
+        - items
+        - createdAt
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum:
+            - pending
+            - confirmed
+            - shipped
+            - cancelled
+        customerEmail:
+          type: string
+          format: email
+        currency:
+          type: string
+          enum:
+            - USD
+            - EUR
+            - GBP
+        totalCents:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrderItem"
+        createdAt:
+          type: string
+          format: date-time
+    OrderListResponse:
+      type: object
+      required:
+        - total
+        - items
+      properties:
+        total:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Order"
+    OrderCancelResponse:
+      type: object
+      required:
+        - id
+        - status
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum:
+            - cancelled
+    ErrorResponse:
+      type: object
+      required:
+        - error
+        - message
+      properties:
+        error:
+          type: string
+        message:
+          type: string

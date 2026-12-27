@@ -1,10 +1,12 @@
 import '../../protocol'
 import { tryFormatJson } from '../../shared/diff'
+import { createEmptyStateGraphic, createLatencySparkBar } from '../../shared/graphics'
 import { createIcon } from '../../shared/icons'
 import { renderHighlightedJson } from '../../shared/json-highlight'
-import { copyText, formatBytes, showToast } from '../../shared/styles'
+import { formatBytes, showToast } from '../../shared/styles'
 import type { ProxyRecordedEntry, RecordingProxyStatus } from '../../shared/types'
 import {
+  copyWithFeedback,
   debounce,
   methodBadgeClass,
   nextUid,
@@ -128,9 +130,8 @@ function renderBodyPreview(label: string, body: string): HTMLElement {
   const cpTxt = document.createElement('span')
   cpTxt.textContent = 'Copy'
   cp.append(cpTxt)
-  cp.addEventListener('click', async () => {
-    await copyText(body)
-    showToast(`${label} copied`, 'ok')
+  cp.addEventListener('click', () => {
+    void copyWithFeedback(cp, body, `${label} copied`)
   })
   head.append(title, cp)
 
@@ -277,14 +278,24 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
   headerRow.className = 'row wrap'
   const titleWrap = document.createElement('div')
   titleWrap.className = 'row grow'
-  titleWrap.append(createIcon('radio', 15))
+  titleWrap.append(createIcon('proxy', 15))
   const titleEl = document.createElement('strong')
   titleEl.textContent = 'Local Recording Proxy'
   titleWrap.append(titleEl)
 
   const statusBadge = document.createElement('span')
   statusBadge.className = `badge ${st.running ? 'st-2xx' : 'm-HEAD'}`
-  statusBadge.textContent = st.running && st.port ? `Listening :${st.port}` : 'Stopped'
+  if (st.running && st.port) {
+    const pulseDot = document.createElement('span')
+    pulseDot.className = 'live-pulse-dot'
+    pulseDot.setAttribute('aria-hidden', 'true')
+    statusBadge.append(pulseDot)
+    const stTxt = document.createElement('span')
+    stTxt.textContent = `Listening :${st.port}`
+    statusBadge.append(stTxt)
+  } else {
+    statusBadge.textContent = 'Stopped'
+  }
 
   const countEl = document.createElement('span')
   countEl.className = 'mono muted'
@@ -397,9 +408,8 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
     const cpHttpTxt = document.createElement('span')
     cpHttpTxt.textContent = 'Copy HTTP_PROXY'
     cpHttpBtn.append(cpHttpTxt)
-    cpHttpBtn.addEventListener('click', async () => {
-      await copyText(httpEnvSnippet)
-      showToast(`Copied ${httpEnvSnippet}`, 'ok')
+    cpHttpBtn.addEventListener('click', () => {
+      void copyWithFeedback(cpHttpBtn, httpEnvSnippet, `Copied ${httpEnvSnippet}`)
     })
 
     const cpBothBtn = document.createElement('button')
@@ -407,9 +417,8 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
     cpBothBtn.className = 'sm ghost'
     cpBothBtn.textContent = 'HTTP + HTTPS'
     cpBothBtn.title = `Copy ${fullEnvSnippet}`
-    cpBothBtn.addEventListener('click', async () => {
-      await copyText(fullEnvSnippet)
-      showToast('Copied HTTP_PROXY + HTTPS_PROXY snippet', 'ok')
+    cpBothBtn.addEventListener('click', () => {
+      void copyWithFeedback(cpBothBtn, fullEnvSnippet, 'Copied HTTP_PROXY + HTTPS_PROXY snippet')
     })
 
     envRow.append(code, cpHttpBtn, cpBothBtn)
@@ -526,15 +535,26 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
     const filtered = getFilteredEntries()
 
     if (st.entries.length === 0) {
-      const empty = document.createElement('div')
-      empty.className = 'empty-state card'
-      const strong = document.createElement('strong')
-      strong.textContent = st.running ? 'Waiting for proxied traffic…' : 'Recording proxy is idle'
-      const hint = document.createElement('span')
-      hint.textContent = st.running && st.port
-        ? `Run curl, Node, or your app with HTTP_PROXY=http://127.0.0.1:${st.port} to record HTTP requests and CONNECT tunnels.`
-        : 'Start the proxy above to capture local HTTP traffic and export it straight to a .http collection.'
-      empty.append(strong, hint)
+      const empty = createEmptyStateGraphic('proxy', {
+        title: st.running ? 'Waiting for proxied traffic…' : 'Recording proxy is idle',
+        subtitle:
+          st.running && st.port
+            ? `Run curl, Node, or your app with HTTP_PROXY=http://127.0.0.1:${st.port} to record HTTP requests and CONNECT tunnels.`
+            : 'Start the proxy above to capture local HTTP traffic and export it straight to a .http collection.',
+        ...(st.running && st.port
+          ? { hint: `HTTP_PROXY=http://127.0.0.1:${st.port}` }
+          : {
+              actions: [
+                {
+                  label: 'Start Recording Proxy',
+                  icon: 'play',
+                  primary: true,
+                  onClick: () => void handleStart()
+                }
+              ]
+            })
+      })
+      empty.classList.add('card')
       listWrap.append(empty)
       return
     }
@@ -563,6 +583,7 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
     }
 
     const shown = filtered.slice(0, MAX_DISPLAY_ENTRIES)
+    const maxMs = Math.max(1, ...shown.map((e) => e.durationMs || 0))
     shown.forEach((entry, idx) => {
       const isExpanded = state.expandedIds.has(entry.id)
       const item = document.createElement('div')
@@ -591,13 +612,15 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
       urlEl.textContent = entry.url || entry.host
       urlEl.title = entry.url || entry.host
 
+      const spark = createLatencySparkBar(entry.durationMs, maxMs)
+
       const durEl = document.createElement('span')
       durEl.className = 'mono muted'
       durEl.style.fontSize = '0.75rem'
       durEl.style.flex = 'none'
       durEl.textContent = `${entry.durationMs} ms`
 
-      toggleRow.append(primaryBadge, statusBadgeEl, urlEl, durEl)
+      toggleRow.append(primaryBadge, statusBadgeEl, urlEl, spark, durEl)
       toggleRow.addEventListener('click', () => {
         if (state.expandedIds.has(entry.id)) state.expandedIds.delete(entry.id)
         else state.expandedIds.add(entry.id)
@@ -628,9 +651,8 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
         cpUrlBtn.type = 'button'
         cpUrlBtn.className = 'sm ghost'
         cpUrlBtn.textContent = 'Copy URL'
-        cpUrlBtn.addEventListener('click', async () => {
-          await copyText(entry.url || entry.host)
-          showToast('URL copied', 'ok')
+        cpUrlBtn.addEventListener('click', () => {
+          void copyWithFeedback(cpUrlBtn, entry.url || entry.host, 'URL copied')
         })
 
         metaRow.append(metaInfo, shield, cpUrlBtn)

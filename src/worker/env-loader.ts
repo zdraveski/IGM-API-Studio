@@ -602,7 +602,8 @@ export function safeWriteWorkspaceFile(
     '.md',
     '.html',
     '.graphql',
-    '.gql'
+    '.gql',
+    '.proto'
   ]
   const finalName = allowedExts.some((ext) => lower.endsWith(ext))
     ? cleanName

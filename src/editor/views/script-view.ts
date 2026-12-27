@@ -1,7 +1,7 @@
 import { createIcon } from '../../shared/icons'
-import { copyText, showToast } from '../../shared/styles'
+import { showToast } from '../../shared/styles'
 import type { HttpRequestBlock, ScriptRunResult } from '../../shared/types'
-import { nextUid, plural } from '../../shared/ui-components'
+import { copyWithFeedback, nextUid, plural } from '../../shared/ui-components'
 
 export interface ScriptEditorOptions {
   locked?: boolean
@@ -97,6 +97,49 @@ export function renderScriptEditorSection(
   }
   body.append(apiRow)
 
+  // Quick-insert preset chips above pre/post script editors
+  const presetRow = document.createElement('div')
+  presetRow.className = 'preset-chips'
+  presetRow.setAttribute('aria-label', 'Quick script presets')
+
+  const scriptPresets: Array<{
+    label: string
+    target: 'pre' | 'post'
+    code: string
+    title: string
+  }> = [
+    {
+      label: '+ Assert 200',
+      target: 'post',
+      title: 'Insert HTTP 200 status assertion into post-response script',
+      code: "assert.equal(res.status, 200, 'Expected HTTP 200');"
+    },
+    {
+      label: '+ Capture JSON id',
+      target: 'post',
+      title: 'Extract JSON id into {{capturedId}} environment variable',
+      code: "const body = res.json();\nconst id = body?.id ?? body?.data?.id;\nif (id !== undefined) env.set('capturedId', String(id));"
+    },
+    {
+      label: '+ Latency < 300ms',
+      target: 'post',
+      title: 'Assert total response latency stays under 300 ms',
+      code: "assert((res.timing?.totalMs ?? 0) < 300, 'Expected latency < 300ms');"
+    },
+    {
+      label: '+ Verify Header',
+      target: 'post',
+      title: 'Assert response Content-Type includes application/json',
+      code: "assert(String(res.headers['content-type'] || '').includes('application/json'), 'Expected JSON content-type');"
+    },
+    {
+      label: '+ HMAC Signature',
+      target: 'pre',
+      title: 'Sign outbound request with HMAC-SHA256 in pre-request script',
+      code: "const ts = String(Date.now());\nreq.headers['X-Timestamp'] = ts;\nreq.headers['X-Signature'] = crypto.hmacSha256(env.get('API_SECRET') || 'secret', ts + ':' + req.url);"
+    }
+  ]
+
   // Pre-request script editor
   const preId = nextUid('pre-script')
   const preHead = document.createElement('div')
@@ -175,7 +218,29 @@ export function renderScriptEditorSection(
     postTa.focus()
   })
 
-  body.append(preHead, preTa, postHead, postTa)
+  for (const preset of scriptPresets) {
+    const chip = document.createElement('button')
+    chip.type = 'button'
+    chip.className = 'sm ghost'
+    chip.textContent = preset.label
+    chip.title = preset.title
+    chip.disabled = locked
+    chip.addEventListener('click', () => {
+      if (locked) return
+      const ta = preset.target === 'pre' ? preTa : postTa
+      ta.value = ta.value.trim() ? `${ta.value.trimEnd()}\n${preset.code}` : preset.code
+      syncStatusBadge(preTa.value, postTa.value)
+      onChange({ preScript: preTa.value, postScript: postTa.value }, 0)
+      ta.focus()
+      showToast(
+        `Inserted "${preset.label.replace(/^\+\s*/, '')}" into ${preset.target === 'pre' ? '# @pre-script' : '# @post-script'}`,
+        'ok'
+      )
+    })
+    presetRow.append(chip)
+  }
+
+  body.append(presetRow, preHead, preTa, postHead, postTa)
   details.append(summary, body)
   return details
 }
@@ -240,12 +305,11 @@ export function renderScriptConsoleSection(
     const cpTxt = document.createElement('span')
     cpTxt.textContent = 'Copy Logs'
     copyBtn.append(cpTxt)
-    copyBtn.addEventListener('click', async () => {
+    copyBtn.addEventListener('click', () => {
       const text = scriptResult.logs
         .map((l) => `[${l.phase}:${l.level}] ${l.message}`)
         .join('\n')
-      await copyText(text)
-      showToast('Redacted script console logs copied', 'ok')
+      void copyWithFeedback(copyBtn, text, 'Redacted script console logs copied')
     })
     head.append(copyBtn)
   }

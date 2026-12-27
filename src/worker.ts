@@ -2,7 +2,6 @@ import './protocol'
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
-import * as path from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   appendQueryParamSafe,

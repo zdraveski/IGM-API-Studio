@@ -1,7 +1,13 @@
+import { createTimingMiniBar, createTlsTimelineBar } from '../../shared/graphics'
 import { createIcon } from '../../shared/icons'
-import { copyText, formatBytes, showToast, statusClass } from '../../shared/styles'
-import type { HttpResponseRecord, TlsCertInfo } from '../../shared/types'
-import { nextUid, plural, renderTimingWaterfall } from '../../shared/ui-components'
+import { formatBytes, statusClass } from '../../shared/styles'
+import type { HttpRequestBlock, HttpResponseRecord, TlsCertInfo } from '../../shared/types'
+import {
+  copyWithFeedback,
+  nextUid,
+  plural,
+  renderTimingWaterfall
+} from '../../shared/ui-components'
 
 function tlsSeverity(tls: TlsCertInfo): {
   className: string
@@ -87,6 +93,7 @@ export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanEle
     const tlsWarn = res.tlsInfo.daysRemaining < 30 || res.tlsInfo.authorized === false
     trigger.append(createIcon(tlsWarn ? 'alertTriangle' : 'lock', 12))
   }
+  trigger.append(createTimingMiniBar(res.timing))
   const msSpan = document.createElement('span')
   msSpan.textContent = `${res.timing.totalMs} ms`
   trigger.append(msSpan)
@@ -129,30 +136,15 @@ export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanEle
   }
 
   if (res.tlsInfo) {
-    const sev = tlsSeverity(res.tlsInfo)
     const tlsBox = document.createElement('div')
     tlsBox.className = 'card-divider stack-sm'
-    const tlsHead = document.createElement('div')
-    tlsHead.className = 'row wrap'
-    tlsHead.append(createIcon('certificate', 13))
-    const proto = document.createElement('strong')
-    proto.className = 'mono grow'
-    proto.style.fontSize = '0.75rem'
-    proto.textContent = `${res.tlsInfo.protocol}${res.tlsInfo.cipher ? ` · ${res.tlsInfo.cipher}` : ''}`
-    const expB = document.createElement('span')
-    expB.className = `badge ${sev.className}`
-    expB.append(createIcon(sev.icon, 11))
-    const expT = document.createElement('span')
-    expT.textContent = sev.label
-    expB.append(expT)
-    tlsHead.append(proto, expB)
 
     const subj = document.createElement('div')
     subj.className = 'mono muted truncate'
     subj.style.fontSize = '0.75rem'
     subj.title = `Subject: ${res.tlsInfo.subject} · Issuer: ${res.tlsInfo.issuer}`
-    subj.textContent = `${res.tlsInfo.subject || 'Certificate'} · ${res.tlsInfo.issuer || ''}`
-    tlsBox.append(tlsHead, subj)
+    subj.textContent = `${res.tlsInfo.subject || 'Certificate'}${res.tlsInfo.issuer ? ` · ${res.tlsInfo.issuer}` : ''}`
+    tlsBox.append(createTlsTimelineBar(res.tlsInfo), subj)
     popover.append(tlsBox)
   }
 
@@ -309,7 +301,7 @@ export function renderTimingTab(res: HttpResponseRecord): HTMLDivElement {
       unauth.append(uTxt)
       tHead.append(unauth)
     }
-    tlsCard.append(tHead)
+    tlsCard.append(tHead, createTlsTimelineBar(tls))
 
     const dl = document.createElement('dl')
     dl.className = 'tls-grid'
@@ -361,11 +353,52 @@ export function renderTimingTab(res: HttpResponseRecord): HTMLDivElement {
   return root
 }
 
+export const renderTimingAndTlsView = renderTimingTab
+
+function classifyWireHeaderOrigin(
+  headerName: string,
+  req?: HttpRequestBlock
+): { label: 'Auth' | 'Cookie' | 'Body'; badgeClass: string } | null {
+  const low = headerName.trim().toLowerCase()
+  if (req) {
+    const explicitlyAuthored = req.headers.some(
+      (h) => h.enabled && h.key.trim().toLowerCase() === low
+    )
+    if (explicitlyAuthored) return null
+    if (
+      req.auth.type === 'apikey' &&
+      req.auth.in === 'header' &&
+      req.auth.key.trim().toLowerCase() === low
+    ) {
+      return { label: 'Auth', badgeClass: 'm-PUT' }
+    }
+  }
+  if (low === 'authorization' || low === 'proxy-authorization' || low.startsWith('x-amz-')) {
+    return { label: 'Auth', badgeClass: 'm-PUT' }
+  }
+  if (low === 'cookie') {
+    return { label: 'Cookie', badgeClass: 'm-HEAD' }
+  }
+  if (
+    low === 'content-type' ||
+    low === 'content-length' ||
+    low === 'transfer-encoding' ||
+    low === 'accept-encoding'
+  ) {
+    return { label: 'Body', badgeClass: 'm-PATCH' }
+  }
+  return null
+}
+
 /**
  * Collapsible Sent Wire snapshot for the Headers tab showing exact redacted
- * outbound request line, headers, and body preview.
+ * outbound request line, headers (with origin badges for auto-injected headers),
+ * and body preview.
  */
-export function renderSentWireSection(res: HttpResponseRecord): HTMLElement | null {
+export function renderSentWireSection(
+  res: HttpResponseRecord,
+  req?: HttpRequestBlock
+): HTMLElement | null {
   const wire = res.sentWire
   if (!wire) return null
 
@@ -392,9 +425,8 @@ export function renderSentWireSection(res: HttpResponseRecord): HTMLElement | nu
     if (summary.firstElementChild) summary.replaceChild(nextIcon, summary.firstElementChild)
   })
 
-  const headerLines = Object.entries(wire.headers)
-    .map(([k, v]) => `${k}: ${v}`)
-    .join('\n')
+  const headerEntries = Object.entries(wire.headers)
+  const headerLines = headerEntries.map(([k, v]) => `${k}: ${v}`).join('\n')
   const wireText = [
     `${wire.method} ${wire.url}`,
     headerLines || '(no headers)',
@@ -419,16 +451,64 @@ export function renderSentWireSection(res: HttpResponseRecord): HTMLElement | nu
   const cpTxt = document.createElement('span')
   cpTxt.textContent = 'Copy Wire'
   copyBtn.append(cpTxt)
-  copyBtn.addEventListener('click', async () => {
-    await copyText(wireText)
-    showToast('Redacted sent wire snapshot copied', 'ok')
+  copyBtn.addEventListener('click', () => {
+    void copyWithFeedback(copyBtn, wireText, 'Redacted sent wire snapshot copied')
   })
   bar.append(note, copyBtn)
 
-  const pre = document.createElement('pre')
-  pre.className = 'wire-dump'
-  pre.textContent = wireText
-  body.append(bar, pre)
+  const wireBox = document.createElement('div')
+  wireBox.className = 'wire-dump stack-sm'
+  wireBox.style.gap = '2px'
+
+  const reqLine = document.createElement('div')
+  reqLine.style.fontWeight = '600'
+  reqLine.textContent = `${wire.method} ${wire.url}`
+  wireBox.append(reqLine)
+
+  if (headerEntries.length === 0) {
+    const emptyHdr = document.createElement('div')
+    emptyHdr.className = 'muted'
+    emptyHdr.textContent = '(no headers)'
+    wireBox.append(emptyHdr)
+  } else {
+    const frag = document.createDocumentFragment()
+    for (const [k, v] of headerEntries) {
+      const hRow = document.createElement('div')
+      hRow.className = 'row wrap'
+      hRow.style.gap = '6px'
+      hRow.style.alignItems = 'baseline'
+
+      const origin = classifyWireHeaderOrigin(k, req)
+      if (origin) {
+        const pill = document.createElement('span')
+        pill.className = `badge ${origin.badgeClass}`
+        pill.style.fontSize = '0.65rem'
+        pill.style.padding = '0 5px'
+        pill.title = `Auto-injected by ${origin.label}`
+        pill.textContent = origin.label
+        hRow.append(pill)
+      }
+
+      const lineSpan = document.createElement('span')
+      lineSpan.style.wordBreak = 'break-all'
+      const kSpan = document.createElement('strong')
+      kSpan.textContent = `${k}: `
+      lineSpan.append(kSpan, document.createTextNode(v))
+      hRow.append(lineSpan)
+      frag.append(hRow)
+    }
+    wireBox.append(frag)
+  }
+
+  if (wire.bodyPreview) {
+    const bodyPre = document.createElement('pre')
+    bodyPre.style.cssText =
+      'margin:6px 0 0;padding-block-start:6px;border-block-start:1px solid var(--as-border);font:inherit;white-space:pre-wrap;word-break:break-word;'
+    bodyPre.textContent = wire.bodyPreview
+    wireBox.append(bodyPre)
+  }
+
+  body.append(bar, wireBox)
 
   if (wire.truncated) {
     const trunc = document.createElement('div')

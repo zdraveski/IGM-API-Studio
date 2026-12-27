@@ -1,4 +1,5 @@
-import { createIcon, type IconName } from './icons'
+import type { EnvTone } from './graphics'
+import { createIcon, formatShortcut, type IconName } from './icons'
 import { showToast } from './styles'
 import { debounce, nextUid, plural, wireDialogLightDismissFallback } from './ui-components'
 
@@ -7,6 +8,8 @@ export interface CommandPaletteItem {
   group: string
   label: string
   hint?: string
+  shortcut?: string
+  tone?: EnvTone
   badge?: string
   badgeClass?: string
   icon?: IconName
@@ -154,8 +157,8 @@ export function createCommandPalette(
   }
   foot.append(
     makeHint('↑↓', 'Navigate'),
-    makeHint('Enter', 'Run'),
-    makeHint('Esc', 'Close')
+    makeHint(formatShortcut('Enter'), 'Run'),
+    makeHint(formatShortcut('Esc'), 'Close')
   )
 
   dlg.append(head, liveRegion, list, foot)
@@ -278,6 +281,12 @@ export function createCommandPalette(
       li.setAttribute('role', 'option')
       li.setAttribute('aria-selected', 'false')
 
+      if (item.tone) {
+        const dot = document.createElement('span')
+        dot.className = `env-dot env-dot-${item.tone}`
+        dot.setAttribute('aria-hidden', 'true')
+        li.append(dot)
+      }
       if (item.icon) {
         li.append(createIcon(item.icon, 14))
       }
@@ -307,6 +316,13 @@ export function createCommandPalette(
         h.style.fontSize = '0.75rem'
         h.textContent = item.hint
         li.append(h)
+      }
+
+      if (item.shortcut) {
+        const kbd = document.createElement('kbd')
+        kbd.className = 'cmd-shortcut'
+        kbd.textContent = formatShortcut(item.shortcut)
+        li.append(kbd)
       }
 
       li.addEventListener('pointerenter', () => {

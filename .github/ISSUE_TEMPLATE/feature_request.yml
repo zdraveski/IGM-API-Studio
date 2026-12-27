@@ -1,0 +1,47 @@
+name: Feature Request
+description: Propose a new capability, protocol improvement, or workflow for API Studio
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Protocol / Surface
+      description: Which protocol or workbench area does this feature belong to?
+      options:
+        - HTTP
+        - GraphQL
+        - gRPC
+        - MCP
+        - Proxy
+        - Auth
+        - Codegen/CI
+        - UI/Theme
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What job are you trying to get done, and what friction or gap do you hit today?
+      placeholder: "When working with ..., I cannot ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: workflow
+    attributes:
+      label: Proposed workflow
+      description: Describe how you would like this to work inside Orca (UI, directives, shortcuts, exports, or agent handoff).
+      placeholder: "Ideally I can open ..., run ..., and see ..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context or examples
+      description: Optional redacted `.http` / `.graphql` / `.proto` / OpenAPI examples, specs, or RFC references.
+    validations:
+      required: false

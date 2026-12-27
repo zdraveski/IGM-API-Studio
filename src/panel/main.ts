@@ -1,7 +1,19 @@
 import '../protocol'
 import { createCommandPalette, type CommandPaletteItem } from '../shared/command-palette'
 import { tryFormatJson } from '../shared/diff'
-import { createIcon } from '../shared/icons'
+import {
+  classifyEnvTone,
+  createEmptyStateGraphic,
+  createEnvDot
+} from '../shared/graphics'
+import { openStudioGuideModal } from '../shared/guide-modal'
+import {
+  createBrandMark,
+  createIcon,
+  createTabLabel,
+  formatShortcut,
+  type IconName
+} from '../shared/icons'
 import { importAnyToHttpText, importOpenApiToMockRoutes } from '../shared/importers'
 import {
   enableTablistKeyboard,
@@ -9,7 +21,11 @@ import {
   syncTablistRoving
 } from '../shared/json-highlight'
 import { extractLlmDelta } from '../shared/llm-stream'
-import { buildSampleProtoPayload } from '../shared/proto-parser'
+import {
+  buildSampleProtoPayload,
+  parseProtoSchema,
+  SAMPLE_GRPC_PROTO
+} from '../shared/proto-parser'
 import {
   copyText,
   formatBytes,
@@ -33,6 +49,7 @@ import type {
 } from '../shared/types'
 import {
   confirmActionDialog,
+  copyWithFeedback,
   createCheckboxHitbox,
   createIconButton,
   debounce,
@@ -121,11 +138,66 @@ let streamNewestFirst = true
 let streamDraft = '{"type":"ping"}'
 let wsSendBtnEl: HTMLButtonElement | null = null
 let streamConnBtnEl: HTMLButtonElement | null = null
-let streamKindSelEl: HTMLSelectElement | null = null
+let streamKindSwitcherEl: HTMLDivElement | null = null
 let pendingBodyRerender = false
 let grpcFeedRafId: number | null = null
 let grpcNeedsFullRender = false
+let launchingSandbox = false
 const mockRouteDebounceTimers = new Map<string, number>()
+
+// Dismissible 5-Step Onboarding Checklist (persisted in localStorage)
+const ONBOARDING_STORAGE_KEY = 'api-studio:onboarding-v201'
+
+interface OnboardingState {
+  eligible?: boolean
+  dismissed?: boolean
+  sandboxLaunched?: boolean
+  envInspected?: boolean
+  streamOrProxyTried?: boolean
+  guideOpened?: boolean
+}
+
+function loadOnboardingState(): OnboardingState {
+  try {
+    const raw = window.localStorage.getItem(ONBOARDING_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as OnboardingState
+    }
+  } catch {
+    // ignore storage errors in restricted frames
+  }
+  return {}
+}
+
+let onboardingState: OnboardingState = loadOnboardingState()
+
+function saveOnboardingState(): void {
+  try {
+    window.localStorage.setItem(ONBOARDING_STORAGE_KEY, JSON.stringify(onboardingState))
+  } catch {
+    // ignore storage errors in restricted frames
+  }
+}
+
+function updateOnboardingEligibility(): void {
+  if (!workspace || onboardingState.eligible !== undefined) return
+  const totalFiles =
+    workspace.files.length +
+    (workspace.graphqlFiles?.length ?? 0) +
+    (workspace.protoFiles?.length ?? 0)
+  onboardingState.eligible = totalFiles === 0
+  saveOnboardingState()
+}
+
+function markOnboardingFlag(
+  flag: 'sandboxLaunched' | 'envInspected' | 'streamOrProxyTried' | 'guideOpened'
+): void {
+  if (onboardingState[flag]) return
+  onboardingState[flag] = true
+  saveOnboardingState()
+}
 
 // WebSocket polish state: Subprotocols, Saved Message Presets, Auto-Reconnect
 interface WsMessagePreset {
@@ -216,7 +288,7 @@ const DEMO_MOCK_ROUTES: MockRouteRule[] = [
       {
         status: 'healthy',
         service: 'api-studio-demo',
-        version: '2.0.0',
+        version: '2.0.1',
         checks: { database: 'ok', cache: 'ok' }
       },
       null,
@@ -244,6 +316,343 @@ const DEMO_MOCK_ROUTES: MockRouteRule[] = [
     body: JSON.stringify({ id: '{{params.id}}', name: 'Ada Lovelace', role: 'owner' }, null, 2)
   }
 ]
+
+const SANDBOX_EXTRA_MOCK_ROUTES: MockRouteRule[] = [
+  {
+    id: 'sandbox-list-orders',
+    enabled: true,
+    method: 'GET',
+    pathPattern: '/api/orders',
+    status: 200,
+    delayMs: 20,
+    contentType: 'application/json',
+    body: JSON.stringify(
+      {
+        total: 1,
+        items: [
+          {
+            id: '42',
+            status: 'pending',
+            customerEmail: 'ada.lovelace@example.com',
+            currency: 'USD',
+            totalCents: 9800,
+            items: [{ sku: 'ORCA-PRO-01', quantity: 2, unitPriceCents: 4900 }]
+          }
+        ]
+      },
+      null,
+      2
+    )
+  },
+  {
+    id: 'sandbox-create-order',
+    enabled: true,
+    method: 'POST',
+    pathPattern: '/api/orders',
+    status: 201,
+    delayMs: 25,
+    contentType: 'application/json',
+    body: JSON.stringify(
+      {
+        id: '42',
+        status: 'pending',
+        customerEmail: 'ada.lovelace@example.com',
+        currency: 'USD',
+        totalCents: 9800
+      },
+      null,
+      2
+    )
+  },
+  {
+    id: 'sandbox-get-order',
+    enabled: true,
+    method: 'GET',
+    pathPattern: '/api/orders/:id',
+    status: 200,
+    delayMs: 18,
+    contentType: 'application/json',
+    body: JSON.stringify(
+      {
+        id: '{{params.id}}',
+        status: 'pending',
+        customerEmail: 'ada.lovelace@example.com',
+        currency: 'USD',
+        totalCents: 9800
+      },
+      null,
+      2
+    )
+  },
+  {
+    id: 'sandbox-confirm-order',
+    enabled: true,
+    method: 'PATCH',
+    pathPattern: '/api/orders/:id',
+    status: 200,
+    delayMs: 18,
+    contentType: 'application/json',
+    body: JSON.stringify(
+      {
+        id: '{{params.id}}',
+        status: 'confirmed',
+        customerEmail: 'ada.lovelace@example.com',
+        currency: 'USD',
+        totalCents: 9800
+      },
+      null,
+      2
+    )
+  },
+  {
+    id: 'sandbox-cancel-order',
+    enabled: true,
+    method: 'DELETE',
+    pathPattern: '/api/orders/:id',
+    status: 200,
+    delayMs: 18,
+    contentType: 'application/json',
+    body: JSON.stringify({ id: '{{params.id}}', status: 'cancelled' }, null, 2)
+  },
+  {
+    id: 'sandbox-graphql',
+    enabled: true,
+    method: 'POST',
+    pathPattern: '/graphql',
+    status: 200,
+    delayMs: 20,
+    contentType: 'application/json',
+    body: JSON.stringify(
+      {
+        data: {
+          order: {
+            id: '42',
+            status: 'confirmed',
+            customerEmail: 'ada.lovelace@example.com',
+            currency: 'USD',
+            totalCents: 9800,
+            items: [{ sku: 'ORCA-PRO-01', quantity: 2, unitPriceCents: 4900 }]
+          }
+        }
+      },
+      null,
+      2
+    )
+  }
+]
+
+const SANDBOX_ORDERS_HTTP = `# API Studio Sandbox — Acme Orders API
+# Env: demo is preconfigured with {{baseUrl}} pointing to your local Mock Server.
+
+# @auth-default bearer {{API_TOKEN}}
+
+### Health check
+# @expect status 200
+# @expect json $.status == healthy
+# @auth none
+GET {{baseUrl}}/health
+Accept: application/json
+
+### List orders
+# @expect status 200
+# @expect time < 2000
+# @retry 2 250ms
+GET {{baseUrl}}/api/orders?status=pending&limit=10
+Accept: application/json
+
+### Create order
+# @expect status 201
+# @expect json $.id exists
+# @set orderId = $.id
+POST {{baseUrl}}/api/orders
+Accept: application/json
+Content-Type: application/json
+Idempotency-Key: {{$uuid}}
+
+{
+  "requestId": "{{$uuid}}",
+  "customerEmail": "ada.lovelace@example.com",
+  "currency": "USD",
+  "items": [
+    {
+      "sku": "ORCA-PRO-01",
+      "quantity": 2,
+      "unitPriceCents": 4900
+    }
+  ],
+  "createdAt": "{{$isoTimestamp}}"
+}
+
+### Get order by ID
+# @path id = 42
+# @expect status 200
+# @expect json $.id == 42
+GET {{baseUrl}}/api/orders/:id
+Accept: application/json
+
+### Confirm created order
+# @path id = {{orderId}}
+# @expect status 200
+# @expect json $.status == confirmed
+PATCH {{baseUrl}}/api/orders/:id
+Accept: application/json
+Content-Type: application/json
+
+{
+  "status": "confirmed",
+  "updatedAt": "{{$isoTimestamp}}"
+}
+
+### Cancel order
+# @path id = {{orderId}}
+# @expect status 200
+# @expect json $.status == cancelled
+DELETE {{baseUrl}}/api/orders/:id
+Accept: application/json
+`
+
+const SANDBOX_ORDERS_GRAPHQL = `# @endpoint {{baseUrl}}/graphql
+# @auth bearer {{API_TOKEN}}
+# @header X-Client: api-studio-sandbox
+# @variables {"id":"42","input":{"customerEmail":"ada.lovelace@example.com","currency":"USD","items":[{"sku":"ORCA-PRO-01","quantity":2,"unitPriceCents":4900}]}}
+
+query GetOrder($id: ID!) {
+  order(id: $id) {
+    id
+    status
+    customerEmail
+    currency
+    totalCents
+    items {
+      sku
+      quantity
+      unitPriceCents
+    }
+  }
+}
+
+mutation CreateOrder($input: CreateOrderInput!) {
+  createOrder(input: $input) {
+    id
+    status
+    totalCents
+  }
+}
+
+subscription OrderUpdated($id: ID!) {
+  orderUpdated(id: $id) {
+    id
+    status
+  }
+}
+`
+
+const SANDBOX_ORDERS_PROTO = `syntax = "proto3";
+
+package acme.orders.v1;
+
+service OrderService {
+  rpc GetOrder (GetOrderRequest) returns (Order);
+  rpc ListOrders (ListOrdersRequest) returns (stream Order);
+  rpc UploadOrders (stream CreateOrderRequest) returns (UploadOrdersSummary);
+  rpc WatchOrderStream (stream WatchOrderCommand) returns (stream WatchOrderEvent);
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_PENDING = 1;
+  ORDER_STATUS_CONFIRMED = 2;
+  ORDER_STATUS_CANCELLED = 3;
+}
+
+message OrderItem {
+  string sku = 1;
+  int32 quantity = 2;
+  int64 unit_price_cents = 3;
+}
+
+message Order {
+  string id = 1;
+  OrderStatus status = 2;
+  string customer_email = 3;
+  string currency = 4;
+  int64 total_cents = 5;
+  repeated OrderItem items = 6;
+}
+
+message GetOrderRequest {
+  string id = 1;
+}
+
+message ListOrdersRequest {
+  OrderStatus status = 1;
+  int32 limit = 2;
+}
+
+message CreateOrderRequest {
+  string request_id = 1;
+  string customer_email = 2;
+  string currency = 3;
+  repeated OrderItem items = 4;
+}
+
+message UploadOrdersSummary {
+  int32 accepted_count = 1;
+  int64 total_cents = 2;
+  repeated string order_ids = 3;
+}
+
+message WatchOrderCommand {
+  string order_id = 1;
+  string action = 2;
+}
+
+message WatchOrderEvent {
+  string order_id = 1;
+  OrderStatus status = 2;
+  string detail = 3;
+}
+`
+
+const SANDBOX_OPENAPI_YAML = `openapi: "3.1.0"
+info:
+  title: Acme Orders API
+  version: "2.0.1"
+paths:
+  /health:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: Healthy
+  /api/orders:
+    get:
+      summary: List orders
+      responses:
+        "200":
+          description: Orders list
+    post:
+      summary: Create order
+      responses:
+        "201":
+          description: Created order
+  /api/orders/{id}:
+    get:
+      summary: Get order by ID
+      responses:
+        "200":
+          description: Order detail
+    patch:
+      summary: Confirm order
+      responses:
+        "200":
+          description: Confirmed order
+    delete:
+      summary: Cancel order
+      responses:
+        "200":
+          description: Cancelled order
+`
 
 async function startDemoMock(): Promise<void> {
   try {
@@ -278,6 +687,196 @@ async function startDemoMock(): Promise<void> {
     renderTabs()
     renderBody()
   }
+}
+
+async function createNewStarterHttpFile(): Promise<void> {
+  try {
+    const starter = `# API Studio\n@baseUrl = http://localhost:3000\n\n### Health Check\n# @expect status 200\nGET {{baseUrl}}/health\nAccept: application/json\n`
+    const res = await orca.plugin.request('workspace.createHttpFile', {
+      fileName: 'api-requests.http',
+      content: starter,
+      open: true,
+      overwrite: false
+    })
+    showToast(`Created ${res.relativePath}`, 'ok')
+    await refreshWorkspace(true)
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : 'Could not create file', 'err')
+  }
+}
+
+async function launchFullSandbox(): Promise<void> {
+  if (launchingSandbox) return
+  launchingSandbox = true
+  try {
+    await startDemoMock()
+    const existingIds = new Set(webhookStatus.mockRoutes.map((r) => r.id))
+    const missingSandboxRoutes = SANDBOX_EXTRA_MOCK_ROUTES.filter((r) => !existingIds.has(r.id))
+    if (missingSandboxRoutes.length > 0) {
+      try {
+        webhookStatus = await orca.plugin.request('mock.setRoutes', {
+          routes: [...webhookStatus.mockRoutes, ...missingSandboxRoutes]
+        })
+      } catch {
+        // non-fatal: base Demo Mock routes are already running
+      }
+    }
+
+    if (
+      !grpcState.activeStreamId &&
+      !grpcState.openingStream &&
+      (grpcState.protoText === SAMPLE_GRPC_PROTO || !grpcState.protoText.trim())
+    ) {
+      try {
+        const parsed = parseProtoSchema(SANDBOX_ORDERS_PROTO)
+        grpcState.protoText = SANDBOX_ORDERS_PROTO
+        grpcState.lastParsedProto = SANDBOX_ORDERS_PROTO
+        grpcState.schema = parsed
+        const firstSvc = parsed.services[0]
+        const firstMethod = firstSvc?.methods[0]
+        grpcState.selectedServiceName = firstSvc?.fullName || ''
+        grpcState.selectedMethodName = firstMethod?.name || ''
+        grpcState.payloadJson = firstMethod
+          ? JSON.stringify(buildSampleProtoPayload(parsed, firstMethod.inputType), null, 2)
+          : '{}'
+      } catch {
+        // ignore schema preload errors
+      }
+    }
+
+    if (workspace?.rootPath) {
+      const hasHttp = workspace.files.some((f) => f.relativePath === 'sandbox/orders.http')
+      const hasGql = (workspace.graphqlFiles || []).some(
+        (f) => f.relativePath === 'sandbox/orders.graphql'
+      )
+      const hasProto = (workspace.protoFiles || []).some(
+        (f) => f.relativePath === 'sandbox/orders.proto'
+      )
+
+      if (!hasGql) {
+        try {
+          await orca.plugin.request('workspace.createHttpFile', {
+            fileName: 'sandbox/orders.graphql',
+            content: SANDBOX_ORDERS_GRAPHQL,
+            open: false,
+            overwrite: false
+          })
+        } catch {
+          // continue writing other starter files
+        }
+      }
+      if (!hasHttp) {
+        try {
+          await orca.plugin.request('workspace.createHttpFile', {
+            fileName: 'sandbox/openapi.yaml',
+            content: SANDBOX_OPENAPI_YAML,
+            open: false,
+            overwrite: false
+          })
+        } catch {
+          // continue writing other starter files
+        }
+      }
+      if (!hasProto) {
+        try {
+          await orca.plugin.request('workspace.createHttpFile', {
+            fileName: 'sandbox/orders.proto',
+            content: SANDBOX_ORDERS_PROTO,
+            open: false,
+            overwrite: false
+          })
+        } catch {
+          // continue writing other starter files
+        }
+      }
+      if (!hasHttp) {
+        try {
+          await orca.plugin.request('workspace.createHttpFile', {
+            fileName: 'sandbox/orders.http',
+            content: SANDBOX_ORDERS_HTTP,
+            open: true,
+            overwrite: false
+          })
+        } catch {
+          // fallback below still fires health check
+        }
+      } else {
+        try {
+          await orca.plugin.request('workspace.openFile', {
+            relativePath: 'sandbox/orders.http'
+          })
+        } catch {
+          // ignore open error
+        }
+      }
+      await refreshWorkspace(true)
+    }
+
+    markOnboardingFlag('sandboxLaunched')
+    activeTab = 'files'
+    renderHeader()
+    renderTabs()
+    renderBody()
+
+    if (webhookStatus.url) {
+      const healthUrl = `${webhookStatus.url}/health`
+      quickMethod = 'GET'
+      quickUrl = healthUrl
+      await runQuickRequest('GET', healthUrl, {
+        name: 'Sandbox Health Check',
+        envName: 'demo'
+      })
+    }
+  } finally {
+    launchingSandbox = false
+    renderHeader()
+    renderTabs()
+    if (activeTab === 'files') renderBody()
+  }
+}
+
+function handleGuideJump(
+  target: 'http' | 'graphql' | 'grpc' | 'mcp' | 'proxy' | 'matrix'
+): void {
+  if (target === 'grpc') {
+    activeTab = 'streams'
+    streamKind = 'grpc'
+    markOnboardingFlag('streamOrProxyTried')
+  } else if (target === 'mcp') {
+    activeTab = 'streams'
+    streamKind = 'mcp'
+    markOnboardingFlag('streamOrProxyTried')
+  } else if (target === 'proxy') {
+    activeTab = 'webhooks'
+    serverSubTab = 'proxy'
+    markOnboardingFlag('streamOrProxyTried')
+  } else if (target === 'matrix') {
+    activeTab = 'import'
+    openEnvSections.add('active-env')
+    markOnboardingFlag('envInspected')
+  } else if (target === 'graphql') {
+    const firstGql = workspace?.graphqlFiles?.[0]
+    if (firstGql) {
+      void orca.plugin.request('workspace.openFile', { relativePath: firstGql.relativePath })
+    }
+    activeTab = 'files'
+  } else {
+    activeTab = 'files'
+  }
+  renderHeader()
+  renderTabs()
+  renderBody()
+}
+
+function openPanelGuide(): void {
+  markOnboardingFlag('guideOpened')
+  openStudioGuideModal({
+    context: 'panel',
+    version: '2.0.1',
+    onLaunchSandbox: () => launchFullSandbox(),
+    onJumpToView: handleGuideJump
+  })
+  if (activeTab === 'files') renderBody()
 }
 let selectedWebhookId = ''
 let importKind: ImportSourceKind = 'curl'
@@ -432,6 +1031,25 @@ async function replayHistoryEntry(cur: HistoryEntry): Promise<void> {
 function buildPanelCommandItems(): CommandPaletteItem[] {
   const items: CommandPaletteItem[] = [
     {
+      id: 'act-guide',
+      group: 'Help & Sandbox',
+      label: 'Open API Studio Guide',
+      icon: 'bookOpen',
+      shortcut: 'Mod+?',
+      keywords: ['help', 'docs', 'directives', 'shortcuts', 'quickstart', 'guide'],
+      run: () => openPanelGuide()
+    },
+    {
+      id: 'act-sandbox',
+      group: 'Help & Sandbox',
+      label: 'Launch Interactive Sandbox',
+      icon: 'rocket',
+      badge: 'Demo',
+      badgeClass: 'st-2xx',
+      keywords: ['demo', 'mock', 'starter', 'orders', 'quickstart', 'sandbox'],
+      run: () => void launchFullSandbox()
+    },
+    {
       id: 'nav-files',
       group: 'Navigation',
       label: 'Files & Workspace Tree',
@@ -447,7 +1065,7 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       id: 'nav-history',
       group: 'Navigation',
       label: 'History Pro (Filter, Pin, Diff)',
-      icon: 'filter',
+      icon: 'clock',
       keywords: ['runs', 'pinned', 'diff'],
       run: () => {
         activeTab = 'history'
@@ -463,6 +1081,35 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       keywords: ['ws', 'websocket', 'sse', 'mcp', 'grpc'],
       run: () => {
         activeTab = 'streams'
+        markOnboardingFlag('streamOrProxyTried')
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'nav-mcp',
+      group: 'Navigation',
+      label: 'MCP Form Studio',
+      icon: 'mcp',
+      keywords: ['mcp', 'tools', 'resources', 'prompts', 'json-rpc'],
+      run: () => {
+        activeTab = 'streams'
+        streamKind = 'mcp'
+        markOnboardingFlag('streamOrProxyTried')
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'nav-grpc',
+      group: 'Navigation',
+      label: 'gRPC HTTP/2 Studio',
+      icon: 'grpc',
+      keywords: ['grpc', 'proto', 'protobuf', 'reflect'],
+      run: () => {
+        activeTab = 'streams'
+        streamKind = 'grpc'
+        markOnboardingFlag('streamOrProxyTried')
         renderTabs()
         renderBody()
       }
@@ -471,13 +1118,14 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       id: 'nav-proxy',
       group: 'Navigation',
       label: 'Local Recording Proxy',
-      icon: 'radio',
+      icon: 'proxy',
       badge: proxyState.status.running ? `:${proxyState.status.port}` : 'Off',
       badgeClass: proxyState.status.running ? 'st-2xx' : 'm-HEAD',
       keywords: ['capture', 'http_proxy', 'record'],
       run: () => {
         activeTab = 'webhooks'
         serverSubTab = 'proxy'
+        markOnboardingFlag('streamOrProxyTried')
         renderTabs()
         renderBody()
       }
@@ -499,7 +1147,7 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       id: 'nav-cookies',
       group: 'Navigation',
       label: 'Cookie Jar Manager',
-      icon: 'key',
+      icon: 'cookie',
       keywords: ['cookies', 'session', 'domain'],
       run: () => {
         activeTab = 'import'
@@ -512,7 +1160,7 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       id: 'act-toggle-proxy',
       group: 'Local Servers',
       label: proxyState.status.running ? 'Stop Local Recording Proxy' : 'Start Local Recording Proxy',
-      icon: 'radio',
+      icon: 'proxy',
       run: async () => {
         const next = proxyState.status.running
           ? await orca.plugin.request('proxy.stop', undefined)
@@ -528,7 +1176,7 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       id: 'act-toggle-mock',
       group: 'Local Servers',
       label: webhookStatus.running ? 'Stop Mock & Webhook Server' : 'Start Mock & Webhook Server',
-      icon: 'globe',
+      icon: 'server',
       run: async () => {
         webhookStatus = webhookStatus.running
           ? await orca.plugin.request('webhook.stop', undefined)
@@ -554,12 +1202,13 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       id: `env:${env.name}`,
       group: 'Environments',
       label: `Switch Environment: ${env.name}`,
+      tone: classifyEnvTone(env.name),
       badge: isActive ? 'Active' : env.source,
       badgeClass: isActive ? 'st-2xx' : 'm-HEAD',
-      icon: 'table',
       keywords: ['env', 'profile', env.name],
       run: async () => {
         await orca.plugin.request('env.select', { name: env.name })
+        markOnboardingFlag('envInspected')
         await refreshWorkspace(true)
         showToast(`Switched environment to ${env.name}`, 'ok')
       }
@@ -573,6 +1222,7 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
         group: 'HTTP Requests',
         label: req.name || req.url,
         hint: file.name,
+        icon: 'http',
         badge: req.method,
         badgeClass: `m-${req.method}`,
         keywords: [file.relativePath, req.url, req.method],
@@ -592,6 +1242,7 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       id: `gql:${gFile.relativePath}`,
       group: 'GraphQL',
       label: gFile.relativePath,
+      icon: 'graphql',
       badge: 'GQL',
       badgeClass: 'm-PATCH',
       keywords: (gFile.operations || []).map((o) => o.name),
@@ -611,7 +1262,7 @@ function buildPanelCommandItems(): CommandPaletteItem[] {
       label: pFile.relativePath,
       badge: 'gRPC',
       badgeClass: 'm-PUT',
-      icon: 'layers',
+      icon: 'grpc',
       run: () => void openProtoInGrpcStudio(pFile.relativePath)
     })
   }
@@ -629,6 +1280,12 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault()
     if (panelCommandPalette.isOpen()) panelCommandPalette.close()
     else panelCommandPalette.open()
+  } else if (
+    (e.ctrlKey || e.metaKey) &&
+    (e.key === '?' || (e.shiftKey && e.key === '/'))
+  ) {
+    e.preventDefault()
+    openPanelGuide()
   }
 })
 
@@ -740,12 +1397,28 @@ function renderInlineResultStrip(entry: HistoryEntry, onDismiss: () => void): HT
     renderBody()
   })
 
+  top.append(stB, meta)
+  if (entry.response.body) {
+    const copyResBtn = document.createElement('button')
+    copyResBtn.type = 'button'
+    copyResBtn.className = 'sm ghost'
+    copyResBtn.title = 'Copy response body'
+    copyResBtn.append(createIcon('copy', 12))
+    const cpTxt = document.createElement('span')
+    cpTxt.textContent = 'Copy'
+    copyResBtn.append(cpTxt)
+    copyResBtn.addEventListener('click', () => {
+      void copyWithFeedback(copyResBtn, entry.response.body, 'Response body copied')
+    })
+    top.append(copyResBtn)
+  }
+
   const closeBtn = createIconButton({
     icon: 'close',
     label: 'Dismiss inline response',
     onClick: onDismiss
   })
-  top.append(stB, meta, viewBtn, closeBtn)
+  top.append(viewBtn, closeBtn)
   strip.append(top)
 
   if (entry.response.error) {
@@ -766,10 +1439,92 @@ function renderInlineResultStrip(entry: HistoryEntry, onDismiss: () => void): HT
   return strip
 }
 
+function getLiveServices(): Array<{
+  id: string
+  label: string
+  title: string
+  onJump: () => void
+}> {
+  const active: Array<{ id: string; label: string; title: string; onJump: () => void }> = []
+  if (proxyState.status.running && proxyState.status.port !== null) {
+    active.push({
+      id: 'proxy',
+      label: `Proxy :${proxyState.status.port}`,
+      title: `Recording Proxy listening at ${proxyState.status.url || `http://127.0.0.1:${proxyState.status.port}`}`,
+      onJump: () => {
+        activeTab = 'webhooks'
+        serverSubTab = 'proxy'
+        renderTabs()
+        renderBody()
+      }
+    })
+  }
+  if (webhookStatus.running && webhookStatus.port !== null) {
+    active.push({
+      id: 'mock',
+      label: `Mock :${webhookStatus.port}`,
+      title: `Mock & Webhook Server listening at ${webhookStatus.url || `http://127.0.0.1:${webhookStatus.port}`}`,
+      onJump: () => {
+        activeTab = 'webhooks'
+        serverSubTab = 'mocks'
+        renderTabs()
+        renderBody()
+      }
+    })
+  }
+  const hasWsLive = streamConnections.some(
+    (c) => c.kind === 'ws' && (c.state === 'open' || c.state === 'connecting')
+  )
+  if (hasWsLive) {
+    active.push({
+      id: 'ws',
+      label: 'WS Live',
+      title: 'Jump to live WebSocket stream',
+      onJump: () => {
+        activeTab = 'streams'
+        streamKind = 'ws'
+        renderTabs()
+        renderBody()
+      }
+    })
+  }
+  const hasSseLive = streamConnections.some(
+    (c) => c.kind === 'sse' && (c.state === 'open' || c.state === 'connecting')
+  )
+  if (hasSseLive) {
+    active.push({
+      id: 'sse',
+      label: 'SSE Live',
+      title: 'Jump to live SSE / AI stream',
+      onJump: () => {
+        activeTab = 'streams'
+        streamKind = 'sse'
+        renderTabs()
+        renderBody()
+      }
+    })
+  }
+  if (grpcState.activeStreamId) {
+    active.push({
+      id: 'grpc',
+      label: 'gRPC Open',
+      title: 'Jump to open gRPC stream',
+      onJump: () => {
+        activeTab = 'streams'
+        streamKind = 'grpc'
+        renderTabs()
+        renderBody()
+      }
+    })
+  }
+  return active
+}
+
 function renderHeader(): void {
   head.textContent = ''
   const top = document.createElement('div')
   top.className = 'row'
+  const brandMark = createBrandMark(20)
   const wsTitle = document.createElement('h1')
   wsTitle.className = 'truncate grow'
   wsTitle.style.cssText = 'margin:0;font-size:0.84rem;font-weight:600;'
@@ -777,39 +1532,49 @@ function renderHeader(): void {
     ? `${workspace.workspaceName}${workspace.branch ? ` (${workspace.branch})` : ''}`
     : 'API Studio'
 
-  const refBtn = document.createElement('button')
-  refBtn.type = 'button'
-  refBtn.className = 'sm ghost'
-  refBtn.disabled = refreshingWorkspace
-  refBtn.setAttribute('aria-label', 'Refresh workspace files and environments')
-  refBtn.append(createIcon(refreshingWorkspace ? 'spinner' : 'refresh', 13))
-  const refTxt = document.createElement('span')
-  refTxt.textContent = refreshingWorkspace ? 'Refreshing…' : 'Refresh'
-  refBtn.append(refTxt)
-  refBtn.addEventListener('click', () => void refreshWorkspace(true, true))
+  const guideBtn = document.createElement('button')
+  guideBtn.type = 'button'
+  guideBtn.className = 'sm ghost icon-btn'
+  guideBtn.setAttribute('aria-label', `Open API Studio Guide (${formatShortcut('Mod+?')})`)
+  guideBtn.title = `API Studio Guide (${formatShortcut('Mod+?')})`
+  guideBtn.append(createIcon('help', 14))
+  guideBtn.addEventListener('click', () => openPanelGuide())
 
+  const cmdShortcut = formatShortcut('Mod+K')
   const cmdBtn = document.createElement('button')
   cmdBtn.type = 'button'
   cmdBtn.className = 'sm cmd-trigger'
-  cmdBtn.setAttribute('aria-label', 'Open Command Palette (Ctrl/Cmd + K)')
-  cmdBtn.title = 'Command Palette (Ctrl/Cmd + K)'
-  cmdBtn.append(createIcon('command', 13))
+  cmdBtn.setAttribute('aria-label', `Open Command Palette (${cmdShortcut})`)
+  cmdBtn.title = `Command Palette (${cmdShortcut})`
   const cmdKbd = document.createElement('kbd')
-  cmdKbd.textContent = 'K'
+  cmdKbd.textContent = cmdShortcut
   cmdBtn.append(cmdKbd)
   cmdBtn.addEventListener('click', () => panelCommandPalette.open())
 
-  top.append(wsTitle, cmdBtn, refBtn)
+  const refBtn = document.createElement('button')
+  refBtn.type = 'button'
+  refBtn.className = 'sm ghost icon-btn'
+  refBtn.disabled = refreshingWorkspace
+  refBtn.setAttribute('aria-label', 'Refresh workspace files and environments')
+  refBtn.title = refreshingWorkspace ? 'Refreshing…' : 'Refresh workspace files and environments'
+  refBtn.append(createIcon(refreshingWorkspace ? 'spinner' : 'refresh', 13))
+  refBtn.addEventListener('click', () => void refreshWorkspace(true, true))
+
+  top.append(brandMark, wsTitle, guideBtn, cmdBtn, refBtn)
 
   const envRow = document.createElement('div')
-  envRow.className = 'row'
+  envRow.className = 'row wrap'
+  const activeEnv = workspace?.activeEnv || 'default'
+  const isProdEnv = classifyEnvTone(activeEnv) === 'prod'
+
+  const envDot = createEnvDot(activeEnv)
   const envSel = document.createElement('select')
   envSel.setAttribute('aria-label', 'Active environment')
-  envSel.className = 'grow'
+  envSel.className = isProdEnv ? 'grow env-prod-guard' : 'grow'
   const envs = workspace?.environments || []
   const names = envs.map((e) => e.name)
-  if (!names.includes(workspace?.activeEnv || 'default')) {
-    names.unshift(workspace?.activeEnv || 'default')
+  if (!names.includes(activeEnv)) {
+    names.unshift(activeEnv)
   }
   for (const name of names) {
     const opt = document.createElement('option')
@@ -817,13 +1582,14 @@ function renderHeader(): void {
     const profile = envs.find((e) => e.name === name)
     const count = profile ? Object.keys(profile.variables).length : 0
     opt.textContent = `Env: ${name}${count ? ` (${count})` : ''}`
-    opt.selected = name === (workspace?.activeEnv || 'default')
+    opt.selected = name === activeEnv
     envSel.append(opt)
   }
   envSel.addEventListener('change', async () => {
     const targetEnv = envSel.value
     try {
       await orca.plugin.request('env.select', { name: targetEnv })
+      markOnboardingFlag('envInspected')
       await refreshWorkspace(true)
       showToast(`Switched environment to ${targetEnv}`, 'ok')
     } catch (err) {
@@ -832,33 +1598,53 @@ function renderHeader(): void {
     }
   })
 
-  const mockPill = document.createElement('button')
-  mockPill.type = 'button'
-  const proxyRunning = proxyState.status.running && proxyState.status.port !== null
-  const anyServerRunning = webhookStatus.running || proxyRunning
-  mockPill.className = `pill-status${anyServerRunning ? ' ok' : ''}`
-  if (webhookStatus.running && proxyRunning) {
-    mockPill.textContent = `Mock :${webhookStatus.port} · Proxy :${proxyState.status.port}`
-    mockPill.title = `Mock Server (${webhookStatus.url}) and Recording Proxy (${proxyState.status.url}) active`
-  } else if (webhookStatus.running) {
-    mockPill.textContent = `Mock :${webhookStatus.port}`
-    mockPill.title = `Mock & Webhook Server running at ${webhookStatus.url}`
-  } else if (proxyRunning) {
-    mockPill.textContent = `Proxy :${proxyState.status.port}`
-    mockPill.title = `Recording Proxy running at ${proxyState.status.url}`
-  } else {
+  envRow.append(envDot, envSel)
+
+  if (isProdEnv) {
+    const prodPill = document.createElement('span')
+    prodPill.className = 'prod-danger-pill'
+    prodPill.title = `Production environment "${activeEnv}" is active`
+    prodPill.append(createIcon('alertTriangle', 11))
+    const pTxt = document.createElement('span')
+    pTxt.textContent = 'PROD'
+    prodPill.append(pTxt)
+    envRow.append(prodPill)
+  }
+
+  const liveServices = getLiveServices()
+  if (liveServices.length === 0) {
+    const mockPill = document.createElement('button')
+    mockPill.type = 'button'
+    mockPill.className = 'pill-status'
     mockPill.textContent = 'Servers Off'
     mockPill.title = 'Open Mock, Webhook & Proxy tab'
+    mockPill.addEventListener('click', () => {
+      activeTab = 'webhooks'
+      renderTabs()
+      renderBody()
+    })
+    envRow.append(mockPill)
+    head.append(top, envRow)
+  } else {
+    const liveStrip = document.createElement('div')
+    liveStrip.className = 'row wrap'
+    liveStrip.setAttribute('aria-label', 'Live background services')
+    for (const svc of liveServices) {
+      const pill = document.createElement('button')
+      pill.type = 'button'
+      pill.className = 'pill-status ok'
+      pill.title = svc.title
+      const dot = document.createElement('span')
+      dot.className = 'live-pulse-dot'
+      dot.setAttribute('aria-hidden', 'true')
+      const txt = document.createElement('span')
+      txt.textContent = svc.label
+      pill.append(dot, txt)
+      pill.addEventListener('click', svc.onJump)
+      liveStrip.append(pill)
+    }
+    head.append(top, envRow, liveStrip)
   }
-  mockPill.addEventListener('click', () => {
-    activeTab = 'webhooks'
-    if (proxyRunning && !webhookStatus.running) serverSubTab = 'proxy'
-    renderTabs()
-    renderBody()
-  })
-
-  envRow.append(envSel, mockPill)
-  head.append(top, envRow)
 }
 
 function renderTabs(): void {
@@ -868,29 +1654,53 @@ function renderTabs(): void {
     (workspace?.graphqlFiles?.length ?? 0) +
     (workspace?.protoFiles?.length ?? 0)
   const serverBadgeCount = webhookStatus.hits.length + proxyState.status.entries.length
-  const tabs: { id: PanelTab; label: string; title: string }[] = [
+  const hasLiveStream =
+    streamConnections.some((c) => c.state === 'open' || c.state === 'connecting') ||
+    Boolean(grpcState.activeStreamId)
+  const hasLiveServer =
+    webhookStatus.running ||
+    (proxyState.status.running && proxyState.status.port !== null)
+
+  const tabs: {
+    id: PanelTab
+    icon: IconName
+    label: string
+    count?: number
+    live?: boolean
+    title: string
+  }[] = [
     {
       id: 'files',
-      label: `Files (${totalFileCount})`,
+      icon: 'folder',
+      label: 'Files',
+      count: totalFileCount,
       title: `Workspace API files (.http, .graphql, .proto — ${totalFileCount})`
     },
     {
       id: 'history',
-      label: `History (${history.length})`,
+      icon: 'clock',
+      label: 'History',
+      count: history.length,
       title: `Request History (${history.length})`
     },
     {
       id: 'streams',
+      icon: 'radio',
       label: 'Streams',
+      live: hasLiveStream,
       title: 'WebSocket, SSE, MCP Studio & gRPC Studio'
     },
     {
       id: 'webhooks',
-      label: `Servers${serverBadgeCount ? ` (${serverBadgeCount})` : ''}`,
+      icon: 'server',
+      label: 'Servers',
+      ...(serverBadgeCount > 0 ? { count: serverBadgeCount } : {}),
+      live: hasLiveServer,
       title: 'Webhook Catcher, Local Mock Routes & Recording Proxy'
     },
     {
       id: 'import',
+      icon: 'sliders',
       label: 'Env',
       title: 'Environments, Importers, OpenAPI URL Fetch, Secrets & Cookies'
     }
@@ -902,9 +1712,17 @@ function renderTabs(): void {
     btn.setAttribute('role', 'tab')
     btn.setAttribute('aria-selected', String(t.id === activeTab))
     btn.title = t.title
-    btn.textContent = t.label
+    btn.append(createTabLabel(t.icon, t.label, t.count))
+    if (t.live) {
+      const dot = document.createElement('span')
+      dot.className = 'live-pulse-dot'
+      dot.setAttribute('aria-hidden', 'true')
+      btn.append(dot)
+    }
     btn.addEventListener('click', () => {
       activeTab = t.id
+      if (t.id === 'streams') markOnboardingFlag('streamOrProxyTried')
+      else if (t.id === 'import') markOnboardingFlag('envInspected')
       renderTabs()
       renderBody()
     })
@@ -1022,7 +1840,149 @@ function resolveDefaultBaseUrl(): string {
   }
 }
 
+function renderOnboardingCard(): HTMLDivElement | null {
+  updateOnboardingEligibility()
+  if (onboardingState.dismissed || onboardingState.eligible !== true) return null
+
+  const steps: Array<{
+    id: string
+    label: string
+    done: boolean
+    actionLabel: string
+    onAction: () => void
+  }> = [
+    {
+      id: 'send',
+      label: 'Launch Sandbox or Send a request',
+      done: history.length > 0 || Boolean(onboardingState.sandboxLaunched),
+      actionLabel: 'Launch',
+      onAction: () => void launchFullSandbox()
+    },
+    {
+      id: 'env',
+      label: 'Inspect or Select an Environment',
+      done:
+        Boolean(onboardingState.envInspected) ||
+        Boolean(workspace?.activeEnv && workspace.activeEnv !== 'default') ||
+        Object.keys(workspace?.customEnvs || {}).length > 0,
+      actionLabel: 'Env',
+      onAction: () => {
+        markOnboardingFlag('envInspected')
+        activeTab = 'import'
+        openEnvSections.add('active-env')
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'secret',
+      label: 'Store an Orca Keyring secret',
+      done: (workspace?.secretKeys.length || 0) > 0,
+      actionLabel: 'Secrets',
+      onAction: () => {
+        activeTab = 'import'
+        openEnvSections.add('secrets')
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'streams',
+      label: 'Try Streams / gRPC / MCP or Proxy',
+      done:
+        Boolean(onboardingState.streamOrProxyTried) ||
+        streamMessages.length > 0 ||
+        Boolean(grpcState.activeStreamId) ||
+        Boolean(mcpState.discoveredUrl) ||
+        proxyState.status.running ||
+        proxyState.status.entries.length > 0,
+      actionLabel: 'Streams',
+      onAction: () => {
+        markOnboardingFlag('streamOrProxyTried')
+        activeTab = 'streams'
+        renderTabs()
+        renderBody()
+      }
+    },
+    {
+      id: 'guide',
+      label: 'Open API Studio Guide (?)',
+      done: Boolean(onboardingState.guideOpened),
+      actionLabel: 'Guide',
+      onAction: () => openPanelGuide()
+    }
+  ]
+
+  const doneCount = steps.filter((s) => s.done).length
+  if (doneCount >= steps.length) return null
+
+  const card = document.createElement('div')
+  card.className = 'onboard-card stack-sm'
+  card.setAttribute('aria-label', 'API Studio onboarding checklist')
+
+  const headRow = document.createElement('div')
+  headRow.className = 'row wrap'
+  headRow.append(createIcon('rocket', 14))
+  const title = document.createElement('strong')
+  title.className = 'grow'
+  title.style.fontSize = '0.78rem'
+  title.textContent = 'Get Started with API Studio'
+  const progressBadge = document.createElement('span')
+  progressBadge.className = 'badge st-2xx'
+  progressBadge.textContent = `${doneCount}/5`
+  const dismissBtn = createIconButton({
+    icon: 'close',
+    label: 'Dismiss onboarding checklist',
+    title: 'Dismiss checklist',
+    onClick: () => {
+      onboardingState.dismissed = true
+      saveOnboardingState()
+      renderBody()
+    }
+  })
+  headRow.append(title, progressBadge, dismissBtn)
+
+  const list = document.createElement('div')
+  list.className = 'stack-sm'
+  steps.forEach((step, idx) => {
+    const row = document.createElement('div')
+    row.className = 'row'
+    row.style.fontSize = '0.75rem'
+    if (step.done) {
+      const iconWrap = document.createElement('span')
+      iconWrap.style.color = 'var(--as-ok)'
+      iconWrap.style.display = 'inline-flex'
+      iconWrap.append(createIcon('checkCircle', 14))
+      const lbl = document.createElement('span')
+      lbl.className = 'muted grow truncate'
+      lbl.style.textDecoration = 'line-through'
+      lbl.textContent = `${idx + 1}. ${step.label}`
+      row.append(iconWrap, lbl)
+    } else {
+      const num = document.createElement('span')
+      num.className = 'badge m-HEAD'
+      num.textContent = String(idx + 1)
+      const lbl = document.createElement('span')
+      lbl.className = 'grow truncate'
+      lbl.textContent = step.label
+      const goBtn = document.createElement('button')
+      goBtn.type = 'button'
+      goBtn.className = 'sm ghost'
+      goBtn.textContent = step.actionLabel
+      goBtn.addEventListener('click', step.onAction)
+      row.append(num, lbl, goBtn)
+    }
+    list.append(row)
+  })
+
+  card.append(headRow, list)
+  return card
+}
+
 function renderFilesTab(): void {
+  const onboardCard = renderOnboardingCard()
+  if (onboardCard) body.append(onboardCard)
+
   // Quick Request Scratchpad (wraps cleanly at <340px + inline result strip)
   const quickCard = document.createElement('div')
   quickCard.className = 'card stack-sm'
@@ -1096,17 +2056,7 @@ function renderFilesTab(): void {
   newBtn.addEventListener('click', async () => {
     newBtn.disabled = true
     try {
-      const starter = `# API Studio\n@baseUrl = http://localhost:3000\n\n### Health Check\n# @expect status 200\nGET {{baseUrl}}/health\nAccept: application/json\n`
-      const res = await orca.plugin.request('workspace.createHttpFile', {
-        fileName: 'api-requests.http',
-        content: starter,
-        open: true,
-        overwrite: false
-      })
-      showToast(`Created ${res.relativePath}`, 'ok')
-      await refreshWorkspace(true)
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Could not create file', 'err')
+      await createNewStarterHttpFile()
     } finally {
       newBtn.disabled = false
     }
@@ -1115,14 +2065,10 @@ function renderFilesTab(): void {
   const scanBtn = document.createElement('button')
   scanBtn.type = 'button'
   scanBtn.className = 'sm'
-  if (scanningRoutes) {
-    scanBtn.append(createIcon('spinner', 13))
-    const st = document.createElement('span')
-    st.textContent = 'Scanning…'
-    scanBtn.append(st)
-  } else {
-    scanBtn.textContent = 'Scan Repo Routes'
-  }
+  scanBtn.append(createIcon(scanningRoutes ? 'spinner' : 'compass', 13))
+  const scanTxt = document.createElement('span')
+  scanTxt.textContent = scanningRoutes ? 'Scanning…' : 'Scan Repo Routes'
+  scanBtn.append(scanTxt)
   scanBtn.title = 'Auto-discover Next.js, Express, FastAPI, Go, ASP.NET, and OpenAPI routes'
   scanBtn.disabled = scanningRoutes
   scanBtn.addEventListener('click', async () => {
@@ -1148,7 +2094,10 @@ function renderFilesTab(): void {
   const demoBtn = document.createElement('button')
   demoBtn.type = 'button'
   demoBtn.className = 'sm'
-  demoBtn.textContent = webhookStatus.running ? 'Demo Mock On' : 'Demo Mock'
+  demoBtn.append(createIcon(webhookStatus.running ? 'checkCircle' : 'rocket', 13))
+  const demoTxt = document.createElement('span')
+  demoTxt.textContent = webhookStatus.running ? 'Demo Mock On' : 'Demo Mock'
+  demoBtn.append(demoTxt)
   demoBtn.title = 'Start local mock server with 3 starter routes and select Env: demo'
   demoBtn.disabled = webhookStatus.running && webhookStatus.mockRoutes.length > 0
   demoBtn.addEventListener('click', () => {
@@ -1275,7 +2224,10 @@ function renderFilesTab(): void {
         const res = await orca.plugin.request('workspace.openFile', { relativePath })
         if (!res.opened) showToast('Could not open GraphQL file in editor.', 'warn')
       },
-      onOpenProtoFile: (relativePath) => void openProtoInGrpcStudio(relativePath)
+      onOpenProtoFile: (relativePath) => void openProtoInGrpcStudio(relativePath),
+      onLaunchSandbox: () => void launchFullSandbox(),
+      onNewHttp: () => void createNewStarterHttpFile(),
+      onOpenGuide: () => openPanelGuide()
     })
   )
 }
@@ -1315,7 +2267,7 @@ function buildStreamMessageNode(m: StreamMessage, deferred = false): HTMLDivElem
         : 'IN'
       : m.direction.toUpperCase()
   const t = document.createElement('span')
-  t.className = 'mono muted'
+  t.className = 'mono muted grow'
   t.style.fontSize = '0.75rem'
   t.textContent = new Date(m.timestamp).toLocaleTimeString()
   meta.append(dir, t)
@@ -1326,6 +2278,16 @@ function buildStreamMessageNode(m: StreamMessage, deferred = false): HTMLDivElem
     idPill.title = `SSE Event ID: ${m.eventId}`
     meta.append(idPill)
   }
+  const cpFrameBtn = createIconButton({
+    icon: 'copy',
+    label: 'Copy stream message payload',
+    title: 'Copy message payload',
+    size: 12,
+    onClick: () => {
+      void copyWithFeedback(cpFrameBtn, m.data, 'Stream frame copied')
+    }
+  })
+  meta.append(cpFrameBtn)
   const data = document.createElement('pre')
   data.className = 'mono'
   data.style.cssText = 'margin:3px 0 0;white-space:pre-wrap;word-break:break-word;'
@@ -1423,10 +2385,12 @@ function updateLlmInspectorBox(): void {
     const cpBtn = document.createElement('button')
     cpBtn.type = 'button'
     cpBtn.className = 'sm ghost'
-    cpBtn.textContent = 'Copy Text'
-    cpBtn.addEventListener('click', async () => {
-      await copyText(llmAssembled)
-      showToast('Assembled AI stream text copied', 'ok')
+    cpBtn.append(createIcon('copy', 12))
+    const cpTxt = document.createElement('span')
+    cpTxt.textContent = 'Copy Text'
+    cpBtn.append(cpTxt)
+    cpBtn.addEventListener('click', () => {
+      void copyWithFeedback(cpBtn, llmAssembled, 'Assembled AI stream text copied')
     })
     head.append(badge, meta, cpBtn)
 
@@ -1478,10 +2442,13 @@ function syncLiveStreamControls(): void {
     streamConnBtnEl.className = liveConn ? 'sm danger' : 'sm primary'
     streamConnBtnEl.textContent = liveConn ? 'Disconnect' : 'Connect'
   }
-  if (streamKindSelEl && streamKindSelEl.isConnected) {
-    streamKindSelEl.disabled = Boolean(
+  if (streamKindSwitcherEl && streamKindSwitcherEl.isConnected) {
+    const locked = Boolean(
       liveConn || streamConnecting || grpcState.busy || grpcState.activeStreamId || mcpState.busy
     )
+    for (const btn of Array.from(streamKindSwitcherEl.querySelectorAll('button'))) {
+      btn.disabled = locked
+    }
   }
   updateStreamStatusText()
 }
@@ -1725,21 +2692,39 @@ function renderStreamLogBox(): void {
   const filtered = streamMessages.filter(matchesSseEventFilter)
 
   if (filtered.length === 0) {
-    const e = document.createElement('div')
-    e.className = 'empty-state'
     if (streamMessages.length > 0 && sseEventFilter.trim()) {
+      const e = document.createElement('div')
+      e.className = 'empty-state'
       e.textContent = `No SSE events matching "${sseEventFilter}".`
+      logBox.append(e)
     } else if (activeConn?.state === 'connecting') {
+      const e = document.createElement('div')
+      e.className = 'empty-state'
       e.append(createIcon('spinner', 16))
       const t = document.createElement('span')
       t.textContent = `Connecting to ${activeConn.url}…`
       e.append(t)
+      logBox.append(e)
     } else if (activeConn?.state === 'open') {
-      e.textContent = `Connected (${activeConn.kind.toUpperCase()}) — waiting for live messages…`
+      const e = document.createElement('div')
+      e.className = 'empty-state'
+      const dot = document.createElement('span')
+      dot.className = 'live-pulse-dot'
+      dot.setAttribute('aria-hidden', 'true')
+      const t = document.createElement('span')
+      t.textContent = `Connected (${activeConn.kind.toUpperCase()}) — waiting for live messages…`
+      e.append(dot, t)
+      logBox.append(e)
     } else {
-      e.textContent = 'Connect to a WebSocket or SSE endpoint to stream live messages here.'
+      const empty = createEmptyStateGraphic('streams', {
+        title: streamKind === 'sse' ? 'Ready for SSE & AI streams' : 'Ready for WebSocket frames',
+        subtitle:
+          streamKind === 'sse'
+            ? 'Connect to an SSE endpoint to stream events, filter event types, and inspect live LLM tokens.'
+            : 'Connect to a WebSocket endpoint to send JSON frames, presets, and inspect live traffic.'
+      })
+      logBox.append(empty)
     }
-    logBox.append(e)
     return
   }
 
@@ -1758,50 +2743,67 @@ function renderStreamsTab(): void {
   const form = document.createElement('div')
   form.className = 'card stack'
 
-  const row1 = document.createElement('div')
-  row1.className = 'row wrap'
-  const kindSel = document.createElement('select')
-  kindSel.setAttribute('aria-label', 'Stream, MCP, or gRPC protocol')
-  kindSel.disabled = Boolean(
+  const switcherLocked = Boolean(
     activeConn || streamConnecting || grpcState.busy || grpcState.activeStreamId || mcpState.busy
   )
-  streamKindSelEl = kindSel
-  for (const [val, txt] of [
-    ['ws', 'WebSocket'],
-    ['sse', 'SSE / AI Stream'],
-    ['mcp', 'MCP Server'],
-    ['grpc', 'gRPC (Proto)']
-  ]) {
-    const opt = document.createElement('option')
-    opt.value = val
-    opt.textContent = txt
-    opt.selected = streamKind === val
-    kindSel.append(opt)
+  const kindSwitcher = document.createElement('div')
+  kindSwitcher.className = 'segmented'
+  kindSwitcher.setAttribute('role', 'group')
+  kindSwitcher.setAttribute('aria-label', 'Stream, MCP, or gRPC protocol')
+  streamKindSwitcherEl = kindSwitcher
+
+  const protoKinds: Array<{
+    id: 'ws' | 'sse' | 'mcp' | 'grpc'
+    label: string
+    icon: IconName
+    title: string
+  }> = [
+    { id: 'ws', label: 'WS', icon: 'radio', title: 'WebSocket live client' },
+    { id: 'sse', label: 'SSE', icon: 'activity', title: 'Server-Sent Events & AI Stream' },
+    { id: 'mcp', label: 'MCP', icon: 'mcp', title: 'Model Context Protocol Studio' },
+    { id: 'grpc', label: 'gRPC', icon: 'grpc', title: 'gRPC HTTP/2 & Protobuf Studio' }
+  ]
+
+  for (const pk of protoKinds) {
+    const b = document.createElement('button')
+    b.type = 'button'
+    b.className = 'grow'
+    b.disabled = switcherLocked
+    b.title = pk.title
+    b.setAttribute('aria-pressed', String(streamKind === pk.id))
+    b.append(createIcon(pk.icon, 13))
+    const lbl = document.createElement('span')
+    lbl.textContent = pk.label
+    b.append(lbl)
+    b.addEventListener('click', () => {
+      if (streamKind === pk.id) return
+      cancelWsReconnect()
+      streamConnectGen += 1
+      streamConnecting = false
+      streamKind = pk.id
+      if (
+        streamKind === 'grpc' &&
+        (streamUrl.startsWith('ws') || streamUrl.endsWith('/mcp') || streamUrl.endsWith('/events'))
+      ) {
+        streamUrl = 'http://127.0.0.1:50051'
+      } else if (
+        streamKind === 'mcp' &&
+        (streamUrl.startsWith('ws') || streamUrl.endsWith('/events') || streamUrl.includes(':50051'))
+      ) {
+        streamUrl = 'http://localhost:3000/mcp'
+      } else if (streamKind === 'sse' && streamUrl.startsWith('ws')) {
+        streamUrl = streamUrl.replace(/^ws/, 'http')
+      } else if (streamKind === 'ws' && streamUrl.startsWith('http')) {
+        streamUrl = streamUrl.replace(/^http/, 'ws')
+      }
+      renderBody()
+    })
+    kindSwitcher.append(b)
   }
-  kindSel.addEventListener('change', () => {
-    cancelWsReconnect()
-    streamConnectGen += 1
-    streamConnecting = false
-    const next = kindSel.value
-    streamKind =
-      next === 'sse' ? 'sse' : next === 'mcp' ? 'mcp' : next === 'grpc' ? 'grpc' : 'ws'
-    if (
-      streamKind === 'grpc' &&
-      (streamUrl.startsWith('ws') || streamUrl.endsWith('/mcp') || streamUrl.endsWith('/events'))
-    ) {
-      streamUrl = 'http://127.0.0.1:50051'
-    } else if (
-      streamKind === 'mcp' &&
-      (streamUrl.startsWith('ws') || streamUrl.endsWith('/events') || streamUrl.includes(':50051'))
-    ) {
-      streamUrl = 'http://localhost:3000/mcp'
-    } else if (streamKind === 'sse' && streamUrl.startsWith('ws')) {
-      streamUrl = streamUrl.replace(/^ws/, 'http')
-    } else if (streamKind === 'ws' && streamUrl.startsWith('http')) {
-      streamUrl = streamUrl.replace(/^http/, 'ws')
-    }
-    renderBody()
-  })
+  form.append(kindSwitcher)
+
+  const row1 = document.createElement('div')
+  row1.className = 'row wrap'
 
   const urlInp = document.createElement('input')
   urlInp.type = 'text'
@@ -1829,7 +2831,7 @@ function renderStreamsTab(): void {
   })
 
   if (streamKind === 'grpc') {
-    row1.append(kindSel, urlInp)
+    row1.append(urlInp)
     const grpcOpts = {
       state: grpcState,
       get url() {
@@ -1843,6 +2845,8 @@ function renderStreamsTab(): void {
       },
       activeEnv: () => workspace?.activeEnv,
       onRequestRerender: () => {
+        renderHeader()
+        renderTabs()
         if (activeTab === 'streams' && streamKind === 'grpc') renderBody()
       }
     }
@@ -1882,7 +2886,7 @@ function renderStreamsTab(): void {
         void discoverMcpStudio(mcpOpts)
       }
     })
-    row1.append(kindSel, urlInp, discBtn)
+    row1.append(urlInp, discBtn)
     form.append(row1)
 
     const hdrTa = document.createElement('textarea')
@@ -1918,6 +2922,8 @@ function renderStreamsTab(): void {
         if (activeStreamId === liveConn.connectionId) {
           activeStreamId = ''
         }
+        renderHeader()
+        renderTabs()
         if (activeTab === 'streams' && !isEditingPanelInput()) {
           renderBody()
         }
@@ -1927,6 +2933,8 @@ function renderStreamsTab(): void {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Connection failed', 'err')
     } finally {
+      renderHeader()
+      renderTabs()
       syncLiveStreamControls()
     }
   }
@@ -1946,7 +2954,7 @@ function renderStreamsTab(): void {
   connBtn.addEventListener('click', () => void triggerConnect())
   streamConnBtnEl = connBtn
 
-  row1.append(kindSel, urlInp, connBtn)
+  row1.append(urlInp, connBtn)
   form.append(row1)
 
   const hdrTa = document.createElement('textarea')
@@ -2279,6 +3287,7 @@ function renderWebhooksTab(): void {
     b.addEventListener('click', () => {
       if (serverSubTab === m.id) return
       serverSubTab = m.id
+      if (m.id === 'proxy') markOnboardingFlag('streamOrProxyTried')
       renderBody()
     })
     modeSeg.append(b)
@@ -2341,10 +3350,12 @@ function renderWebhooksTab(): void {
     const copyBtn = document.createElement('button')
     copyBtn.type = 'button'
     copyBtn.className = 'sm'
-    copyBtn.textContent = 'Copy URL'
-    copyBtn.addEventListener('click', async () => {
-      await copyText(webhookStatus.url!)
-      showToast('Mock Server URL copied', 'ok')
+    copyBtn.append(createIcon('copy', 12))
+    const copyUrlTxt = document.createElement('span')
+    copyUrlTxt.textContent = 'Copy URL'
+    copyBtn.append(copyUrlTxt)
+    copyBtn.addEventListener('click', () => {
+      void copyWithFeedback(copyBtn, webhookStatus.url!, 'Mock Server URL copied')
     })
     top.append(urlBadge, copyBtn)
   }
@@ -2766,11 +3777,14 @@ function renderWebhookHitsSection(): void {
   container.append(hitsBar)
 
   if (webhookStatus.hits.length === 0) {
-    const empty = document.createElement('div')
-    empty.className = 'empty-state card'
-    empty.textContent = webhookStatus.running
-      ? `Send any HTTP request to ${webhookStatus.url}/your-path to inspect it live.`
-      : 'Start the Mock & Webhook Server to capture Stripe, GitHub, or local callback payloads on 127.0.0.1.'
+    const empty = createEmptyStateGraphic('proxy', {
+      title: webhookStatus.running ? 'Listening for webhook callbacks' : 'Webhook catcher is idle',
+      subtitle: webhookStatus.running
+        ? `Send any HTTP request to ${webhookStatus.url}/your-path to inspect headers, JSON body, and replay it live.`
+        : 'Start the Mock & Webhook Server to capture Stripe, GitHub, or local callback payloads on 127.0.0.1.',
+      ...(webhookStatus.running && webhookStatus.url ? { hint: webhookStatus.url } : {})
+    })
+    empty.classList.add('card')
     container.append(empty)
     return
   }
@@ -2821,10 +3835,12 @@ function renderWebhookHitsSection(): void {
     const copyHit = document.createElement('button')
     copyHit.type = 'button'
     copyHit.className = 'sm ghost'
-    copyHit.textContent = 'Copy Body'
-    copyHit.addEventListener('click', async () => {
-      await copyText(cur.body)
-      showToast('Webhook payload copied', 'ok')
+    copyHit.append(createIcon('copy', 12))
+    const copyHitTxt = document.createElement('span')
+    copyHitTxt.textContent = 'Copy Body'
+    copyHit.append(copyHitTxt)
+    copyHit.addEventListener('click', () => {
+      void copyWithFeedback(copyHit, cur.body, 'Webhook payload copied')
     })
     hTitle.append(hmBadge, hPath, copyHit)
 
@@ -3764,7 +4780,7 @@ function renderBody(): void {
   streamClearBtnEl = null
   wsSendBtnEl = null
   streamConnBtnEl = null
-  streamKindSelEl = null
+  streamKindSwitcherEl = null
   sseLastEventIdInputEl = null
   sseEventPillsEl = null
   llmBoxEl = null
@@ -3852,6 +4868,13 @@ async function boot(): Promise<void> {
         } else {
           renderBody()
         }
+      } else if (
+        activeTab === 'files' &&
+        onboardingState.eligible &&
+        !onboardingState.dismissed &&
+        !isEditingPanelInput()
+      ) {
+        renderBody()
       }
     })
 
@@ -3895,6 +4918,10 @@ async function boot(): Promise<void> {
           scheduleWsReconnect()
         }
       }
+      if (stateOrProtoChanged) {
+        renderHeader()
+        renderTabs()
+      }
       if (activeTab === 'streams') {
         if (stateOrProtoChanged) {
           if (isEditingPanelInput()) {
@@ -3915,6 +4942,10 @@ async function boot(): Promise<void> {
 
     orca.plugin.on('grpc.event', (ev) => {
       if (applyGrpcStreamEvent(grpcState, ev)) {
+        if (ev.kind === 'open' || ev.kind === 'close' || ev.kind === 'error') {
+          renderHeader()
+          renderTabs()
+        }
         if (activeTab === 'streams' && streamKind === 'grpc') {
           if (ev.kind === 'open' || ev.kind === 'close' || ev.kind === 'error') {
             grpcNeedsFullRender = true
@@ -4013,7 +5044,10 @@ async function boot(): Promise<void> {
       orca.plugin.request('cookies.list', undefined),
       orca.plugin.request('proxy.status', undefined)
     ])
-    if (snapRes.status === 'fulfilled') workspace = snapRes.value
+    if (snapRes.status === 'fulfilled') {
+      workspace = snapRes.value
+      updateOnboardingEligibility()
+    }
     if (histRes.status === 'fulfilled') {
       history = histRes.value.entries
       if (!historyState.selectedId && history[0]) historyState.selectedId = history[0].id

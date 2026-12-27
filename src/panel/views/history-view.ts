@@ -1,13 +1,15 @@
 import '../../protocol'
 import { tryFormatJson } from '../../shared/diff'
+import { createEmptyStateGraphic, createLatencySparkBar } from '../../shared/graphics'
 import { serializeHttpDocument } from '../../shared/http-parser'
 import { createIcon } from '../../shared/icons'
 import { renderHighlightedJson } from '../../shared/json-highlight'
 import { redactBody, redactHeaders, redactTextSecrets, redactUrl } from '../../shared/redaction'
-import { copyText, formatBytes, formatTimeAgo, showToast } from '../../shared/styles'
+import { formatBytes, formatTimeAgo, showToast } from '../../shared/styles'
 import type { AgentHandoffGoal, HistoryEntry, HttpMethod } from '../../shared/types'
 import {
   confirmActionDialog,
+  copyWithFeedback,
   createCheckboxHitbox,
   createIconButton,
   createPopupMenu,
@@ -350,7 +352,48 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
   })
 
   row2.append(methSel, statusSel, latSel, pinFilterBtn, cmpBtn)
-  filterWrap.append(row1, row2)
+
+  const statusStrip = document.createElement('div')
+  statusStrip.className = 'row wrap'
+  statusStrip.setAttribute('aria-label', 'History status breakdown')
+  const updateStatusStrip = (list: HistoryEntry[]) => {
+    statusStrip.textContent = ''
+    if (list.length === 0) {
+      statusStrip.style.display = 'none'
+      return
+    }
+    statusStrip.style.display = ''
+    let c2xx = 0
+    let c3xx = 0
+    let c4xx = 0
+    let c5xx = 0
+    for (const item of list) {
+      const st = item.response.status
+      if (st >= 200 && st < 300) c2xx += 1
+      else if (st >= 300 && st < 400) c3xx += 1
+      else if (st >= 400 && st < 500) c4xx += 1
+      else c5xx += 1
+    }
+    statusStrip.append(createIcon('activity', 12))
+    const mkPill = (label: string, cls: string) => {
+      const b = document.createElement('span')
+      b.className = `badge ${cls}`
+      b.textContent = label
+      return b
+    }
+    statusStrip.append(mkPill(`2xx: ${c2xx}`, 'st-2xx'))
+    if (c3xx > 0) statusStrip.append(mkPill(`3xx: ${c3xx}`, 'st-3xx'))
+    statusStrip.append(mkPill(`4xx: ${c4xx}`, 'st-4xx'))
+    statusStrip.append(mkPill(`5xx: ${c5xx}`, 'st-5xx'))
+    const totalEl = document.createElement('span')
+    totalEl.className = 'mono muted'
+    totalEl.style.cssText = 'font-size:0.75rem;margin-inline-start:auto;'
+    totalEl.textContent = plural(list.length, 'run')
+    statusStrip.append(totalEl)
+  }
+  updateStatusStrip(entries)
+
+  filterWrap.append(row1, row2, statusStrip)
   root.append(filterWrap)
 
   const contentHost = document.createElement('div')
@@ -421,13 +464,11 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     cmpBtn.textContent = state.compareMode ? `Diff (${state.compareIds.length}/2)` : 'Compare 2 Runs'
 
     if (entries.length === 0) {
-      const empty = document.createElement('div')
-      empty.className = 'empty-state card'
-      const strong = document.createElement('strong')
-      strong.textContent = 'No requests sent yet'
-      const span = document.createElement('span')
-      span.textContent = 'Send any HTTP or GraphQL request to inspect, pin, diff, or save it here.'
-      empty.append(strong, span)
+      const empty = createEmptyStateGraphic('history', {
+        title: 'No request history yet',
+        subtitle: 'Every HTTP & GraphQL request is logged here with automatic secret redaction.'
+      })
+      empty.classList.add('card')
       contentHost.append(empty)
       return
     }
@@ -540,6 +581,10 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     listBox.style.cssText = 'max-block-size:210px;overflow:auto;'
 
     const shown = filtered.slice(0, 120)
+    const maxLatencyMs = Math.max(
+      1,
+      ...shown.map((e) => e.response.timing?.totalMs ?? 0)
+    )
     const compareCheckboxes: HTMLInputElement[] = []
     shown.forEach((h, idx) => {
       const isSelected = h.id === cur?.id
@@ -587,13 +632,16 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       nameEl.textContent = h.name || h.url
       nameEl.title = `${h.method} ${h.resolvedUrl || h.url}`
 
+      const totalMs = h.response.timing?.totalMs ?? 0
+      const sparkBar = createLatencySparkBar(totalMs, maxLatencyMs)
+
       const latEl = document.createElement('span')
       latEl.className = 'mono muted'
       latEl.style.fontSize = '0.75rem'
       latEl.style.flex = 'none'
-      latEl.textContent = `${h.response.timing?.totalMs ?? 0}ms`
+      latEl.textContent = `${totalMs}ms`
 
-      itemBtn.append(mBadge, stB, nameEl, latEl)
+      itemBtn.append(mBadge, stB, nameEl, sparkBar, latEl)
       itemBtn.addEventListener('click', () => {
         state.selectedId = h.id
         renderContent()
@@ -678,10 +726,12 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       const cpBtn = document.createElement('button')
       cpBtn.type = 'button'
       cpBtn.className = 'sm ghost'
-      cpBtn.textContent = 'Copy Body'
-      cpBtn.addEventListener('click', async () => {
-        await copyText(cur.response.body)
-        showToast('Response body copied', 'ok')
+      cpBtn.append(createIcon('copy', 12))
+      const cpTxt = document.createElement('span')
+      cpTxt.textContent = 'Copy Body'
+      cpBtn.append(cpTxt)
+      cpBtn.addEventListener('click', () => {
+        void copyWithFeedback(cpBtn, cur.response.body, 'Response body copied')
       })
 
       actRow.append(saveBtn, cpBtn)
@@ -738,6 +788,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       const nextPinned = entries.filter((e) => e.pinned).length
       pfLbl.textContent = nextPinned > 0 ? `Pinned (${nextPinned})` : 'Pinned'
       clearMenu.trigger.disabled = entries.length === 0
+      updateStatusStrip(entries)
       renderContent()
     }
   }

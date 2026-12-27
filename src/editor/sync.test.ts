@@ -1,5 +1,21 @@
 import { assert, mockEditorHost, test } from 'orca/testing'
 import {
+  classifyEnvTone,
+  createBenchmarkVisuals,
+  createDependencyDagSvg,
+  createEmptyStateGraphic,
+  createEnvDot,
+  createJwtAnatomyCard,
+  createLatencySparkBar,
+  createPassRateDonut,
+  createProtocolFlowDiagram,
+  createTimingMiniBar,
+  createTlsTimelineBar,
+  explainHttpStatus,
+  type EmptyGraphicKind,
+  type ProtocolDiagramKind
+} from '../shared/graphics'
+import {
   applyPathParams,
   createUndoHistory,
   extractPathParams,
@@ -10,6 +26,17 @@ import {
   serializeHttpDocument,
   toCurlCommand
 } from '../shared/http-parser'
+import {
+  createBrandMark,
+  createIcon,
+  createTabLabel,
+  formatShortcut,
+  type IconName
+} from '../shared/icons'
+import {
+  detectJwtInResponse,
+  renderInteractiveJsonTree
+} from '../shared/response-preview'
 import { startHttpEditorSession } from './sync'
 
 test('decodes .http document, edits request, and flushes valid .http text', async () => {
@@ -696,4 +723,471 @@ test('Wave 4 regression: duplicate-name top-insert + URL edit merge routes body 
   const warnMerged = mergeHttpDocuments(warnBase, warnOut, warnMine)
   assert.ok((warnMerged.parseWarnings?.length || 0) > 0)
   assert.ok(warnMerged.parseWarnings!.some((w) => w.includes('oauth2')))
+})
+
+interface MinimalMockNode {
+  tagName: string
+  namespaceURI?: string
+  attributes: Record<string, string>
+  children: MinimalMockNode[]
+  childNodes: MinimalMockNode[]
+  style: Record<string, string>
+  dataset: Record<string, string>
+  className: string
+  classList: {
+    add: (...names: string[]) => void
+    remove: (...names: string[]) => void
+    contains: (name: string) => boolean
+    toggle: (name: string, force?: boolean) => boolean
+  }
+  textContent: string
+  title: string
+  type: string
+  value: string
+  placeholder: string
+  disabled: boolean
+  setAttribute: (k: string, v: string) => void
+  getAttribute: (k: string) => string | null
+  append: (...nodes: (MinimalMockNode | string)[]) => void
+  prepend: (...nodes: (MinimalMockNode | string)[]) => void
+  addEventListener: (_type: string, _fn: unknown) => void
+  readonly childElementCount: number
+}
+
+function createMinimalNode(tag: string, ns?: string): MinimalMockNode {
+  const attrs: Record<string, string> = {}
+  const kids: MinimalMockNode[] = []
+  let cls = ''
+  let txt = ''
+  const syncCls = (next: string) => {
+    cls = next.trim()
+    attrs['class'] = cls
+  }
+  const node: MinimalMockNode = {
+    tagName: tag.toUpperCase(),
+    ...(ns ? { namespaceURI: ns } : {}),
+    attributes: attrs,
+    children: kids,
+    childNodes: kids,
+    style: {},
+    dataset: {},
+    get className() {
+      return cls
+    },
+    set className(v: string) {
+      syncCls(v)
+    },
+    classList: {
+      add(...names: string[]) {
+        const set = new Set(cls.split(/\s+/).filter(Boolean))
+        for (const n of names) if (n) set.add(n)
+        syncCls([...set].join(' '))
+      },
+      remove(...names: string[]) {
+        const rem = new Set(names)
+        syncCls(cls.split(/\s+/).filter((c) => c && !rem.has(c)).join(' '))
+      },
+      contains(name: string) {
+        return cls.split(/\s+/).includes(name)
+      },
+      toggle(name: string, force?: boolean) {
+        const has = this.contains(name)
+        const shouldHave = force !== undefined ? force : !has
+        if (shouldHave) this.add(name)
+        else this.remove(name)
+        return shouldHave
+      }
+    },
+    get textContent(): string {
+      if (kids.length === 0) return txt
+      return txt + kids.map((k) => k.textContent).join('')
+    },
+    set textContent(v: string) {
+      kids.length = 0
+      txt = String(v ?? '')
+    },
+    title: '',
+    type: '',
+    value: '',
+    placeholder: '',
+    disabled: false,
+    setAttribute(k: string, v: string) {
+      attrs[k] = String(v)
+      if (k === 'class') cls = String(v)
+    },
+    getAttribute(k: string) {
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null
+    },
+    append(...nodes: (MinimalMockNode | string)[]) {
+      for (const n of nodes) {
+        if (typeof n === 'string') {
+          const t = createMinimalNode('#text')
+          t.textContent = n
+          kids.push(t)
+        } else if (n.tagName === '#FRAGMENT') {
+          kids.push(...n.children)
+          n.children.length = 0
+        } else {
+          kids.push(n)
+        }
+      }
+    },
+    prepend(...nodes: (MinimalMockNode | string)[]) {
+      const toAdd: MinimalMockNode[] = []
+      for (const n of nodes) {
+        if (typeof n === 'string') {
+          const t = createMinimalNode('#text')
+          t.textContent = n
+          toAdd.push(t)
+        } else if (n.tagName === '#FRAGMENT') {
+          toAdd.push(...n.children)
+          n.children.length = 0
+        } else {
+          toAdd.push(n)
+        }
+      }
+      kids.unshift(...toAdd)
+    },
+    addEventListener() {
+      // no-op for headless structural tests
+    },
+    get childElementCount() {
+      return kids.filter((k) => !k.tagName.startsWith('#')).length
+    }
+  }
+  return node
+}
+
+function collectNodes(root: MinimalMockNode, pred: (n: MinimalMockNode) => boolean): MinimalMockNode[] {
+  const out: MinimalMockNode[] = []
+  const walk = (n: MinimalMockNode) => {
+    if (pred(n)) out.push(n)
+    for (const c of n.children) walk(c)
+  }
+  walk(root)
+  return out
+}
+
+function withMinimalDom<T>(fn: () => T): T {
+  const g = globalThis as unknown as { document?: unknown }
+  const prevDoc = g.document
+  g.document = {
+    createElement: (tag: string) => createMinimalNode(tag),
+    createElementNS: (ns: string, tag: string) => createMinimalNode(tag, ns),
+    createDocumentFragment: () => createMinimalNode('#fragment'),
+    createTextNode: (text: string) => {
+      const n = createMinimalNode('#text')
+      n.textContent = text
+      return n
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    if (prevDoc === undefined) delete g.document
+    else g.document = prevDoc
+  }
+}
+
+function makeTestJwt(header: Record<string, unknown>, payload: Record<string, unknown>, sig = 'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'): string {
+  const b64u = (obj: Record<string, unknown>) =>
+    btoa(JSON.stringify(obj)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+  return `${b64u(header)}.${b64u(payload)}.${sig}`
+}
+
+test('v2.0.1 icons.ts: all 88 icons, createBrandMark, createTabLabel, and formatShortcut', () => {
+  const allIconNames: IconName[] = [
+    'undo', 'redo', 'close', 'chevronRight', 'chevronDown', 'chevronUp', 'check', 'statusOk',
+    'statusErr', 'moreHorizontal', 'sparkle', 'sparkles', 'shieldCheck', 'eye', 'eyeOff', 'help',
+    'refresh', 'plus', 'arrowUp', 'arrowDown', 'arrowRight', 'arrowLeft', 'arrowLeftRight',
+    'search', 'spinner', 'lock', 'alert', 'key', 'shield', 'terminal', 'folder', 'folderOpen',
+    'file', 'fileCheck', 'pin', 'filter', 'radio', 'table', 'command', 'certificate', 'download',
+    'upload', 'layers', 'copy', 'code', 'play', 'alertTriangle', 'checkCircle', 'xCircle',
+    'unlock', 'globe', 'clock', 'server', 'sliders', 'list', 'braces', 'brackets', 'flask',
+    'gitCompare', 'gauge', 'bookOpen', 'zap', 'activity', 'cookie', 'webhook', 'proxy', 'send',
+    'splitHorizontal', 'splitVertical', 'maximize', 'tree', 'hash', 'compass', 'trash', 'edit',
+    'externalLink', 'info', 'bug', 'rocket', 'cpu', 'database', 'wifi', 'plug', 'cloud',
+    'graphql', 'grpc', 'mcp', 'http'
+  ]
+  assert.equal(new Set(allIconNames).size, 88)
+
+  withMinimalDom(() => {
+    for (const name of allIconNames) {
+      const svg = createIcon(name, 14) as unknown as MinimalMockNode
+      assert.equal(svg.tagName, 'SVG', `Icon ${name} must return <svg>`)
+      assert.equal(svg.getAttribute('viewBox'), '0 0 16 16')
+      assert.equal(svg.getAttribute('aria-hidden'), 'true')
+      assert.ok(svg.children.length > 0, `Icon ${name} must have >=1 <path>`)
+      assert.equal(svg.classList.contains('as-spin'), name === 'spinner')
+    }
+
+    const brand = createBrandMark(24) as unknown as MinimalMockNode
+    assert.equal(brand.tagName, 'SVG')
+    assert.equal(brand.getAttribute('viewBox'), '0 0 32 32')
+    assert.equal(brand.getAttribute('width'), '24')
+    assert.equal(brand.classList.contains('as-brand-mark'), true)
+    assert.ok(brand.children.length >= 5)
+
+    const tabFrag = createTabLabel('code', 'Body', 3) as unknown as MinimalMockNode
+    assert.equal(tabFrag.children.length, 3)
+    assert.equal(tabFrag.children[1].textContent, 'Body')
+    assert.equal(tabFrag.children[2].textContent, '3')
+  })
+
+  // formatShortcut adapts cleanly to non-Mac vs Mac platform strings
+  const navDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { platform: 'Win32', userAgent: 'Windows' }
+    })
+    assert.equal(formatShortcut('Mod+K'), 'Ctrl+K')
+    assert.equal(formatShortcut('Mod+Shift+Enter'), 'Ctrl+Shift+Enter')
+    assert.equal(formatShortcut('Mod+?'), 'Ctrl+?')
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { platform: 'MacIntel', userAgent: 'Macintosh' }
+    })
+    assert.equal(formatShortcut('Mod+K'), '⌘K')
+    assert.equal(formatShortcut('Mod+Shift+Enter'), '⌘⇧↵')
+  } finally {
+    if (navDesc) Object.defineProperty(globalThis, 'navigator', navDesc)
+  }
+})
+
+test('v2.0.1 graphics.ts: env tones, HTTP status explainer, telemetry/benchmark/DAG/JWT/empty/protocol visuals', () => {
+  // 1. classifyEnvTone
+  assert.equal(classifyEnvTone('prod'), 'prod')
+  assert.equal(classifyEnvTone('us-production'), 'prod')
+  assert.equal(classifyEnvTone('api.live'), 'prod')
+  assert.equal(classifyEnvTone('staging'), 'staging')
+  assert.equal(classifyEnvTone('preprod-eu'), 'staging')
+  assert.equal(classifyEnvTone('uat'), 'staging')
+  assert.equal(classifyEnvTone('dev'), 'dev')
+  assert.equal(classifyEnvTone('demo'), 'dev')
+  assert.equal(classifyEnvTone('local-sandbox'), 'dev')
+  assert.equal(classifyEnvTone('default'), 'default')
+  assert.equal(classifyEnvTone(''), 'default')
+
+  // 2. explainHttpStatus across 2xx / 3xx / 4xx / 5xx / 0
+  assert.equal(explainHttpStatus(200).severity, '2xx')
+  assert.equal(explainHttpStatus(201).title, 'Created')
+  assert.equal(explainHttpStatus(302).severity, '3xx')
+  assert.equal(explainHttpStatus(401).severity, '4xx')
+  assert.equal(explainHttpStatus(401).title, 'Unauthorized')
+  assert.equal(explainHttpStatus(429).severity, '4xx')
+  assert.equal(explainHttpStatus(500).severity, '5xx')
+  assert.equal(explainHttpStatus(503).severity, '5xx')
+  assert.equal(explainHttpStatus(0).severity, '5xx')
+  assert.equal(explainHttpStatus(299).severity, '2xx')
+  assert.equal(explainHttpStatus(399).severity, '3xx')
+  assert.equal(explainHttpStatus(499).severity, '4xx')
+  assert.equal(explainHttpStatus(599).severity, '5xx')
+
+  withMinimalDom(() => {
+    const dot = createEnvDot('production') as unknown as MinimalMockNode
+    assert.equal(dot.classList.contains('env-dot-prod'), true)
+
+    // 3. Timing mini bar
+    const mini = createTimingMiniBar({
+      dnsMs: 5,
+      tcpMs: 10,
+      tlsMs: 15,
+      ttfbMs: 50,
+      downloadMs: 8,
+      totalMs: 88
+    }) as unknown as MinimalMockNode
+    assert.equal(mini.tagName, 'SVG')
+    assert.equal(mini.getAttribute('viewBox'), '0 0 48 10')
+    assert.ok(collectNodes(mini, (n) => n.tagName === 'RECT').length >= 6)
+
+    // 4. TLS validity timeline bar (healthy + expired)
+    const tlsOk = createTlsTimelineBar({
+      subject: 'CN=api.example.com',
+      issuer: 'CN=Demo CA',
+      validFrom: '2026-01-01T00:00:00Z',
+      validTo: '2027-01-01T00:00:00Z',
+      daysRemaining: 120,
+      protocol: 'TLSv1.3',
+      cipher: 'TLS_AES_256_GCM_SHA384',
+      sans: ['DNS:api.example.com'],
+      authorized: true
+    }) as unknown as MinimalMockNode
+    assert.ok(tlsOk.textContent.includes('120d left'))
+    assert.ok(tlsOk.textContent.includes('TLSv1.3'))
+
+    const tlsExp = createTlsTimelineBar({
+      subject: 'CN=expired.test',
+      issuer: 'CN=CA',
+      validTo: '2024-01-01T00:00:00Z',
+      daysRemaining: -14,
+      protocol: 'TLSv1.2',
+      cipher: 'AES',
+      sans: [],
+      authorized: false
+    }) as unknown as MinimalMockNode
+    assert.ok(tlsExp.textContent.includes('Expired 14d ago'))
+    assert.ok(tlsExp.textContent.includes('Unverified'))
+
+    // 5. Benchmark visuals w/ baseline delta
+    const baseBench = {
+      url: 'https://api.test/orders',
+      method: 'GET',
+      totalRequests: 20,
+      concurrency: 4,
+      okCount: 20,
+      errorCount: 0,
+      durationMs: 400,
+      rps: 50,
+      minMs: 10,
+      avgMs: 25,
+      p50Ms: 20,
+      p95Ms: 40,
+      p99Ms: 50,
+      maxMs: 60,
+      statusCounts: { '200': 20 },
+      histogram: [
+        { bucketLabel: '10-30ms', minMs: 10, maxMs: 30, count: 14 },
+        { bucketLabel: '30-60ms', minMs: 30, maxMs: 60, count: 6 }
+      ]
+    }
+    const curBench = {
+      ...baseBench,
+      rps: 80,
+      p50Ms: 12,
+      p95Ms: 24,
+      statusCounts: { '200': 19, '500': 1 }
+    }
+    const benchEl = createBenchmarkVisuals(curBench, baseBench) as unknown as MinimalMockNode
+    assert.equal(
+      collectNodes(benchEl, (n) => n.tagName === 'SVG' && n.classList.contains('bench-chart-svg')).length,
+      2
+    )
+    assert.ok(benchEl.textContent.includes('faster'))
+    assert.ok(benchEl.textContent.includes('higher'))
+    assert.ok(benchEl.textContent.includes('2xx: 19'))
+    assert.ok(benchEl.textContent.includes('5xx: 1'))
+
+    // 6. Pass-rate donut + latency spark bar
+    const donut = createPassRateDonut(3, 1, 1) as unknown as MinimalMockNode
+    assert.equal(donut.tagName, 'SVG')
+    assert.ok(donut.textContent.includes('60%'))
+    const emptyDonut = createPassRateDonut(0, 0, 0) as unknown as MinimalMockNode
+    assert.ok(emptyDonut.textContent.includes('—'))
+    const spark = createLatencySparkBar(250, 1000) as unknown as MinimalMockNode
+    assert.equal(spark.classList.contains('spark-bar'), true)
+
+    // 7. Dependency DAG SVG + >30-node cap
+    const dagNodes = Array.from({ length: 35 }, (_, i) => ({
+      id: `req-${i}`,
+      index: i,
+      name: `Step ${i + 1}`,
+      method: i % 2 === 0 ? 'GET' : 'POST',
+      status: (i === 0 ? 'pass' : 'pending') as 'pass' | 'pending'
+    }))
+    const dagEdges = [
+      { from: 0, to: 1, vars: ['orderId'] },
+      { from: 1, to: 2, vars: ['token', 'traceId'] }
+    ]
+    const dagEl = createDependencyDagSvg(dagNodes, dagEdges) as unknown as MinimalMockNode
+    const dagSvg = collectNodes(dagEl, (n) => n.tagName === 'SVG')[0]
+    assert.ok(dagSvg, 'Expected DAG SVG')
+    assert.ok(dagEl.textContent.includes('{{orderId}}'))
+    assert.ok(dagEl.textContent.includes('Showing first 30 of 35 requests'))
+
+    // 8. JWT Anatomy Card
+    const jwtStr = makeTestJwt(
+      { alg: 'HS256', typ: 'JWT' },
+      { sub: 'ada', iss: 'https://auth.test', exp: Math.floor(Date.now() / 1000) + 1800 }
+    )
+    const jwtCard = createJwtAnatomyCard(
+      {
+        header: { alg: 'HS256', typ: 'JWT' },
+        payload: { sub: 'ada', iss: 'https://auth.test', exp: Math.floor(Date.now() / 1000) + 1800 },
+        signature: 'SflKxwRJSMeKKF2QT4'
+      },
+      jwtStr
+    ) as unknown as MinimalMockNode
+    assert.equal(collectNodes(jwtCard, (n) => n.classList.contains('jwt-ribbon')).length, 1)
+    assert.ok(jwtCard.textContent.includes('Valid'))
+    assert.ok(jwtCard.textContent.includes('ada'))
+
+    // 9. All 6 Empty State Graphics
+    const emptyKinds: EmptyGraphicKind[] = ['workspace', 'response', 'history', 'streams', 'proxy', 'schema']
+    for (const kind of emptyKinds) {
+      const el = createEmptyStateGraphic(kind, {
+        title: `Empty ${kind}`,
+        subtitle: `Subtitle for ${kind}`,
+        actions: [{ label: 'Action', primary: true, onClick: () => {} }]
+      }) as unknown as MinimalMockNode
+      assert.equal(collectNodes(el, (n) => n.tagName === 'SVG' && n.classList.contains('empty-svg')).length, 1)
+      assert.ok(el.textContent.includes(`Empty ${kind}`))
+    }
+
+    // 10. All 6 Protocol Flow Diagrams
+    const protoKinds: ProtocolDiagramKind[] = ['http-auth', 'graphql', 'grpc', 'mcp', 'proxy', 'security']
+    for (const kind of protoKinds) {
+      const svg = createProtocolFlowDiagram(kind) as unknown as MinimalMockNode
+      assert.equal(svg.tagName, 'SVG')
+      assert.equal(svg.classList.contains('protocol-flow-svg'), true)
+      assert.ok(svg.children.length >= 3, `Protocol diagram ${kind} must render nodes`)
+    }
+  })
+})
+
+test('v2.0.1 response-preview.ts: detectJwtInResponse and renderInteractiveJsonTree safe CSS swatch guard', () => {
+  const futureExp = Math.floor(Date.now() / 1000) + 3600
+  const validJwt = makeTestJwt({ alg: 'HS256', typ: 'JWT' }, { sub: 'usr_1', exp: futureExp })
+
+  // 1. Detects JWT in Authorization header
+  const fromHdr = detectJwtInResponse('{"ok":true}', { Authorization: `Bearer ${validJwt}` })
+  assert.ok(fromHdr)
+  assert.equal(fromHdr!.source, 'header:Authorization')
+  assert.equal(fromHdr!.decoded.alg, 'HS256')
+  assert.equal(fromHdr!.decoded.expired, false)
+
+  // 2. Detects JWT in nested JSON body
+  const fromNested = detectJwtInResponse(JSON.stringify({ data: { session: { access_token: validJwt } } }))
+  assert.ok(fromNested)
+  assert.equal(fromNested!.source, '$.data.session.access_token')
+  assert.equal(fromNested!.token, validJwt)
+
+  // 3. Rejects malformed / non-JWT base64 strings and stays safe on huge/non-JSON payloads
+  assert.equal(detectJwtInResponse('not.a.jwt'), null)
+  const fakeNoAlg = makeTestJwt({ foo: 'bar' }, { sub: 'x' })
+  assert.equal(detectJwtInResponse(JSON.stringify({ token: fakeNoAlg })), null)
+  assert.equal(detectJwtInResponse('<html><body>plain html</body></html>'), null)
+  assert.equal(detectJwtInResponse('{"big":"' + 'a'.repeat(520_000) + '"}'), null)
+
+  // 4. renderInteractiveJsonTree: renders valid swatches, rejects CSS injection strings, handles invalid JSON
+  withMinimalDom(() => {
+    const sample = JSON.stringify({
+      goodHex: '#2563eb',
+      goodRgb: 'rgb(20, 120, 220)',
+      goodHsl: 'hsl(210, 80%, 50%)',
+      evilCss: '#2563eb; background-image: url(https://evil.test/x)',
+      evilExpr: 'expression(alert(1))',
+      ts: '2026-06-01T12:00:00Z',
+      link: 'https://api.example.com/v1/orders'
+    })
+    const tree = renderInteractiveJsonTree(sample, {
+      onCopyPath: () => {},
+      onAddCapture: () => {},
+      onAddAssert: () => {},
+      onOpenUrl: () => {}
+    }) as unknown as MinimalMockNode
+
+    const swatches = collectNodes(tree, (n) => n.classList.contains('jt-swatch'))
+    assert.equal(swatches.length, 3, 'Only the 3 strict hex/rgb/hsl colors should render swatches')
+    assert.deepEqual(
+      swatches.map((s) => s.style.backgroundColor),
+      ['#2563eb', 'rgb(20, 120, 220)', 'hsl(210, 80%, 50%)']
+    )
+    assert.equal(collectNodes(tree, (n) => n.classList.contains('jt-meta-pill')).length, 1)
+    assert.equal(collectNodes(tree, (n) => n.classList.contains('jt-url-btn')).length, 1)
+
+    const badTree = renderInteractiveJsonTree('{invalid json') as unknown as MinimalMockNode
+    assert.ok(badTree.textContent.includes('not valid JSON'))
+  })
 })

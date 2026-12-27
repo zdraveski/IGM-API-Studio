@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package acme.orders.v1;
+
+// Acme Orders gRPC service showcasing all four gRPC streaming modes:
+// Unary, Server Streaming, Client Streaming, and Bidirectional Streaming.
+service OrderService {
+  // Unary RPC: fetch a single order by ID.
+  rpc GetOrder (GetOrderRequest) returns (Order);
+
+  // Server Streaming RPC: stream matching orders for a status filter.
+  rpc ListOrders (ListOrdersRequest) returns (stream Order);
+
+  // Client Streaming RPC: upload a batch of orders and receive a summary.
+  rpc UploadOrders (stream CreateOrderRequest) returns (UploadOrdersSummary);
+
+  // Bidirectional Streaming RPC: subscribe to live order updates and send acks/commands.
+  rpc WatchOrderStream (stream WatchOrderCommand) returns (stream WatchOrderEvent);
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_PENDING = 1;
+  ORDER_STATUS_CONFIRMED = 2;
+  ORDER_STATUS_SHIPPED = 3;
+  ORDER_STATUS_CANCELLED = 4;
+}
+
+message OrderItem {
+  string sku = 1;
+  int32 quantity = 2;
+  int64 unit_price_cents = 3;
+}
+
+message Order {
+  string id = 1;
+  OrderStatus status = 2;
+  string customer_email = 3;
+  string currency = 4;
+  int64 total_cents = 5;
+  repeated OrderItem items = 6;
+  map<string, string> metadata = 7;
+  string created_at = 8;
+}
+
+message GetOrderRequest {
+  string id = 1;
+}
+
+message ListOrdersRequest {
+  OrderStatus status = 1;
+  int32 limit = 2;
+}
+
+message CreateOrderRequest {
+  string request_id = 1;
+  string customer_email = 2;
+  string currency = 3;
+  repeated OrderItem items = 4;
+}
+
+message UploadOrdersSummary {
+  int32 accepted_count = 1;
+  int64 total_cents = 2;
+  repeated string order_ids = 3;
+}
+
+message WatchOrderCommand {
+  string order_id = 1;
+  string action = 2;
+}
+
+message WatchOrderEvent {
+  string order_id = 1;
+  OrderStatus status = 2;
+  string detail = 3;
+  string occurred_at = 4;
+}

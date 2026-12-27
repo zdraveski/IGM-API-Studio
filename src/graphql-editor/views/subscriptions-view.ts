@@ -1,10 +1,11 @@
 import '../../protocol'
 import { tryFormatJson } from '../../shared/diff'
-import { createIcon } from '../../shared/icons'
+import { createEmptyStateGraphic } from '../../shared/graphics'
+import { createIcon, type IconName } from '../../shared/icons'
 import { renderHighlightedJson } from '../../shared/json-highlight'
-import { copyText, showToast } from '../../shared/styles'
+import { showToast } from '../../shared/styles'
 import type { AuthConfig, GraphqlSubEvent } from '../../shared/types'
-import { debounce, plural, renderTruncationNotice } from '../../shared/ui-components'
+import { copyWithFeedback, debounce, plural, renderTruncationNotice } from '../../shared/ui-components'
 
 export type { GraphqlSubEvent }
 
@@ -232,20 +233,24 @@ export async function stopGraphqlSubscription(
   }
 }
 
-function badgeForSubKind(kind: GraphqlSubEvent['kind']): { className: string; label: string } {
+function badgeForSubKind(kind: GraphqlSubEvent['kind']): {
+  className: string
+  label: string
+  icon: IconName
+} {
   switch (kind) {
     case 'next':
-      return { className: 'st-2xx', label: 'NEXT' }
+      return { className: 'st-2xx', label: 'NEXT', icon: 'arrowLeft' }
     case 'connected':
-      return { className: 'st-3xx', label: 'CONNECTED' }
+      return { className: 'st-3xx', label: 'CONNECTED', icon: 'zap' }
     case 'connecting':
-      return { className: 'm-HEAD', label: 'CONNECTING' }
+      return { className: 'm-HEAD', label: 'CONNECTING', icon: 'radio' }
     case 'complete':
-      return { className: 'm-PUT', label: 'COMPLETE' }
+      return { className: 'm-PUT', label: 'COMPLETE', icon: 'checkCircle' }
     case 'error':
-      return { className: 'st-5xx', label: 'ERROR' }
+      return { className: 'st-5xx', label: 'ERROR', icon: 'alertTriangle' }
     case 'closed':
-      return { className: 'm-HEAD', label: 'CLOSED' }
+      return { className: 'm-HEAD', label: 'CLOSED', icon: 'xCircle' }
   }
 }
 
@@ -346,12 +351,11 @@ export function renderGraphqlSubscriptionsView(
   const cpTxt = document.createElement('span')
   cpTxt.textContent = 'Copy All'
   copyAllBtn.append(cpTxt)
-  copyAllBtn.addEventListener('click', async () => {
+  copyAllBtn.addEventListener('click', () => {
     const dump = state.events
       .map((e) => `[${new Date(e.timestamp).toISOString()}] ${e.kind.toUpperCase()} ${e.data || e.error || ''}`)
       .join('\n')
-    await copyText(dump)
-    showToast(`Copied ${plural(state.events.length, 'subscription event')}`, 'ok')
+    void copyWithFeedback(copyAllBtn, dump, `Copied ${plural(state.events.length, 'subscription event')}`)
   })
 
   const clearBtn = document.createElement('button')
@@ -371,7 +375,10 @@ export function renderGraphqlSubscriptionsView(
     stBadge.textContent = ''
     if (state.status === 'connected') {
       stBadge.className = 'badge st-2xx'
-      stBadge.append(createIcon('radio', 12))
+      const pulse = document.createElement('span')
+      pulse.className = 'live-pulse-dot'
+      pulse.setAttribute('aria-hidden', 'true')
+      stBadge.append(pulse)
       const t = document.createElement('span')
       t.textContent = 'Connected (graphql-transport-ws)'
       stBadge.append(t)
@@ -455,7 +462,10 @@ export function renderGraphqlSubscriptionsView(
     const bInfo = badgeForSubKind(ev.kind)
     const b = document.createElement('span')
     b.className = `badge ${bInfo.className}`
-    b.textContent = bInfo.label
+    b.append(createIcon(bInfo.icon, 11))
+    const bTxt = document.createElement('span')
+    bTxt.textContent = bInfo.label
+    b.append(bTxt)
 
     const timeEl = document.createElement('span')
     timeEl.className = 'mono muted grow'
@@ -470,10 +480,10 @@ export function renderGraphqlSubscriptionsView(
       cpBtn.type = 'button'
       cpBtn.className = 'sm ghost'
       cpBtn.setAttribute('aria-label', 'Copy event payload')
+      cpBtn.title = 'Copy event payload'
       cpBtn.append(createIcon('copy', 12))
-      cpBtn.addEventListener('click', async () => {
-        await copyText(payloadStr)
-        showToast('Event payload copied', 'ok')
+      cpBtn.addEventListener('click', () => {
+        void copyWithFeedback(cpBtn, payloadStr, 'Event payload copied')
       })
       rowHead.append(cpBtn)
     }
@@ -507,21 +517,35 @@ export function renderGraphqlSubscriptionsView(
     const filtered = baseList.filter((ev) => matchesSubEventFilter(ev, q))
 
     if (filtered.length === 0) {
-      const empty = document.createElement('div')
-      empty.className = 'empty-state card'
-      empty.dataset.emptySubFeed = 'true'
       if (state.events.length === 0) {
-        const strong = document.createElement('strong')
-        strong.textContent = isLive ? 'Listening for subscription events…' : 'No subscription events yet'
-        const desc = document.createElement('span')
-        desc.textContent = isLive
-          ? `Connected over graphql-transport-ws to ${state.endpointUrl}. Incoming next/error/complete frames appear live here.`
-          : 'Write a subscription { ... } operation and click Subscribe to stream real-time GraphQL events.'
-        empty.append(strong, desc)
+        const empty = createEmptyStateGraphic('streams', {
+          title: isLive ? 'Listening for subscription events…' : 'No subscription events yet',
+          subtitle: isLive
+            ? `Connected over graphql-transport-ws to ${state.endpointUrl}. Incoming next, error, and complete frames appear live here.`
+            : 'Write a subscription { ... } operation and click Subscribe to stream real-time GraphQL events.',
+          ...(!isLive && !getIsStarting() && opts.onStart
+            ? {
+                actions: [
+                  {
+                    label: 'Subscribe',
+                    icon: 'zap',
+                    primary: true,
+                    onClick: () => opts.onStart?.()
+                  }
+                ]
+              }
+            : {})
+        })
+        empty.classList.add('card')
+        empty.dataset.emptySubFeed = 'true'
+        feedEl.append(empty)
       } else {
+        const empty = document.createElement('div')
+        empty.className = 'empty-state card'
+        empty.dataset.emptySubFeed = 'true'
         empty.textContent = `No subscription events matching "${state.filterText}".`
+        feedEl.append(empty)
       }
-      feedEl.append(empty)
       return
     }
 

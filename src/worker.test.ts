@@ -24,10 +24,7 @@ import {
 } from './shared/dataset-runner'
 import { diffLines } from './shared/diff'
 import {
-  applyPathParams,
-  extractPathParams,
   parseHttpDocument,
-  resolveEffectiveAuth,
   resolveTemplate,
   serializeHttpDocument,
   toCurlCommand
@@ -107,9 +104,7 @@ import {
 import { parseSimpleYaml } from './shared/yaml-parser'
 import * as workerModule from './worker'
 import {
-  buildDigestAuthHeader,
   decodeJwtToken,
-  parseDigestChallenge,
   sha256Hex,
   signAwsSigV4,
   signJwtToken,
@@ -11381,4 +11376,62 @@ X-Safe-Sig: {{$hmac sha256 {{HMAC_SIGN_KEY}} api_key=RAW_HMAC_PAYLOAD_KEY}}
   assert.ok(sanitized.includes('<a>j</a>') && sanitized.includes('<a>v</a>'), sanitized)
   const unclosedIframe = buildSandboxedPreviewSrcdoc('<iframe/srcdoc="<script>alert(1)</script>">', false)
   assert.ok(!/srcdoc\s*=/i.test(unclosedIframe) && !/<iframe/i.test(unclosedIframe), unclosedIframe)
+})
+
+test('v2.0.1 regression: safeWriteWorkspaceFile allows .proto while keeping traversal, ADS, DOS reserved, and unsafe-ext guards intact', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-proto-write-'))
+  try {
+    // 1. Allows .proto cleanly (e.g. sandbox/orders.proto from Launch Full Sandbox)
+    const protoRel = safeWriteWorkspaceFile(
+      tmpRoot,
+      'sandbox/orders.proto',
+      'syntax = "proto3";\npackage acme.orders.v1;\n',
+      true
+    )
+    assert.equal(protoRel, 'sandbox/orders.proto')
+    assert.equal(fs.existsSync(path.join(tmpRoot, 'sandbox', 'orders.proto')), true)
+
+    // 2. Non-overwriting collision appends -2.proto cleanly
+    const protoRel2 = safeWriteWorkspaceFile(
+      tmpRoot,
+      'sandbox/orders.proto',
+      'syntax = "proto3";\n',
+      false
+    )
+    assert.equal(protoRel2, 'sandbox/orders-2.proto')
+
+    // 3. Still neutralizes executable / script extensions to .http
+    assert.equal(
+      safeWriteWorkspaceFile(tmpRoot, 'sandbox/dropper.exe', 'noop', true),
+      'sandbox/dropper.exe.http'
+    )
+    assert.equal(
+      safeWriteWorkspaceFile(tmpRoot, 'sandbox/run.sh', 'echo hi', true),
+      'sandbox/run.sh.http'
+    )
+
+    // 4. Still blocks Windows NTFS ADS ':', reserved DOS names (NUL, CON, PRN, AUX), and traversal
+    assert.throws(
+      () => safeWriteWorkspaceFile(tmpRoot, 'sandbox/orders.proto:hidden', 'x', true),
+      /":"|relative|workspace/i
+    )
+    assert.throws(
+      () => safeWriteWorkspaceFile(tmpRoot, 'sandbox/NUL.proto', 'x', true),
+      /reserved device name/i
+    )
+    assert.throws(
+      () => safeWriteWorkspaceFile(tmpRoot, 'CON', 'x', true),
+      /reserved device name/i
+    )
+    assert.throws(
+      () => safeWriteWorkspaceFile(tmpRoot, '../escape.proto', 'x', true),
+      /outside workspace|workspace/i
+    )
+    assert.throws(
+      () => safeWriteWorkspaceFile(tmpRoot, 'sandbox/a/../../escape.proto', 'x', true),
+      /outside workspace|workspace/i
+    )
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+  }
 })

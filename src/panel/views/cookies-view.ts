@@ -1,8 +1,9 @@
 import '../../protocol'
 import { createIcon } from '../../shared/icons'
-import { copyText, showToast } from '../../shared/styles'
+import { showToast } from '../../shared/styles'
 import type { CookieEntry } from '../../shared/types'
 import {
+  copyWithFeedback,
   createIconButton,
   debounce,
   nextUid,
@@ -187,6 +188,7 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
 
     const fHead = document.createElement('div')
     fHead.className = 'row'
+    fHead.append(createIcon('cookie', 14))
     const fTitle = document.createElement('strong')
     fTitle.className = 'grow'
     fTitle.style.fontSize = '0.78rem'
@@ -396,11 +398,29 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
   const renderGroups = () => {
     listHost.textContent = ''
     if (cookies.length === 0) {
-      const empty = document.createElement('span')
-      empty.className = 'muted'
-      empty.style.fontSize = '0.76rem'
-      empty.textContent =
-        'No cookies stored yet. Send requests that return Set-Cookie headers or click Add Cookie above.'
+      const empty = document.createElement('div')
+      empty.className = 'empty-state empty-illustrated card'
+      empty.append(createIcon('cookie', 24))
+      const title = document.createElement('strong')
+      title.className = 'empty-title'
+      title.textContent = 'No cookies stored yet'
+      const sub = document.createElement('p')
+      sub.className = 'empty-subtitle'
+      sub.textContent =
+        'Send requests that return Set-Cookie headers or add a cookie manually to inspect and reuse session state.'
+      const addEmptyBtn = document.createElement('button')
+      addEmptyBtn.type = 'button'
+      addEmptyBtn.className = 'sm'
+      addEmptyBtn.disabled = state.busy
+      addEmptyBtn.append(createIcon('plus', 12))
+      const addEmptyTxt = document.createElement('span')
+      addEmptyTxt.textContent = 'Add Cookie'
+      addEmptyBtn.append(addEmptyTxt)
+      addEmptyBtn.addEventListener('click', () => {
+        openCreateForm(state)
+        opts.onRequestRerender()
+      })
+      empty.append(title, sub, addEmptyBtn)
       listHost.append(empty)
       return
     }
@@ -475,6 +495,7 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
         const topLine = document.createElement('div')
         topLine.className = 'row wrap'
         topLine.style.gap = '4px'
+        topLine.append(createIcon('cookie', 12))
         const nameEl = document.createElement('code')
         nameEl.className = 'mono'
         nameEl.style.fontWeight = '600'
@@ -497,13 +518,19 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
         if (c.secure) {
           const sb = document.createElement('span')
           sb.className = 'badge st-2xx'
-          sb.textContent = 'Secure'
+          sb.append(createIcon('lock', 11))
+          const sbTxt = document.createElement('span')
+          sbTxt.textContent = 'Secure'
+          sb.append(sbTxt)
           metaLine.append(sb)
         }
         if (c.httpOnly) {
           const hb = document.createElement('span')
           hb.className = 'badge m-PUT'
-          hb.textContent = 'HttpOnly'
+          hb.append(createIcon('lock', 11))
+          const hbTxt = document.createElement('span')
+          hbTxt.textContent = 'HttpOnly'
+          hb.append(hbTxt)
           metaLine.append(hb)
         }
         if (c.hostOnly) {
@@ -519,9 +546,8 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
           icon: 'copy',
           label: `Copy value of ${c.name}`,
           title: 'Copy cookie value',
-          onClick: async () => {
-            await copyText(c.value)
-            showToast(`Copied value for ${c.name}`, 'ok')
+          onClick: () => {
+            void copyWithFeedback(cpValBtn, c.value, `Copied value for ${c.name}`)
           }
         })
 
