@@ -2,6 +2,21 @@
 
 All notable changes to API Studio for Orca are documented in this file.
 
+## [2.0.1] - 2026-12-28
+
+### Added — UI/UX Craft, Live Telemetry & Interactive Guide Hub
+- **88-Icon SVG System & Inline Brand Mark:** Replaced raw text glyphs across tabs, toolbars, protocol switchers, and the Workspace Tree with a cohesive zero-dependency 16×16 stroke SVG icon set (`src/shared/icons.ts`), inline `{ ⚡ • }` Brand Mark in the sidebar header and Guide Hub, tactile copy feedback, and 6 duotone vector empty states (`src/shared/graphics.ts`).
+- **Unified Request Capsule, Send Split-Button & `PROD` Safety Guard:** Consolidated method selector, `HTTPS` lock badge, URL bar, and a **Send Split-Button** (`Send`, `Benchmark 10×`, `Run All`, `Copy as cURL`) into one focused capsule; added semantic environment tone dots (`dev` / `staging` / `prod`) and a `PROD` safety guard against accidental live mutations.
+- **Split-Pane Layout Presets & Live Variable Inspector Chips:** Added 1-click **Horizontal / Vertical / Focus-Response** layout toggles in both HTTP and GraphQL studios, plus a Live Variable Inspector Chip bar beneath the URL showing env, file, Orca Keyring secret, dynamic, and missing `{{variables}}` with click-to-jump `focusVar` support inside the Environment Matrix.
+- **Interactive Collapsible JSON Tree (`Tree` Tab):** Added a collapsible response tree with `Expand All` / `Collapse All` / `Depth 2`, live key/path/value filter, safe CSS color swatches, relative timestamp pills, clickable URL openers, and per-node 1-click **Copy Path**, **`+ Set`**, and **`+ Expect`** actions (1,500-node incremental rendering cap).
+- **Auto-JWT Detection, 3-Part Visual JWT Anatomy & OAuth 2.0 TTL Meter:** Automatically detects JWTs in responses and Auth tabs with a color-coded **Header · Payload · Signature** anatomy ribbon, live expiry countdown, and claim pills; added a live **OAuth 2.0 TTL Progress Bar** with remaining duration and scope display.
+- **Visual Telemetry & Protocol Analytics:** Added an **HTTP Status Explainer** popover, an inline `48×10px` **Timing Mini-Bar** inside the latency pill, a **TLS 1.3 Validity Timeline Bar**, an inline SVG **Benchmark Latency Histogram** (`P50`/`P95`/`P99` dashed pins) + **Run-by-Run Sparkline** + baseline delta badges, a **Runner Pass-Rate Donut SVG** + **Topological Dependency Chain DAG SVG**, **History & Recording Proxy Relative Latency Spark-Bars**, **GraphQL Schema Clickable Type Jump Chips**, and **gRPC `Bidi ⇄` streaming & `→ OUT` / `← IN` / `◆ HDR` direction badges**.
+- **5-Tab Interactive Guide Hub, Live Sandbox & Onboarding Checklist:** Added an accessible `<dialog>` Guide Hub (`Quickstart`, `Directives & Helpers` with live SHA-256/HMAC/UUID/JWT previews, `Protocols`, `Shortcuts & Security`, `What's New`), a **1-Click Live Multi-Protocol Sandbox** launcher (spinning up local Demo Mock + writing `orders.http`, `orders.graphql`, `orders.proto`, and `openapi.yaml` via hardened `.proto`-enabled `safeWriteWorkspaceFile`), and a dismissible **5-Step Onboarding Checklist** for empty workspaces.
+- **Community & Runnable Starter Kit:** Added [`examples/`](./examples/README.md) (`orders.http`, `orders.graphql`, `orders.proto`, `openapi.yaml`), [`CONTRIBUTING.md`](./CONTRIBUTING.md), and structured GitHub issue templates (`.github/ISSUE_TEMPLATE/`).
+
+### Quality Gates Verified
+- **0** strict TypeScript errors across all **56** `.ts` files, **79/79** passing Orca plugin tests across 3 test files, **5/5** `scripts/ci-check.mjs` checks, **0** Impeccable hits, **234/234** Chromium CDP E2E assertions passing, and zero-issue `orca plugin validate` / `orca plugin check`.
+
 ## [2.0.0] - 2026-12-27
 
 ### Added

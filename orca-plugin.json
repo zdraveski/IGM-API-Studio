@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "api-studio",
   "name": "API Studio",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Git-native, zero-dependency API workbench for Orca with visual .http and .graphql editors. Includes gRPC & MCP studios, recording proxy, OpenAPI sync, CI export, and Agent handoff.",
   "icon": "images/icon.png",
   "author": {
@@ -246,43 +246,43 @@
   ],
   "cover": {
     "path": "images/cover.png",
-    "alt": "API Studio hero cover showing the dark visual .http editor, live 200 OK JSON response, passing assertions, and workspace explorer"
+    "alt": "API Studio v2.0.1 hero showing the Unified Request Capsule, HTTPS badge, live variable chips, 200 OK JSON with timing mini-bar, and workspace sidebar"
   },
   "screenshots": [
     {
       "path": "images/screenshot-dark.png",
-      "alt": "Dark HTTP Studio and Workspace Explorer showing POST Create Order in staging, 200 OK JSON response, 42 ms timing, and 3/3 passing tests",
-      "caption": "HTTP Studio & Workspace Explorer (Dark) — visual .http editor, staging env, 200 OK JSON, timing & 3/3 tests",
+      "alt": "Dark HTTP Studio with Unified Request Capsule, live variable chips, collapsible JSON Tree with color swatches and path actions, timing mini-bar, and sidebar",
+      "caption": "HTTP Studio & JSON Tree (Dark) — Request Capsule, variable chips, JSON Tree, timing mini-bar & sidebar",
       "theme": "dark"
     },
     {
       "path": "images/screenshot-light.png",
-      "alt": "Light HTTP Studio showing GET List Orders with OAuth 2.0 Client Credentials cached token, 200 OK JSON response, 3/3 tests, and sidebar",
-      "caption": "HTTP Studio & OAuth 2.0 (Light) — light-theme .http editor, cached OAuth 2.0 auth, 200 OK JSON & workspace sidebar",
+      "alt": "Light HTTP Studio showing OAuth 2.0 Client Credentials with cached token TTL progress bar, 200 OK JSON response, timing mini-bar, 3/3 tests, and sidebar",
+      "caption": "HTTP Studio & OAuth 2.0 TTL (Light) — cached OAuth 2.0 progress bar, 200 OK JSON, timing & 3/3 tests",
       "theme": "light"
     },
     {
       "path": "images/screenshot-graphql-dark.png",
-      "alt": "Dark GraphQL Studio showing the introspected Schema Explorer with queries, mutations, subscriptions, and types alongside a 200 OK JSON response",
-      "caption": "GraphQL Studio & Live Schema Explorer (Dark) — introspected queries, mutations, subscriptions, types & 200 OK JSON",
+      "alt": "Dark GraphQL Studio showing icon tabs, Split-Pane toggle, populated Schema (7) with clickable type jump chips, and 200 OK JSON with timing mini-bar",
+      "caption": "GraphQL Studio & Type Chips (Dark) — Schema (7) clickable type chips, Split-Pane & 200 OK JSON",
       "theme": "dark"
     },
     {
       "path": "images/screenshot-graphql-light.png",
-      "alt": "Light GraphQL Studio showing OrderUpdated subscription, JSON variables, and live Subscriptions (3 · Live) graphql-transport-ws event feed",
-      "caption": "GraphQL Studio & Live Subscriptions (Light) — .graphql operations, JSON variables & live graphql-transport-ws feed",
+      "alt": "Light GraphQL Studio showing OrderUpdated subscription, JSON variables, and live Subscriptions (3) graphql-transport-ws feed with direction badge icons",
+      "caption": "GraphQL Studio & Subscriptions (Light) — OrderUpdated, JSON variables & live graphql-transport-ws feed",
       "theme": "light"
     },
     {
       "path": "images/screenshot-grpc-mcp-dark.png",
-      "alt": "Dark v2.0 showcase: gRPC Studio HTTP/2 bidirectional streaming with Server Reflection v1, MCP JSON-Schema tool forms, and Recording Proxy",
-      "caption": "gRPC Studio, MCP Form Studio & Recording Proxy (Dark) — HTTP/2 reflection & streaming, MCP forms & proxy capture",
+      "alt": "Dark v2.0.1 showcase: gRPC Studio Bidi streaming with OUT/IN/HDR arrows and Reflection v1, MCP JSON-Schema forms, and Recording Proxy latency spark-bars",
+      "caption": "gRPC, MCP & Recording Proxy (Dark) — Bidi streaming & direction arrows, MCP forms & proxy spark-bars",
       "theme": "dark"
     },
     {
       "path": "images/screenshot-tools-dark.png",
-      "alt": "Dark pro workflows: Environment Matrix with Orca Keyring secrets, Timing Waterfall & TLS 1.3 inspector, CSV/JSON runner, and Mod+K palette",
-      "caption": "Pro Workflows (Dark) — Environment Matrix with Keyring secrets, Timing/TLS 1.3, CSV/JSON runner & Mod+K palette",
+      "alt": "Dark v2.0.1 analytics and Guide Hub: Benchmark Histogram with P50/P95/P99 pins, Dependency DAG and Pass-Rate Donut, TLS 1.3 timeline, and 5-tab Guide Hub",
+      "caption": "v2.0.1 Analytics & Guide Hub (Dark) — Benchmark Histogram, Chain DAG & Donut, TLS 1.3 & 5-tab Guide Hub",
       "theme": "dark"
     }
   ]

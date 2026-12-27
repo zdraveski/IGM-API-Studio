@@ -157,7 +157,7 @@ function generatePreviewUuid(): string {
 
 function createQuickstartFlowSvg(): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg')
-  svg.setAttribute('viewBox', '0 0 460 78')
+  svg.setAttribute('viewBox', '0 0 540 78')
   svg.setAttribute('class', 'protocol-flow-svg')
   svg.setAttribute('role', 'img')
   svg.setAttribute('aria-label', 'Three-step quickstart: open API file, pick environment and auth, send and chain responses')
@@ -168,9 +168,9 @@ function createQuickstartFlowSvg(): SVGSVGElement {
     { num: '3', title: 'Send, Inspect & Chain', sub: 'Tree · JWT · @expect / @set', color: 'var(--as-ok)' }
   ]
 
-  const boxW = 136
+  const boxW = 164
   const boxH = 54
-  const gap = 18
+  const gap = 16
   const startX = 8
   const startY = 12
 

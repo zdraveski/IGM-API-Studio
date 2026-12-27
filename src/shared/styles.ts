@@ -661,12 +661,12 @@ select.method-sel.m-OPTIONS { color: var(--as-fg); background: var(--as-bg); }
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   border: 0;
   border-radius: 0;
   background: transparent;
   color: var(--as-muted-fg);
-  padding: 7px 10px;
+  padding: 7px 8px;
   min-block-size: 30px;
   min-inline-size: auto;
   font-size: 0.75rem;
@@ -1223,14 +1223,18 @@ button.json-pick:hover {
   }
 }
 
-@container ed-root (inline-size < 400px) {
+@container pn-shell (inline-size < 430px) {
   .pn-shell .tablist {
     padding-inline: 4px;
     gap: 0;
   }
   .pn-shell .tablist [role="tab"] {
-    padding: 7px 6px;
-    font-size: 0.75rem;
+    padding: 7px 5px;
+    gap: 3px;
+    font-size: 0.72rem;
+  }
+  .pn-shell .tablist .tab-count {
+    padding: 0 4px;
   }
 }
 
@@ -1241,6 +1245,7 @@ button.json-pick:hover {
   grid-template-rows: auto auto minmax(0, 1fr);
   block-size: 100%;
   inline-size: 100%;
+  container: pn-shell / inline-size;
 }
 
 .pn-head {
@@ -2310,6 +2315,7 @@ iframe.preview-frame {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  flex: none;
 }
 
 .var-chip-secret {
@@ -2401,6 +2407,7 @@ iframe.preview-frame {
 }
 
 .jt-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -2505,11 +2512,17 @@ iframe.preview-frame {
 }
 
 .jt-actions {
+  position: absolute;
+  inset-inline-end: 4px;
+  inset-block: 1px;
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  margin-inline-start: auto;
+  padding-inline: 8px 2px;
+  border-radius: 4px;
+  background: var(--as-accent);
   opacity: 0;
+  pointer-events: none;
   transition: opacity 110ms ease;
   flex: none;
 }
@@ -2517,6 +2530,7 @@ iframe.preview-frame {
 .jt-row:hover .jt-actions,
 .jt-row:focus-within .jt-actions {
   opacity: 1;
+  pointer-events: auto;
 }
 
 .jt-actions button {
@@ -2527,7 +2541,12 @@ iframe.preview-frame {
 
 @media (hover: none) {
   .jt-actions {
+    position: static;
+    background: transparent;
+    padding-inline: 0;
+    margin-inline-start: auto;
     opacity: 1;
+    pointer-events: auto;
   }
 }
 
