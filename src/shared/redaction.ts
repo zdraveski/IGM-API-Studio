@@ -1,16 +1,21 @@
-import type { AgentHandoffGoal, HistoryEntry } from './types'
+import type {
+  AgentHandoffGoal,
+  HistoryEntry,
+  ScriptRunResult,
+  SentWireSnapshot
+} from './types'
 
 export const SENSITIVE_HEADER_RE =
   /(auth|token|secret|api[-_]?key|signature|cookie|session|password|credential|private[-_]?key|subscription[-_]?key|functions[-_]?key)/i
 
 export const SENSITIVE_PARAM_RE =
-  /^(api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth|secret|password|passwd|key|sig|signature|client[_-]?secret|session[_-]?id)$/i
+  /^(api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth|secret|password|passwd|key|sig|signature|client[_-]?secret|session[_-]?id|x-amz-signature|x-amz-security-token|x-amz-credential|oauth_signature|oauth_token|device_code)$/i
 
 export const SENSITIVE_JSON_KEY_RE =
-  /(token|password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|auth(?:orization)?|bearer|jwt|cookie|credential|session[_-]?id|sig(?:nature)?)/i
+  /(token|password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|auth(?:orization)?|bearer|jwt|cookie|credential|session[_-]?id|sig(?:nature)?|device[_-]?code|x[-_]?amz[-_]?(?:signature|security[-_]?token|credential)|oauth[_-]?(?:signature|token))/i
 
 const FORM_SECRET_RE =
-  /(^|[&\n])((?:client[_-]?secret|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|auth|signature|sig)=)([^&\n]+)/gi
+  /(^|[&\n])((?:client[_-]?secret|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|auth|signature|sig|device[_-]?code|oauth[_-]?signature|oauth[_-]?token|x-amz-signature|x-amz-security-token|x-amz-credential)=)([^&\n]+)/gi
 
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g
 
@@ -21,6 +26,9 @@ export function redactTextSecrets(text: string): string {
   return text
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, `$1${REDACTED}`)
     .replace(/\b(Basic\s+)[A-Za-z0-9+/=]{4,}/gi, `$1${REDACTED}`)
+    .replace(/\b(AWS4-HMAC-SHA256\s+)(?=[^\r\n]*Credential=)[^\r\n]+/gi, `$1${REDACTED}`)
+    .replace(/\b(Digest\s+)(?=[^\r\n]*(?:username|realm|nonce|response)=)[^\r\n]+/gi, `$1${REDACTED}`)
+    .replace(/\b(OAuth\s+)(?=[^\r\n]*oauth_)[^\r\n]+/gi, `$1${REDACTED}`)
     .replace(JWT_RE, REDACTED)
     .replace(FORM_SECRET_RE, `$1$2${REDACTED}`)
 }
@@ -29,7 +37,10 @@ export function redactHeaders(headers: Record<string, string>): Record<string, s
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(headers || {})) {
     if (SENSITIVE_HEADER_RE.test(k.trim())) {
-      if (k.toLowerCase() === 'authorization' && /^(Bearer|Basic)\s+/i.test(v)) {
+      if (
+        k.toLowerCase() === 'authorization' &&
+        /^(Bearer|Basic|Digest|OAuth|AWS4-HMAC-SHA256)\s+/i.test(v)
+      ) {
         const scheme = v.split(/\s+/)[0]
         out[k] = `${scheme} ${REDACTED}`
       } else {
@@ -74,7 +85,7 @@ export function redactUrl(url: string): string {
         return `${p1}${REDACTED}${p3}`
       })
       .replace(
-        /([?&](?:api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth|secret|password|passwd|key|sig|signature|client[_-]?secret|session[_-]?id)=)([^&#]+)/gi,
+        /([?&](?:api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth|secret|password|passwd|key|sig|signature|client[_-]?secret|session[_-]?id|x-amz-signature|x-amz-security-token|x-amz-credential|oauth_signature|oauth_token|device_code)=)([^&#]+)/gi,
         `$1${REDACTED}`
       )
   }
@@ -115,12 +126,54 @@ export function redactBody(body: string, maxChars = 6000): string {
   return text
 }
 
+export function redactSentWire(wire: SentWireSnapshot): SentWireSnapshot {
+  return {
+    method: wire.method,
+    url: redactUrl(wire.url),
+    headers: redactHeaders(wire.headers),
+    bodyPreview: redactBody(wire.bodyPreview, 8192),
+    bodyBytes: wire.bodyBytes,
+    ...(wire.truncated ? { truncated: true } : {})
+  }
+}
+
+function redactInlineUrlsAndSecrets(text: string): string {
+  if (!text) return text
+  return redactTextSecrets(text.replace(/https?:\/\/[^\s`"')>]+/gi, (u) => redactUrl(u)))
+}
+
+export function redactScriptResult(scriptResult: ScriptRunResult): ScriptRunResult {
+  return {
+    ...(scriptResult.skipped !== undefined ? { skipped: scriptResult.skipped } : {}),
+    ...(scriptResult.skippedReason ? { skippedReason: scriptResult.skippedReason } : {}),
+    ...(scriptResult.preDurationMs !== undefined
+      ? { preDurationMs: scriptResult.preDurationMs }
+      : {}),
+    ...(scriptResult.postDurationMs !== undefined
+      ? { postDurationMs: scriptResult.postDurationMs }
+      : {}),
+    ...(scriptResult.preError
+      ? { preError: redactInlineUrlsAndSecrets(scriptResult.preError) }
+      : {}),
+    ...(scriptResult.postError
+      ? { postError: redactInlineUrlsAndSecrets(scriptResult.postError) }
+      : {}),
+    logs: (scriptResult.logs || []).map((entry) => ({
+      level: entry.level,
+      phase: entry.phase,
+      message: redactInlineUrlsAndSecrets(entry.message),
+      timestamp: entry.timestamp
+    }))
+  }
+}
+
 export function redactHistoryEntry(entry: HistoryEntry): HistoryEntry {
   const { bodyBase64: _stripBin, ...restResp } = entry.response
   const safeRedirects = (entry.response.redirects || []).map((hop) => ({
     status: hop.status,
     from: redactUrl(hop.from),
-    to: redactUrl(hop.to)
+    to: redactUrl(hop.to),
+    ...(hop.latencyMs !== undefined ? { latencyMs: hop.latencyMs } : {})
   }))
   const safeAssertions = (entry.response.assertions || []).map((a) => ({
     rule: a.rule,
@@ -134,6 +187,12 @@ export function redactHistoryEntry(entry: HistoryEntry): HistoryEntry {
       safeCaptured[k] = SENSITIVE_JSON_KEY_RE.test(k) ? REDACTED : redactTextSecrets(v)
     }
   }
+  const safeSentWire = entry.response.sentWire
+    ? redactSentWire(entry.response.sentWire)
+    : undefined
+  const safeScriptResult = entry.response.scriptResult
+    ? redactScriptResult(entry.response.scriptResult)
+    : undefined
 
   return {
     ...entry,
@@ -148,6 +207,8 @@ export function redactHistoryEntry(entry: HistoryEntry): HistoryEntry {
       body: redactBody(entry.response.body, 32000),
       redirects: safeRedirects,
       assertions: safeAssertions,
+      ...(safeSentWire ? { sentWire: safeSentWire } : {}),
+      ...(safeScriptResult ? { scriptResult: safeScriptResult } : {}),
       ...(safeCaptured ? { capturedVars: safeCaptured } : {})
     }
   }

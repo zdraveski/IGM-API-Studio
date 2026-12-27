@@ -25,6 +25,7 @@ import type {
   AgentHandoffGoal,
   CookieEntry,
   DiscoveredRoute,
+  EnvNetworkOverride,
   GrpcCallResult,
   HistoryEntry,
   HttpMethod,
@@ -236,6 +237,7 @@ let importInput = ''
 let importFileName = 'requests/imported.http'
 let importPreview = ''
 const runningFileKeys = new Set<string>()
+const fileExpandedByPath = new Map<string, boolean>()
 const openEnvSections = new Set<string>(['import', 'secrets', 'active-env'])
 
 let streamLogBoxEl: HTMLDivElement | null = null
@@ -844,9 +846,35 @@ function renderFilesTab(): void {
     const card = document.createElement('div')
     card.className = 'card stack-sm'
 
+    const hasRequests = file.requests.length > 0
+    const isExpanded = fileExpandedByPath.has(file.relativePath)
+      ? Boolean(fileExpandedByPath.get(file.relativePath))
+      : files.length <= 5
+    const reqListId = nextUid('file-reqs')
+
     const fHead = document.createElement('div')
     fHead.className = 'row'
     const parts = splitPathParts(file.relativePath)
+
+    if (hasRequests) {
+      const expBtn = document.createElement('button')
+      expBtn.type = 'button'
+      expBtn.className = 'ghost icon-btn'
+      expBtn.setAttribute('aria-expanded', String(isExpanded))
+      expBtn.setAttribute('aria-controls', reqListId)
+      expBtn.setAttribute(
+        'aria-label',
+        `${isExpanded ? 'Collapse' : 'Expand'} requests in ${parts.base}`
+      )
+      expBtn.title = `${isExpanded ? 'Collapse' : 'Expand'} ${plural(file.requests.length, 'request')}`
+      expBtn.append(createIcon(isExpanded ? 'chevronDown' : 'chevronRight', 13))
+      expBtn.addEventListener('click', () => {
+        fileExpandedByPath.set(file.relativePath, !isExpanded)
+        renderBody()
+      })
+      fHead.append(expBtn)
+    }
+
     const fTitleWrap = document.createElement('div')
     fTitleWrap.className = 'grow'
     fTitleWrap.style.minInlineSize = '0'
@@ -863,6 +891,15 @@ function renderFilesTab(): void {
       fDir.style.cssText = 'display:block;font-size:0.7rem;'
       fDir.textContent = parts.dir
       fTitleWrap.append(fDir)
+    }
+
+    if (hasRequests) {
+      const cntBadge = document.createElement('span')
+      cntBadge.className = 'badge m-HEAD'
+      cntBadge.textContent = String(file.requests.length)
+      fHead.append(fTitleWrap, cntBadge)
+    } else {
+      fHead.append(fTitleWrap)
     }
 
     const openBtn = document.createElement('button')
@@ -883,58 +920,88 @@ function renderFilesTab(): void {
         openBtn.disabled = false
       }
     })
-    fHead.append(fTitleWrap, openBtn)
+    fHead.append(openBtn)
     card.append(fHead)
 
-    file.requests.forEach((req, idx) => {
-      const key = `${file.relativePath}#${idx}`
-      const row = document.createElement('div')
-      row.className = 'row'
-      const badge = document.createElement('span')
-      badge.className = `badge m-fixed m-${req.method}`
-      badge.textContent = req.method
-      const title = document.createElement('span')
-      title.className = 'truncate grow'
-      title.title = req.url
-      title.textContent = req.name
-      const isBusy = runningFileKeys.has(key)
-      const sendBtn = document.createElement('button')
-      sendBtn.type = 'button'
-      sendBtn.className = 'sm ghost'
-      sendBtn.setAttribute('aria-label', `Send ${req.name}`)
-      sendBtn.disabled = isBusy
-      if (isBusy) {
-        sendBtn.append(createIcon('spinner', 13))
-      } else {
-        sendBtn.textContent = 'Send'
-      }
-      sendBtn.addEventListener('click', async () => {
-        runningFileKeys.add(key)
-        renderBody()
-        try {
-          const res = await orca.plugin.request('http.sendFromFile', {
-            relativePath: file.relativePath,
-            requestIndex: idx,
-            ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-          })
-          selectedHistoryId = res.entry.id
-          lastFileResultByPath.set(file.relativePath, res.entry)
-          await refreshHistory()
-          const stInfo = formatStatusBadge(res.response)
-          showToast(
-            `${stInfo.label} · ${res.response.timing.totalMs} ms`,
-            res.response.ok ? 'ok' : 'err'
-          )
-        } catch (err) {
-          showToast(err instanceof Error ? err.message : 'Request failed', 'err')
-        } finally {
-          runningFileKeys.delete(key)
-          renderBody()
+    if (hasRequests && isExpanded) {
+      const reqList = document.createElement('div')
+      reqList.id = reqListId
+      reqList.className = 'stack-sm'
+
+      file.requests.forEach((req, idx) => {
+        const key = `${file.relativePath}#${idx}`
+        const row = document.createElement('div')
+        row.className = 'row'
+
+        const jumpBtn = document.createElement('button')
+        jumpBtn.type = 'button'
+        jumpBtn.className = 'list-item grow'
+        jumpBtn.title = `Open & focus ${req.method} ${req.url}`
+        jumpBtn.setAttribute('aria-label', `Open ${req.method} ${req.name} in editor`)
+
+        const badge = document.createElement('span')
+        badge.className = `badge m-fixed m-${req.method}`
+        badge.textContent = req.method
+        const title = document.createElement('span')
+        title.className = 'truncate grow'
+        title.textContent = req.name
+        jumpBtn.append(badge, title)
+        jumpBtn.addEventListener('click', async () => {
+          jumpBtn.disabled = true
+          try {
+            const res = await orca.plugin.request('workspace.openRequest', {
+              relativePath: file.relativePath,
+              requestIndex: idx
+            })
+            if (!res.opened) showToast('Could not open request in editor.', 'warn')
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Could not focus request', 'err')
+          } finally {
+            jumpBtn.disabled = false
+          }
+        })
+
+        const isBusy = runningFileKeys.has(key)
+        const sendBtn = document.createElement('button')
+        sendBtn.type = 'button'
+        sendBtn.className = 'sm ghost'
+        sendBtn.setAttribute('aria-label', `Send ${req.name}`)
+        sendBtn.disabled = isBusy
+        if (isBusy) {
+          sendBtn.append(createIcon('spinner', 13))
+        } else {
+          sendBtn.textContent = 'Send'
         }
+        sendBtn.addEventListener('click', async () => {
+          runningFileKeys.add(key)
+          renderBody()
+          try {
+            const res = await orca.plugin.request('http.sendFromFile', {
+              relativePath: file.relativePath,
+              requestIndex: idx,
+              ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+            })
+            selectedHistoryId = res.entry.id
+            lastFileResultByPath.set(file.relativePath, res.entry)
+            await refreshHistory()
+            const stInfo = formatStatusBadge(res.response)
+            showToast(
+              `${stInfo.label} · ${res.response.timing.totalMs} ms`,
+              res.response.ok ? 'ok' : 'err'
+            )
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : 'Request failed', 'err')
+          } finally {
+            runningFileKeys.delete(key)
+            renderBody()
+          }
+        })
+        row.append(jumpBtn, sendBtn)
+        reqList.append(row)
       })
-      row.append(badge, title, sendBtn)
-      card.append(row)
-    })
+
+      card.append(reqList)
+    }
 
     const inlineFileRes = lastFileResultByPath.get(file.relativePath)
     if (inlineFileRes) {
@@ -2963,12 +3030,13 @@ function renderImportAndEnvTab(): void {
   }
   body.append(secCard.details)
 
-  // 3. Active Environment Variables Preview
-  const activeProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  // 3. Active Environment Variables Preview + Per-Env Network Override (Proxy / CA / mTLS)
+  const activeEnvName = workspace?.activeEnv || 'default'
+  const activeProfile = workspace?.environments.find((e) => e.name === activeEnvName)
   const activeCount = activeProfile ? Object.keys(activeProfile.variables).length : 0
   const envSec = createDisclosureCard(
     'active-env',
-    `Active Env: ${workspace?.activeEnv || 'default'}`,
+    `Active Env: ${activeEnvName}`,
     `${activeCount}`
   )
   if (activeProfile && activeCount > 0) {
@@ -2989,6 +3057,197 @@ function renderImportAndEnvTab(): void {
       'Reads .env, .env.local, .env.<stage>, and http-client.env.json from the active Orca worktree automatically.'
     envSec.content.append(hint)
   }
+
+  const renderEnvNetworkOverrideDisclosure = (targetEnvName: string): HTMLDetailsElement => {
+    const curOverride: EnvNetworkOverride | undefined =
+      workspace?.envNetworkOverrides?.[targetEnvName] ||
+      workspace?.environments.find((e) => e.name === targetEnvName)?.network
+    const hasCustom = Boolean(
+      curOverride &&
+        (curOverride.proxyUrl ||
+          curOverride.bypassProxy ||
+          curOverride.customCaPath ||
+          curOverride.clientCertPath ||
+          curOverride.clientKeyPath ||
+          curOverride.allowInsecureLocalhost !== undefined)
+    )
+
+    const det = document.createElement('details')
+    det.className = 'card-divider'
+    const sum = document.createElement('summary')
+    sum.className = 'row'
+    sum.style.cursor = 'pointer'
+    sum.style.fontSize = '0.75rem'
+    sum.style.fontWeight = '600'
+    sum.style.listStyle = 'none'
+    const sumChev = createIcon('chevronRight', 13)
+    const sumTxt = document.createElement('span')
+    sumTxt.className = 'grow'
+    sumTxt.textContent = `Network override (${targetEnvName}: Proxy / CA / mTLS)`
+    sum.append(sumChev, createIcon('shield', 13), sumTxt)
+    if (hasCustom) {
+      const b = document.createElement('span')
+      b.className = 'badge m-PUT'
+      b.textContent = 'Custom'
+      sum.append(b)
+    }
+    det.addEventListener('toggle', () => {
+      const nextChev = createIcon(det.open ? 'chevronDown' : 'chevronRight', 13)
+      if (sum.firstElementChild) sum.replaceChild(nextChev, sum.firstElementChild)
+    })
+    det.append(sum)
+
+    const formBox = document.createElement('div')
+    formBox.className = 'stack-sm'
+    formBox.style.marginBlockStart = '8px'
+
+    const makeField = (idPrefix: string, label: string, val: string, placeholder: string) => {
+      const id = nextUid(idPrefix)
+      const g = document.createElement('div')
+      g.className = 'field-group'
+      const l = document.createElement('label')
+      l.htmlFor = id
+      l.className = 'field-label'
+      l.textContent = label
+      const inp = document.createElement('input')
+      inp.id = id
+      inp.type = 'text'
+      inp.className = 'mono'
+      inp.value = val
+      inp.placeholder = placeholder
+      g.append(l, inp)
+      return { g, inp }
+    }
+
+    const proxyF = makeField(
+      'net-proxy',
+      'Proxy URL',
+      curOverride?.proxyUrl || '',
+      'http://127.0.0.1:8888 (blank = inherit global)'
+    )
+    const caF = makeField(
+      'net-ca',
+      'Custom CA PEM path (workspace-relative)',
+      curOverride?.customCaPath || '',
+      './certs/ca.pem'
+    )
+    const certF = makeField(
+      'net-cert',
+      'Client mTLS Cert PEM path',
+      curOverride?.clientCertPath || '',
+      './certs/client.pem'
+    )
+    const keyF = makeField(
+      'net-key',
+      'Client mTLS Key PEM path',
+      curOverride?.clientKeyPath || '',
+      './certs/client.key'
+    )
+
+    const bypassRow = document.createElement('div')
+    bypassRow.className = 'row'
+    const bypassCb = document.createElement('input')
+    bypassCb.type = 'checkbox'
+    bypassCb.checked = Boolean(curOverride?.bypassProxy)
+    const bypassWrap = createCheckboxHitbox(
+      bypassCb,
+      `Bypass global proxy for environment ${targetEnvName}`
+    )
+    const bypassTxt = document.createElement('span')
+    bypassTxt.className = 'muted'
+    bypassTxt.style.fontSize = '0.75rem'
+    bypassTxt.textContent = 'Bypass global proxy for this environment'
+    bypassRow.append(bypassWrap, bypassTxt)
+
+    const insecRow = document.createElement('div')
+    insecRow.className = 'row'
+    const insecId = nextUid('net-insec')
+    const insecLbl = document.createElement('label')
+    insecLbl.htmlFor = insecId
+    insecLbl.className = 'field-label grow'
+    insecLbl.style.margin = '0'
+    insecLbl.textContent = 'Localhost self-signed TLS'
+    const insecSel = document.createElement('select')
+    insecSel.id = insecId
+    for (const [v, t] of [
+      ['inherit', 'Inherit global'],
+      ['true', 'Allow'],
+      ['false', 'Strict verify']
+    ]) {
+      const o = document.createElement('option')
+      o.value = v
+      o.textContent = t
+      o.selected =
+        curOverride?.allowInsecureLocalhost === undefined
+          ? v === 'inherit'
+          : String(curOverride.allowInsecureLocalhost) === v
+      insecSel.append(o)
+    }
+    insecRow.append(insecLbl, insecSel)
+
+    const actRow = document.createElement('div')
+    actRow.className = 'row wrap'
+    const saveNetBtn = document.createElement('button')
+    saveNetBtn.type = 'button'
+    saveNetBtn.className = 'sm'
+    saveNetBtn.textContent = 'Save Network Override'
+    saveNetBtn.addEventListener('click', async () => {
+      const override: EnvNetworkOverride = {}
+      if (proxyF.inp.value.trim()) override.proxyUrl = proxyF.inp.value.trim()
+      if (bypassCb.checked) override.bypassProxy = true
+      if (caF.inp.value.trim()) override.customCaPath = caF.inp.value.trim()
+      if (certF.inp.value.trim()) override.clientCertPath = certF.inp.value.trim()
+      if (keyF.inp.value.trim()) override.clientKeyPath = keyF.inp.value.trim()
+      if (insecSel.value === 'true') override.allowInsecureLocalhost = true
+      else if (insecSel.value === 'false') override.allowInsecureLocalhost = false
+      const payload = Object.keys(override).length > 0 ? override : null
+      saveNetBtn.disabled = true
+      try {
+        await orca.plugin.request('env.saveNetworkOverride', {
+          name: targetEnvName,
+          override: payload
+        })
+        await refreshWorkspace(true)
+        showToast(
+          payload
+            ? `Saved network override for "${targetEnvName}"`
+            : `Cleared network override for "${targetEnvName}"`,
+          'ok'
+        )
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to save network override', 'err')
+      } finally {
+        saveNetBtn.disabled = false
+      }
+    })
+
+    const clearNetBtn = document.createElement('button')
+    clearNetBtn.type = 'button'
+    clearNetBtn.className = 'sm ghost'
+    clearNetBtn.textContent = 'Reset'
+    clearNetBtn.disabled = !hasCustom
+    clearNetBtn.addEventListener('click', async () => {
+      clearNetBtn.disabled = true
+      try {
+        await orca.plugin.request('env.saveNetworkOverride', {
+          name: targetEnvName,
+          override: null
+        })
+        await refreshWorkspace(true)
+        showToast(`Reset network override for "${targetEnvName}" to global settings`, 'info')
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to reset network override', 'err')
+        clearNetBtn.disabled = false
+      }
+    })
+
+    actRow.append(saveNetBtn, clearNetBtn)
+    formBox.append(proxyF.g, bypassRow, caF.g, certF.g, keyF.g, insecRow, actRow)
+    det.append(formBox)
+    return det
+  }
+
+  envSec.content.append(renderEnvNetworkOverrideDisclosure(activeEnvName))
   body.append(envSec.details)
 
   // 4. Custom Environments Editor
@@ -3000,6 +3259,9 @@ function renderImportAndEnvTab(): void {
   )
 
   for (const [envName, rawVars] of rawCustomEntries) {
+    const envWrap = document.createElement('div')
+    envWrap.className = 'stack-sm'
+
     const r = document.createElement('div')
     r.className = 'row'
     const lbl = document.createElement('span')
@@ -3041,7 +3303,11 @@ function renderImportAndEnvTab(): void {
       }
     })
     r.append(lbl, loadBtn, delBtn)
-    ceSec.content.append(r)
+    envWrap.append(r)
+    if (envName !== activeEnvName) {
+      envWrap.append(renderEnvNetworkOverrideDisclosure(envName))
+    }
+    ceSec.content.append(envWrap)
   }
 
   const ceNameId = nextUid('ce-name')

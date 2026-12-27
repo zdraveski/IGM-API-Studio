@@ -4,13 +4,17 @@ import type {
   BenchmarkResult,
   CookieEntry,
   DiscoveredRoute,
+  EffectiveAuthConfig,
+  EnvNetworkOverride,
   GoldenSnapshot,
   GraphqlSchemaSummary,
   GrpcCallResult,
   HistoryEntry,
   HttpRequestBlock,
   HttpResponseRecord,
+  JwtAlgorithm,
   MockRouteRule,
+  RequestFocusTarget,
   StreamMessage,
   StreamStatus,
   WebhookHit,
@@ -29,6 +33,17 @@ declare module 'orca' {
     'workspace.openFile': {
       input: { relativePath: string }
       output: { opened: boolean }
+    }
+    'workspace.openRequest': {
+      input: { relativePath: string; requestIndex: number; requestId?: string }
+      output: { opened: boolean }
+    }
+    'editor.consumePendingFocus': {
+      input?: {
+        token?: string
+        signatures?: { id: string; method: string; url: string; name: string }[]
+      }
+      output: { focus: RequestFocusTarget | null }
     }
     'workspace.createHttpFile': {
       input: { fileName: string; content: string; open?: boolean; overwrite?: boolean }
@@ -53,6 +68,10 @@ declare module 'orca' {
       input: { name: string }
       output: { ok: true }
     }
+    'env.saveNetworkOverride': {
+      input: { name: string; override: EnvNetworkOverride | null }
+      output: { ok: true }
+    }
     'secret.set': {
       input: { key: string; value: string }
       output: { ok: true; secretKeys: string[] }
@@ -74,6 +93,7 @@ declare module 'orca' {
     'http.send': {
       input: {
         request: HttpRequestBlock
+        defaultAuth?: EffectiveAuthConfig
         fileVariables?: Record<string, string>
         envName?: string
         timeoutMs?: number
@@ -87,6 +107,7 @@ declare module 'orca' {
     'http.benchmark': {
       input: {
         request: HttpRequestBlock
+        defaultAuth?: EffectiveAuthConfig
         fileVariables?: Record<string, string>
         envName?: string
         count: number
@@ -263,6 +284,58 @@ declare module 'orca' {
         tokenPreview?: string
       }
     }
+    'auth.startOAuthDevice': {
+      input: {
+        deviceAuthUrl: string
+        tokenUrl: string
+        clientId: string
+        clientSecret?: string
+        scope?: string
+        audience?: string
+        envName?: string
+        fileVariables?: Record<string, string>
+      }
+      output: {
+        sessionId: string
+        userCode: string
+        verificationUri: string
+        verificationUriComplete?: string
+        expiresIn: number
+        intervalSec: number
+      }
+    }
+    'auth.pollOAuthDevice': {
+      input: {
+        sessionId: string
+      }
+      output: {
+        status: 'pending' | 'slow_down' | 'authorized' | 'expired' | 'denied' | 'error'
+        intervalSec?: number
+        expiresAt?: number
+        tokenType?: string
+        expiresIn?: number
+        scope?: string
+        tokenPreview?: string
+        error?: string
+      }
+    }
+    'auth.signJwt': {
+      input: {
+        algorithm: JwtAlgorithm
+        payload: Record<string, unknown>
+        header?: Record<string, unknown>
+        secret: string
+        expiresInSec?: number
+        envName?: string
+        fileVariables?: Record<string, string>
+      }
+      output: {
+        token: string
+        header: Record<string, unknown>
+        payload: Record<string, unknown>
+        expiresAt?: number
+      }
+    }
     'grpc.call': {
       input: {
         targetUrl: string
@@ -279,6 +352,7 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'workspace.updated': WorkspaceSnapshot
+    'editor.focusRequest': RequestFocusTarget
     'history.updated': { latest: HistoryEntry; total: number }
     'history.cleared': { ok: true }
     'cookies.updated': { cookies: CookieEntry[] }

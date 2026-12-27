@@ -1,0 +1,888 @@
+import * as crypto from 'node:crypto'
+import * as vm from 'node:vm'
+import { redactTextSecrets, redactUrl } from '../shared/redaction'
+import type { AssertionResult, TimingBreakdown } from '../shared/types'
+
+export interface ScriptRequestData {
+  method: string
+  url: string
+  headers: Record<string, string>
+  body: string
+}
+
+export interface ScriptResponseData {
+  status: number
+  statusText: string
+  ok: boolean
+  url: string
+  headers: Record<string, string>
+  body: string
+  timing?: TimingBreakdown
+}
+
+export interface ScriptLogEntry {
+  level: 'log' | 'info' | 'warn' | 'error'
+  phase: 'pre' | 'post'
+  message: string
+  timestamp: number
+}
+
+export interface ScriptRunOptions {
+  /** Must be explicitly `true`; otherwise execution is refused without creating a VM context. */
+  allowScripts: boolean
+  /** Current variable map exposed to `env.get`/`env.has`/`env.resolve`. */
+  vars: Record<string, string>
+  /** Optional secret values (len >= 6) masked in captured console logs and errors. */
+  secretValues?: string[]
+  /** Optional template resolver injected by the worker (e.g. `resolveTemplateNode`). */
+  resolveTemplate?: (template: string, vars: Record<string, string>) => string
+  /** Execution timeout in ms (defaults to 1500, clamped to 50..5000). */
+  timeoutMs?: number
+}
+
+export interface ScriptRunOutput {
+  ok: boolean
+  mutatedReq?: ScriptRequestData
+  mutatedVars: Record<string, string>
+  unsetVars?: string[]
+  assertions: AssertionResult[]
+  logs: ScriptLogEntry[]
+  error?: string
+  durationMs: number
+}
+
+const DEFAULT_TIMEOUT_MS = 1500
+const MIN_TIMEOUT_MS = 50
+const MAX_TIMEOUT_MS = 5000
+const MAX_SCRIPT_BYTES = 32 * 1024
+const MAX_VAR_MUTATIONS = 100
+const MAX_VAR_VALUE_BYTES = 8 * 1024
+const MAX_ASSERTIONS = 100
+const MAX_LOG_LINES = 50
+const MAX_LOG_TOTAL_BYTES = 4 * 1024
+const MAX_LOG_LINE_CHARS = 2000
+const MAX_CRYPTO_INPUT_BYTES = 1024 * 1024
+const MAX_REQ_URL_CHARS = 64 * 1024
+const MAX_REQ_BODY_BYTES = 4 * 1024 * 1024
+const MAX_REQ_HEADERS = 200
+
+const VALID_METHODS = new Set<string>([
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS'
+])
+const VALID_VAR_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]*$/
+const VALID_HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
+const VALID_HMAC_ALGS = new Set<string>(['sha256', 'sha384', 'sha512', 'sha1', 'md5'])
+const URL_IN_TEXT_RE = /https?:\/\/[^\s`"')>]+/gi
+
+function roundMs(ms: number): number {
+  return Math.max(0, Math.round(ms * 10) / 10)
+}
+
+function scrubMessage(text: string, secrets: string[]): string {
+  if (!text) return text
+  let out = redactTextSecrets(text.replace(URL_IN_TEXT_RE, (u) => redactUrl(u)))
+  for (const secret of secrets) {
+    if (secret.length >= 6 && out.includes(secret)) {
+      out = out.split(secret).join('[REDACTED]')
+    }
+  }
+  return out
+}
+
+function prepareSecrets(raw: string[] | undefined): string[] {
+  if (!raw || raw.length === 0) return []
+  const unique = new Set<string>()
+  for (const s of raw) {
+    if (typeof s === 'string' && s.length >= 6) unique.add(s)
+  }
+  // Mask longer secrets first to avoid partial-substring leakage
+  return Array.from(unique).sort((a, b) => b.length - a.length)
+}
+
+function defaultResolveTemplate(template: string, vars: Record<string, string>): string {
+  return template.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*\}\}/g, (match, key: string) =>
+    Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : match
+  )
+}
+
+function clonePlainHeaders(headers: Record<string, string> | undefined): Record<string, string> {
+  const out: Record<string, string> = Object.create(null) as Record<string, string>
+  if (!headers) return out
+  for (const [k, v] of Object.entries(headers)) {
+    if (typeof k === 'string') {
+      out[k] = v === undefined || v === null ? '' : String(v)
+    }
+  }
+  return out
+}
+
+function clonePlainReq(req: ScriptRequestData): ScriptRequestData {
+  return {
+    method: String(req.method || 'GET').toUpperCase(),
+    url: String(req.url || ''),
+    headers: clonePlainHeaders(req.headers),
+    body: req.body === undefined || req.body === null ? '' : String(req.body)
+  }
+}
+
+function clonePlainRes(res: ScriptResponseData): ScriptResponseData {
+  const timing = res.timing
+    ? {
+        dnsMs: Number(res.timing.dnsMs) || 0,
+        tcpMs: Number(res.timing.tcpMs) || 0,
+        tlsMs: Number(res.timing.tlsMs) || 0,
+        ttfbMs: Number(res.timing.ttfbMs) || 0,
+        downloadMs: Number(res.timing.downloadMs) || 0,
+        totalMs: Number(res.timing.totalMs) || 0
+      }
+    : undefined
+  return {
+    status: Number(res.status) || 0,
+    statusText: String(res.statusText || ''),
+    ok: Boolean(res.ok),
+    url: String(res.url || ''),
+    headers: clonePlainHeaders(res.headers),
+    body: res.body === undefined || res.body === null ? '' : String(res.body),
+    ...(timing ? { timing } : {})
+  }
+}
+
+function extractSafeHostErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return err.message || err.name
+  }
+  if (err && typeof err === 'object') {
+    // Only read own primitive string descriptors (never invokes getters or Proxy traps
+    // because only V8 SyntaxError / ERR_SCRIPT_EXECUTION_TIMEOUT can escape VM try/catch).
+    const msgDesc = Object.getOwnPropertyDescriptor(err, 'message')
+    if (msgDesc && 'value' in msgDesc && typeof msgDesc.value === 'string' && msgDesc.value) {
+      return msgDesc.value
+    }
+    const nameDesc = Object.getOwnPropertyDescriptor(err, 'name')
+    if (nameDesc && 'value' in nameDesc && typeof nameDesc.value === 'string' && nameDesc.value) {
+      return nameDesc.value
+    }
+  }
+  if (typeof err === 'string') return err
+  return 'Script execution failed'
+}
+
+/**
+ * VM-realm bootstrap source.
+ *
+ * Security model:
+ * - Captures `globalThis.__bridge` into an opaque closure and deletes all bootstrap globals
+ *   BEFORE user code runs, leaving zero internal properties on `globalThis`.
+ * - Every call across the host boundary passes ONLY primitive strings and receives ONLY
+ *   a tagged primitive string (`'S'`, `'U'`, `'T'`, `'F'`, `'E'`).
+ * - Host bridge NEVER throws into VM code; errors return as `'E' + msg` and are re-thrown
+ *   as VM-realm `new VmError(msg)`.
+ * - All exposed objects (`env`, `assert`, `crypto`, `console`, `res`) and functions are
+ *   created strictly inside the VM realm so `.constructor.constructor` resolves to VM-realm
+ *   `Function`, which V8 blocks via `codeGeneration: { strings: false }`.
+ * - User code is compiled via `vm.compileFunction` and invoked inside a VM-realm `try/catch`
+ *   so hostile thrown objects/Proxies are formatted strictly inside the VM timeout and never
+ *   execute unguarded getters/traps in the host realm.
+ */
+const VM_BOOTSTRAP_SOURCE = `'use strict';
+(() => {
+  const bridge = globalThis.__bridge;
+  const initJson = globalThis.__initJson;
+  delete globalThis.__bridge;
+  delete globalThis.__initJson;
+
+  const VmCreate = Object.create;
+  const VmFreeze = Object.freeze;
+  const VmDefineProperty = Object.defineProperty;
+  const VmKeys = Object.keys;
+  const VmError = Error;
+  const VmString = String;
+  const VmNumber = Number;
+  const VmBoolean = Boolean;
+  const VmArrayIsArray = Array.isArray;
+  const VmJsonParse = JSON.parse;
+  const VmJsonStringify = JSON.stringify;
+  const VmIsNaN = Number.isNaN;
+  const VmWeakSet = WeakSet;
+  const fnCall = Function.prototype.call;
+  const strCharAt = fnCall.bind(String.prototype.charAt);
+  const strSlice = fnCall.bind(String.prototype.slice);
+  const strTrim = fnCall.bind(String.prototype.trim);
+  const arrPush = fnCall.bind(Array.prototype.push);
+  const arrJoin = fnCall.bind(Array.prototype.join);
+  const wsHas = fnCall.bind(WeakSet.prototype.has);
+  const wsAdd = fnCall.bind(WeakSet.prototype.add);
+
+  function callHost(op, a0, a1, a2) {
+    const res = bridge(
+      VmString(op),
+      a0 === undefined ? '' : VmString(a0),
+      a1 === undefined ? '' : VmString(a1),
+      a2 === undefined ? '' : VmString(a2)
+    );
+    const tag = strCharAt(res, 0);
+    const rest = strSlice(res, 1);
+    if (tag === 'E') throw new VmError(rest || 'Script bridge error');
+    if (tag === 'S') return rest;
+    if (tag === 'T') return true;
+    if (tag === 'F') return false;
+    return undefined;
+  }
+
+  function toNullProtoMap(obj) {
+    const m = VmCreate(null);
+    if (obj && typeof obj === 'object') {
+      const keys = VmKeys(obj);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        m[k] = VmString(obj[k]);
+      }
+    }
+    return m;
+  }
+
+  function formatShortValue(val) {
+    if (val === undefined) return 'undefined';
+    if (val === null) return 'null';
+    if (typeof val === 'string') return val;
+    if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint' || typeof val === 'symbol') {
+      return VmString(val);
+    }
+    if (val instanceof VmError) {
+      const name = typeof val.name === 'string' ? val.name : 'Error';
+      const msg = typeof val.message === 'string' ? val.message : '';
+      return msg ? (name + ': ' + msg) : name;
+    }
+    try {
+      const seen = new VmWeakSet();
+      const s = VmJsonStringify(val, (_k, v) => {
+        if (typeof v === 'bigint') return VmString(v);
+        if (typeof v === 'object' && v !== null) {
+          if (wsHas(seen, v)) return '[Circular]';
+          wsAdd(seen, v);
+        }
+        return v;
+      });
+      if (typeof s === 'string') return s;
+    } catch {
+      // fall through
+    }
+    try {
+      return VmString(val);
+    } catch {
+      return '[Unserializable]';
+    }
+  }
+
+  function formatThrownError(val) {
+    if (val instanceof VmError) {
+      const name = typeof val.name === 'string' ? val.name : 'Error';
+      const msg = typeof val.message === 'string' ? val.message : '';
+      return name === 'Error' && msg ? msg : (msg ? (name + ': ' + msg) : name);
+    }
+    return formatShortValue(val);
+  }
+
+  function formatLogArgs(args) {
+    const parts = [];
+    for (let i = 0; i < args.length; i++) {
+      arrPush(parts, formatShortValue(args[i]));
+    }
+    return arrJoin(parts, ' ');
+  }
+
+  const init = VmJsonParse(initJson);
+
+  const envApi = VmCreate(null);
+  envApi.get = function get(key) {
+    return callHost('env.get', key);
+  };
+  envApi.set = function set(key, value) {
+    const valStr = value === null || value === undefined ? '' : VmString(value);
+    callHost('env.set', key, valStr);
+  };
+  envApi.unset = function unset(key) {
+    callHost('env.unset', key);
+  };
+  envApi.has = function has(key) {
+    return VmBoolean(callHost('env.has', key));
+  };
+  envApi.resolve = function resolve(template) {
+    return callHost('env.resolve', template);
+  };
+  VmFreeze(envApi);
+
+  const assertFn = function assert(condition, message) {
+    const passed = VmBoolean(condition);
+    const rule = message !== undefined && message !== null && strTrim(VmString(message))
+      ? VmString(message)
+      : 'assert';
+    const actual = passed ? 'true' : formatShortValue(condition);
+    callHost('assert', rule, passed ? '1' : '0', actual);
+    return passed;
+  };
+  assertFn.equal = function equal(actualVal, expectedVal, message) {
+    const passed = actualVal === expectedVal || (VmIsNaN(actualVal) && VmIsNaN(expectedVal));
+    const rule = message !== undefined && message !== null && strTrim(VmString(message))
+      ? VmString(message)
+      : ('equal(' + formatShortValue(expectedVal) + ')');
+    callHost('assert', rule, passed ? '1' : '0', formatShortValue(actualVal));
+    return passed;
+  };
+  VmFreeze(assertFn);
+
+  const cryptoApi = VmCreate(null);
+  cryptoApi.sha256 = function sha256(data) {
+    return callHost('crypto.sha256', data);
+  };
+  cryptoApi.sha512 = function sha512(data) {
+    return callHost('crypto.sha512', data);
+  };
+  cryptoApi.md5 = function md5(data) {
+    return callHost('crypto.md5', data);
+  };
+  cryptoApi.hmacSha256 = function hmacSha256(key, data) {
+    return callHost('crypto.hmac', 'sha256', key, data);
+  };
+  cryptoApi.hmac = function hmac(alg, secret, data) {
+    return callHost('crypto.hmac', alg, secret, data);
+  };
+  cryptoApi.base64Encode = function base64Encode(data) {
+    return callHost('crypto.base64Encode', data);
+  };
+  cryptoApi.base64Decode = function base64Decode(data) {
+    return callHost('crypto.base64Decode', data);
+  };
+  cryptoApi.randomUUID = function randomUUID() {
+    return callHost('crypto.uuid');
+  };
+  cryptoApi.uuid = function uuid() {
+    return callHost('crypto.uuid');
+  };
+  cryptoApi.randomHex = function randomHex(bytes) {
+    const n = bytes === undefined ? 16 : VmNumber(bytes);
+    return callHost('crypto.randomHex', VmString(n));
+  };
+  VmFreeze(cryptoApi);
+
+  const consoleApi = VmCreate(null);
+  consoleApi.log = function log() {
+    callHost('console', 'log', formatLogArgs(arguments));
+  };
+  consoleApi.info = function info() {
+    callHost('console', 'info', formatLogArgs(arguments));
+  };
+  consoleApi.warn = function warn() {
+    callHost('console', 'warn', formatLogArgs(arguments));
+  };
+  consoleApi.error = function error() {
+    callHost('console', 'error', formatLogArgs(arguments));
+  };
+  VmFreeze(consoleApi);
+
+  const reqObj = VmCreate(null);
+  reqObj.method = VmString(init.req.method);
+  reqObj.url = VmString(init.req.url);
+  reqObj.headers = toNullProtoMap(init.req.headers);
+  reqObj.body = VmString(init.req.body);
+
+  if (init.phase === 'post') {
+    VmFreeze(reqObj.headers);
+    VmFreeze(reqObj);
+  }
+
+  VmDefineProperty(globalThis, 'env', { value: envApi, writable: false, enumerable: true, configurable: false });
+  VmDefineProperty(globalThis, 'assert', { value: assertFn, writable: false, enumerable: true, configurable: false });
+  VmDefineProperty(globalThis, 'crypto', { value: cryptoApi, writable: false, enumerable: true, configurable: false });
+  VmDefineProperty(globalThis, 'console', { value: consoleApi, writable: false, enumerable: true, configurable: false });
+
+  if (init.phase === 'pre') {
+    VmDefineProperty(globalThis, 'req', { value: reqObj, writable: true, enumerable: true, configurable: false });
+  } else {
+    VmDefineProperty(globalThis, 'req', { value: reqObj, writable: false, enumerable: true, configurable: false });
+    const rawBody = VmString(init.res.body);
+    const resHeaders = VmFreeze(toNullProtoMap(init.res.headers));
+    const resObj = VmCreate(null);
+    resObj.status = VmNumber(init.res.status);
+    resObj.statusText = VmString(init.res.statusText);
+    resObj.ok = VmBoolean(init.res.ok);
+    resObj.url = VmString(init.res.url);
+    resObj.headers = resHeaders;
+    resObj.body = rawBody;
+    if (init.res.timing && typeof init.res.timing === 'object') {
+      const timingObj = VmCreate(null);
+      timingObj.dnsMs = VmNumber(init.res.timing.dnsMs);
+      timingObj.tcpMs = VmNumber(init.res.timing.tcpMs);
+      timingObj.tlsMs = VmNumber(init.res.timing.tlsMs);
+      timingObj.ttfbMs = VmNumber(init.res.timing.ttfbMs);
+      timingObj.downloadMs = VmNumber(init.res.timing.downloadMs);
+      timingObj.totalMs = VmNumber(init.res.timing.totalMs);
+      resObj.timing = VmFreeze(timingObj);
+    }
+    resObj.json = function json() {
+      return VmJsonParse(rawBody);
+    };
+    VmFreeze(resObj);
+    VmDefineProperty(globalThis, 'res', { value: resObj, writable: false, enumerable: true, configurable: false });
+  }
+
+  function commitPreReq() {
+    const currentReq = globalThis.req;
+    if (!currentReq || typeof currentReq !== 'object' || VmArrayIsArray(currentReq)) {
+      throw new VmError('req must remain an object.');
+    }
+    const method = typeof currentReq.method === 'string' ? currentReq.method : VmString(currentReq.method);
+    const url = typeof currentReq.url === 'string' ? currentReq.url : VmString(currentReq.url);
+    let body = '';
+    if (currentReq.body === undefined || currentReq.body === null) {
+      body = '';
+    } else if (typeof currentReq.body === 'string') {
+      body = currentReq.body;
+    } else {
+      body = VmJsonStringify(currentReq.body);
+      if (typeof body !== 'string') body = VmString(currentReq.body);
+    }
+    callHost('__reqBegin', method, url, body);
+    const hdrs = currentReq.headers;
+    if (hdrs !== undefined && hdrs !== null) {
+      if (typeof hdrs !== 'object' || VmArrayIsArray(hdrs)) {
+        throw new VmError('req.headers must be a plain key-value object.');
+      }
+      const keys = VmKeys(hdrs);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = hdrs[k];
+        if (v === undefined || v === null) continue;
+        callHost('__reqHeader', VmString(k), VmString(v));
+      }
+    }
+    callHost('__reqEnd');
+  }
+
+  // One-shot runner deleted BEFORE invoking userFn so zero internal symbols remain on globalThis.
+  VmDefineProperty(globalThis, '__apiStudioExec', {
+    value: function apiStudioExec() {
+      const fn = globalThis.__apiStudioUserFn;
+      delete globalThis.__apiStudioUserFn;
+      delete globalThis.__apiStudioExec;
+      try {
+        fn();
+        if (init.phase === 'pre') {
+          commitPreReq();
+        }
+      } catch (thrown) {
+        callHost('__errMsg', formatThrownError(thrown));
+      }
+    },
+    writable: false,
+    enumerable: false,
+    configurable: true
+  });
+})();
+`
+
+function executeSandboxedScript(
+  phase: 'pre' | 'post',
+  code: string,
+  req: ScriptRequestData,
+  res: ScriptResponseData | undefined,
+  options: ScriptRunOptions
+): ScriptRunOutput {
+  if (options.allowScripts !== true) {
+    return {
+      ok: false,
+      mutatedVars: {},
+      assertions: [],
+      logs: [],
+      error: 'Scripts are disabled in API Studio Settings (allowScripts: false).',
+      durationMs: 0
+    }
+  }
+
+  const startedAt = performance.now()
+  const secrets = prepareSecrets(options.secretValues)
+  const scriptText = typeof code === 'string' ? code : ''
+
+  if (Buffer.byteLength(scriptText, 'utf8') > MAX_SCRIPT_BYTES) {
+    return {
+      ok: false,
+      mutatedVars: {},
+      assertions: [],
+      logs: [],
+      error: `Script exceeds maximum size of ${MAX_SCRIPT_BYTES} bytes.`,
+      durationMs: roundMs(performance.now() - startedAt)
+    }
+  }
+
+  const timeoutMs = Math.min(
+    MAX_TIMEOUT_MS,
+    Math.max(
+      MIN_TIMEOUT_MS,
+      Math.floor(
+        typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs)
+          ? options.timeoutMs
+          : DEFAULT_TIMEOUT_MS
+      )
+    )
+  )
+
+  const currentVars = new Map<string, string>()
+  for (const [k, v] of Object.entries(options.vars || {})) {
+    if (typeof k === 'string') {
+      currentVars.set(k, v === undefined || v === null ? '' : String(v))
+    }
+  }
+  const mutatedVars = new Map<string, string>()
+  const unsetVars = new Set<string>()
+  const assertions: AssertionResult[] = []
+  const logs: ScriptLogEntry[] = []
+  let totalLogBytes = 0
+  let logTruncated = false
+
+  let stagedReq: ScriptRequestData | undefined
+  let committedReq: ScriptRequestData | undefined
+  let stagedHeaderCount = 0
+  let capturedVmErrorMsg: string | undefined
+
+  const assertCryptoInputBound = (val: string, label: string): void => {
+    if (Buffer.byteLength(val, 'utf8') > MAX_CRYPTO_INPUT_BYTES) {
+      throw new Error(`crypto.${label} input exceeds ${MAX_CRYPTO_INPUT_BYTES} bytes.`)
+    }
+  }
+
+  const bridge = (op: unknown, a0: unknown, a1: unknown, a2: unknown): string => {
+    try {
+      const opStr = typeof op === 'string' ? op : ''
+      const s0 = typeof a0 === 'string' ? a0 : ''
+      const s1 = typeof a1 === 'string' ? a1 : ''
+      const s2 = typeof a2 === 'string' ? a2 : ''
+
+      switch (opStr) {
+        case 'env.get': {
+          if (!currentVars.has(s0)) return 'U'
+          return `S${currentVars.get(s0) ?? ''}`
+        }
+        case 'env.has': {
+          return currentVars.has(s0) ? 'T' : 'F'
+        }
+        case 'env.set': {
+          if (!VALID_VAR_KEY_RE.test(s0)) {
+            return `EInvalid environment variable key: ${s0}`
+          }
+          if (Buffer.byteLength(s1, 'utf8') > MAX_VAR_VALUE_BYTES) {
+            return `EEnvironment variable "${s0}" exceeds ${MAX_VAR_VALUE_BYTES} byte limit.`
+          }
+          if (!mutatedVars.has(s0) && mutatedVars.size >= MAX_VAR_MUTATIONS) {
+            return `EEnvironment variable mutation limit (${MAX_VAR_MUTATIONS}) exceeded.`
+          }
+          currentVars.set(s0, s1)
+          mutatedVars.set(s0, s1)
+          unsetVars.delete(s0)
+          return 'U'
+        }
+        case 'env.unset': {
+          if (!VALID_VAR_KEY_RE.test(s0)) {
+            return `EInvalid environment variable key: ${s0}`
+          }
+          currentVars.delete(s0)
+          mutatedVars.delete(s0)
+          unsetVars.add(s0)
+          return 'U'
+        }
+        case 'env.resolve': {
+          const snapshot: Record<string, string> = {}
+          for (const [k, v] of currentVars.entries()) snapshot[k] = v
+          const resolver = options.resolveTemplate || defaultResolveTemplate
+          return `S${resolver(s0, snapshot)}`
+        }
+        case 'assert': {
+          if (assertions.length >= MAX_ASSERTIONS) {
+            return `EAssertion limit (${MAX_ASSERTIONS}) exceeded.`
+          }
+          assertions.push({
+            rule: scrubMessage(s0.slice(0, 500), secrets),
+            passed: s1 === '1',
+            actual: scrubMessage(s2.slice(0, 500), secrets)
+          })
+          return 'U'
+        }
+        case 'crypto.sha256': {
+          assertCryptoInputBound(s0, 'sha256')
+          return `S${crypto.createHash('sha256').update(s0, 'utf8').digest('hex')}`
+        }
+        case 'crypto.sha512': {
+          assertCryptoInputBound(s0, 'sha512')
+          return `S${crypto.createHash('sha512').update(s0, 'utf8').digest('hex')}`
+        }
+        case 'crypto.md5': {
+          assertCryptoInputBound(s0, 'md5')
+          return `S${crypto.createHash('md5').update(s0, 'utf8').digest('hex')}`
+        }
+        case 'crypto.hmac': {
+          const alg = s0.trim().toLowerCase()
+          if (!VALID_HMAC_ALGS.has(alg)) {
+            return `EUnsupported crypto.hmac algorithm: ${s0}`
+          }
+          assertCryptoInputBound(s1, 'hmac')
+          assertCryptoInputBound(s2, 'hmac')
+          return `S${crypto.createHmac(alg, s1).update(s2, 'utf8').digest('hex')}`
+        }
+        case 'crypto.base64Encode': {
+          assertCryptoInputBound(s0, 'base64Encode')
+          return `S${Buffer.from(s0, 'utf8').toString('base64')}`
+        }
+        case 'crypto.base64Decode': {
+          assertCryptoInputBound(s0, 'base64Decode')
+          return `S${Buffer.from(s0, 'base64').toString('utf8')}`
+        }
+        case 'crypto.uuid': {
+          return `S${crypto.randomUUID()}`
+        }
+        case 'crypto.randomHex': {
+          const parsed = Number(s0)
+          const bytes = Number.isFinite(parsed)
+            ? Math.min(64, Math.max(1, Math.floor(parsed)))
+            : 16
+          return `S${crypto.randomBytes(bytes).toString('hex')}`
+        }
+        case 'console': {
+          if (logTruncated) return 'U'
+          const level =
+            s0 === 'info' || s0 === 'warn' || s0 === 'error' ? s0 : 'log'
+          if (logs.length >= MAX_LOG_LINES) {
+            logTruncated = true
+            return 'U'
+          }
+          let scrubbed = scrubMessage(s1, secrets)
+          if (scrubbed.length > MAX_LOG_LINE_CHARS) {
+            scrubbed = `${scrubbed.slice(0, MAX_LOG_LINE_CHARS)}... [truncated]`
+          }
+          const lineBytes = Buffer.byteLength(scrubbed, 'utf8')
+          if (totalLogBytes + lineBytes > MAX_LOG_TOTAL_BYTES) {
+            const remaining = MAX_LOG_TOTAL_BYTES - totalLogBytes
+            if (remaining > 16) {
+              const clipped = Buffer.from(scrubbed, 'utf8')
+                .subarray(0, remaining)
+                .toString('utf8')
+              logs.push({
+                level,
+                phase,
+                message: clipped,
+                timestamp: Date.now()
+              })
+              totalLogBytes = MAX_LOG_TOTAL_BYTES
+            }
+            logTruncated = true
+            return 'U'
+          }
+          totalLogBytes += lineBytes
+          logs.push({
+            level,
+            phase,
+            message: scrubbed,
+            timestamp: Date.now()
+          })
+          return 'U'
+        }
+        case '__reqBegin': {
+          if (phase !== 'pre') return 'Ereq mutation is only allowed in pre-script.'
+          const method = s0.trim().toUpperCase()
+          if (!VALID_METHODS.has(method)) {
+            return `EInvalid HTTP method in pre-script: ${s0}`
+          }
+          if (/[\r\n\0]/.test(s1)) {
+            return 'EInvalid control characters in req.url.'
+          }
+          if (s1.length > MAX_REQ_URL_CHARS) {
+            return `Ereq.url exceeds maximum length of ${MAX_REQ_URL_CHARS} characters.`
+          }
+          if (Buffer.byteLength(s2, 'utf8') > MAX_REQ_BODY_BYTES) {
+            return `Ereq.body exceeds maximum size of ${MAX_REQ_BODY_BYTES} bytes.`
+          }
+          stagedReq = {
+            method,
+            url: s1,
+            headers: {},
+            body: s2
+          }
+          stagedHeaderCount = 0
+          return 'U'
+        }
+        case '__reqHeader': {
+          if (phase !== 'pre' || !stagedReq) {
+            return 'Ereq mutation is only allowed in pre-script.'
+          }
+          const name = s0.trim()
+          if (!name || !VALID_HEADER_NAME_RE.test(name)) {
+            return `EInvalid HTTP header name in pre-script: ${s0}`
+          }
+          if (/[\r\n\0]/.test(s1)) {
+            return `EInvalid control characters in header value for "${name}".`
+          }
+          stagedHeaderCount += 1
+          if (stagedHeaderCount > MAX_REQ_HEADERS) {
+            return `EHeader count exceeds maximum of ${MAX_REQ_HEADERS}.`
+          }
+          stagedReq.headers[name] = s1
+          return 'U'
+        }
+        case '__reqEnd': {
+          if (phase !== 'pre' || !stagedReq) {
+            return 'Ereq mutation is only allowed in pre-script.'
+          }
+          committedReq = stagedReq
+          stagedReq = undefined
+          return 'U'
+        }
+        case '__errMsg': {
+          capturedVmErrorMsg = s0.slice(0, 2000)
+          return 'U'
+        }
+        default:
+          return `EUnknown script bridge op: ${opStr}`
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      return `E${msg}`
+    }
+  }
+
+  const initPayload = JSON.stringify({
+    phase,
+    req: clonePlainReq(req),
+    ...(phase === 'post' && res ? { res: clonePlainRes(res) } : {})
+  })
+
+  const sandbox = Object.create(null) as Record<string, unknown>
+  Object.defineProperty(sandbox, '__bridge', {
+    value: bridge,
+    writable: false,
+    enumerable: false,
+    configurable: true
+  })
+  Object.defineProperty(sandbox, '__initJson', {
+    value: initPayload,
+    writable: false,
+    enumerable: false,
+    configurable: true
+  })
+
+  const ctx = vm.createContext(sandbox, {
+    name: `api-studio-${phase}-script`,
+    codeGeneration: { strings: false, wasm: false },
+    microtaskMode: 'afterEvaluate'
+  })
+
+  try {
+    const bootstrap = new vm.Script(VM_BOOTSTRAP_SOURCE, {
+      filename: 'api-studio-bootstrap.js'
+    })
+    bootstrap.runInContext(ctx, {
+      timeout: 500,
+      breakOnSigint: true,
+      displayErrors: false
+    })
+  } finally {
+    delete sandbox.__bridge
+    delete sandbox.__initJson
+  }
+
+  const filename = phase === 'pre' ? 'api-studio-pre-script.js' : 'api-studio-post-script.js'
+
+  const snapshotMutatedVars = (): Record<string, string> => {
+    const out: Record<string, string> = {}
+    for (const [k, v] of mutatedVars.entries()) {
+      out[k] = v
+    }
+    return out
+  }
+
+  try {
+    // Compile user script strictly as a FunctionBody inside ctx (prevents wrapper breakout)
+    const userFn = vm.compileFunction(`'use strict';\n${scriptText}\n`, [], {
+      parsingContext: ctx,
+      filename
+    })
+    Object.defineProperty(sandbox, '__apiStudioUserFn', {
+      value: userFn,
+      writable: false,
+      enumerable: false,
+      configurable: true
+    })
+    const runner = new vm.Script(`'use strict'; globalThis.__apiStudioExec();`, {
+      filename: 'api-studio-exec.js'
+    })
+    runner.runInContext(ctx, {
+      timeout: timeoutMs,
+      breakOnSigint: true,
+      displayErrors: false
+    })
+
+    if (capturedVmErrorMsg !== undefined) {
+      return {
+        ok: false,
+        mutatedVars: snapshotMutatedVars(),
+        ...(unsetVars.size > 0 ? { unsetVars: Array.from(unsetVars) } : {}),
+        assertions,
+        logs,
+        error: scrubMessage(capturedVmErrorMsg, secrets),
+        durationMs: roundMs(performance.now() - startedAt)
+      }
+    }
+
+    return {
+      ok: true,
+      ...(phase === 'pre' && committedReq ? { mutatedReq: committedReq } : {}),
+      mutatedVars: snapshotMutatedVars(),
+      ...(unsetVars.size > 0 ? { unsetVars: Array.from(unsetVars) } : {}),
+      assertions,
+      logs,
+      durationMs: roundMs(performance.now() - startedAt)
+    }
+  } catch (err) {
+    const rawMsg = extractSafeHostErrorMessage(err)
+    return {
+      ok: false,
+      mutatedVars: snapshotMutatedVars(),
+      ...(unsetVars.size > 0 ? { unsetVars: Array.from(unsetVars) } : {}),
+      assertions,
+      logs,
+      error: scrubMessage(rawMsg, secrets),
+      durationMs: roundMs(performance.now() - startedAt)
+    }
+  } finally {
+    delete sandbox.__apiStudioUserFn
+    delete sandbox.__apiStudioExec
+  }
+}
+
+/**
+ * Runs a gated `# @pre-script` inside a hardened `node:vm` sandbox.
+ * Refuses execution when `options.allowScripts !== true`.
+ */
+export function runPreScript(
+  code: string,
+  req: ScriptRequestData,
+  options: ScriptRunOptions
+): ScriptRunOutput {
+  return executeSandboxedScript('pre', code, req, undefined, options)
+}
+
+/**
+ * Runs a gated `# @post-script` inside a hardened `node:vm` sandbox.
+ * Refuses execution when `options.allowScripts !== true`.
+ */
+export function runPostScript(
+  code: string,
+  req: ScriptRequestData,
+  res: ScriptResponseData,
+  options: ScriptRunOptions
+): ScriptRunOutput {
+  return executeSandboxedScript('post', code, req, res, options)
+}

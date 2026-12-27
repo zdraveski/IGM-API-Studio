@@ -1,6 +1,7 @@
 import { endpointContractKey } from './contract-diff'
+import { resolveEffectiveAuth } from './http-parser'
 import { SENSITIVE_HEADER_RE, SENSITIVE_JSON_KEY_RE, SENSITIVE_PARAM_RE } from './redaction'
-import type { AuthConfig, GoldenSnapshot, HttpDocument } from './types'
+import type { AuthConfig, EffectiveAuthConfig, GoldenSnapshot, HttpDocument } from './types'
 
 function toEnvPlaceholder(prefix: string, name: string): string {
   const clean = name
@@ -16,47 +17,84 @@ function scrubIfLiteralSecret(val: string, placeholder: string): string {
   return placeholder
 }
 
-function scrubAuthForCi(auth: AuthConfig): AuthConfig {
-  if (auth.type === 'bearer') {
+function scrubAuthForCi(
+  auth: AuthConfig,
+  defaultAuth?: EffectiveAuthConfig
+): EffectiveAuthConfig {
+  const eff = resolveEffectiveAuth(auth, defaultAuth)
+  if (eff.type === 'bearer') {
     return {
       type: 'bearer',
-      token: scrubIfLiteralSecret(auth.token, '{{API_TOKEN}}')
+      token: scrubIfLiteralSecret(eff.token, '{{API_TOKEN}}')
     }
   }
-  if (auth.type === 'basic') {
+  if (eff.type === 'basic') {
     return {
       type: 'basic',
-      username: auth.username,
-      password: scrubIfLiteralSecret(auth.password, '{{API_PASSWORD}}')
+      username: eff.username,
+      password: scrubIfLiteralSecret(eff.password, '{{API_PASSWORD}}')
     }
   }
-  if (auth.type === 'apikey') {
+  if (eff.type === 'apikey') {
     return {
       type: 'apikey',
-      in: auth.in,
-      key: auth.key,
-      value: scrubIfLiteralSecret(auth.value, toEnvPlaceholder('API_KEY', auth.key))
+      in: eff.in,
+      key: eff.key,
+      value: scrubIfLiteralSecret(eff.value, toEnvPlaceholder('API_KEY', eff.key))
     }
   }
-  if (auth.type === 'oauth2') {
-    if (auth.grantType === 'authorization_code') {
-      // Browser-interactive PKCE cannot run in headless CI; expect token via env var
+  if (eff.type === 'oauth2') {
+    if (eff.grantType === 'authorization_code' || eff.grantType === 'device_code') {
+      // Browser/device interactive OAuth flows cannot run in headless CI; expect token via env var
       return { type: 'bearer', token: '{{OAUTH_ACCESS_TOKEN}}' }
     }
     return {
       type: 'oauth2',
-      tokenUrl: auth.tokenUrl,
-      grantType: auth.grantType,
-      clientId: auth.clientId,
-      clientSecret: scrubIfLiteralSecret(auth.clientSecret, '{{OAUTH_CLIENT_SECRET}}'),
-      ...(auth.refreshToken
-        ? { refreshToken: scrubIfLiteralSecret(auth.refreshToken, '{{OAUTH_REFRESH_TOKEN}}') }
+      tokenUrl: eff.tokenUrl,
+      grantType: eff.grantType,
+      clientId: eff.clientId,
+      clientSecret: scrubIfLiteralSecret(eff.clientSecret, '{{OAUTH_CLIENT_SECRET}}'),
+      ...(eff.refreshToken
+        ? { refreshToken: scrubIfLiteralSecret(eff.refreshToken, '{{OAUTH_REFRESH_TOKEN}}') }
         : {}),
-      ...(auth.scope ? { scope: auth.scope } : {}),
-      ...(auth.audience ? { audience: auth.audience } : {})
+      ...(eff.scope ? { scope: eff.scope } : {}),
+      ...(eff.audience ? { audience: eff.audience } : {})
     }
   }
-  return auth
+  if (eff.type === 'aws-sigv4') {
+    return {
+      type: 'aws-sigv4',
+      accessKeyId: scrubIfLiteralSecret(eff.accessKeyId, '{{AWS_ACCESS_KEY_ID}}'),
+      secretAccessKey: scrubIfLiteralSecret(eff.secretAccessKey, '{{AWS_SECRET_ACCESS_KEY}}'),
+      ...(eff.sessionToken
+        ? { sessionToken: scrubIfLiteralSecret(eff.sessionToken, '{{AWS_SESSION_TOKEN}}') }
+        : {}),
+      region: eff.region,
+      service: eff.service,
+      ...(eff.unsignedPayload ? { unsignedPayload: true } : {})
+    }
+  }
+  if (eff.type === 'digest') {
+    return {
+      type: 'digest',
+      username: eff.username,
+      password: scrubIfLiteralSecret(eff.password, '{{DIGEST_PASSWORD}}'),
+      ...(eff.algorithm ? { algorithm: eff.algorithm } : {})
+    }
+  }
+  if (eff.type === 'oauth1') {
+    return {
+      type: 'oauth1',
+      consumerKey: eff.consumerKey,
+      consumerSecret: scrubIfLiteralSecret(eff.consumerSecret, '{{OAUTH1_CONSUMER_SECRET}}'),
+      ...(eff.token ? { token: scrubIfLiteralSecret(eff.token, '{{OAUTH1_TOKEN}}') } : {}),
+      ...(eff.tokenSecret
+        ? { tokenSecret: scrubIfLiteralSecret(eff.tokenSecret, '{{OAUTH1_TOKEN_SECRET}}') }
+        : {}),
+      ...(eff.signatureMethod ? { signatureMethod: eff.signatureMethod } : {})
+    }
+  }
+  return eff
 }
 
 function scrubUrlForCi(rawUrl: string): string {
@@ -142,8 +180,10 @@ export function generateCiTestScript(
       method: r.method,
       url: scrubUrlForCi(r.url),
       headers: safeHeaders,
-      auth: scrubAuthForCi(r.auth),
+      ...(r.pathParams && r.pathParams.length > 0 ? { pathParams: r.pathParams } : {}),
+      auth: scrubAuthForCi(r.auth, doc.defaultAuth),
       bodyKind: r.bodyKind || 'raw',
+      ...(r.binaryFilePath ? { binaryFilePath: r.binaryFilePath } : {}),
       body: r.body,
       formFields: r.formFields || [],
       expects: r.expects,
@@ -178,6 +218,23 @@ function evalTemplateExpr(full, expr, depth) {
   if (t === '$timestamp') return String(Math.floor(Date.now() / 1000))
   if (t === '$isoTimestamp') return new Date().toISOString()
   if (t === '$guid' || t === '$uuid') return crypto.randomUUID()
+  if (t === '$randomEmail') return \`user.\${crypto.randomBytes(3).toString('hex')}@example.com\`
+  if (t === '$randomName') return \`Ada Lovelace\`
+  if (t === '$randomFloat' || t.startsWith('$randomFloat ')) {
+    const p = t.split(/\\s+/)
+    const hasRange = p.length >= 3
+    const min = hasRange ? Number(p[1]) : 0
+    const max = hasRange ? Number(p[2]) : 1
+    const decRaw = p.length >= 4 ? Number(p[3]) : hasRange ? 2 : 4
+    const dec = Number.isFinite(decRaw) ? Math.min(10, Math.max(0, Math.round(decRaw))) : 4
+    if (Number.isFinite(min) && Number.isFinite(max) && max >= min) {
+      return (min + Math.random() * (max - min)).toFixed(dec)
+    }
+    return Math.random().toFixed(4)
+  }
+  if (t.startsWith('$sha256 ')) {
+    return crypto.createHash('sha256').update(resolveTemplate(t.slice(8), depth + 1), 'utf8').digest('hex')
+  }
   if (t.startsWith('$randomInt')) {
     const p = t.split(/\\s+/)
     const min = p.length >= 3 ? Number(p[1]) : 0
@@ -239,6 +296,36 @@ function resolveTemplate(input, depth = 0) {
     i = j
   }
   return out
+}
+
+function applyPathParams(url, pathParams) {
+  if (!url || !Array.isArray(pathParams) || pathParams.length === 0) return url
+  const active = new Map()
+  for (const p of pathParams) {
+    if (p && p.enabled && p.key) active.set(p.key.trim(), p.value || '')
+  }
+  if (active.size === 0) return url
+  const qIdx = url.indexOf('?')
+  const hIdx = url.indexOf('#')
+  let end = url.length
+  if (qIdx >= 0 && qIdx < end) end = qIdx
+  if (hIdx >= 0 && hIdx < end) end = hIdx
+  const before = url.slice(0, end)
+  const suffix = url.slice(end)
+  const schemeM = before.match(/^https?:\\/\\//i)
+  const slashIdx = schemeM ? before.indexOf('/', schemeM[0].length) : before.indexOf('/')
+  if (slashIdx === -1) return url
+  const prefix = before.slice(0, slashIdx)
+  let pathname = before.slice(slashIdx)
+  pathname = pathname.replace(/(^|\\/)\\:([A-Za-z_][A-Za-z0-9_-]*)(?=\\/|\\.[^/]*$|$)/g, (full, sep, name) => {
+    const val = active.get(name)
+    return val ? \`\${sep}\${encodeURIComponent(resolveTemplate(val))}\` : full
+  })
+  pathname = pathname.replace(/(?<!\\{)\\{([A-Za-z_][A-Za-z0-9_-]*)\\}(?!\\})/g, (full, name) => {
+    const val = active.get(name)
+    return val ? encodeURIComponent(resolveTemplate(val)) : full
+  })
+  return \`\${prefix}\${pathname}\${suffix}\`
 }
 
 function unescapeBracketKey(raw, quote) {
@@ -352,7 +439,7 @@ test('API Studio .http suite', async (t) => {
       for (let attempt = 1; attempt <= maxAttempts; attempt++) {
         let retryAfterMs = 0
         try {
-      let url = resolveTemplate(req.url)
+      let url = applyPathParams(resolveTemplate(req.url), req.pathParams)
       if (!/^https?:\\/\\//i.test(url)) url = \`http://\${url}\`
       const headers = {}
       for (const h of req.headers) headers[h.key] = resolveTemplate(h.value)
@@ -378,7 +465,20 @@ test('API Studio .http suite', async (t) => {
 
       let body = undefined
       if (!['GET', 'HEAD'].includes(req.method)) {
-        if (req.bodyKind === 'multipart') {
+        if (req.bodyKind === 'binary' && req.binaryFilePath) {
+          const realRoot = fs.realpathSync(process.cwd())
+          const relFile = resolveTemplate(req.binaryFilePath).replace(/^@/, '').trim()
+          assert.ok(relFile && !path.isAbsolute(relFile), \`Binary body path must be relative to cwd: \${relFile}\`)
+          const absFile = path.resolve(realRoot, relFile)
+          const realFile = fs.realpathSync(absFile)
+          const relCheck = path.relative(realRoot, realFile)
+          assert.ok(
+            relCheck !== '' && relCheck !== '..' && !relCheck.startsWith('..' + path.sep) && !path.isAbsolute(relCheck),
+            \`Binary body path outside cwd: \${relFile}\`
+          )
+          assert.ok(fs.statSync(realFile).isFile(), \`Binary body path is not a regular file: \${relFile}\`)
+          body = fs.readFileSync(realFile)
+        } else if (req.bodyKind === 'multipart') {
           for (const k of Object.keys(headers)) {
             if (k.toLowerCase() === 'content-type') delete headers[k]
           }

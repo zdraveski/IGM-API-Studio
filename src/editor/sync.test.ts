@@ -1,10 +1,14 @@
 import { assert, mockEditorHost, test } from 'orca/testing'
 import {
+  applyPathParams,
   createUndoHistory,
+  extractPathParams,
   mergeHttpDocuments,
   parseExpectRule,
   parseHttpDocument,
-  serializeHttpDocument
+  resolveEffectiveAuth,
+  serializeHttpDocument,
+  toCurlCommand
 } from '../shared/http-parser'
 import { startHttpEditorSession } from './sync'
 
@@ -262,4 +266,297 @@ test('parses divider-less top # @sleep/# @retry directives and preserves them th
   assert.equal(merged.requests[0].retryCount, 3)
   assert.equal(merged.requests[0].retryDelayMs, 250)
   assert.ok(merged.requests[0].headers.some((h) => h.key === 'X-Agent'))
+})
+
+test('round-trips # @auth-default, implicit inherit, # @auth none opt-out, and SigV4/Digest/OAuth1/DeviceCode directives', async () => {
+  const initial = `# File intro comment
+# @auth-default bearer {{DEFAULT_TOKEN}}
+@baseUrl = http://localhost:3000
+
+### Inherited Endpoint
+GET {{baseUrl}}/me
+
+### Public Opt-Out
+# @auth none
+GET {{baseUrl}}/health
+
+### AWS S3 Upload
+# @auth aws-sigv4 {"accessKeyId":"{{AWS_KEY}}","secretAccessKey":"{{AWS_SEC}}","sessionToken":"{{AWS_TOK}}","region":"us-east-1","service":"s3","unsignedPayload":true}
+PUT {{baseUrl}}/bucket/key
+
+### Digest Protected
+# @auth digest {"username":"alice","password":"{{DIGEST_PW}}","algorithm":"SHA-256"}
+GET {{baseUrl}}/digest
+
+### OAuth1 Signed
+# @auth oauth1 {"consumerKey":"ck","consumerSecret":"{{O1_CS}}","token":"tk","tokenSecret":"{{O1_TS}}","signatureMethod":"HMAC-SHA256"}
+POST {{baseUrl}}/oauth1
+
+### OAuth2 Device Flow
+# @auth oauth2 {"deviceAuthUrl":"https://auth.test/device/code","tokenUrl":"https://auth.test/token","grantType":"device_code","clientId":"cli-1","clientSecret":"","scope":"read"}
+GET {{baseUrl}}/device-me
+`
+
+  const host = mockEditorHost({ text: initial })
+  const session = await startHttpEditorSession()
+
+  // # @auth-default must NOT land in preamble or break variable parsing
+  assert.deepEqual(session.value.preamble, ['# File intro comment'])
+  assert.equal(session.value.variables.length, 1)
+  assert.deepEqual(session.value.defaultAuth, { type: 'bearer', token: '{{DEFAULT_TOKEN}}' })
+  assert.equal(session.value.requests.length, 6)
+
+  // Request 0 implicitly inherits defaultAuth; Request 1 explicitly opts out via # @auth none
+  assert.deepEqual(session.value.requests[0].auth, { type: 'inherit' })
+  assert.deepEqual(
+    resolveEffectiveAuth(session.value.requests[0].auth, session.value.defaultAuth),
+    { type: 'bearer', token: '{{DEFAULT_TOKEN}}' }
+  )
+  assert.deepEqual(session.value.requests[1].auth, { type: 'none' })
+  assert.deepEqual(
+    resolveEffectiveAuth(session.value.requests[1].auth, session.value.defaultAuth),
+    { type: 'none' }
+  )
+
+  // New auth variants parsed accurately
+  assert.deepEqual(session.value.requests[2].auth, {
+    type: 'aws-sigv4',
+    accessKeyId: '{{AWS_KEY}}',
+    secretAccessKey: '{{AWS_SEC}}',
+    sessionToken: '{{AWS_TOK}}',
+    region: 'us-east-1',
+    service: 's3',
+    unsignedPayload: true
+  })
+  assert.deepEqual(session.value.requests[3].auth, {
+    type: 'digest',
+    username: 'alice',
+    password: '{{DIGEST_PW}}',
+    algorithm: 'SHA-256'
+  })
+  assert.deepEqual(session.value.requests[4].auth, {
+    type: 'oauth1',
+    consumerKey: 'ck',
+    consumerSecret: '{{O1_CS}}',
+    token: 'tk',
+    tokenSecret: '{{O1_TS}}',
+    signatureMethod: 'HMAC-SHA256'
+  })
+  assert.deepEqual(session.value.requests[5].auth, {
+    type: 'oauth2',
+    deviceAuthUrl: 'https://auth.test/device/code',
+    tokenUrl: 'https://auth.test/token',
+    grantType: 'device_code',
+    clientId: 'cli-1',
+    clientSecret: '',
+    scope: 'read'
+  })
+
+  // Flush through editor session and verify lossless serialization & re-parse
+  const edited = structuredClone(session.value)
+  edited.defaultAuth = { type: 'apikey', in: 'header', key: 'X-Workspace-Key', value: '{{WS_KEY}}' }
+  session.change(edited)
+  await session.flush()
+
+  const saved = host.text || ''
+  assert.ok(saved.includes('# @auth-default apikey header X-Workspace-Key {{WS_KEY}}'))
+  assert.ok(saved.includes('# @auth none'))
+  assert.ok(saved.includes('# @auth aws-sigv4 '))
+  assert.ok(saved.includes('# @auth digest '))
+  assert.ok(saved.includes('# @auth oauth1 '))
+  assert.ok(saved.includes('"deviceAuthUrl":"https://auth.test/device/code"'))
+
+  const reparsed = parseHttpDocument(saved)
+  assert.deepEqual(reparsed.defaultAuth, edited.defaultAuth)
+  assert.deepEqual(reparsed.requests[0].auth, { type: 'inherit' })
+  assert.deepEqual(reparsed.requests[1].auth, { type: 'none' })
+  assert.deepEqual(reparsed.requests[2].auth, edited.requests[2].auth)
+  assert.deepEqual(reparsed.requests[3].auth, edited.requests[3].auth)
+  assert.deepEqual(reparsed.requests[4].auth, edited.requests[4].auth)
+  assert.deepEqual(reparsed.requests[5].auth, edited.requests[5].auth)
+
+  // Effective auth in cURL respects defaultAuth + explicit none opt-out
+  const curlInherited = toCurlCommand(reparsed.requests[0], { baseUrl: 'http://localhost:3000', WS_KEY: 'k1' }, reparsed.defaultAuth)
+  assert.ok(curlInherited.includes('X-Workspace-Key: k1'))
+  const curlOptOut = toCurlCommand(reparsed.requests[1], { baseUrl: 'http://localhost:3000', WS_KEY: 'k1' }, reparsed.defaultAuth)
+  assert.ok(!curlOptOut.includes('X-Workspace-Key'))
+
+  session.dispose()
+  host.dispose()
+})
+
+test('round-trips # @pre-script/# @post-script, raw binary (< ./file), XML body safety, and # @path params', () => {
+  const src = `@baseUrl = http://localhost:3000
+
+### Scripted Item Fetch
+# @path orgId = acme/corp
+# @path itemId = {{targetId}}
+# @path-disabled unused = skip
+# @pre-script
+const sig = crypto.sha256(req.body || 'empty')
+req.headers['X-Sig'] = sig
+// comment inside script
+# @end-script
+# @post-script
+const data = res.json()
+assert.equal(res.status, 200, 'status 200')
+env.set('lastItem', data.id)
+# @end-script
+POST {{baseUrl}}/orgs/:orgId/items/{itemId}?v={{ver}}#top
+Content-Type: text/markdown
+
+# Documentation body
+# @pre-script
+not a script line inside body!
+# @end-script
+
+### Binary Payload Upload
+POST {{baseUrl}}/blobs
+Content-Type: application/octet-stream
+
+< ./payload.bin
+
+### XML Raw Body
+POST {{baseUrl}}/xml
+Content-Type: application/xml
+
+<root><ok>true</ok></root>
+`
+  const doc = parseHttpDocument(src)
+  assert.equal(doc.requests.length, 3)
+
+  // Request 0: path params + scripts + body-safe markdown containing "# @pre-script"
+  const r0 = doc.requests[0]
+  assert.deepEqual(r0.pathParams, [
+    { key: 'orgId', value: 'acme/corp', enabled: true },
+    { key: 'itemId', value: '{{targetId}}', enabled: true },
+    { key: 'unused', value: 'skip', enabled: false }
+  ])
+  assert.ok((r0.preScript || '').includes("req.headers['X-Sig'] = sig"))
+  assert.ok(!(r0.preScript || '').includes('not a script line'))
+  assert.ok((r0.postScript || '').includes("env.set('lastItem', data.id)"))
+  assert.ok(r0.body.includes('# @pre-script\nnot a script line inside body!\n# @end-script'))
+
+  // extractPathParams ignores {{baseUrl}}, port :3000, query, and hash
+  assert.deepEqual(
+    extractPathParams('http://127.0.0.1:3000/orgs/:orgId/items/{itemId}?x=:notPath#frag'),
+    ['orgId', 'itemId']
+  )
+  assert.equal(
+    applyPathParams(r0.url, r0.pathParams, { targetId: 'item 42' }),
+    '{{baseUrl}}/orgs/acme%2Fcorp/items/item%2042?v={{ver}}#top'
+  )
+
+  // Request 1: raw binary body (< ./payload.bin)
+  const r1 = doc.requests[1]
+  assert.equal(r1.bodyKind, 'binary')
+  assert.equal(r1.binaryFilePath, './payload.bin')
+  assert.equal(r1.body, '')
+  const binCurl = toCurlCommand(r1, { baseUrl: 'http://localhost:3000' })
+  assert.ok(binCurl.includes("--data-binary '@./payload.bin'"))
+
+  // Request 2: XML must NOT be misclassified as binary
+  const r2 = doc.requests[2]
+  assert.equal(r2.bodyKind, 'raw')
+  assert.equal(r2.binaryFilePath, undefined)
+  assert.equal(r2.body, '<root><ok>true</ok></root>')
+
+  // Full serialize -> re-parse lossless round-trip
+  const serialized = serializeHttpDocument(doc)
+  const reparsed = parseHttpDocument(serialized)
+  assert.deepEqual(reparsed.requests[0].pathParams, r0.pathParams)
+  assert.equal(reparsed.requests[0].preScript, r0.preScript)
+  assert.equal(reparsed.requests[0].postScript, r0.postScript)
+  assert.equal(reparsed.requests[0].body, r0.body)
+  assert.equal(reparsed.requests[1].bodyKind, 'binary')
+  assert.equal(reparsed.requests[1].binaryFilePath, './payload.bin')
+  assert.equal(reparsed.requests[2].bodyKind, 'raw')
+  assert.equal(reparsed.requests[2].body, '<root><ok>true</ok></root>')
+
+  // Divider-less top-of-file # @pre-script still attaches to request 0, NOT preamble
+  const topScriptDoc = parseHttpDocument(`# @pre-script\nenv.set('k', '1')\n# @end-script\nGET http://localhost/top\n`)
+  assert.equal(topScriptDoc.preamble.length, 0)
+  assert.equal(topScriptDoc.requests.length, 1)
+  assert.equal(topScriptDoc.requests[0].preScript, "env.set('k', '1')")
+})
+
+test('3-way mergeHttpDocuments and editor conflict resolution preserve defaultAuth, scripts, binary body, pathParams, and new auth types', async () => {
+  const baseText = `# @auth-default bearer {{OLD_TOKEN}}
+@baseUrl = http://localhost:3000
+
+### Item Request
+# @path id = 10
+# @pre-script
+env.set('step', 'base')
+# @end-script
+GET {{baseUrl}}/items/:id
+
+### Upload Blob
+POST {{baseUrl}}/upload
+Content-Type: application/octet-stream
+
+< ./v1.bin
+`
+  const base = parseHttpDocument(baseText)
+
+  // Case 1: Outside updates defaultAuth & adds a post-script; local edits pathParams & binaryFilePath
+  const outside = parseHttpDocument(`# @auth-default aws-sigv4 {"accessKeyId":"AKIA","secretAccessKey":"{{AWS_SEC}}","region":"us-west-2","service":"s3"}
+@baseUrl = http://localhost:3000
+
+### Item Request
+# @path id = 10
+# @pre-script
+env.set('step', 'base')
+# @end-script
+# @post-script
+assert.equal(res.status, 200)
+# @end-script
+GET {{baseUrl}}/items/:id
+X-From-Agent: yes
+
+### Upload Blob
+# @auth none
+POST {{baseUrl}}/upload
+Content-Type: application/octet-stream
+
+< ./v1.bin
+`)
+  const mine = structuredClone(base)
+  mine.requests[0].pathParams = [{ key: 'id', value: '99', enabled: true }]
+  mine.requests[0].preScript = "env.set('step', 'local-v2')"
+  mine.requests[1].binaryFilePath = './v2.bin'
+
+  const merged = mergeHttpDocuments(base, outside, mine)
+  assert.deepEqual(merged.defaultAuth, outside.defaultAuth)
+  assert.deepEqual(merged.requests[0].pathParams, [{ key: 'id', value: '99', enabled: true }])
+  assert.equal(merged.requests[0].preScript, "env.set('step', 'local-v2')")
+  assert.equal(merged.requests[0].postScript, 'assert.equal(res.status, 200)')
+  assert.ok(merged.requests[0].headers.some((h) => h.key === 'X-From-Agent'))
+  assert.deepEqual(merged.requests[1].auth, { type: 'none' })
+  assert.equal(merged.requests[1].bodyKind, 'binary')
+  assert.equal(merged.requests[1].binaryFilePath, './v2.bin')
+
+  // Case 2: Live editor session conflict merge preserves local defaultAuth change alongside external Digest request
+  const host = mockEditorHost({ text: baseText })
+  const session = await startHttpEditorSession()
+  const localEdit = structuredClone(session.value)
+  localEdit.defaultAuth = { type: 'bearer', token: '{{LOCAL_NEW_TOKEN}}' }
+  session.change(localEdit)
+
+  const outsideConflictText = `${baseText}\n### External Digest\n# @auth digest {"username":"bob","password":"{{PW}}","algorithm":"SHA-256"}\nGET {{baseUrl}}/secure\n`
+  host.conflictNext(outsideConflictText)
+  await session.flush()
+
+  const finalDoc = parseHttpDocument(host.text || '')
+  assert.deepEqual(finalDoc.defaultAuth, { type: 'bearer', token: '{{LOCAL_NEW_TOKEN}}' })
+  assert.equal(finalDoc.requests.length, 3)
+  assert.deepEqual(finalDoc.requests[2].auth, {
+    type: 'digest',
+    username: 'bob',
+    password: '{{PW}}',
+    algorithm: 'SHA-256'
+  })
+
+  session.dispose()
+  host.dispose()
 })

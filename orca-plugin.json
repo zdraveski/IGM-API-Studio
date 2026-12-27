@@ -209,6 +209,13 @@
         "description": "Optional workspace-relative path to a client private key PEM file for mutual TLS.",
         "type": "string",
         "default": ""
+      },
+      {
+        "key": "allowScripts",
+        "title": "Allow # @pre-script / # @post-script execution",
+        "description": "Execute sandboxed JavaScript pre-request and post-response script blocks embedded in .http files. Disabled by default for safety when opening untrusted repositories.",
+        "type": "boolean",
+        "default": false
       }
     ]
   },

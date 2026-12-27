@@ -4,26 +4,41 @@ import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { parseHttpDocument } from './shared/http-parser'
+import { parseHttpDocument, resolveEffectiveAuth } from './shared/http-parser'
 import { buildAgentBrief, redactBody, redactHistoryEntry } from './shared/redaction'
 import type {
+  AuthConfig,
+  BodyKind,
+  EffectiveAuthConfig,
   EnvironmentProfile,
+  EnvNetworkOverride,
   GoldenSnapshot,
   GraphqlFieldSummary,
   GraphqlSchemaSummary,
   HistoryEntry,
   HttpRequestBlock,
+  JwtAlgorithm,
+  KeyValueRow,
   MockRouteRule,
+  RequestFocusTarget,
   WorkspaceSnapshot
 } from './shared/types'
+import { signJwtToken } from './worker/auth-signer'
 import { CookieJar } from './worker/cookie-jar'
 import {
   loadWorkspaceEnvironments,
   safeWriteWorkspaceFile,
-  scanWorkspaceHttpFiles
+  scanWorkspaceGraphqlFiles,
+  scanWorkspaceHttpFiles,
+  scanWorkspaceProtoFiles
 } from './worker/env-loader'
 import { executeGrpcUnaryCall } from './worker/grpc-client'
-import { executeHttpRequest, resolveTemplateNode, runHttpBenchmark } from './worker/http-runner'
+import {
+  executeHttpRequest,
+  loadWorkspacePemFile,
+  resolveTemplateNode,
+  runHttpBenchmark
+} from './worker/http-runner'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 import { StreamManager } from './worker/stream-manager'
 import { WebhookCatcherServer } from './worker/webhook-server'
@@ -35,11 +50,18 @@ const STORAGE_SECRET_KEYS = 'secretKeys.v1'
 const STORAGE_COOKIES = 'cookies.v1'
 const STORAGE_MOCK_ROUTES = 'mockRoutes.v1'
 const STORAGE_GOLDENS = 'goldens.v1'
+const STORAGE_ENV_NETWORK = 'apiStudio.envNetworkOverrides'
+const PENDING_FOCUS_TTL_MS = 10_000
+const MAX_SCRIPT_CHARS = 32_768
+const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype'])
+const VALID_BODY_KINDS = new Set<BodyKind>(['raw', 'form', 'multipart', 'graphql', 'binary'])
+const VALID_JWT_ALGS = new Set<JwtAlgorithm>(['HS256', 'HS384', 'HS512', 'RS256', 'ES256'])
 
 let activeStreams: StreamManager | null = null
 let activeWebhook: WebhookCatcherServer | null = null
 let statusBarTimer: ReturnType<typeof setTimeout> | null = null
 const activePkceCleanup = new Set<() => void>()
+const activeTransientCleanup = new Set<() => void>()
 
 const TYPE_REF_FRAGMENT =
   'kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }'
@@ -86,6 +108,167 @@ function clampInt(val: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, Math.round(n)))
 }
 
+function normalizeAuthConfig(raw: unknown, allowInherit = true): AuthConfig {
+  if (!raw || typeof raw !== 'object') return { type: 'none' }
+  const a = raw as Record<string, unknown>
+  switch (a.type) {
+    case 'inherit':
+      return allowInherit ? { type: 'inherit' } : { type: 'none' }
+    case 'bearer':
+      return { type: 'bearer', token: typeof a.token === 'string' ? a.token : '' }
+    case 'basic':
+      return {
+        type: 'basic',
+        username: typeof a.username === 'string' ? a.username : '',
+        password: typeof a.password === 'string' ? a.password : ''
+      }
+    case 'apikey':
+      return {
+        type: 'apikey',
+        key: typeof a.key === 'string' ? a.key : '',
+        value: typeof a.value === 'string' ? a.value : '',
+        in: a.in === 'query' ? 'query' : 'header'
+      }
+    case 'oauth2': {
+      const grantType =
+        a.grantType === 'refresh_token'
+          ? 'refresh_token'
+          : a.grantType === 'authorization_code'
+            ? 'authorization_code'
+            : a.grantType === 'device_code'
+              ? 'device_code'
+              : 'client_credentials'
+      return {
+        type: 'oauth2',
+        tokenUrl: typeof a.tokenUrl === 'string' ? a.tokenUrl : '',
+        ...(typeof a.authUrl === 'string' && a.authUrl ? { authUrl: a.authUrl } : {}),
+        ...(typeof a.deviceAuthUrl === 'string' && a.deviceAuthUrl
+          ? { deviceAuthUrl: a.deviceAuthUrl }
+          : {}),
+        ...(typeof a.redirectUri === 'string' && a.redirectUri ? { redirectUri: a.redirectUri } : {}),
+        grantType,
+        clientId: typeof a.clientId === 'string' ? a.clientId : '',
+        clientSecret: typeof a.clientSecret === 'string' ? a.clientSecret : '',
+        ...(typeof a.refreshToken === 'string' && a.refreshToken
+          ? { refreshToken: a.refreshToken }
+          : {}),
+        ...(typeof a.scope === 'string' && a.scope ? { scope: a.scope } : {}),
+        ...(typeof a.audience === 'string' && a.audience ? { audience: a.audience } : {})
+      }
+    }
+    case 'aws-sigv4':
+      return {
+        type: 'aws-sigv4',
+        accessKeyId: typeof a.accessKeyId === 'string' ? a.accessKeyId : '',
+        secretAccessKey: typeof a.secretAccessKey === 'string' ? a.secretAccessKey : '',
+        ...(typeof a.sessionToken === 'string' && a.sessionToken
+          ? { sessionToken: a.sessionToken }
+          : {}),
+        region: typeof a.region === 'string' ? a.region : '',
+        service: typeof a.service === 'string' ? a.service : '',
+        ...(a.unsignedPayload === true ? { unsignedPayload: true } : {})
+      }
+    case 'digest': {
+      const alg =
+        a.algorithm === 'SHA-256' ? 'SHA-256' : a.algorithm === 'MD5' ? 'MD5' : undefined
+      return {
+        type: 'digest',
+        username: typeof a.username === 'string' ? a.username : '',
+        password: typeof a.password === 'string' ? a.password : '',
+        ...(alg ? { algorithm: alg } : {})
+      }
+    }
+    case 'oauth1': {
+      const sigMethod =
+        a.signatureMethod === 'HMAC-SHA256'
+          ? 'HMAC-SHA256'
+          : a.signatureMethod === 'HMAC-SHA1'
+            ? 'HMAC-SHA1'
+            : undefined
+      return {
+        type: 'oauth1',
+        consumerKey: typeof a.consumerKey === 'string' ? a.consumerKey : '',
+        consumerSecret: typeof a.consumerSecret === 'string' ? a.consumerSecret : '',
+        ...(typeof a.token === 'string' && a.token ? { token: a.token } : {}),
+        ...(typeof a.tokenSecret === 'string' && a.tokenSecret
+          ? { tokenSecret: a.tokenSecret }
+          : {}),
+        ...(sigMethod ? { signatureMethod: sigMethod } : {})
+      }
+    }
+    default:
+      return { type: 'none' }
+  }
+}
+
+function normalizeDefaultAuth(raw: unknown): EffectiveAuthConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const norm = normalizeAuthConfig(raw, false) as EffectiveAuthConfig
+  return norm.type === 'none' ? undefined : norm
+}
+
+function normalizePathParams(raw: unknown): KeyValueRow[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out: KeyValueRow[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const row = item as Partial<KeyValueRow>
+    const key = typeof row.key === 'string' ? row.key.trim() : ''
+    if (!key) continue
+    out.push({
+      key,
+      value: typeof row.value === 'string' ? row.value : String(row.value ?? ''),
+      enabled: row.enabled !== false
+    })
+  }
+  return out.length > 0 ? out : undefined
+}
+
+function sanitizeEnvNetworkOverride(
+  raw: unknown,
+  strict = false
+): EnvNetworkOverride | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const out: EnvNetworkOverride = {}
+  const cleanField = (val: unknown, label: string): string | undefined => {
+    if (typeof val !== 'string') return undefined
+    const trimmed = val.trim()
+    if (!trimmed) return undefined
+    if (/[\r\n\0]/.test(trimmed)) {
+      if (strict) throw new Error(`${label} contains invalid control characters.`)
+      return undefined
+    }
+    return trimmed
+  }
+  const proxyUrl = cleanField(r.proxyUrl, 'Proxy URL')
+  if (proxyUrl) {
+    try {
+      const parsed = new URL(proxyUrl)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        if (strict) throw new Error(`Unsupported proxy URL protocol: ${parsed.protocol}`)
+      } else {
+        out.proxyUrl = proxyUrl
+      }
+    } catch (err) {
+      if (strict) {
+        throw err instanceof Error ? err : new Error('Invalid proxy URL.')
+      }
+    }
+  }
+  if (r.bypassProxy === true) out.bypassProxy = true
+  const customCaPath = cleanField(r.customCaPath, 'Custom CA path')
+  if (customCaPath) out.customCaPath = customCaPath
+  const clientCertPath = cleanField(r.clientCertPath, 'Client certificate path')
+  if (clientCertPath) out.clientCertPath = clientCertPath
+  const clientKeyPath = cleanField(r.clientKeyPath, 'Client key path')
+  if (clientKeyPath) out.clientKeyPath = clientKeyPath
+  if (typeof r.allowInsecureLocalhost === 'boolean') {
+    out.allowInsecureLocalhost = r.allowInsecureLocalhost
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
 function normalizeRequestInput(raw: unknown): HttpRequestBlock {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Request payload is required.')
@@ -95,18 +278,40 @@ function normalizeRequestInput(raw: unknown): HttpRequestBlock {
   if (!url.trim()) {
     throw new Error('Request URL is required.')
   }
+  const bodyKind =
+    typeof r.bodyKind === 'string' && VALID_BODY_KINDS.has(r.bodyKind as BodyKind)
+      ? (r.bodyKind as BodyKind)
+      : undefined
+  const pathParams = normalizePathParams(r.pathParams)
+  const binaryFilePath =
+    typeof r.binaryFilePath === 'string' && r.binaryFilePath.trim()
+      ? r.binaryFilePath.trim()
+      : undefined
+  const preScript =
+    typeof r.preScript === 'string' && r.preScript.trim()
+      ? r.preScript.slice(0, MAX_SCRIPT_CHARS)
+      : undefined
+  const postScript =
+    typeof r.postScript === 'string' && r.postScript.trim()
+      ? r.postScript.slice(0, MAX_SCRIPT_CHARS)
+      : undefined
+
   return {
     id: typeof r.id === 'string' && r.id ? r.id : `req-${Date.now().toString(36)}`,
     name: typeof r.name === 'string' ? r.name : `${r.method || 'GET'} ${url}`,
     method: (r.method || 'GET') as HttpRequestBlock['method'],
     url,
     headers: Array.isArray(r.headers) ? r.headers : [],
+    ...(pathParams ? { pathParams } : {}),
     body: typeof r.body === 'string' ? r.body : '',
-    ...(r.bodyKind ? { bodyKind: r.bodyKind } : {}),
+    ...(bodyKind ? { bodyKind } : {}),
+    ...(binaryFilePath ? { binaryFilePath } : {}),
     ...(Array.isArray(r.formFields) ? { formFields: r.formFields } : {}),
-    auth: r.auth && typeof r.auth === 'object' ? r.auth : { type: 'none' },
+    auth: normalizeAuthConfig(r.auth, true),
     expects: Array.isArray(r.expects) ? r.expects : [],
     ...(Array.isArray(r.captures) ? { captures: r.captures } : {}),
+    ...(preScript ? { preScript } : {}),
+    ...(postScript ? { postScript } : {}),
     ...(typeof r.sleepMs === 'number' && Number.isFinite(r.sleepMs) && r.sleepMs > 0
       ? { sleepMs: clampInt(r.sleepMs, 0, 0, 60_000) }
       : {}),
@@ -176,6 +381,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       followRedirects: raw.followRedirects !== false,
       allowInsecureLocalhost: raw.allowInsecureLocalhost !== false,
       useCookieJar: raw.useCookieJar !== false,
+      allowScripts: raw.allowScripts === true,
       defaultAgent:
         typeof raw.defaultAgent === 'string' && raw.defaultAgent ? raw.defaultAgent : 'claude',
       maxHistory: clampInt(raw.maxHistory, 50, 10, 200),
@@ -186,6 +392,64 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       clientKeyPath: typeof raw.clientKeyPath === 'string' ? raw.clientKeyPath.trim() : ''
     }
   }
+
+  async function getEnvNetworkOverrides(): Promise<Record<string, EnvNetworkOverride>> {
+    const stored = await orca.storage.get(STORAGE_ENV_NETWORK)
+    if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return {}
+    const out: Record<string, EnvNetworkOverride> = {}
+    for (const [k, v] of Object.entries(stored as Record<string, unknown>)) {
+      if (!k || FORBIDDEN_KEYS.has(k)) continue
+      const clean = sanitizeEnvNetworkOverride(v, false)
+      if (clean) out[k] = clean
+    }
+    return out
+  }
+
+  async function resolveNetworkSettings(
+    settings: Awaited<ReturnType<typeof readSettings>>,
+    envName?: string
+  ): Promise<{
+    proxyUrl: string
+    customCaPath: string
+    clientCertPath: string
+    clientKeyPath: string
+    allowInsecureLocalhost: boolean
+  }> {
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const targetEnv = envName || snap.activeEnv
+    const overrides = snap.envNetworkOverrides || (await getEnvNetworkOverrides())
+    const ov = targetEnv ? overrides[targetEnv] : undefined
+    return {
+      proxyUrl: ov?.bypassProxy ? '' : ov?.proxyUrl ? ov.proxyUrl : settings.proxyUrl,
+      customCaPath: ov?.customCaPath ? ov.customCaPath : settings.customCaPath,
+      clientCertPath: ov?.clientCertPath ? ov.clientCertPath : settings.clientCertPath,
+      clientKeyPath: ov?.clientKeyPath ? ov.clientKeyPath : settings.clientKeyPath,
+      allowInsecureLocalhost:
+        typeof ov?.allowInsecureLocalhost === 'boolean'
+          ? ov.allowInsecureLocalhost
+          : settings.allowInsecureLocalhost
+    }
+  }
+
+  interface DeviceFlowSession {
+    id: string
+    deviceCode: string
+    tokenUrl: string
+    clientId: string
+    clientSecret: string
+    scope: string
+    audience: string
+    envName: string
+    expiresAt: number
+    intervalSec: number
+  }
+  const deviceSessions = new Map<string, DeviceFlowSession>()
+  let pendingFocus: RequestFocusTarget | null = null
+
+  activeTransientCleanup.add(() => {
+    pendingFocus = null
+    deviceSessions.clear()
+  })
 
   interface CachedOAuthToken {
     accessToken: string
@@ -227,7 +491,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function exchangeOAuthForm(
     tokenUrl: string,
     formPairs: [string, string][],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    envName?: string
   ): Promise<{
     accessToken: string
     tokenType: string
@@ -242,6 +507,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const netCfg = await resolveNetworkSettings(settings, envName)
     const exec = await executeHttpRequest(
       {
         id: 'oauth2-token',
@@ -269,12 +535,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         skipTemplate: true,
         timeoutMs: settings.defaultTimeoutMs,
         followRedirects: settings.followRedirects,
-        allowInsecureLocalhost: settings.allowInsecureLocalhost,
+        allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
         workspaceRoot: snap.rootPath,
-        proxyUrl: settings.proxyUrl,
-        customCaPath: settings.customCaPath,
-        clientCertPath: settings.clientCertPath,
-        clientKeyPath: settings.clientKeyPath,
+        proxyUrl: netCfg.proxyUrl,
+        customCaPath: netCfg.customCaPath,
+        clientCertPath: netCfg.clientCertPath,
+        clientKeyPath: netCfg.clientKeyPath,
         signal
       }
     )
@@ -323,7 +589,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function fetchOAuth2Token(
     params: {
       tokenUrl: string
-      grantType: 'client_credentials' | 'refresh_token' | 'authorization_code'
+      grantType: 'client_credentials' | 'refresh_token' | 'authorization_code' | 'device_code'
       clientId: string
       clientSecret?: string
       refreshToken?: string
@@ -332,7 +598,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     },
     variables: Record<string, string>,
     forceRefresh = false,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    envName?: string
   ): Promise<{
     accessToken: string
     tokenType: string
@@ -349,6 +616,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const scope = resolveTemplateNode((params.scope || '').trim(), variables)
     const audience = resolveTemplateNode((params.audience || '').trim(), variables)
 
+    const isInteractiveGrant =
+      params.grantType === 'authorization_code' || params.grantType === 'device_code'
     const cacheKey = buildOAuthCacheKey({
       tokenUrl,
       grantType: params.grantType,
@@ -356,7 +625,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       scope,
       audience,
       clientSecret,
-      refreshToken: params.grantType === 'authorization_code' ? '' : refreshToken
+      refreshToken: isInteractiveGrant ? '' : refreshToken
     })
     const cached = oauthCache.get(cacheKey)
     if (!forceRefresh && cached && cached.expiresAt > Date.now() + 30_000) {
@@ -370,11 +639,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    if (params.grantType === 'authorization_code') {
+    if (isInteractiveGrant) {
       const rt = cached?.refreshToken || refreshToken
       if (!rt) {
         throw new Error(
-          'No cached OAuth 2.0 PKCE token. Click "Sign In (Browser PKCE)" in the Auth tab first.'
+          params.grantType === 'device_code'
+            ? 'No cached OAuth 2.0 Device Flow token. Start Device Login in the Auth tab first.'
+            : 'No cached OAuth 2.0 PKCE token. Click "Sign In (Browser PKCE)" in the Auth tab first.'
         )
       }
       const pairs: [string, string][] = [
@@ -384,7 +655,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (clientId) pairs.push(['client_id', clientId])
       if (clientSecret) pairs.push(['client_secret', clientSecret])
       if (scope) pairs.push(['scope', scope])
-      const exchanged = await exchangeOAuthForm(tokenUrl, pairs, signal)
+      const exchanged = await exchangeOAuthForm(tokenUrl, pairs, signal, envName)
       oauthCache.set(cacheKey, {
         accessToken: exchanged.accessToken,
         tokenType: exchanged.tokenType,
@@ -405,7 +676,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (scope) formPairs.push(['scope', scope])
     if (audience) formPairs.push(['audience', audience])
 
-    const exchanged = await exchangeOAuthForm(tokenUrl, formPairs, signal)
+    const exchanged = await exchangeOAuthForm(tokenUrl, formPairs, signal, envName)
     oauthCache.set(cacheKey, {
       accessToken: exchanged.accessToken,
       tokenType: exchanged.tokenType,
@@ -433,10 +704,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function resolveRequestOAuth(
     req: HttpRequestBlock,
     variables: Record<string, string>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    defaultAuth?: EffectiveAuthConfig,
+    envName?: string
   ): Promise<HttpRequestBlock> {
-    if (req.auth.type !== 'oauth2') return req
-    const tok = await fetchOAuth2Token(req.auth, variables, false, signal)
+    const effective = resolveEffectiveAuth(req.auth, defaultAuth)
+    if (effective.type !== 'oauth2') return req
+    const tok = await fetchOAuth2Token(effective, variables, false, signal, envName)
     return {
       ...req,
       auth: { type: 'bearer', token: tok.accessToken }
@@ -509,6 +783,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const ws = await resolveActiveWorkspace()
     const diskEnvs = loadWorkspaceEnvironments(ws.rootPath)
     const customEnvMap = await getCustomEnvs()
+    const envNetworkOverrides = await getEnvNetworkOverrides()
+    const settings = await readSettings()
     const environments: EnvironmentProfile[] = [...diskEnvs]
     for (const [name, variables] of Object.entries(customEnvMap)) {
       const idx = environments.findIndex((e) => e.name === name)
@@ -520,6 +796,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       } else {
         environments.push({ name, source: 'custom', variables: { ...variables } })
+      }
+    }
+    for (let i = 0; i < environments.length; i++) {
+      const ov = envNetworkOverrides[environments[i].name]
+      if (ov) {
+        environments[i] = { ...environments[i], network: ov }
       }
     }
 
@@ -539,6 +821,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const secretKeys = await getSecretKeys()
     const files = scanWorkspaceHttpFiles(ws.rootPath)
+    const protoFiles = scanWorkspaceProtoFiles(ws.rootPath)
+    const graphqlFiles = scanWorkspaceGraphqlFiles(ws.rootPath)
 
     const snapshot: WorkspaceSnapshot = {
       workspaceId: ws.workspaceId,
@@ -546,11 +830,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       branch: ws.branch,
       rootPath: ws.rootPath,
       files,
+      protoFiles,
+      graphqlFiles,
       environments,
       customEnvs: customEnvMap,
+      envNetworkOverrides,
       activeEnv,
       secretKeys,
-      secretsAvailable
+      secretsAvailable,
+      allowScripts: settings.allowScripts
     }
 
     if (myGen === snapshotGen) {
@@ -593,18 +881,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   async function resolveVariables(
     envName?: string,
     fileVariables?: Record<string, string>
-  ): Promise<{ merged: Record<string, string>; resolvedEnvName: string }> {
+  ): Promise<{ merged: Record<string, string>; resolvedEnvName: string; secretValues: string[] }> {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const targetEnv = envName || snap.activeEnv
     const profile = snap.environments.find((e) => e.name === targetEnv)
     const rawMerged: Record<string, string> = {}
+    const secretValues: string[] = []
 
     if (profile) Object.assign(rawMerged, profile.variables)
 
     for (const key of snap.secretKeys) {
       try {
         const val = await orca.secrets.get(key)
-        if (val !== null && val !== undefined) rawMerged[key] = val
+        if (val !== null && val !== undefined) {
+          rawMerged[key] = val
+          if (val.length >= 6) secretValues.push(val)
+        }
       } catch {
         // ignore unreadable secret
       }
@@ -618,7 +910,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     return {
       merged: resolveVariablesMultiPass(rawMerged),
-      resolvedEnvName: targetEnv
+      resolvedEnvName: targetEnv,
+      secretValues
     }
   }
 
@@ -678,6 +971,120 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } catch {
       return { opened: false }
     }
+  })
+
+  orca.panels.handle('workspace.openRequest', async (input) => {
+    if (!input || typeof input.relativePath !== 'string' || !input.relativePath.trim()) {
+      return { opened: false }
+    }
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    if (!snap.workspaceId || !snap.rootPath) return { opened: false }
+
+    const rawRel = input.relativePath.replace(/\\/g, '/').trim()
+    if (path.isAbsolute(rawRel)) {
+      throw new Error('Request file path must be relative to the active workspace.')
+    }
+    const realRoot = fs.realpathSync(snap.rootPath)
+    const candidate = path.resolve(realRoot, rawRel)
+    if (!fs.existsSync(candidate)) {
+      throw new Error(`File not found: ${input.relativePath}`)
+    }
+    const realTarget = fs.realpathSync(candidate)
+    const rel = path.relative(realRoot, realTarget)
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+      throw new Error('Path outside workspace.')
+    }
+    const lowerTarget = realTarget.toLowerCase()
+    if (!lowerTarget.endsWith('.http') && !lowerTarget.endsWith('.rest')) {
+      throw new Error('Only .http and .rest files support request focus.')
+    }
+    const stat = fs.statSync(realTarget)
+    if (!stat.isFile() || stat.size > 512 * 1024) {
+      throw new Error('Target must be a regular file under 512 KB.')
+    }
+
+    const normalizedRel = rel.replace(/\\/g, '/')
+    const text = fs.readFileSync(realTarget, 'utf8')
+    const doc = parseHttpDocument(text)
+
+    let targetIdx = Number.isInteger(input.requestIndex) ? Math.max(0, input.requestIndex) : 0
+    if (input.requestId) {
+      const byId = doc.requests.findIndex((r) => r.id === input.requestId)
+      if (byId >= 0) targetIdx = byId
+    }
+    if (doc.requests.length > 0 && targetIdx >= doc.requests.length) {
+      targetIdx = doc.requests.length - 1
+    }
+    const targetReq = doc.requests[targetIdx]
+
+    const focusTarget: RequestFocusTarget = {
+      token: `focus-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+      relativePath: normalizedRel,
+      requestIndex: targetIdx,
+      ...(targetReq
+        ? {
+            requestId: targetReq.id,
+            requestName: targetReq.name,
+            requestMethod: targetReq.method,
+            requestUrl: targetReq.url
+          }
+        : {}),
+      requestCount: doc.requests.length,
+      createdAt: Date.now()
+    }
+    pendingFocus = focusTarget
+
+    try {
+      await orca.host.call('editor.open', {
+        workspaceId: snap.workspaceId,
+        path: normalizedRel
+      })
+    } catch {
+      if (pendingFocus?.token === focusTarget.token) pendingFocus = null
+      return { opened: false }
+    }
+
+    orca.panels.post('editor.focusRequest', focusTarget)
+    return { opened: true }
+  })
+
+  orca.panels.handle('editor.consumePendingFocus', async (input) => {
+    if (!pendingFocus) return { focus: null }
+    if (Date.now() - pendingFocus.createdAt > PENDING_FOCUS_TTL_MS) {
+      pendingFocus = null
+      return { focus: null }
+    }
+
+    const cur = pendingFocus
+    if (input?.token) {
+      if (input.token === cur.token) {
+        pendingFocus = null
+        return { focus: cur }
+      }
+      return { focus: null }
+    }
+
+    if (Array.isArray(input?.signatures) && input.signatures.length > 0) {
+      const sigs = input.signatures
+      const matched =
+        (cur.requestId && sigs.some((s) => s.id === cur.requestId)) ||
+        (cur.requestMethod &&
+          sigs.some(
+            (s) =>
+              s.method === cur.requestMethod &&
+              s.url === cur.requestUrl &&
+              s.name === cur.requestName
+          )) ||
+        (!cur.requestId && !cur.requestMethod && sigs.length > cur.requestIndex)
+      if (!matched) {
+        return { focus: null }
+      }
+      pendingFocus = null
+      return { focus: cur }
+    }
+
+    pendingFocus = null
+    return { focus: cur }
   })
 
   orca.panels.handle('workspace.createHttpFile', async (input) => {
@@ -781,6 +1188,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { ok: true }
   })
 
+  orca.panels.handle('env.saveNetworkOverride', async (input) => {
+    const name = typeof input?.name === 'string' ? input.name.trim() : ''
+    if (!name || FORBIDDEN_KEYS.has(name)) {
+      throw new Error('Valid environment name is required.')
+    }
+    const sanitized =
+      input?.override === null || input?.override === undefined
+        ? null
+        : sanitizeEnvNetworkOverride(input.override, true)
+    await withStorageLock(STORAGE_ENV_NETWORK, async () => {
+      const all = await getEnvNetworkOverrides()
+      if (sanitized) all[name] = sanitized
+      else delete all[name]
+      await orca.storage.set(STORAGE_ENV_NETWORK, all)
+    })
+    const snap = await buildWorkspaceSnapshot()
+    orca.panels.post('workspace.updated', snap)
+    return { ok: true }
+  })
+
   orca.panels.handle('secret.set', async (input) => {
     const key = typeof input?.key === 'string' ? input.key.trim() : ''
     if (!key) throw new Error('Secret key is required.')
@@ -840,25 +1267,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       throw new Error('http.send requires an input object with request.')
     }
     const reqRaw = normalizeRequestInput(input.request)
+    const defaultAuth = normalizeDefaultAuth(input.defaultAuth)
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    const { merged, resolvedEnvName } = await resolveVariables(
+    const { merged, resolvedEnvName, secretValues } = await resolveVariables(
       input.envName,
       input.fileVariables
     )
-    const req = await resolveRequestOAuth(reqRaw, merged, ctx.signal)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
+    const req = await resolveRequestOAuth(reqRaw, merged, ctx.signal, defaultAuth, resolvedEnvName)
 
     let cookiesChanged = false
     const exec = await executeHttpRequest(req, {
       variables: merged,
+      ...(defaultAuth ? { defaultAuth } : {}),
+      allowScripts: settings.allowScripts,
+      secretValues,
       timeoutMs: clampInt(input.timeoutMs, settings.defaultTimeoutMs, 1000, 120000),
       followRedirects: settings.followRedirects,
-      allowInsecureLocalhost: settings.allowInsecureLocalhost,
+      allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
       workspaceRoot: snap.rootPath,
-      proxyUrl: settings.proxyUrl,
-      customCaPath: settings.customCaPath,
-      clientCertPath: settings.clientCertPath,
-      clientKeyPath: settings.clientKeyPath,
+      proxyUrl: netCfg.proxyUrl,
+      customCaPath: netCfg.customCaPath,
+      clientCertPath: netCfg.clientCertPath,
+      clientKeyPath: netCfg.clientKeyPath,
       getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
       storeSetCookies: settings.useCookieJar
         ? (u, setCookies) => {
@@ -906,7 +1338,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const realTarget = fs.realpathSync(candidate)
     const rel = path.relative(realRoot, realTarget)
-    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
       throw new Error('Path outside workspace.')
     }
     const lowerTarget = realTarget.toLowerCase()
@@ -931,20 +1363,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     const settings = await readSettings()
-    const { merged, resolvedEnvName } = await resolveVariables(input.envName, fileVars)
-    const resolvedReq = await resolveRequestOAuth(req, merged, ctx.signal)
+    const { merged, resolvedEnvName, secretValues } = await resolveVariables(
+      input.envName,
+      fileVars
+    )
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
+    const resolvedReq = await resolveRequestOAuth(
+      req,
+      merged,
+      ctx.signal,
+      doc.defaultAuth,
+      resolvedEnvName
+    )
 
     let cookiesChanged = false
     const exec = await executeHttpRequest(resolvedReq, {
       variables: merged,
+      ...(doc.defaultAuth ? { defaultAuth: doc.defaultAuth } : {}),
+      allowScripts: settings.allowScripts,
+      secretValues,
       timeoutMs: settings.defaultTimeoutMs,
       followRedirects: settings.followRedirects,
-      allowInsecureLocalhost: settings.allowInsecureLocalhost,
+      allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
       workspaceRoot: snap.rootPath,
-      proxyUrl: settings.proxyUrl,
-      customCaPath: settings.customCaPath,
-      clientCertPath: settings.clientCertPath,
-      clientKeyPath: settings.clientKeyPath,
+      proxyUrl: netCfg.proxyUrl,
+      customCaPath: netCfg.customCaPath,
+      clientCertPath: netCfg.clientCertPath,
+      clientKeyPath: netCfg.clientKeyPath,
       getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
       storeSetCookies: settings.useCookieJar
         ? (u, setCookies) => {
@@ -984,24 +1429,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       throw new Error('http.benchmark requires an input object with request.')
     }
     const reqRaw = normalizeRequestInput(input.request)
+    const defaultAuth = normalizeDefaultAuth(input.defaultAuth)
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    const { merged } = await resolveVariables(input.envName, input.fileVariables)
-    const req = await resolveRequestOAuth(reqRaw, merged, ctx.signal)
-    const benchReq: HttpRequestBlock = { ...req, sleepMs: 0, retryCount: 0 }
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName, input.fileVariables)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
+    const req = await resolveRequestOAuth(reqRaw, merged, ctx.signal, defaultAuth, resolvedEnvName)
+    const benchReq: HttpRequestBlock = {
+      ...req,
+      sleepMs: 0,
+      retryCount: 0,
+      preScript: undefined,
+      postScript: undefined
+    }
 
     return await runHttpBenchmark(
       benchReq,
       {
         variables: merged,
+        ...(defaultAuth ? { defaultAuth } : {}),
+        allowScripts: false,
         timeoutMs: settings.defaultTimeoutMs,
         followRedirects: settings.followRedirects,
-        allowInsecureLocalhost: settings.allowInsecureLocalhost,
+        allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
         workspaceRoot: snap.rootPath,
-        proxyUrl: settings.proxyUrl,
-        customCaPath: settings.customCaPath,
-        clientCertPath: settings.clientCertPath,
-        clientKeyPath: settings.clientKeyPath,
+        proxyUrl: netCfg.proxyUrl,
+        customCaPath: netCfg.customCaPath,
+        clientCertPath: netCfg.clientCertPath,
+        clientKeyPath: netCfg.clientKeyPath,
         getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
         signal: ctx.signal
       },
@@ -1081,7 +1536,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       throw new Error('Stream URL is required.')
     }
     const settings = await readSettings()
-    const { merged } = await resolveVariables(input.envName)
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
     const resolvedUrl = resolveTemplateNode(input.url.trim(), merged)
     const resolvedHeaders: Record<string, string> = {}
     for (const [k, v] of Object.entries(input.headers || {})) {
@@ -1091,7 +1547,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       kind: input.kind === 'sse' ? 'sse' : 'ws',
       url: resolvedUrl,
       headers: resolvedHeaders,
-      allowInsecureLocalhost: settings.allowInsecureLocalhost
+      allowInsecureLocalhost: netCfg.allowInsecureLocalhost
     })
   })
 
@@ -1156,7 +1612,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    const { merged } = await resolveVariables(input.envName, input.fileVariables)
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName, input.fileVariables)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
     const userHeaders = Object.entries(input.headers || {}).filter(([k]) => k.trim())
     const hasAccept = userHeaders.some(([k]) => k.trim().toLowerCase() === 'accept')
     const headers: { key: string; value: string; enabled: boolean }[] = [
@@ -1176,12 +1633,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         url: input.url,
         headers,
         body: JSON.stringify({ query: INTROSPECTION_QUERY }),
-        auth: input.auth && typeof input.auth === 'object' ? input.auth : { type: 'none' },
+        auth: normalizeAuthConfig(input.auth, false),
         expects: [],
         comments: []
       },
       merged,
-      ctx.signal
+      ctx.signal,
+      undefined,
+      resolvedEnvName
     )
 
     let cookiesChanged = false
@@ -1189,12 +1648,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       variables: merged,
       timeoutMs: settings.defaultTimeoutMs,
       followRedirects: settings.followRedirects,
-      allowInsecureLocalhost: settings.allowInsecureLocalhost,
+      allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
       workspaceRoot: snap.rootPath,
-      proxyUrl: settings.proxyUrl,
-      customCaPath: settings.customCaPath,
-      clientCertPath: settings.clientCertPath,
-      clientKeyPath: settings.clientKeyPath,
+      proxyUrl: netCfg.proxyUrl,
+      customCaPath: netCfg.customCaPath,
+      clientCertPath: netCfg.clientCertPath,
+      clientKeyPath: netCfg.clientKeyPath,
       getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
       storeSetCookies: settings.useCookieJar
         ? (u, setCookies) => {
@@ -1305,7 +1764,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!input || typeof input.tokenUrl !== 'string') {
       throw new Error('tokenUrl and grantType are required.')
     }
-    const { merged } = await resolveVariables(input.envName, input.fileVariables)
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName, input.fileVariables)
     const tok = await fetchOAuth2Token(
       {
         tokenUrl: input.tokenUrl,
@@ -1318,7 +1777,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       },
       merged,
       true,
-      ctx.signal
+      ctx.signal,
+      resolvedEnvName
     )
     return {
       ok: true,
@@ -1334,7 +1794,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!input || typeof input.authUrl !== 'string' || typeof input.tokenUrl !== 'string') {
       throw new Error('OAuth 2.0 Authorize URL and Token URL are required.')
     }
-    const { merged } = await resolveVariables(input.envName, input.fileVariables)
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName, input.fileVariables)
     const authUrlStr = resolveTemplateNode(input.authUrl.trim(), merged)
     const tokenUrlStr = resolveTemplateNode(input.tokenUrl.trim(), merged)
     const clientId = resolveTemplateNode((input.clientId || '').trim(), merged)
@@ -1503,7 +1963,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ['code_verifier', codeVerifier]
         ]
         if (clientSecret) formPairs.push(['client_secret', clientSecret])
-        const exchanged = await exchangeOAuthForm(tokenUrlStr, formPairs, pkceAc.signal)
+        const exchanged = await exchangeOAuthForm(tokenUrlStr, formPairs, pkceAc.signal, resolvedEnvName)
         if (pkceAc.signal.aborted) {
           throw new Error('OAuth 2.0 PKCE sign-in cancelled.')
         }
@@ -1565,6 +2025,366 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   })
 
+  orca.panels.handle('auth.startOAuthDevice', async (input, ctx) => {
+    if (
+      !input ||
+      typeof input.deviceAuthUrl !== 'string' ||
+      typeof input.tokenUrl !== 'string'
+    ) {
+      throw new Error('OAuth 2.0 Device Authorization URL and Token URL are required.')
+    }
+    const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName, input.fileVariables)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
+
+    const deviceAuthUrl = resolveTemplateNode(input.deviceAuthUrl.trim(), merged)
+    const tokenUrl = resolveTemplateNode(input.tokenUrl.trim(), merged)
+    const clientId = resolveTemplateNode((input.clientId || '').trim(), merged)
+    const clientSecret = resolveTemplateNode((input.clientSecret || '').trim(), merged)
+    const scope = resolveTemplateNode((input.scope || '').trim(), merged)
+    const audience = resolveTemplateNode((input.audience || '').trim(), merged)
+
+    if (!deviceAuthUrl || !tokenUrl || !clientId) {
+      throw new Error('Device Auth URL, Token URL, and Client ID are required.')
+    }
+    const parsedDev = new URL(deviceAuthUrl)
+    if (parsedDev.protocol !== 'http:' && parsedDev.protocol !== 'https:') {
+      throw new Error(`Unsupported Device Auth URL protocol: ${parsedDev.protocol}`)
+    }
+    const parsedTok = new URL(tokenUrl)
+    if (parsedTok.protocol !== 'http:' && parsedTok.protocol !== 'https:') {
+      throw new Error(`Unsupported OAuth Token URL protocol: ${parsedTok.protocol}`)
+    }
+
+    const formPairs: [string, string][] = [['client_id', clientId]]
+    if (scope) formPairs.push(['scope', scope])
+    if (audience) formPairs.push(['audience', audience])
+
+    const exec = await executeHttpRequest(
+      {
+        id: 'oauth2-device-start',
+        name: 'OAuth 2.0 Device Authorization',
+        method: 'POST',
+        url: deviceAuthUrl,
+        headers: [
+          { key: 'Accept', value: 'application/json', enabled: true },
+          { key: 'Content-Type', value: 'application/x-www-form-urlencoded', enabled: true }
+        ],
+        body: '',
+        bodyKind: 'form',
+        formFields: formPairs.map(([key, value]) => ({
+          key,
+          value,
+          kind: 'text' as const,
+          enabled: true
+        })),
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: {},
+        skipTemplate: true,
+        timeoutMs: settings.defaultTimeoutMs,
+        followRedirects: settings.followRedirects,
+        allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
+        workspaceRoot: snap.rootPath,
+        proxyUrl: netCfg.proxyUrl,
+        customCaPath: netCfg.customCaPath,
+        clientCertPath: netCfg.clientCertPath,
+        clientKeyPath: netCfg.clientKeyPath,
+        signal: ctx.signal
+      }
+    )
+
+    if (exec.response.error) throw new Error(`Device authorization error: ${exec.response.error}`)
+    if (exec.response.status >= 400) {
+      throw new Error(
+        `Device authorization failed (HTTP ${exec.response.status}): ${exec.response.body.slice(0, 240)}`
+      )
+    }
+
+    let parsed: Record<string, unknown>
+    try {
+      parsed = JSON.parse(exec.response.body) as Record<string, unknown>
+    } catch {
+      throw new Error('Device authorization endpoint returned non-JSON response.')
+    }
+
+    const deviceCode = typeof parsed.device_code === 'string' ? parsed.device_code.trim() : ''
+    const userCode = typeof parsed.user_code === 'string' ? parsed.user_code.trim() : ''
+    const rawVerifyUri =
+      typeof parsed.verification_uri === 'string'
+        ? parsed.verification_uri.trim()
+        : typeof parsed.verification_url === 'string'
+          ? parsed.verification_url.trim()
+          : ''
+    const rawVerifyComplete =
+      typeof parsed.verification_uri_complete === 'string'
+        ? parsed.verification_uri_complete.trim()
+        : ''
+
+    if (!deviceCode || !userCode || !rawVerifyUri) {
+      throw new Error('Device authorization response missing device_code, user_code, or verification_uri.')
+    }
+    const parsedVerify = new URL(rawVerifyUri)
+    if (parsedVerify.protocol !== 'http:' && parsedVerify.protocol !== 'https:') {
+      throw new Error(`Unsupported verification_uri protocol: ${parsedVerify.protocol}`)
+    }
+    let verificationUriComplete: string | undefined
+    if (rawVerifyComplete) {
+      const parsedComplete = new URL(rawVerifyComplete)
+      if (parsedComplete.protocol === 'http:' || parsedComplete.protocol === 'https:') {
+        verificationUriComplete = parsedComplete.toString()
+      }
+    }
+
+    const expiresIn = clampInt(parsed.expires_in, 600, 60, 3600)
+    const intervalSec = clampInt(parsed.interval, 5, 2, 60)
+
+    const now = Date.now()
+    for (const [k, s] of deviceSessions.entries()) {
+      if (now >= s.expiresAt) deviceSessions.delete(k)
+    }
+    while (deviceSessions.size >= 5) {
+      const oldestKey = deviceSessions.keys().next().value as string | undefined
+      if (!oldestKey) break
+      deviceSessions.delete(oldestKey)
+    }
+
+    const sessionId = `dev-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`
+    deviceSessions.set(sessionId, {
+      id: sessionId,
+      deviceCode,
+      tokenUrl,
+      clientId,
+      clientSecret,
+      scope,
+      audience,
+      envName: resolvedEnvName,
+      expiresAt: now + expiresIn * 1000,
+      intervalSec
+    })
+
+    return {
+      sessionId,
+      userCode,
+      verificationUri: parsedVerify.toString(),
+      ...(verificationUriComplete ? { verificationUriComplete } : {}),
+      expiresIn,
+      intervalSec
+    }
+  })
+
+  orca.panels.handle('auth.pollOAuthDevice', async (input, ctx) => {
+    const sid = typeof input?.sessionId === 'string' ? input.sessionId : ''
+    const sess = deviceSessions.get(sid)
+    const now = Date.now()
+    if (!sess || now >= sess.expiresAt) {
+      deviceSessions.delete(sid)
+      return { status: 'expired', error: 'Device authorization expired.' }
+    }
+
+    const settings = await readSettings()
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const netCfg = await resolveNetworkSettings(settings, sess.envName)
+
+    const formPairs: [string, string][] = [
+      ['grant_type', 'urn:ietf:params:oauth:grant-type:device_code'],
+      ['device_code', sess.deviceCode],
+      ['client_id', sess.clientId]
+    ]
+    if (sess.clientSecret) formPairs.push(['client_secret', sess.clientSecret])
+
+    const exec = await executeHttpRequest(
+      {
+        id: 'oauth2-device-poll',
+        name: 'OAuth 2.0 Device Poll',
+        method: 'POST',
+        url: sess.tokenUrl,
+        headers: [
+          { key: 'Accept', value: 'application/json', enabled: true },
+          { key: 'Content-Type', value: 'application/x-www-form-urlencoded', enabled: true }
+        ],
+        body: '',
+        bodyKind: 'form',
+        formFields: formPairs.map(([key, value]) => ({
+          key,
+          value,
+          kind: 'text' as const,
+          enabled: true
+        })),
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      {
+        variables: {},
+        skipTemplate: true,
+        timeoutMs: settings.defaultTimeoutMs,
+        followRedirects: settings.followRedirects,
+        allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
+        workspaceRoot: snap.rootPath,
+        proxyUrl: netCfg.proxyUrl,
+        customCaPath: netCfg.customCaPath,
+        clientCertPath: netCfg.clientCertPath,
+        clientKeyPath: netCfg.clientKeyPath,
+        signal: ctx.signal
+      }
+    )
+
+    if (exec.response.error) {
+      return { status: 'error', error: exec.response.error }
+    }
+
+    let parsed: Record<string, unknown> = {}
+    try {
+      parsed = JSON.parse(exec.response.body) as Record<string, unknown>
+    } catch {
+      if (exec.response.status >= 400) {
+        deviceSessions.delete(sid)
+        return {
+          status: 'error',
+          error: `Device token endpoint failed (HTTP ${exec.response.status}).`
+        }
+      }
+    }
+
+    const errCode = typeof parsed.error === 'string' ? parsed.error.trim() : ''
+    const errDesc =
+      typeof parsed.error_description === 'string' ? parsed.error_description.trim() : ''
+    if (errCode === 'authorization_pending') {
+      return {
+        status: 'pending',
+        intervalSec: sess.intervalSec,
+        expiresAt: sess.expiresAt
+      }
+    }
+    if (errCode === 'slow_down') {
+      sess.intervalSec = Math.min(60, sess.intervalSec + 5)
+      return {
+        status: 'slow_down',
+        intervalSec: sess.intervalSec,
+        expiresAt: sess.expiresAt
+      }
+    }
+    if (errCode === 'access_denied') {
+      deviceSessions.delete(sid)
+      return { status: 'denied', error: errDesc || 'Authorization denied by user.' }
+    }
+    if (errCode === 'expired_token') {
+      deviceSessions.delete(sid)
+      return { status: 'expired', error: errDesc || 'Device code expired.' }
+    }
+
+    const accessToken = typeof parsed.access_token === 'string' ? parsed.access_token : ''
+    if (exec.response.status < 400 && accessToken) {
+      const tokenType =
+        typeof parsed.token_type === 'string' && parsed.token_type ? parsed.token_type : 'Bearer'
+      const expiresInNum = Number(parsed.expires_in)
+      const expiresIn =
+        Number.isFinite(expiresInNum) && expiresInNum > 0 ? Math.round(expiresInNum) : 3600
+      const expiresAt = Date.now() + expiresIn * 1000
+      const nextRefresh =
+        typeof parsed.refresh_token === 'string' ? parsed.refresh_token : undefined
+      const nextScope = typeof parsed.scope === 'string' ? parsed.scope : undefined
+
+      const cacheKey = buildOAuthCacheKey({
+        tokenUrl: sess.tokenUrl,
+        grantType: 'device_code',
+        clientId: sess.clientId,
+        scope: sess.scope,
+        audience: sess.audience,
+        clientSecret: sess.clientSecret,
+        refreshToken: ''
+      })
+      oauthCache.set(cacheKey, {
+        accessToken,
+        tokenType,
+        expiresAt,
+        ...(nextRefresh ? { refreshToken: nextRefresh } : {}),
+        ...(nextScope ? { scope: nextScope } : {})
+      })
+      deviceSessions.delete(sid)
+
+      return {
+        status: 'authorized',
+        tokenType,
+        expiresIn,
+        expiresAt,
+        ...(nextScope ? { scope: nextScope } : {}),
+        tokenPreview: maskTokenPreview(accessToken)
+      }
+    }
+
+    deviceSessions.delete(sid)
+    return {
+      status: 'error',
+      error: errDesc || errCode || `Device poll failed (HTTP ${exec.response.status}).`
+    }
+  })
+
+  orca.panels.handle('auth.signJwt', async (input) => {
+    if (!input || typeof input !== 'object') {
+      throw new Error('JWT signing input is required.')
+    }
+    const algorithm = input.algorithm
+    if (typeof algorithm !== 'string' || !VALID_JWT_ALGS.has(algorithm as JwtAlgorithm)) {
+      throw new Error(`Unsupported JWT algorithm: ${String(algorithm)}`)
+    }
+    if (!input.payload || typeof input.payload !== 'object' || Array.isArray(input.payload)) {
+      throw new Error('JWT payload must be a JSON object.')
+    }
+    if (typeof input.secret !== 'string' || !input.secret.trim()) {
+      throw new Error('JWT secret or PEM private key is required.')
+    }
+
+    const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
+    const { merged } = await resolveVariables(input.envName, input.fileVariables)
+    const resolvedSecret = resolveTemplateNode(input.secret, merged)
+
+    let keyMaterial: string | Buffer = resolvedSecret
+    if (
+      (algorithm === 'RS256' || algorithm === 'ES256') &&
+      !resolvedSecret.includes('-----BEGIN ') &&
+      !/[\r\n]/.test(resolvedSecret) &&
+      /\.(pem|key)$/i.test(resolvedSecret.trim())
+    ) {
+      const pemBuf = loadWorkspacePemFile(
+        resolvedSecret.trim(),
+        snap.rootPath,
+        'JWT private key file'
+      )
+      if (!pemBuf) throw new Error('JWT private key file could not be loaded.')
+      keyMaterial = pemBuf
+    }
+
+    const expiresInSec =
+      typeof input.expiresInSec === 'number' &&
+      Number.isFinite(input.expiresInSec) &&
+      input.expiresInSec > 0
+        ? clampInt(input.expiresInSec, 3600, 1, 31_536_000)
+        : undefined
+
+    const signed = signJwtToken({
+      algorithm: algorithm as JwtAlgorithm,
+      payload: input.payload,
+      ...(input.header && typeof input.header === 'object' && !Array.isArray(input.header)
+        ? { header: input.header }
+        : {}),
+      secret: keyMaterial,
+      ...(expiresInSec !== undefined ? { expiresInSec } : {})
+    })
+
+    return {
+      token: signed.token,
+      header: signed.header,
+      payload: signed.payload,
+      ...(signed.expiresAt !== undefined ? { expiresAt: signed.expiresAt } : {})
+    }
+  })
+
   orca.panels.handle('grpc.call', async (input, ctx) => {
     if (!input || typeof input.targetUrl !== 'string' || !input.targetUrl.trim()) {
       throw new Error('gRPC server URL is required.')
@@ -1574,7 +2394,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    const { merged } = await resolveVariables(input.envName)
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
     return await executeGrpcUnaryCall({
       targetUrl: input.targetUrl,
       protoText: input.protoText,
@@ -1584,11 +2405,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       metadata: input.metadata || {},
       variables: merged,
       timeoutMs: settings.defaultTimeoutMs,
-      allowInsecureLocalhost: settings.allowInsecureLocalhost,
+      allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
       workspaceRoot: snap.rootPath,
-      customCaPath: settings.customCaPath,
-      clientCertPath: settings.clientCertPath,
-      clientKeyPath: settings.clientKeyPath,
+      customCaPath: netCfg.customCaPath,
+      clientCertPath: netCfg.clientCertPath,
+      clientKeyPath: netCfg.clientKeyPath,
       signal: ctx.signal
     })
   })
@@ -1603,7 +2424,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const settings = await readSettings()
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
-    const { merged } = await resolveVariables(input.envName)
+    const { merged, resolvedEnvName } = await resolveVariables(input.envName)
+    const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
 
     const resolvedUrl = resolveTemplateNode(input.url.trim(), merged)
     const headers: { key: string; value: string; enabled: boolean }[] = [
@@ -1646,12 +2468,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         skipTemplate: true,
         timeoutMs: settings.defaultTimeoutMs,
         followRedirects: settings.followRedirects,
-        allowInsecureLocalhost: settings.allowInsecureLocalhost,
+        allowInsecureLocalhost: netCfg.allowInsecureLocalhost,
         workspaceRoot: snap.rootPath,
-        proxyUrl: settings.proxyUrl,
-        customCaPath: settings.customCaPath,
-        clientCertPath: settings.clientCertPath,
-        clientKeyPath: settings.clientKeyPath,
+        proxyUrl: netCfg.proxyUrl,
+        customCaPath: netCfg.customCaPath,
+        clientCertPath: netCfg.clientCertPath,
+        clientKeyPath: netCfg.clientKeyPath,
         signal: ctx.signal
       }
     )
@@ -1876,6 +2698,14 @@ export async function deactivate(): Promise<void> {
     }
   }
   activePkceCleanup.clear()
+  for (const cleanup of Array.from(activeTransientCleanup)) {
+    try {
+      cleanup()
+    } catch {
+      // ignore
+    }
+  }
+  activeTransientCleanup.clear()
   activeStreams?.closeAll()
   activeStreams = null
   if (activeWebhook) {

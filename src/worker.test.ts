@@ -15,7 +15,10 @@ import { generateCodeSnippet } from './shared/codegen'
 import { compareAgainstGolden, endpointContractKey } from './shared/contract-diff'
 import { diffLines } from './shared/diff'
 import {
+  applyPathParams,
+  extractPathParams,
   parseHttpDocument,
+  resolveEffectiveAuth,
   resolveTemplate,
   serializeHttpDocument,
   toCurlCommand
@@ -37,13 +40,31 @@ import {
   parseProtoSchema,
   SAMPLE_GRPC_PROTO
 } from './shared/proto-parser'
-import { buildAgentBrief, redactBody, redactHeaders, redactHistoryEntry, redactUrl } from './shared/redaction'
+import {
+  buildAgentBrief,
+  redactBody,
+  redactHeaders,
+  redactHistoryEntry,
+  redactScriptResult,
+  redactSentWire,
+  redactUrl
+} from './shared/redaction'
 import { parseSimpleYaml } from './shared/yaml-parser'
 import * as workerModule from './worker'
+import {
+  buildDigestAuthHeader,
+  decodeJwtToken,
+  parseDigestChallenge,
+  sha256Hex,
+  signAwsSigV4,
+  signJwtToken,
+  signOAuth1Header
+} from './worker/auth-signer'
 import { CookieJar } from './worker/cookie-jar'
 import { loadWorkspaceEnvironments, parseDotEnv, safeWriteWorkspaceFile } from './worker/env-loader'
 import { executeHttpRequest, resolveTemplateNode } from './worker/http-runner'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
+import { runPostScript, runPreScript } from './worker/script-runner'
 import { StreamManager } from './worker/stream-manager'
 import { WebhookCatcherServer } from './worker/webhook-server'
 
@@ -3281,5 +3302,1445 @@ message Complex {
   } finally {
     await worker.deactivate()
     await new Promise<void>((r) => h2Srv.close(() => r()))
+  }
+})
+
+test('executes live loopback AWS SigV4, RFC 7616 HTTP Digest (MD5/SHA-256/stale), and OAuth 1.0a with cross-origin stripping and sentWire redaction', async () => {
+  // 1. Unit verification of AWS SigV4 S3 single-encode vs non-S3 double-encode, UNSIGNED-PAYLOAD, and stale header stripping
+  const fixedDate = new Date('2026-01-15T12:34:56.000Z')
+  const s3Signed = signAwsSigV4({
+    method: 'PUT',
+    url: 'https://s3.us-east-1.amazonaws.com/my-bucket/a%20b/file+1.txt?b=2&a=1',
+    headers: {
+      Authorization: 'Bearer STALE_SHOULD_STRIP',
+      'X-Amz-Date': '19990101T000000Z',
+      'X-Amz-Content-Sha256': 'stale',
+      'X-Amz-Security-Token': 'stale-tok',
+      'Content-Type': 'application/octet-stream'
+    },
+    body: Buffer.from('s3-payload'),
+    date: fixedDate,
+    config: {
+      accessKeyId: 'AKIAEXAMPLE123',
+      secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+      sessionToken: 'FwoGZXIvYXdzEBY_SESSION',
+      region: 'us-east-1',
+      service: 's3',
+      unsignedPayload: true
+    }
+  })
+  assert.equal(s3Signed.payloadHash, 'UNSIGNED-PAYLOAD')
+  assert.equal(s3Signed.headers['X-Amz-Content-Sha256'], 'UNSIGNED-PAYLOAD')
+  assert.equal(s3Signed.headers['X-Amz-Security-Token'], 'FwoGZXIvYXdzEBY_SESSION')
+  assert.equal(s3Signed.headers['X-Amz-Date'], '20260115T123456Z')
+  assert.ok(s3Signed.authorization.startsWith('AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123/20260115/us-east-1/s3/aws4_request'))
+
+  // Recompute expected canonical request for S3 (single-encode) vs execute-api (double-encode + slash collapse)
+  const expectedS3Canonical = [
+    'PUT',
+    '/my-bucket/a%20b/file%2B1.txt',
+    'a=1&b=2',
+    'content-type:application/octet-stream\nhost:s3.us-east-1.amazonaws.com\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:20260115T123456Z\nx-amz-security-token:FwoGZXIvYXdzEBY_SESSION\n',
+    'content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token',
+    'UNSIGNED-PAYLOAD'
+  ].join('\n')
+  const kDate = crypto.createHmac('sha256', 'AWS4wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY').update('20260115').digest()
+  const kReg = crypto.createHmac('sha256', kDate).update('us-east-1').digest()
+  const kSvc = crypto.createHmac('sha256', kReg).update('s3').digest()
+  const kSig = crypto.createHmac('sha256', kSvc).update('aws4_request').digest()
+  const expectedS3Sig = crypto
+    .createHmac('sha256', kSig)
+    .update(`AWS4-HMAC-SHA256\n20260115T123456Z\n20260115/us-east-1/s3/aws4_request\n${sha256Hex(expectedS3Canonical)}`)
+    .digest('hex')
+  assert.ok(s3Signed.authorization.endsWith(`Signature=${expectedS3Sig}`))
+
+  const apiGwSigned = signAwsSigV4({
+    method: 'GET',
+    url: 'https://abc.execute-api.us-east-1.amazonaws.com/v1//a%20b/items',
+    date: fixedDate,
+    config: {
+      accessKeyId: 'AKIAEXAMPLE123',
+      secretAccessKey: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+      region: 'us-east-1',
+      service: 'execute-api'
+    }
+  })
+  const expectedApiGwCanonical = [
+    'GET',
+    '/v1/a%2520b/items',
+    '',
+    'host:abc.execute-api.us-east-1.amazonaws.com\nx-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nx-amz-date:20260115T123456Z\n',
+    'host;x-amz-content-sha256;x-amz-date',
+    sha256Hex('')
+  ].join('\n')
+  const kSvcApi = crypto.createHmac('sha256', kReg).update('execute-api').digest()
+  const kSigApi = crypto.createHmac('sha256', kSvcApi).update('aws4_request').digest()
+  const expectedApiGwSig = crypto
+    .createHmac('sha256', kSigApi)
+    .update(`AWS4-HMAC-SHA256\n20260115T123456Z\n20260115/us-east-1/execute-api/aws4_request\n${sha256Hex(expectedApiGwCanonical)}`)
+    .digest('hex')
+  assert.ok(apiGwSigned.authorization.endsWith(`Signature=${expectedApiGwSig}`))
+
+  // 2. OAuth 1.0a RFC 5849 §1.2 exact vector + HMAC-SHA256
+  const rfcOauth1 = signOAuth1Header({
+    method: 'POST',
+    url: 'http://example.com/request?b5=%3D%253D&a3=a&c%40=&a2=r%20b',
+    contentType: 'application/x-www-form-urlencoded',
+    body: 'c2&a3=2+q',
+    nonce: '9e36095838982124',
+    timestamp: '137131201',
+    config: {
+      consumerKey: '9djdj82h48djs9d2',
+      consumerSecret: 'j49sk3j29djd',
+      token: 'kkk9d7dh3k39sjv7',
+      tokenSecret: 'dh893hdasih9',
+      signatureMethod: 'HMAC-SHA1'
+    }
+  })
+  assert.ok(rfcOauth1.startsWith('OAuth '))
+  assert.ok(rfcOauth1.includes('oauth_signature_method="HMAC-SHA1"'))
+
+  // 3. Live loopback servers: Server A (primary) & Server B (cross-origin target)
+  let serverBSeenHeaders: http.IncomingHttpHeaders = {}
+  let serverBDigestHits = 0
+  const serverB = http.createServer((req, res) => {
+    serverBSeenHeaders = { ...req.headers }
+    if (req.url === '/digest-trap') {
+      serverBDigestHits += 1
+      res.writeHead(401, {
+        'WWW-Authenticate': 'Digest realm="evil", nonce="evil-nonce", qop="auth", algorithm=SHA-256'
+      })
+      res.end('unauthorized')
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ arrivedAt: 'B', auth: req.headers.authorization || null }))
+  })
+  await new Promise<void>((r) => serverB.listen(0, '127.0.0.1', r))
+  const portB = (serverB.address() as { port: number }).port
+
+  const parseAuthKv = (header: string): Record<string, string> => {
+    const out: Record<string, string> = {}
+    const body = header.replace(/^(Digest|OAuth)\s+/i, '')
+    for (const m of body.matchAll(/([A-Za-z0-9_]+)=(?:"((?:\\.|[^"\\])*)"|([^,\s]+))/g)) {
+      out[m[1]] = m[2] !== undefined ? m[2].replace(/\\(.)/g, '$1') : m[3]
+    }
+    return out
+  }
+  const verifyDigestResponse = (
+    authHdr: string,
+    method: string,
+    uri: string,
+    user: string,
+    pass: string,
+    realm: string,
+    expectedNonce: string,
+    alg: 'md5' | 'sha256'
+  ): boolean => {
+    if (!authHdr.startsWith('Digest ')) return false
+    const kv = parseAuthKv(authHdr)
+    if (kv.nonce !== expectedNonce || kv.username !== user || kv.realm !== realm) return false
+    const h = (s: string) => crypto.createHash(alg).update(s, 'utf8').digest('hex')
+    const ha1 = h(`${user}:${realm}:${pass}`)
+    const ha2 = h(`${method}:${uri}`)
+    const expected = h(`${ha1}:${expectedNonce}:${kv.nc}:${kv.cnonce}:${kv.qop}:${ha2}`)
+    return kv.response === expected
+  }
+
+  let staleStage = 0
+  let loop401Hits = 0
+  const serverA = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8')
+      const auth = String(req.headers.authorization || '')
+
+      if (req.url === '/sigv4-ok') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            hasAwsAuth: auth.startsWith('AWS4-HMAC-SHA256 '),
+            amzDate: req.headers['x-amz-date'] || '',
+            payloadHash: req.headers['x-amz-content-sha256'] || '',
+            secToken: req.headers['x-amz-security-token'] || ''
+          })
+        )
+        return
+      }
+      if (req.url === '/sigv4-redirect') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${portB}/landed` })
+        res.end()
+        return
+      }
+      if (req.url === '/digest-redirect-trap') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${portB}/digest-trap` })
+        res.end()
+        return
+      }
+      if (req.url === '/digest-md5') {
+        if (!verifyDigestResponse(auth, 'GET', '/digest-md5', 'alice', 'digest-secret-99', 'md5-realm', 'nonce-md5-1', 'md5')) {
+          res.writeHead(401, {
+            'WWW-Authenticate': 'Digest realm="md5-realm", nonce="nonce-md5-1", qop="auth", algorithm=MD5, opaque="op1"'
+          })
+          res.end('challenge')
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ digest: 'md5-ok' }))
+        return
+      }
+      if (req.url === '/digest-sha256') {
+        if (!verifyDigestResponse(auth, 'GET', '/digest-sha256', 'alice', 'digest-secret-99', 'api, "quoted"', 'nonce-sha-1', 'sha256')) {
+          res.writeHead(401, {
+            'WWW-Authenticate':
+              'Basic realm="ignore", Digest realm="api, \\"quoted\\"", nonce="nonce-md5-weak", qop="auth", algorithm=MD5, Digest realm="api, \\"quoted\\"", nonce="nonce-sha-1", qop="auth", algorithm=SHA-256'
+          })
+          res.end('challenge')
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ digest: 'sha256-ok' }))
+        return
+      }
+      if (req.url === '/digest-stale') {
+        staleStage += 1
+        if (staleStage === 1) {
+          res.writeHead(401, {
+            'WWW-Authenticate': 'Digest realm="stale-realm", nonce="old-nonce", qop="auth", algorithm=SHA-256'
+          })
+          res.end('first challenge')
+          return
+        }
+        if (staleStage === 2 && verifyDigestResponse(auth, 'GET', '/digest-stale', 'alice', 'digest-secret-99', 'stale-realm', 'old-nonce', 'sha256')) {
+          res.writeHead(401, {
+            'WWW-Authenticate': 'Digest realm="stale-realm", nonce="fresh-nonce", qop="auth", algorithm=SHA-256, stale=true'
+          })
+          res.end('stale nonce')
+          return
+        }
+        if (verifyDigestResponse(auth, 'GET', '/digest-stale', 'alice', 'digest-secret-99', 'stale-realm', 'fresh-nonce', 'sha256')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ digest: 'stale-rotated-ok' }))
+          return
+        }
+        res.writeHead(403)
+        res.end('bad digest')
+        return
+      }
+      if (req.url === '/digest-always-401') {
+        loop401Hits += 1
+        res.writeHead(401, {
+          'WWW-Authenticate': `Digest realm="loop", nonce="n-${loop401Hits}", qop="auth", algorithm=SHA-256, stale=true`
+        })
+        res.end('forever 401')
+        return
+      }
+      if (req.url?.startsWith('/oauth1-check')) {
+        const kv = parseAuthKv(auth)
+        const expectedHdr = signOAuth1Header({
+          method: req.method || 'POST',
+          url: `http://127.0.0.1:${(serverA.address() as { port: number }).port}${req.url}`,
+          contentType: String(req.headers['content-type'] || ''),
+          body: bodyStr,
+          nonce: decodeURIComponent(kv.oauth_nonce || ''),
+          timestamp: decodeURIComponent(kv.oauth_timestamp || ''),
+          config: {
+            consumerKey: 'ck-live',
+            consumerSecret: 'cs-live-secret',
+            token: 'tk-live',
+            tokenSecret: 'ts-live-secret',
+            signatureMethod: (kv.oauth_signature_method as 'HMAC-SHA1' | 'HMAC-SHA256') || 'HMAC-SHA1'
+          }
+        })
+        const expectedSig = parseAuthKv(expectedHdr).oauth_signature
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            method: kv.oauth_signature_method,
+            verified: kv.oauth_signature === expectedSig
+          })
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => serverA.listen(0, '127.0.0.1', r))
+  const portA = (serverA.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-auth', branch: 'main', displayName: 'auth', terminals: [] },
+      'workspace.list': { workspaces: [], truncated: false },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 3a. AWS SigV4 live request + sentWire redaction
+    const sigRes = await worker.request('http.send', {
+      request: {
+        id: 'aws-1',
+        name: 'SigV4 Put',
+        method: 'POST',
+        url: `http://127.0.0.1:${portA}/sigv4-ok`,
+        headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+        body: '{"hello":"aws"}',
+        auth: {
+          type: 'aws-sigv4',
+          accessKeyId: 'AKIALIVE123',
+          secretAccessKey: 'SECRET_AWS_KEY_DO_NOT_LEAK',
+          sessionToken: 'SESS_AWS_TOKEN_DO_NOT_LEAK',
+          region: 'us-east-1',
+          service: 's3',
+          unsignedPayload: true
+        },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(sigRes.response.status, 200)
+    const sigBody = JSON.parse(sigRes.response.body)
+    assert.equal(sigBody.hasAwsAuth, true)
+    assert.equal(sigBody.payloadHash, 'UNSIGNED-PAYLOAD')
+    assert.equal(sigBody.secToken, 'SESS_AWS_TOKEN_DO_NOT_LEAK')
+    // sentWire redacts Authorization (preserving scheme) and X-Amz-Security-Token
+    assert.equal(sigRes.response.sentWire?.headers.Authorization, 'AWS4-HMAC-SHA256 [REDACTED]')
+    assert.equal(sigRes.response.sentWire?.headers['X-Amz-Security-Token'], '[REDACTED]')
+    assert.ok(!JSON.stringify(sigRes.response.sentWire).includes('SESS_AWS_TOKEN_DO_NOT_LEAK'))
+
+    // 3b. AWS SigV4 cross-origin redirect strips Authorization and all x-amz-* signing headers + records latencyMs
+    serverBSeenHeaders = {}
+    const redirRes = await worker.request('http.send', {
+      request: {
+        id: 'aws-redir',
+        name: 'SigV4 Cross-Origin Redirect',
+        method: 'GET',
+        url: `http://127.0.0.1:${portA}/sigv4-redirect`,
+        headers: [],
+        body: '',
+        auth: {
+          type: 'aws-sigv4',
+          accessKeyId: 'AKIALIVE123',
+          secretAccessKey: 'SECRET_AWS_KEY_DO_NOT_LEAK',
+          sessionToken: 'SESS_AWS_TOKEN_DO_NOT_LEAK',
+          region: 'us-east-1',
+          service: 's3'
+        },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(redirRes.response.status, 200)
+    assert.equal(redirRes.response.redirects.length, 1)
+    assert.equal(typeof redirRes.response.redirects[0].latencyMs, 'number')
+    assert.ok((redirRes.response.redirects[0].latencyMs ?? -1) >= 0)
+    assert.equal(serverBSeenHeaders.authorization, undefined)
+    assert.equal(serverBSeenHeaders['x-amz-security-token'], undefined)
+    assert.equal(serverBSeenHeaders['x-amz-date'], undefined)
+    assert.equal(serverBSeenHeaders['x-amz-content-sha256'], undefined)
+
+    // 3c. HTTP Digest RFC 7616 MD5, SHA-256 (multi-challenge preference + quoted comma), stale=true, loop cap, and cross-origin block
+    const digMd5 = await worker.request('http.send', {
+      request: {
+        id: 'dig-md5',
+        name: 'Digest MD5',
+        method: 'GET',
+        url: `http://127.0.0.1:${portA}/digest-md5`,
+        headers: [],
+        body: '',
+        auth: { type: 'digest', username: 'alice', password: 'digest-secret-99', algorithm: 'MD5' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(digMd5.response.status, 200)
+    assert.deepEqual(JSON.parse(digMd5.response.body), { digest: 'md5-ok' })
+    assert.equal(digMd5.response.sentWire?.headers.Authorization, 'Digest [REDACTED]')
+
+    const digSha = await worker.request('http.send', {
+      request: {
+        id: 'dig-sha',
+        name: 'Digest SHA-256',
+        method: 'GET',
+        url: `http://127.0.0.1:${portA}/digest-sha256`,
+        headers: [],
+        body: '',
+        auth: { type: 'digest', username: 'alice', password: 'digest-secret-99', algorithm: 'SHA-256' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(digSha.response.status, 200)
+    assert.deepEqual(JSON.parse(digSha.response.body), { digest: 'sha256-ok' })
+
+    staleStage = 0
+    const digStale = await worker.request('http.send', {
+      request: {
+        id: 'dig-stale',
+        name: 'Digest Stale Rotate',
+        method: 'GET',
+        url: `http://127.0.0.1:${portA}/digest-stale`,
+        headers: [],
+        body: '',
+        auth: { type: 'digest', username: 'alice', password: 'digest-secret-99', algorithm: 'SHA-256' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(digStale.response.status, 200)
+    assert.deepEqual(JSON.parse(digStale.response.body), { digest: 'stale-rotated-ok' })
+    assert.equal(staleStage, 3)
+
+    // Forever-401 stale=true stops cleanly at 3 hits (initial + 1 retry + 1 stale retry)
+    loop401Hits = 0
+    const digLoop = await worker.request('http.send', {
+      request: {
+        id: 'dig-loop',
+        name: 'Digest Bounded',
+        method: 'GET',
+        url: `http://127.0.0.1:${portA}/digest-always-401`,
+        headers: [],
+        body: '',
+        auth: { type: 'digest', username: 'alice', password: 'digest-secret-99' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(digLoop.response.status, 401)
+    assert.equal(loop401Hits, 3)
+
+    // Cross-origin 401 Digest challenge after redirect MUST NOT send credentials to origin B
+    serverBDigestHits = 0
+    serverBSeenHeaders = {}
+    const digCross = await worker.request('http.send', {
+      request: {
+        id: 'dig-cross',
+        name: 'Digest No Cross-Origin Leak',
+        method: 'GET',
+        url: `http://127.0.0.1:${portA}/digest-redirect-trap`,
+        headers: [],
+        body: '',
+        auth: { type: 'digest', username: 'alice', password: 'digest-secret-99' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(digCross.response.status, 401)
+    assert.equal(serverBDigestHits, 1)
+    assert.equal(serverBSeenHeaders.authorization, undefined)
+
+    // 3d. OAuth 1.0a live loopback HMAC-SHA1 and HMAC-SHA256 with form body params
+    for (const sigMethod of ['HMAC-SHA1', 'HMAC-SHA256'] as const) {
+      const o1Res = await worker.request('http.send', {
+        request: {
+          id: `o1-${sigMethod}`,
+          name: `OAuth1 ${sigMethod}`,
+          method: 'POST',
+          url: `http://127.0.0.1:${portA}/oauth1-check?q=hello%20world`,
+          headers: [],
+          body: '',
+          bodyKind: 'form',
+          formFields: [{ key: 'note', value: 'test value!', kind: 'text', enabled: true }],
+          auth: {
+            type: 'oauth1',
+            consumerKey: 'ck-live',
+            consumerSecret: 'cs-live-secret',
+            token: 'tk-live',
+            tokenSecret: 'ts-live-secret',
+            signatureMethod: sigMethod
+          },
+          expects: [],
+          comments: []
+        }
+      })
+      assert.equal(o1Res.response.status, 200)
+      assert.deepEqual(JSON.parse(o1Res.response.body), { method: sigMethod, verified: true })
+      assert.equal(o1Res.response.sentWire?.headers.Authorization, 'OAuth [REDACTED]')
+    }
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    serverA.closeAllConnections?.()
+    serverB.closeAllConnections?.()
+    await new Promise<void>((r) => serverA.close(() => r()))
+    await new Promise<void>((r) => serverB.close(() => r()))
+  }
+})
+
+test('executes OAuth 2.0 Device Code (RFC 8628) flow and JWT signing (HS256/RS256/ES256, alg:none rejected, workspace PEM containment)', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-jwt-ws-'))
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-jwt-out-'))
+
+  // Generate ephemeral RSA & EC P-256 keypairs for RS256 and ES256 signing/verification
+  const rsaPair = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const rsaPrivPem = rsaPair.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string
+  const ecPair = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const ecPrivPem = ecPair.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string
+
+  fs.writeFileSync(path.join(wsDir, 'es256.pem'), ecPrivPem, 'utf8')
+  fs.writeFileSync(path.join(outDir, 'outside.pem'), ecPrivPem, 'utf8')
+  fs.symlinkSync(
+    outDir,
+    path.join(wsDir, 'linked-out'),
+    process.platform === 'win32' ? 'junction' : 'dir'
+  )
+
+  let pollCount = 0
+  let tokenIssuanceCount = 0
+  let lastApiAuth = ''
+  let deviceMode: 'normal' | 'bad-verify-uri' | 'deny' = 'normal'
+
+  const oauthSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(chunks).toString('utf8')
+      if (req.url === '/oauth/device/code') {
+        const p = new URLSearchParams(bodyStr)
+        assert.equal(p.get('client_id'), 'dev-cli')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            device_code: 'RAW_DEVICE_CODE_SECRET_999',
+            user_code: 'WDJB-MJHT',
+            verification_uri:
+              deviceMode === 'bad-verify-uri'
+                ? 'javascript:alert(1)'
+                : `http://127.0.0.1:${(oauthSrv.address() as { port: number }).port}/verify`,
+            verification_uri_complete: `http://127.0.0.1:${(oauthSrv.address() as { port: number }).port}/verify?user_code=WDJB-MJHT`,
+            expires_in: 300,
+            interval: 5
+          })
+        )
+        return
+      }
+      if (req.url === '/oauth/token') {
+        const p = new URLSearchParams(bodyStr)
+        assert.equal(p.get('grant_type'), 'urn:ietf:params:oauth:grant-type:device_code')
+        assert.equal(p.get('device_code'), 'RAW_DEVICE_CODE_SECRET_999')
+        if (deviceMode === 'deny') {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'access_denied', error_description: 'User rejected' }))
+          return
+        }
+        pollCount += 1
+        if (pollCount === 1) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'authorization_pending' }))
+          return
+        }
+        if (pollCount === 2) {
+          res.writeHead(400, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'slow_down' }))
+          return
+        }
+        tokenIssuanceCount += 1
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            access_token: 'device-live-access-token-XYZ',
+            refresh_token: 'device-live-refresh-token-XYZ',
+            token_type: 'Bearer',
+            expires_in: 3600,
+            scope: 'repo read:user'
+          })
+        )
+        return
+      }
+      if (req.url === '/api/me') {
+        lastApiAuth = String(req.headers.authorization || '')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => oauthSrv.listen(0, '127.0.0.1', r))
+  const port = (oauthSrv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-jwt', branch: 'main', displayName: 'jwt', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws-jwt', kind: 'folder', name: 'jwt', path: wsDir, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. OAuth 2.0 Device Code security rejections
+    await assert.rejects(
+      () =>
+        worker.request('auth.startOAuthDevice', {
+          deviceAuthUrl: 'javascript:alert(1)',
+          tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+          clientId: 'dev-cli'
+        }),
+      /protocol/i
+    )
+    deviceMode = 'bad-verify-uri'
+    await assert.rejects(
+      () =>
+        worker.request('auth.startOAuthDevice', {
+          deviceAuthUrl: `http://127.0.0.1:${port}/oauth/device/code`,
+          tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+          clientId: 'dev-cli'
+        }),
+      /protocol/i
+    )
+
+    // 2. Full Device Code flow: pending -> slow_down (+5s) -> authorized -> cached http.send (via defaultAuth!)
+    deviceMode = 'normal'
+    const started = await worker.request('auth.startOAuthDevice', {
+      deviceAuthUrl: `http://127.0.0.1:${port}/oauth/device/code`,
+      tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+      clientId: 'dev-cli',
+      scope: 'repo read:user'
+    })
+    assert.equal(started.userCode, 'WDJB-MJHT')
+    assert.equal(started.intervalSec, 5)
+    assert.ok(!JSON.stringify(started).includes('RAW_DEVICE_CODE_SECRET_999'))
+
+    const p1 = await worker.request('auth.pollOAuthDevice', { sessionId: started.sessionId })
+    assert.equal(p1.status, 'pending')
+    assert.equal(p1.intervalSec, 5)
+
+    const p2 = await worker.request('auth.pollOAuthDevice', { sessionId: started.sessionId })
+    assert.equal(p2.status, 'slow_down')
+    assert.equal(p2.intervalSec, 10)
+
+    const p3 = await worker.request('auth.pollOAuthDevice', { sessionId: started.sessionId })
+    assert.equal(p3.status, 'authorized')
+    assert.equal(p3.tokenType, 'Bearer')
+    assert.equal(p3.scope, 'repo read:user')
+    assert.ok(typeof p3.tokenPreview === 'string' && p3.tokenPreview.includes('…'))
+    assert.equal('accessToken' in p3, false)
+    assert.equal('refreshToken' in p3, false)
+    assert.ok(!JSON.stringify(p3).includes('device-live-access-token-XYZ'))
+    assert.ok(!JSON.stringify(p3).includes('device-live-refresh-token-XYZ'))
+
+    // Subsequent http.send inheriting defaultAuth uses cached Device token without re-fetching
+    const apiRes = await worker.request('http.send', {
+      defaultAuth: {
+        type: 'oauth2',
+        deviceAuthUrl: `http://127.0.0.1:${port}/oauth/device/code`,
+        tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+        grantType: 'device_code',
+        clientId: 'dev-cli',
+        clientSecret: '',
+        scope: 'repo read:user'
+      },
+      request: {
+        id: 'dev-api-1',
+        name: 'Device Protected',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/api/me`,
+        headers: [],
+        body: '',
+        auth: { type: 'inherit' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(apiRes.response.status, 200)
+    assert.equal(lastApiAuth, 'Bearer device-live-access-token-XYZ')
+    assert.equal(tokenIssuanceCount, 1)
+
+    // access_denied cleans up session
+    deviceMode = 'deny'
+    const denyStart = await worker.request('auth.startOAuthDevice', {
+      deviceAuthUrl: `http://127.0.0.1:${port}/oauth/device/code`,
+      tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+      clientId: 'dev-cli'
+    })
+    const denyPoll = await worker.request('auth.pollOAuthDevice', { sessionId: denyStart.sessionId })
+    assert.equal(denyPoll.status, 'denied')
+    const afterDeny = await worker.request('auth.pollOAuthDevice', { sessionId: denyStart.sessionId })
+    assert.equal(afterDeny.status, 'expired')
+
+    // 3. JWT signing via auth.signJwt: HS256 (with {{SECRET}}), RS256 (inline PEM), ES256 (workspace PEM)
+    await worker.request('secret.set', { key: 'JWT_HMAC_SEC', value: 'super-hmac-secret-2026' })
+
+    const hs = await worker.request('auth.signJwt', {
+      algorithm: 'HS256',
+      payload: { sub: 'usr_1', role: 'admin' },
+      header: { alg: 'none', kid: 'k1' }, // header.alg override must be neutralized!
+      secret: '{{JWT_HMAC_SEC}}',
+      expiresInSec: 600
+    })
+    assert.equal(hs.header.alg, 'HS256')
+    assert.equal(hs.header.kid, 'k1')
+    const hsParts = hs.token.split('.')
+    assert.equal(hsParts.length, 3)
+    const expectedHsSig = crypto
+      .createHmac('sha256', 'super-hmac-secret-2026')
+      .update(`${hsParts[0]}.${hsParts[1]}`, 'utf8')
+      .digest('base64url')
+    assert.equal(hsParts[2], expectedHsSig)
+    const decodedHs = decodeJwtToken(`Bearer ${hs.token}`)
+    assert.equal(decodedHs.payload.sub, 'usr_1')
+    assert.equal(decodedHs.expired, false)
+
+    const rs = await worker.request('auth.signJwt', {
+      algorithm: 'RS256',
+      payload: { sub: 'svc_rsa' },
+      secret: rsaPrivPem,
+      expiresInSec: 300
+    })
+    const rsParts = rs.token.split('.')
+    assert.equal(
+      crypto.verify('sha256', Buffer.from(`${rsParts[0]}.${rsParts[1]}`, 'utf8'), rsaPair.publicKey, Buffer.from(rsParts[2], 'base64url')),
+      true
+    )
+
+    // ES256 loaded from workspace-relative .pem file and verified as raw 64-byte IEEE-P1363
+    const es = await worker.request('auth.signJwt', {
+      algorithm: 'ES256',
+      payload: { sub: 'svc_ec' },
+      secret: 'es256.pem',
+      expiresInSec: 300
+    })
+    const esParts = es.token.split('.')
+    const esSigBuf = Buffer.from(esParts[2], 'base64url')
+    assert.equal(esSigBuf.byteLength, 64)
+    assert.equal(
+      crypto.verify(
+        'sha256',
+        Buffer.from(`${esParts[0]}.${esParts[1]}`, 'utf8'),
+        { key: ecPair.publicKey, dsaEncoding: 'ieee-p1363' },
+        esSigBuf
+      ),
+      true
+    )
+
+    // 4. Security: alg:"none" rejected AND PEM path traversal/absolute/symlink blocked
+    await assert.rejects(
+      () =>
+        worker.request('auth.signJwt', {
+          algorithm: 'none' as unknown as 'HS256',
+          payload: { sub: 'evil' },
+          secret: 'any'
+        }),
+      /Unsupported JWT algorithm/i
+    )
+    assert.throws(
+      () =>
+        signJwtToken({
+          algorithm: 'none' as unknown as 'HS256',
+          payload: { sub: 'evil' },
+          secret: 'any'
+        }),
+      /Unsupported JWT algorithm/i
+    )
+    await assert.rejects(
+      () =>
+        worker.request('auth.signJwt', {
+          algorithm: 'ES256',
+          payload: { sub: 'evil' },
+          secret: '../outside.pem'
+        }),
+      /not found|workspace/i
+    )
+    await assert.rejects(
+      () =>
+        worker.request('auth.signJwt', {
+          algorithm: 'ES256',
+          payload: { sub: 'evil' },
+          secret: path.join(outDir, 'outside.pem')
+        }),
+      /relative to the active workspace/i
+    )
+    await assert.rejects(
+      () =>
+        worker.request('auth.signJwt', {
+          algorithm: 'ES256',
+          payload: { sub: 'evil' },
+          secret: 'linked-out/outside.pem'
+        }),
+      /inside the active workspace/i
+    )
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    oauthSrv.closeAllConnections?.()
+    await new Promise<void>((r) => oauthSrv.close(() => r()))
+    fs.rmSync(wsDir, { recursive: true, force: true })
+    fs.rmSync(outDir, { recursive: true, force: true })
+  }
+})
+
+test('enforces hardened node:vm pre/post script gate, mutations, assertions, secret masking, timeouts, and escape blocking', async () => {
+  let serverHits = 0
+  let lastSigHeader = ''
+  let lastBodySeen = ''
+
+  const apiSrv = http.createServer((req, res) => {
+    serverHits += 1
+    lastSigHeader = String(req.headers['x-script-sig'] || '')
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      lastBodySeen = Buffer.concat(chunks).toString('utf8')
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, id: 'order-42', echoSig: lastSigHeader }))
+    })
+  })
+  await new Promise<void>((r) => apiSrv.listen(0, '127.0.0.1', r))
+  const port = (apiSrv.address() as { port: number }).port
+
+  const baseHostResults = {
+    'workspace.readContext': { workspaceId: 'ws-vm', branch: 'main', displayName: 'vm', terminals: [] },
+    'workspace.list': { workspaces: [], truncated: false },
+    'secrets.protection': { status: 'os-keyring' },
+    'statusBar.update': { ok: true }
+  }
+
+  // 1. Default disabled gate (allowScripts: false) fails fast with "Scripts Disabled", 0 server hits, no retries
+  const disabledWorker = await mountWorker(workerModule, {
+    host: mockHost({
+      results: baseHostResults,
+      settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true, allowScripts: false }
+    })
+  })
+  try {
+    const snap = await disabledWorker.request('workspace.snapshot', { refresh: true })
+    assert.equal(snap.allowScripts, false)
+
+    const blocked = await disabledWorker.request('http.send', {
+      request: {
+        id: 'vm-disabled',
+        name: 'Blocked Script',
+        method: 'POST',
+        url: `http://127.0.0.1:${port}/orders`,
+        headers: [],
+        body: '{}',
+        auth: { type: 'none' },
+        expects: [],
+        preScript: "env.set('shouldNotRun', '1')",
+        retryCount: 3,
+        retryDelayMs: 50,
+        comments: []
+      }
+    })
+    assert.equal(blocked.response.status, 0)
+    assert.equal(blocked.response.statusText, 'Scripts Disabled')
+    assert.equal(blocked.response.scriptResult?.skipped, true)
+    assert.ok((blocked.response.scriptResult?.preError || '').includes('allowScripts: false'))
+    assert.equal(serverHits, 0)
+
+    // Post-script only with allowScripts: false executes HTTP call but skips VM cleanly
+    const postSkipped = await disabledWorker.request('http.send', {
+      request: {
+        id: 'vm-post-skip',
+        name: 'Post Skipped',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/orders`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        postScript: "assert.equal(res.status, 200)",
+        comments: []
+      }
+    })
+    assert.equal(postSkipped.response.status, 200)
+    assert.equal(postSkipped.response.scriptResult?.skipped, true)
+    assert.equal(serverHits, 1)
+  } finally {
+    await disabledWorker.deactivate()
+  }
+
+  // 2. Enabled (allowScripts: true): live pre/post mutations, assertions, secret masking in logs, benchmark bypass
+  const enabledWorker = await mountWorker(workerModule, {
+    host: mockHost({
+      results: baseHostResults,
+      settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true, allowScripts: true }
+    })
+  })
+  try {
+    await enabledWorker.request('secret.set', { key: 'SIGN_SECRET', value: 'TOP_SIGN_SECRET_VALUE_99' })
+
+    const res = await enabledWorker.request('http.send', {
+      request: {
+        id: 'vm-live',
+        name: 'Scripted Order',
+        method: 'POST',
+        url: `http://127.0.0.1:${port}/orders`,
+        headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+        body: '{"item":"gpu"}',
+        auth: { type: 'none' },
+        expects: [{ raw: 'status 200', kind: 'status', operator: '==', expected: '200' }],
+        preScript: `
+          const sec = env.get('SIGN_SECRET')
+          const sig = crypto.hmacSha256(sec, req.body)
+          req.headers['X-Script-Sig'] = sig
+          env.set('reqTrace', 'trace-abc')
+          console.log('pre-log secret:', sec, 'Bearer LIVE_BEARER_TOK_88')
+          assert(sig.length === 64, 'hmac hex len 64')
+        `,
+        postScript: `
+          const parsed = res.json()
+          assert.equal(parsed.ok, true, 'response ok')
+          assert.equal(parsed.id, 'order-42', 'order id')
+          env.set('capturedOrderId', parsed.id)
+          console.info('post-log order:', parsed.id)
+        `,
+        comments: []
+      }
+    })
+
+    const expectedSig = crypto
+      .createHmac('sha256', 'TOP_SIGN_SECRET_VALUE_99')
+      .update('{"item":"gpu"}', 'utf8')
+      .digest('hex')
+    assert.equal(res.response.status, 200)
+    assert.equal(lastSigHeader, expectedSig)
+    assert.equal(lastBodySeen, '{"item":"gpu"}')
+    assert.equal(res.response.capturedVars?.reqTrace, 'trace-abc')
+    assert.equal(res.response.capturedVars?.capturedOrderId, 'order-42')
+    assert.equal(res.response.assertions.length, 4)
+    assert.ok(res.response.assertions.every((a) => a.passed))
+
+    // Secret masking in scriptResult.logs and persisted history
+    const logsText = (res.response.scriptResult?.logs || []).map((l) => l.message).join('\n')
+    assert.ok(logsText.includes('[REDACTED]'))
+    assert.ok(!logsText.includes('TOP_SIGN_SECRET_VALUE_99'))
+    assert.ok(!logsText.includes('LIVE_BEARER_TOK_88'))
+    assert.ok(!JSON.stringify(res.entry).includes('TOP_SIGN_SECRET_VALUE_99'))
+
+    // Benchmark MUST never run VM scripts even when allowScripts: true
+    const benchStart = Date.now()
+    const bench = await enabledWorker.request('http.benchmark', {
+      request: {
+        id: 'vm-bench',
+        name: 'Bench No VM',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/orders`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        preScript: 'while (true) {}',
+        postScript: 'while (true) {}',
+        comments: []
+      },
+      count: 2,
+      concurrency: 1
+    })
+    assert.equal(bench.okCount, 2)
+    assert.ok(Date.now() - benchStart < 2000)
+
+    assert.deepEqual(enabledWorker.refusals, [])
+  } finally {
+    await enabledWorker.deactivate()
+    apiSrv.closeAllConnections?.()
+    await new Promise<void>((r) => apiSrv.close(() => r()))
+  }
+
+  // 3. Direct hardened sandbox timeout + adversarial escape suite
+  const baseReq = { method: 'GET', url: 'https://api.test/v1', headers: {}, body: '' }
+
+  // 3a. Infinite loop timeout cleanly (microtask starvation is tested in scripts/ci-check.mjs outside node:test AsyncLocalStorage)
+  const t0 = Date.now()
+  const loopOut = runPreScript('while (true) {}', baseReq, { allowScripts: true, vars: {}, timeoutMs: 120 })
+  assert.equal(loopOut.ok, false)
+  assert.ok(/timed out|timeout/i.test(loopOut.error || ''), `Unexpected loop error: ${loopOut.error}`)
+  assert.ok(Date.now() - t0 < 2000)
+
+  // 3b. Escape vectors ALL blocked cleanly without host leak
+  const escapePayloads = [
+    "({}).constructor.constructor('return process')()",
+    "this.constructor.constructor('return process')()",
+    "env.get.constructor.constructor('return process')()",
+    "console.log.constructor.constructor('return process')()",
+    "crypto.sha256.constructor.constructor('return process')()",
+    "assert.constructor.constructor('return process')()",
+    "eval('1 + 1')",
+    "new Function('return 1')()",
+    'new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))',
+    "try { env.set('bad key!', '1') } catch (e) { e.constructor.constructor('return process')() }",
+    "throw new Proxy({}, { get() { throw new Error('proxy-get-trap') }, getPrototypeOf() { throw new Error('proxy-proto-trap') } })",
+    "throw new Proxy({}, { get() { while (true) {} } })",
+    "req.headers['X-Bad'] = 'ok\\r\\nInjected: evil'"
+  ]
+  for (const payload of escapePayloads) {
+    const out = runPreScript(payload, baseReq, {
+      allowScripts: true,
+      vars: { SEC: 'SUPER_SECRET_123456' },
+      secretValues: ['SUPER_SECRET_123456'],
+      timeoutMs: 150
+    })
+    assert.equal(out.ok, false, `Escape payload unexpectedly succeeded: ${payload}`)
+    assert.ok(out.error && out.error.length > 0, `Escape payload missing error: ${payload}`)
+  }
+
+  // 3c. Post-script req & res are frozen (strict mode throws on mutation)
+  const frozenOut = runPostScript(
+    "res.status = 999",
+    baseReq,
+    { status: 200, statusText: 'OK', ok: true, url: 'https://api.test/v1', headers: {}, body: '{}' },
+    { allowScripts: true, vars: {} }
+  )
+  assert.equal(frozenOut.ok, false)
+})
+
+test('supports raw binary upload + symlink block, path params, new templates, live HTTPS tlsInfo (fresh + reused keep-alive), per-env proxy override, multi-tab openRequest, and CI auth scrubbing', async () => {
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-ma-ws-'))
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-ma-out-'))
+
+  // Binary payload (non-UTF8 bytes) + symlink escape target
+  const rawBytes = Buffer.from([0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0x89, 0x50, 0x4e, 0x47])
+  fs.writeFileSync(path.join(wsDir, 'payload.bin'), rawBytes)
+  fs.writeFileSync(path.join(outsideDir, 'secret.bin'), Buffer.from('OUTSIDE_SECRET_BYTES'))
+  fs.symlinkSync(
+    outsideDir,
+    path.join(wsDir, 'linked-out'),
+    process.platform === 'win32' ? 'junction' : 'dir'
+  )
+
+  // Two .http files for multi-tab workspace.openRequest / editor.consumePendingFocus tests
+  fs.writeFileSync(
+    path.join(wsDir, 'tab-a.http'),
+    '### First A\nGET http://localhost/a1\n\n### Second A\nPOST http://localhost/a2\n',
+    'utf8'
+  )
+  fs.writeFileSync(
+    path.join(wsDir, 'tab-b.http'),
+    '### Only B\nGET http://localhost/b1\n',
+    'utf8'
+  )
+  fs.writeFileSync(path.join(wsDir, 'notes.txt'), 'not http', 'utf8')
+  fs.writeFileSync(path.join(outsideDir, 'outside.http'), '### Evil\nGET http://localhost/evil\n', 'utf8')
+
+  let receivedBinary: Buffer | null = null
+  let lastPathSeen = ''
+  let lastTemplateBody = ''
+  let lastTemplateAuth = ''
+  const httpSrv = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const buf = Buffer.concat(chunks)
+      lastPathSeen = req.url || ''
+      if (req.url === '/upload-bin') {
+        receivedBinary = buf
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ byteLength: buf.byteLength, ct: req.headers['content-type'] || '' }))
+        return
+      }
+      if (req.url === '/tpl-echo') {
+        lastTemplateBody = buf.toString('utf8')
+        lastTemplateAuth = String(req.headers.authorization || '')
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ url: req.url, viaProxyHeader: req.headers['x-via-proxy'] || null }))
+    })
+  })
+  await new Promise<void>((r) => httpSrv.listen(0, '127.0.0.1', r))
+  const httpPort = (httpSrv.address() as { port: number }).port
+
+  // Forward HTTP proxy to verify env.saveNetworkOverride proxy routing
+  let proxyHits = 0
+  const proxySrv = http.createServer((req, res) => {
+    proxyHits += 1
+    const target = new URL(req.url || `http://127.0.0.1:${httpPort}/`)
+    const upstream = http.request(
+      target,
+      {
+        method: req.method,
+        headers: { ...req.headers, 'x-via-proxy': 'env-override-1' }
+      },
+      (upRes) => {
+        res.writeHead(upRes.statusCode || 502, upRes.headers)
+        upRes.pipe(res)
+      }
+    )
+    req.pipe(upstream)
+  })
+  await new Promise<void>((r) => proxySrv.listen(0, '127.0.0.1', r))
+  const proxyPort = (proxySrv.address() as { port: number }).port
+
+  // Live HTTPS server with keep-alive enabled to test fresh + reused socket tlsInfo extraction
+  const { certPem, keyPem } = generateLocalhostSelfSignedPem()
+  let tlsHandshakes = 0
+  const httpsSrv = https.createServer({ cert: certPem, key: keyPem }, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'keep-alive' })
+    res.end(JSON.stringify({ tls: true }))
+  })
+  httpsSrv.keepAliveTimeout = 10_000
+  httpsSrv.on('secureConnection', () => {
+    tlsHandshakes += 1
+  })
+  await new Promise<void>((r) => httpsSrv.listen(0, '127.0.0.1', r))
+  const httpsPort = (httpsSrv.address() as { port: number }).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-ma', branch: 'main', displayName: 'ma', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws-ma', kind: 'folder', name: 'ma', path: wsDir, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true },
+      'editor.open': { opened: true }
+    },
+    settings: { defaultTimeoutMs: 5000, followRedirects: true, allowInsecureLocalhost: true }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. Raw binary upload (< ./payload.bin) + symlink / traversal escape blocked
+    const binRes = await worker.request('http.send', {
+      request: {
+        id: 'bin-ok',
+        name: 'Binary Upload',
+        method: 'POST',
+        url: `http://127.0.0.1:${httpPort}/upload-bin`,
+        headers: [],
+        body: '',
+        bodyKind: 'binary',
+        binaryFilePath: './payload.bin',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(binRes.response.status, 200)
+    assert.ok(receivedBinary && Buffer.compare(receivedBinary, rawBytes) === 0)
+    assert.equal(binRes.response.sentWire?.bodyBytes, rawBytes.byteLength)
+    assert.ok((binRes.response.sentWire?.bodyPreview || '').includes('[Binary file: payload.bin (10 bytes)]'))
+
+    for (const badPath of ['./linked-out/secret.bin', '../outside.bin', path.join(outsideDir, 'secret.bin')]) {
+      const badBin = await worker.request('http.send', {
+        request: {
+          id: 'bin-bad',
+          name: 'Blocked Binary',
+          method: 'POST',
+          url: `http://127.0.0.1:${httpPort}/upload-bin`,
+          headers: [],
+          body: '',
+          bodyKind: 'binary',
+          binaryFilePath: badPath,
+          auth: { type: 'none' },
+          expects: [],
+          comments: []
+        }
+      })
+      assert.equal(badBin.response.status, 0)
+      assert.ok(/workspace|not found/i.test(badBin.response.error || ''), `Expected containment error for ${badPath}, got: ${badBin.response.error}`)
+    }
+
+    // 2. :param & {param} path substitution with percent-encoding + nested template variable
+    const ppRes = await worker.request('http.send', {
+      fileVariables: { itemVar: 'widget-77', qVal: 'ok' },
+      request: {
+        id: 'pp-1',
+        name: 'Path Params',
+        method: 'GET',
+        url: `http://127.0.0.1:${httpPort}/orgs/:orgId/items/{itemId}?q={{qVal}}`,
+        headers: [],
+        pathParams: [
+          { key: 'orgId', value: 'acme/corp', enabled: true },
+          { key: 'itemId', value: '{{itemVar}}', enabled: true }
+        ],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(ppRes.response.status, 200)
+    assert.equal(lastPathSeen, '/orgs/acme%2Fcorp/items/widget-77?q=ok')
+
+    // 3. Dynamic templates: $randomEmail, $randomName, $randomFloat, $sha256, $jwt (with nested braces)
+    await worker.request('secret.set', { key: 'TPL_JWT_SEC', value: 'tpl-jwt-secret-999' })
+    const tplRes = await worker.request('http.send', {
+      fileVariables: { uid: 'u-9' },
+      request: {
+        id: 'tpl-1',
+        name: 'New Templates',
+        method: 'POST',
+        url: `http://127.0.0.1:${httpPort}/tpl-echo`,
+        headers: [
+          { key: 'Content-Type', value: 'application/json', enabled: true },
+          {
+            key: 'Authorization',
+            value: 'Bearer {{$jwt HS256 TPL_JWT_SEC {"sub":"{{uid}}","meta":{"n":1}}}}',
+            enabled: true
+          }
+        ],
+        body: JSON.stringify({
+          email: '{{$randomEmail}}',
+          name: '{{$randomName}}',
+          score: '{{$randomFloat 10 20 2}}',
+          hash: '{{$sha256 hello}}'
+        }),
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(tplRes.response.status, 200)
+    const tplParsed = JSON.parse(lastTemplateBody) as Record<string, string>
+    assert.match(tplParsed.email, /^[^@\s]+@example\.com$/)
+    assert.match(tplParsed.name, /^[A-Za-z]+ [A-Za-z]+$/)
+    const scoreNum = Number(tplParsed.score)
+    assert.ok(scoreNum >= 10 && scoreNum <= 20 && /^\d+\.\d{2}$/.test(tplParsed.score))
+    assert.equal(tplParsed.hash, sha256Hex('hello'))
+    assert.ok(lastTemplateAuth.startsWith('Bearer '))
+    const tplJwt = lastTemplateAuth.slice('Bearer '.length)
+    const decodedTplJwt = decodeJwtToken(tplJwt)
+    assert.equal(decodedTplJwt.header.alg, 'HS256')
+    assert.equal(decodedTplJwt.payload.sub, 'u-9')
+    assert.deepEqual(decodedTplJwt.payload.meta, { n: 1 })
+    const [jh, jp, js] = tplJwt.split('.')
+    assert.equal(
+      js,
+      crypto.createHmac('sha256', 'tpl-jwt-secret-999').update(`${jh}.${jp}`, 'utf8').digest('base64url')
+    )
+    // sentWire must redact the dynamically signed JWT Authorization header
+    assert.equal(tplRes.response.sentWire?.headers.Authorization, 'Bearer [REDACTED]')
+
+    // 4. Live HTTPS tlsInfo certificate inspection on BOTH fresh handshake and reused keep-alive socket
+    const tlsReq = {
+      id: 'tls-inspect',
+      name: 'HTTPS TLS Check',
+      method: 'GET' as const,
+      url: `https://127.0.0.1:${httpsPort}/tls`,
+      headers: [{ key: 'Connection', value: 'keep-alive', enabled: true }],
+      body: '',
+      auth: { type: 'none' as const },
+      expects: [],
+      comments: []
+    }
+    const tls1 = await executeHttpRequest(tlsReq, {
+      variables: {},
+      timeoutMs: 5000,
+      followRedirects: false,
+      allowInsecureLocalhost: true
+    })
+    const tls2 = await executeHttpRequest(tlsReq, {
+      variables: {},
+      timeoutMs: 5000,
+      followRedirects: false,
+      allowInsecureLocalhost: true
+    })
+    assert.equal(tls1.response.status, 200)
+    assert.equal(tls2.response.status, 200)
+    assert.equal(tlsHandshakes, 1, 'Expected 2nd HTTPS call to reuse keep-alive TLS socket')
+    for (const r of [tls1.response, tls2.response]) {
+      assert.ok(r.tlsInfo, 'Expected tlsInfo to be populated')
+      assert.ok(r.tlsInfo!.subject.includes('CN=localhost'))
+      assert.ok(r.tlsInfo!.issuer.includes('CN=localhost'))
+      assert.ok(r.tlsInfo!.protocol.startsWith('TLS'))
+      assert.ok(r.tlsInfo!.cipher.length > 0)
+      assert.ok(r.tlsInfo!.daysRemaining >= 0)
+      assert.ok(r.tlsInfo!.sans.some((s) => s.includes('127.0.0.1') || s.includes('localhost')))
+    }
+
+    // 5. env.saveNetworkOverride per-env proxy routing + protocol rejection + clear
+    await assert.rejects(
+      () =>
+        worker.request('env.saveNetworkOverride', {
+          name: 'staging',
+          override: { proxyUrl: 'ftp://127.0.0.1:21' }
+        }),
+      /http|https|protocol/i
+    )
+    await worker.request('env.saveCustom', { name: 'staging', variables: { ENV_TAG: 'stg' } })
+    await worker.request('env.saveNetworkOverride', {
+      name: 'staging',
+      override: { proxyUrl: `http://127.0.0.1:${proxyPort}` }
+    })
+    const snapWithOv = await worker.request('workspace.snapshot', { refresh: true })
+    assert.equal(snapWithOv.envNetworkOverrides?.staging?.proxyUrl, `http://127.0.0.1:${proxyPort}`)
+    assert.equal(
+      snapWithOv.environments.find((e) => e.name === 'staging')?.network?.proxyUrl,
+      `http://127.0.0.1:${proxyPort}`
+    )
+
+    proxyHits = 0
+    const proxiedRes = await worker.request('http.send', {
+      envName: 'staging',
+      request: {
+        id: 'proxy-ov',
+        name: 'Via Env Proxy',
+        method: 'GET',
+        url: `http://127.0.0.1:${httpPort}/proxied`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(proxiedRes.response.status, 200)
+    assert.equal(proxyHits, 1)
+    assert.equal(JSON.parse(proxiedRes.response.body).viaProxyHeader, 'env-override-1')
+
+    // Clearing override routes directly again
+    await worker.request('env.saveNetworkOverride', { name: 'staging', override: null })
+    const directRes = await worker.request('http.send', {
+      envName: 'staging',
+      request: {
+        id: 'proxy-cleared',
+        name: 'Direct Again',
+        method: 'GET',
+        url: `http://127.0.0.1:${httpPort}/direct`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(directRes.response.status, 200)
+    assert.equal(proxyHits, 1)
+    assert.equal(JSON.parse(directRes.response.body).viaProxyHeader, null)
+
+    // 6. workspace.openRequest + editor.consumePendingFocus multi-tab signature disambiguation + security
+    await assert.rejects(
+      () => worker.request('workspace.openRequest', { relativePath: '../outside.http', requestIndex: 0 }),
+      /not found|outside workspace/i
+    )
+    await assert.rejects(
+      () => worker.request('workspace.openRequest', { relativePath: 'notes.txt', requestIndex: 0 }),
+      /\.http|\.rest/i
+    )
+
+    const docA = parseHttpDocument(fs.readFileSync(path.join(wsDir, 'tab-a.http'), 'utf8'))
+    const docB = parseHttpDocument(fs.readFileSync(path.join(wsDir, 'tab-b.http'), 'utf8'))
+    const opened = await worker.request('workspace.openRequest', {
+      relativePath: 'tab-a.http',
+      requestIndex: 1
+    })
+    assert.equal(
+      opened.opened,
+      true,
+      `openRequest failed: refusals=${JSON.stringify(worker.refusals)} calls=${JSON.stringify(host.callsOf('editor.open'))}`
+    )
+    assert.deepEqual(host.callsOf('editor.open'), [{ workspaceId: 'ws-ma', path: 'tab-a.http' }])
+    assert.ok(
+      worker.posts.some(
+        (p) =>
+          p.event === 'editor.focusRequest' &&
+          (p.payload as { relativePath?: string; requestIndex?: number })?.relativePath === 'tab-a.http' &&
+          (p.payload as { relativePath?: string; requestIndex?: number })?.requestIndex === 1
+      )
+    )
+
+    // Tab B has non-matching signatures -> MUST NOT steal Tab A's pending focus!
+    const tabBAttempt = await worker.request('editor.consumePendingFocus', {
+      signatures: docB.requests.map((r) => ({ id: r.id, name: r.name, method: r.method, url: r.url }))
+    })
+    assert.equal(tabBAttempt.focus, null)
+
+    // Tab A matches -> consumes pending focus cleanly
+    const tabAMatch = await worker.request('editor.consumePendingFocus', {
+      signatures: docA.requests.map((r) => ({ id: r.id, name: r.name, method: r.method, url: r.url }))
+    })
+    assert.ok(tabAMatch.focus)
+    assert.equal(tabAMatch.focus?.relativePath, 'tab-a.http')
+    assert.equal(tabAMatch.focus?.requestIndex, 1)
+    assert.equal(tabAMatch.focus?.requestName, 'Second A')
+
+    // Already consumed -> subsequent call returns null
+    const secondConsume = await worker.request('editor.consumePendingFocus', {})
+    assert.equal(secondConsume.focus, null)
+
+    // 7. CI .mjs export scrubs AWS SigV4, Digest, OAuth1, Device Code, and # @auth-default secrets
+    const ciDoc = parseHttpDocument(`# @auth-default aws-sigv4 {"accessKeyId":"AKIA_DEF_LITERAL","secretAccessKey":"AWS_DEF_SECRET_99","sessionToken":"AWS_DEF_SESS_99","region":"us-east-1","service":"s3"}
+
+### Inherited AWS
+GET https://s3.amazonaws.com/bucket/key
+
+### Explicit Digest
+# @auth digest {"username":"alice","password":"DIGEST_PASS_LITERAL_99","algorithm":"SHA-256"}
+GET https://api.example.com/digest
+
+### Explicit OAuth1
+# @auth oauth1 {"consumerKey":"ck-pub","consumerSecret":"O1_CSEC_LITERAL_99","token":"O1_TOK_LITERAL_99","tokenSecret":"O1_TSEC_LITERAL_99","signatureMethod":"HMAC-SHA256"}
+POST https://api.example.com/oauth1
+
+### Explicit Device Code
+# @auth oauth2 {"deviceAuthUrl":"https://auth.example.com/device","tokenUrl":"https://auth.example.com/token","grantType":"device_code","clientId":"cli-1","clientSecret":"DEV_CSEC_LITERAL_99"}
+GET https://api.example.com/device
+`)
+    const ciScript = generateCiTestScript(ciDoc)
+    for (const rawSecret of [
+      'AKIA_DEF_LITERAL',
+      'AWS_DEF_SECRET_99',
+      'AWS_DEF_SESS_99',
+      'DIGEST_PASS_LITERAL_99',
+      'O1_CSEC_LITERAL_99',
+      'O1_TOK_LITERAL_99',
+      'O1_TSEC_LITERAL_99',
+      'DEV_CSEC_LITERAL_99'
+    ]) {
+      assert.ok(!ciScript.includes(rawSecret), `CI script leaked literal secret: ${rawSecret}`)
+    }
+    assert.ok(ciScript.includes('{{AWS_ACCESS_KEY_ID}}'))
+    assert.ok(ciScript.includes('{{AWS_SECRET_ACCESS_KEY}}'))
+    assert.ok(ciScript.includes('{{AWS_SESSION_TOKEN}}'))
+    assert.ok(ciScript.includes('{{DIGEST_PASSWORD}}'))
+    assert.ok(ciScript.includes('{{OAUTH1_CONSUMER_SECRET}}'))
+    assert.ok(ciScript.includes('{{OAUTH1_TOKEN_SECRET}}'))
+    assert.ok(ciScript.includes('{{OAUTH_ACCESS_TOKEN}}'))
+
+    // Redaction helpers spot-check for Milestone A auth schemes & scriptResult
+    const safeWire = redactSentWire({
+      method: 'GET',
+      url: 'https://api.test/x?x-amz-signature=RAW_SIG&oauth_token=RAW_O1&ok=1',
+      headers: {
+        Authorization: 'AWS4-HMAC-SHA256 Credential=AKIA/2026, Signature=abc123',
+        'X-Amz-Security-Token': 'RAW_SESS'
+      },
+      bodyPreview: 'device_code=RAW_DEV_CODE&note=hi',
+      bodyBytes: 32
+    })
+    assert.equal(safeWire.headers.Authorization, 'AWS4-HMAC-SHA256 [REDACTED]')
+    assert.equal(safeWire.headers['X-Amz-Security-Token'], '[REDACTED]')
+    assert.ok(!safeWire.url.includes('RAW_SIG') && !safeWire.url.includes('RAW_O1'))
+    assert.ok(!safeWire.bodyPreview.includes('RAW_DEV_CODE'))
+
+    const safeScript = redactScriptResult({
+      preError: 'Failed at https://api.test/?device_code=RAW_DEV with Digest username="a", response="b"',
+      logs: [{ level: 'log', phase: 'pre', message: 'OAuth oauth_signature="RAW_SIG"', timestamp: 1 }]
+    })
+    assert.ok(!safeScript.preError?.includes('RAW_DEV'))
+    assert.ok(!safeScript.preError?.includes('response="b"'))
+    assert.ok(!safeScript.logs[0].message.includes('RAW_SIG'))
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    httpSrv.closeAllConnections?.()
+    proxySrv.closeAllConnections?.()
+    httpsSrv.closeAllConnections?.()
+    https.globalAgent.destroy()
+    await new Promise<void>((r) => httpSrv.close(() => r()))
+    await new Promise<void>((r) => proxySrv.close(() => r()))
+    await new Promise<void>((r) => httpsSrv.close(() => r()))
+    fs.rmSync(wsDir, { recursive: true, force: true })
+    fs.rmSync(outsideDir, { recursive: true, force: true })
   }
 })

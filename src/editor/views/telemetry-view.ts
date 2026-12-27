@@ -1,0 +1,443 @@
+import { createIcon } from '../../shared/icons'
+import { copyText, formatBytes, showToast, statusClass } from '../../shared/styles'
+import type { HttpResponseRecord, TlsCertInfo } from '../../shared/types'
+import { nextUid, plural, renderTimingWaterfall } from '../../shared/ui-components'
+
+function tlsSeverity(tls: TlsCertInfo): {
+  className: string
+  icon: 'checkCircle' | 'alertTriangle' | 'xCircle'
+  label: string
+} {
+  if (tls.daysRemaining < 0) {
+    return {
+      className: 'st-5xx',
+      icon: 'xCircle',
+      label: `Expired (${Math.abs(tls.daysRemaining)}d ago)`
+    }
+  }
+  if (tls.daysRemaining < 30) {
+    return {
+      className: 'st-4xx',
+      icon: 'alertTriangle',
+      label: `Expires in ${tls.daysRemaining}d`
+    }
+  }
+  return {
+    className: 'st-2xx',
+    icon: 'checkCircle',
+    label: `Valid · ${tls.daysRemaining}d left`
+  }
+}
+
+function renderCompactWaterfallGrid(res: HttpResponseRecord): HTMLDivElement {
+  const wf = document.createElement('div')
+  wf.className = 'waterfall'
+  const total = Math.max(1, res.timing.totalMs)
+  const phases: [string, number, string][] = [
+    ['DNS', res.timing.dnsMs, 'var(--as-info)'],
+    ['TCP', res.timing.tcpMs, 'var(--as-primary)'],
+    ['TLS', res.timing.tlsMs, 'var(--as-violet)'],
+    ['TTFB', res.timing.ttfbMs, 'var(--as-ok)'],
+    ['Download', res.timing.downloadMs, 'var(--as-warn)']
+  ]
+  let offset = 0
+  for (const [label, ms, color] of phases) {
+    const lEl = document.createElement('span')
+    lEl.textContent = label
+    const track = document.createElement('div')
+    track.className = 'wf-track'
+    const bar = document.createElement('div')
+    bar.className = 'wf-bar'
+    bar.style.insetInlineStart = `${Math.min(98, (offset / total) * 100)}%`
+    bar.style.inlineSize = `${Math.max(1.5, (ms / total) * 100)}%`
+    bar.style.background = color
+    track.append(bar)
+    const val = document.createElement('span')
+    val.className = 'mono muted'
+    val.style.textAlign = 'end'
+    val.textContent = `${ms} ms`
+    wf.append(lEl, track, val)
+    offset += ms
+  }
+  return wf
+}
+
+/**
+ * Interactive latency pill invoking a native `[popover="auto"].timing-popover`
+ * immediately following its trigger (Modern Web Guidance compliant: no role="menu",
+ * CSS Anchor Positioning with safe centered fallback, synced aria-expanded).
+ */
+export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanElement {
+  const wrap = document.createElement('span')
+  wrap.style.display = 'inline-flex'
+  wrap.style.alignItems = 'center'
+
+  const popId = nextUid('timing-pop')
+  const trigger = document.createElement('button')
+  trigger.type = 'button'
+  trigger.className = 'timing-trigger'
+  trigger.setAttribute('aria-expanded', 'false')
+  trigger.setAttribute(
+    'aria-label',
+    `Timing breakdown: ${res.timing.totalMs} ms${res.tlsInfo ? `, ${res.tlsInfo.protocol}` : ''}`
+  )
+  trigger.title = 'Inspect timing waterfall and TLS summary'
+
+  if (res.tlsInfo) {
+    const tlsWarn = res.tlsInfo.daysRemaining < 30 || res.tlsInfo.authorized === false
+    trigger.append(createIcon(tlsWarn ? 'alertTriangle' : 'lock', 12))
+  }
+  const msSpan = document.createElement('span')
+  msSpan.textContent = `${res.timing.totalMs} ms`
+  trigger.append(msSpan)
+
+  const popover = document.createElement('div')
+  popover.id = popId
+  popover.className = 'timing-popover stack-sm'
+  const supportsPopover = Object.hasOwn(HTMLElement.prototype, 'popover')
+  if (supportsPopover) {
+    popover.setAttribute('popover', 'auto')
+  } else {
+    popover.hidden = true
+  }
+
+  const head = document.createElement('div')
+  head.className = 'row wrap'
+  const title = document.createElement('strong')
+  title.className = 'grow'
+  title.style.fontSize = '0.78rem'
+  title.textContent = 'Timing Breakdown'
+  const totalBadge = document.createElement('span')
+  totalBadge.className = 'badge m-HEAD'
+  totalBadge.textContent = `${res.timing.totalMs} ms`
+  head.append(title, totalBadge)
+  popover.append(head, renderCompactWaterfallGrid(res))
+
+  if (res.redirects.length > 0) {
+    const redSum = res.redirects.reduce((acc, h) => acc + (h.latencyMs ?? 0), 0)
+    const redRow = document.createElement('div')
+    redRow.className = 'card-divider row wrap'
+    const redLbl = document.createElement('span')
+    redLbl.className = 'muted grow'
+    redLbl.style.fontSize = '0.75rem'
+    redLbl.textContent = plural(res.redirects.length, 'redirect hop')
+    const redMs = document.createElement('span')
+    redMs.className = 'mono muted'
+    redMs.textContent = redSum > 0 ? `${redSum} ms` : 'recorded'
+    redRow.append(redLbl, redMs)
+    popover.append(redRow)
+  }
+
+  if (res.tlsInfo) {
+    const sev = tlsSeverity(res.tlsInfo)
+    const tlsBox = document.createElement('div')
+    tlsBox.className = 'card-divider stack-sm'
+    const tlsHead = document.createElement('div')
+    tlsHead.className = 'row wrap'
+    tlsHead.append(createIcon('certificate', 13))
+    const proto = document.createElement('strong')
+    proto.className = 'mono grow'
+    proto.style.fontSize = '0.75rem'
+    proto.textContent = `${res.tlsInfo.protocol}${res.tlsInfo.cipher ? ` · ${res.tlsInfo.cipher}` : ''}`
+    const expB = document.createElement('span')
+    expB.className = `badge ${sev.className}`
+    expB.append(createIcon(sev.icon, 11))
+    const expT = document.createElement('span')
+    expT.textContent = sev.label
+    expB.append(expT)
+    tlsHead.append(proto, expB)
+
+    const subj = document.createElement('div')
+    subj.className = 'mono muted truncate'
+    subj.style.fontSize = '0.72rem'
+    subj.title = `Subject: ${res.tlsInfo.subject} · Issuer: ${res.tlsInfo.issuer}`
+    subj.textContent = `${res.tlsInfo.subject || 'Certificate'} · ${res.tlsInfo.issuer || ''}`
+    tlsBox.append(tlsHead, subj)
+    popover.append(tlsBox)
+  }
+
+  if (supportsPopover) {
+    popover.addEventListener('toggle', (ev) => {
+      const open = (ev as ToggleEvent).newState === 'open'
+      trigger.setAttribute('aria-expanded', String(open))
+    })
+  }
+
+  const isOpen = (): boolean => {
+    if (supportsPopover) {
+      try {
+        return popover.matches(':popover-open')
+      } catch {
+        return !popover.hidden
+      }
+    }
+    return !popover.hidden
+  }
+
+  trigger.addEventListener('click', () => {
+    if (supportsPopover) {
+      if (isOpen()) {
+        try {
+          ;(popover as HTMLElement & { hidePopover: () => void }).hidePopover()
+        } catch {
+          // ignore
+        }
+      } else {
+        try {
+          ;(popover as HTMLElement & { showPopover: (o?: { source?: Element }) => void }).showPopover({
+            source: trigger
+          })
+        } catch {
+          ;(popover as HTMLElement & { showPopover: () => void }).showPopover()
+        }
+      }
+    } else {
+      popover.hidden = !popover.hidden
+      trigger.setAttribute('aria-expanded', String(!popover.hidden))
+    }
+  })
+
+  wrap.append(trigger, popover)
+  return wrap
+}
+
+/**
+ * Full Timing tab renderer: Waterfall + per-hop Redirect Timeline + TLS Certificate Card.
+ */
+export function renderTimingTab(res: HttpResponseRecord): HTMLDivElement {
+  const root = document.createElement('div')
+  root.className = 'stack'
+
+  // Summary strip
+  const sumRow = document.createElement('div')
+  sumRow.className = 'row wrap'
+  const totalChip = document.createElement('span')
+  totalChip.className = 'badge m-HEAD'
+  totalChip.textContent = `Total ${res.timing.totalMs} ms`
+  const sizeChip = document.createElement('span')
+  sizeChip.className = 'mono muted'
+  sizeChip.textContent = formatBytes(res.sizeBytes)
+  sumRow.append(totalChip, sizeChip)
+  if (res.attempts && res.attempts > 1) {
+    const att = document.createElement('span')
+    att.className = 'badge st-4xx'
+    att.textContent = `${res.attempts} attempts`
+    sumRow.append(att)
+  }
+  root.append(sumRow, renderTimingWaterfall(res.timing))
+
+  // Per-hop Redirect Timeline
+  if (res.redirects.length > 0) {
+    const redCard = document.createElement('div')
+    redCard.className = 'card stack-sm'
+    const redHead = document.createElement('div')
+    redHead.className = 'row wrap'
+    const rTitle = document.createElement('strong')
+    rTitle.className = 'grow'
+    rTitle.style.fontSize = '0.78rem'
+    rTitle.textContent = `Redirect Timeline (${res.redirects.length})`
+    const totalHopMs = res.redirects.reduce((sum, h) => sum + (h.latencyMs ?? 0), 0)
+    redHead.append(rTitle)
+    if (totalHopMs > 0) {
+      const hopSumBadge = document.createElement('span')
+      hopSumBadge.className = 'badge m-HEAD'
+      hopSumBadge.textContent = `${totalHopMs} ms`
+      redHead.append(hopSumBadge)
+    }
+    redCard.append(redHead)
+
+    const list = document.createElement('div')
+    list.className = 'redirect-timeline'
+    res.redirects.forEach((hop, idx) => {
+      const row = document.createElement('div')
+      row.className = `redirect-hop${idx >= 40 ? ' cv-row' : ''}`
+
+      const stB = document.createElement('span')
+      stB.className = `badge ${statusClass(hop.status)}`
+      stB.textContent = String(hop.status)
+
+      const pathEl = document.createElement('span')
+      pathEl.className = 'mono truncate'
+      pathEl.title = `${hop.from} → ${hop.to}`
+      pathEl.textContent = `${hop.from} → ${hop.to}`
+
+      const msEl = document.createElement('span')
+      msEl.className = 'mono muted'
+      msEl.style.textAlign = 'end'
+      msEl.textContent = hop.latencyMs !== undefined ? `${hop.latencyMs} ms` : '—'
+
+      row.append(stB, pathEl, msEl)
+      list.append(row)
+    })
+    redCard.append(list)
+    root.append(redCard)
+  }
+
+  // TLS Certificate Card
+  if (res.tlsInfo) {
+    const tls = res.tlsInfo
+    const sev = tlsSeverity(tls)
+    const tlsCard = document.createElement('div')
+    tlsCard.className = 'tls-card'
+
+    const tHead = document.createElement('div')
+    tHead.className = 'row wrap'
+    tHead.append(createIcon('certificate', 14))
+    const tTitle = document.createElement('strong')
+    tTitle.className = 'grow'
+    tTitle.style.fontSize = '0.78rem'
+    tTitle.textContent = 'TLS Certificate'
+
+    const protoB = document.createElement('span')
+    protoB.className = 'badge m-PUT'
+    protoB.textContent = tls.protocol || 'TLS'
+
+    const expB = document.createElement('span')
+    expB.className = `badge ${sev.className}`
+    expB.append(createIcon(sev.icon, 12))
+    const expTxt = document.createElement('span')
+    expTxt.textContent = sev.label
+    expB.append(expTxt)
+    tHead.append(tTitle, protoB, expB)
+
+    if (tls.authorized === false) {
+      const unauth = document.createElement('span')
+      unauth.className = 'badge st-4xx'
+      unauth.append(createIcon('unlock', 11))
+      const uTxt = document.createElement('span')
+      uTxt.textContent = 'Unverified / Self-signed'
+      unauth.append(uTxt)
+      tHead.append(unauth)
+    }
+    tlsCard.append(tHead)
+
+    const dl = document.createElement('dl')
+    dl.className = 'tls-grid'
+    const entries: [string, string][] = [
+      ['Subject', tls.subject || '—'],
+      ['Issuer', tls.issuer || '—'],
+      ['Protocol', tls.protocol || '—'],
+      ['Cipher', tls.cipher || '—'],
+      ...(tls.validFrom ? ([['Valid From', tls.validFrom]] as [string, string][]) : []),
+      ['Valid To', tls.validTo || '—'],
+      ['Days Remaining', String(tls.daysRemaining)]
+    ]
+    for (const [k, v] of entries) {
+      const dt = document.createElement('dt')
+      dt.textContent = k
+      const dd = document.createElement('dd')
+      dd.textContent = v
+      dl.append(dt, dd)
+    }
+    tlsCard.append(dl)
+
+    if (tls.sans.length > 0) {
+      const sanDetails = document.createElement('details')
+      const sanSum = document.createElement('summary')
+      sanSum.className = 'muted'
+      sanSum.style.cursor = 'pointer'
+      sanSum.style.fontSize = '0.75rem'
+      sanSum.textContent = `Subject Alternative Names (${tls.sans.length})`
+      const sanList = document.createElement('div')
+      sanList.className = 'inline-result mono'
+      sanList.style.marginBlockStart = '6px'
+      sanList.style.maxBlockSize = '140px'
+      sanList.style.overflow = 'auto'
+      const frag = document.createDocumentFragment()
+      tls.sans.forEach((san, idx) => {
+        const line = document.createElement('div')
+        line.className = idx >= 40 ? 'cv-row' : ''
+        line.textContent = san
+        frag.append(line)
+      })
+      sanList.append(frag)
+      sanDetails.append(sanSum, sanList)
+      tlsCard.append(sanDetails)
+    }
+
+    root.append(tlsCard)
+  }
+
+  return root
+}
+
+/**
+ * Collapsible Sent Wire snapshot for the Headers tab showing exact redacted
+ * outbound request line, headers, and body preview.
+ */
+export function renderSentWireSection(res: HttpResponseRecord): HTMLElement | null {
+  const wire = res.sentWire
+  if (!wire) return null
+
+  const details = document.createElement('details')
+  details.className = 'section-disclosure'
+
+  const summary = document.createElement('summary')
+  const chev = createIcon('chevronRight', 13)
+  const titleSpan = document.createElement('span')
+  titleSpan.className = 'grow'
+  titleSpan.textContent = 'Sent Wire (Redacted)'
+
+  const methodBadge = document.createElement('span')
+  methodBadge.className = `badge m-${wire.method}`
+  methodBadge.textContent = wire.method
+
+  const sizeBadge = document.createElement('span')
+  sizeBadge.className = 'badge m-HEAD'
+  sizeBadge.textContent = formatBytes(wire.bodyBytes)
+
+  summary.append(chev, createIcon('globe', 13), titleSpan, methodBadge, sizeBadge)
+  details.addEventListener('toggle', () => {
+    const nextIcon = createIcon(details.open ? 'chevronDown' : 'chevronRight', 13)
+    if (summary.firstElementChild) summary.replaceChild(nextIcon, summary.firstElementChild)
+  })
+
+  const headerLines = Object.entries(wire.headers)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join('\n')
+  const wireText = [
+    `${wire.method} ${wire.url}`,
+    headerLines || '(no headers)',
+    ...(wire.bodyPreview ? ['', wire.bodyPreview] : [])
+  ].join('\n')
+
+  const body = document.createElement('div')
+  body.className = 'section-body'
+
+  const bar = document.createElement('div')
+  bar.className = 'row wrap'
+  bar.append(createIcon('shieldCheck', 13))
+  const note = document.createElement('span')
+  note.className = 'muted grow'
+  note.style.fontSize = '0.72rem'
+  note.textContent = 'Exact outbound request snapshot with Authorization, cookies & keys redacted.'
+
+  const copyBtn = document.createElement('button')
+  copyBtn.type = 'button'
+  copyBtn.className = 'sm ghost'
+  copyBtn.append(createIcon('copy', 12))
+  const cpTxt = document.createElement('span')
+  cpTxt.textContent = 'Copy Wire'
+  copyBtn.append(cpTxt)
+  copyBtn.addEventListener('click', async () => {
+    await copyText(wireText)
+    showToast('Redacted sent wire snapshot copied', 'ok')
+  })
+  bar.append(note, copyBtn)
+
+  const pre = document.createElement('pre')
+  pre.className = 'wire-dump'
+  pre.textContent = wireText
+  body.append(bar, pre)
+
+  if (wire.truncated) {
+    const trunc = document.createElement('div')
+    trunc.className = 'muted'
+    trunc.style.fontSize = '0.72rem'
+    trunc.textContent = `Body preview truncated (total sent body: ${formatBytes(wire.bodyBytes)}).`
+    body.append(trunc)
+  }
+
+  details.append(summary, body)
+  return details
+}

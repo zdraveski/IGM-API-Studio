@@ -1,12 +1,23 @@
 import '../protocol'
+import {
+  authSchemeLabel,
+  cancelPendingAuthFlows,
+  type DevicePendingState,
+  type OAuthCachedStatus,
+  type PkcePendingState,
+  renderAuthPanel,
+  renderFileDefaultAuthBar
+} from '../shared/auth-panel'
 import { generateCiTestScript, generateGithubActionsWorkflow } from '../shared/ci-export'
 import { generateCodeSnippet } from '../shared/codegen'
 import { compareAgainstGolden, endpointContractKey } from '../shared/contract-diff'
 import { tryFormatJson } from '../shared/diff'
 import {
+  applyPathParams,
   buildUrlWithParams,
   createEmptyRequest,
   createUndoHistory,
+  extractPathParams,
   parseExpectRule,
   parseQueryParams,
   resolveTemplate
@@ -40,12 +51,12 @@ import type {
   HttpMethod,
   HttpRequestBlock,
   HttpResponseRecord,
+  RequestFocusTarget,
   WorkspaceSnapshot
 } from '../shared/types'
 import {
   createCheckboxHitbox,
   createIconButton,
-  createPasswordInput,
   createPopupMenu,
   createSplitResizer,
   debounce,
@@ -59,10 +70,15 @@ import {
   renderBootErrorCard,
   renderContractView,
   renderDiffView,
-  renderTimingWaterfall,
   renderTruncationNotice
 } from '../shared/ui-components'
 import { startHttpEditorSession } from './sync'
+import { renderScriptConsoleSection, renderScriptEditorSection } from './views/script-view'
+import {
+  renderSentWireSection,
+  renderTimingPopoverTrigger,
+  renderTimingTab
+} from './views/telemetry-view'
 
 mountStudioStyles('API Studio — HTTP Editor')
 
@@ -93,23 +109,20 @@ let responseByReqId = new Map<string, { entry: HistoryEntry; response: HttpRespo
 let goldens: GoldenSnapshot[] = []
 let codegenLang: CodegenTarget = 'fetch'
 let showVars = false
+let showFileAuth = false
+let lastHandledFocusToken = ''
 let workspace: WorkspaceSnapshot | null = null
 let history: HistoryEntry[] = []
 let runResults = new Map<string, { status: number; totalMs: number; ok: boolean }>()
 let chainedVars: Record<string, string> = {}
 let gqlSchemaByReqId = new Map<string, GraphqlSchemaSummary>()
 let gqlVarsDraftByReqId = new Map<string, string>()
-let oauthStatusByReqId = new Map<string, { expiresAt?: number; scope?: string }>()
-let pkcePendingByReqId = new Map<
-  string,
-  { authorizeUrl: string; callbackUrl: string; abort: AbortController; starting?: boolean }
->()
+let oauthStatusByReqId = new Map<string, OAuthCachedStatus>()
+let pkcePendingByReqId = new Map<string, PkcePendingState>()
+let devicePendingByReqId = new Map<string, DevicePendingState>()
 
-function cancelPendingPkce(reqId: string): void {
-  const existing = pkcePendingByReqId.get(reqId)
-  if (!existing) return
-  existing.abort.abort()
-  pkcePendingByReqId.delete(reqId)
+function cancelPendingAuthForReq(reqId: string): void {
+  cancelPendingAuthFlows(reqId, pkcePendingByReqId, devicePendingByReqId)
 }
 let introspectingReqId: string | null = null
 let introspectAbort: AbortController | null = null
@@ -510,23 +523,32 @@ function updateUrlPreview(): void {
   if (!urlPreviewEl) return
   const req = activeRequest()
   urlPreviewEl.textContent = ''
-  if (!req.url.includes('{{')) {
+  const pathNames = extractPathParams(req.url)
+  if (!req.url.includes('{{') && pathNames.length === 0) {
     urlPreviewEl.style.display = 'none'
     urlPreviewEl.classList.remove('has-unresolved')
     return
   }
   const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
   const previewVars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
-  const resolvedPreview = resolveTemplate(req.url, previewVars)
+  const withPathParams = applyPathParams(req.url, req.pathParams, previewVars)
+  const resolvedPreview = resolveTemplate(withPathParams, previewVars)
   const secretSet = new Set(workspace?.secretKeys || [])
   const remainingVars = [...resolvedPreview.matchAll(/\{\{\s*([^}]+?)\s*\}\}/g)].map((m) =>
     m[1].trim()
   )
   const unresolvedNonSecret = remainingVars.filter((k) => !k.startsWith('$') && !secretSet.has(k))
+  const missingPathParams = pathNames.filter((name) => {
+    const row = req.pathParams?.find((p) => p.enabled && p.key.trim() === name)
+    return !row || !row.value.trim()
+  })
   const hasSecretVar = remainingVars.some((k) => secretSet.has(k))
 
   urlPreviewEl.style.display = ''
-  urlPreviewEl.classList.toggle('has-unresolved', unresolvedNonSecret.length > 0)
+  urlPreviewEl.classList.toggle(
+    'has-unresolved',
+    unresolvedNonSecret.length > 0 || missingPathParams.length > 0
+  )
 
   if (hasSecretVar) {
     urlPreviewEl.append(createIcon('lock', 12))
@@ -535,9 +557,12 @@ function updateUrlPreview(): void {
   copyUrlBtn.type = 'button'
   copyUrlBtn.className = 'url-preview-btn'
   copyUrlBtn.title = `Click to copy resolved URL: ${resolvedPreview}`
+  const warnings: string[] = []
+  if (unresolvedNonSecret.length > 0) warnings.push(`unresolved: ${unresolvedNonSecret.join(', ')}`)
+  if (missingPathParams.length > 0) warnings.push(`path params: ${missingPathParams.join(', ')}`)
   copyUrlBtn.textContent =
-    unresolvedNonSecret.length > 0
-      ? `Resolved → ${resolvedPreview} (unresolved: ${unresolvedNonSecret.join(', ')})`
+    warnings.length > 0
+      ? `Resolved → ${resolvedPreview} (${warnings.join('; ')})`
       : `Resolved → ${resolvedPreview}`
   copyUrlBtn.addEventListener('click', async () => {
     await copyText(resolvedPreview)
@@ -671,18 +696,11 @@ function serializeGraphqlBody(
   return { json: JSON.stringify(obj, null, 2), varsError }
 }
 
-function looksLikeRawSecret(val: string): boolean {
-  const t = val.trim()
-  if (!t) return false
-  if (/^\{\{[^}]+\}\}$/.test(t)) return false
-  if (t.includes('{{')) return false
-  return t.length >= 6
-}
-
 function getBodyTabLabel(req: HttpRequestBlock): string {
   const kind = req.bodyKind || 'raw'
   const hasContent =
     Boolean(req.body.trim()) ||
+    Boolean(kind === 'binary' && req.binaryFilePath?.trim()) ||
     Boolean(
       (kind === 'form' || kind === 'multipart') &&
         req.formFields?.some((f) => f.enabled && f.key.trim())
@@ -693,10 +711,66 @@ function getBodyTabLabel(req: HttpRequestBlock): string {
       ? 'Form'
       : kind === 'multipart'
         ? 'Multipart'
-        : kind === 'graphql'
-          ? 'GQL'
-          : 'Raw'
+        : kind === 'binary'
+          ? 'Binary'
+          : kind === 'graphql'
+            ? 'GQL'
+            : 'Raw'
   return `Body (${suffix})`
+}
+
+function checkRawJsonLint(
+  body: string,
+  headers: HttpRequestBlock['headers']
+): { checked: boolean; error: string | null } {
+  const trimmed = body.trim()
+  if (!trimmed) return { checked: false, error: null }
+  const isJsonCt = headers.some(
+    (h) =>
+      h.enabled &&
+      h.key.trim().toLowerCase() === 'content-type' &&
+      h.value.toLowerCase().includes('json')
+  )
+  const looksJson = trimmed.startsWith('{') || trimmed.startsWith('[')
+  if (!isJsonCt && !looksJson) return { checked: false, error: null }
+
+  // Replace unquoted {{var}} tokens with 0 so valid templated JSON bodies do not false-error
+  let inStr = false
+  let escaped = false
+  let sanitized = ''
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]
+    if (inStr) {
+      sanitized += ch
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      sanitized += ch
+      continue
+    }
+    if (ch === '{' && trimmed[i + 1] === '{') {
+      const end = trimmed.indexOf('}}', i + 2)
+      if (end !== -1) {
+        sanitized += '0'
+        i = end + 1
+        continue
+      }
+    }
+    sanitized += ch
+  }
+  try {
+    JSON.parse(sanitized)
+    return { checked: true, error: null }
+  } catch (err) {
+    return {
+      checked: true,
+      error: err instanceof Error ? err.message : 'Invalid JSON syntax'
+    }
+  }
 }
 
 async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Promise<void> {
@@ -704,6 +778,7 @@ async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Pr
     'http.send',
     {
       request: req,
+      ...(httpDoc.defaultAuth ? { defaultAuth: httpDoc.defaultAuth } : {}),
       fileVariables: fileVarsMap(),
       ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
     },
@@ -760,7 +835,12 @@ async function sendCurrentRequest(): Promise<void> {
   try {
     await runSingleRequest(req, activeSendAbort.signal)
     const cur = responseByReqId.get(req.id)
-    if (activeRequest().id === req.id && cur?.response.assertions.some((a) => !a.passed)) {
+    if (
+      activeRequest().id === req.id &&
+      (cur?.response.assertions.some((a) => !a.passed) ||
+        cur?.response.scriptResult?.preError ||
+        cur?.response.scriptResult?.postError)
+    ) {
       resTab = 'tests'
     }
     if (cur?.response.capturedVars) {
@@ -1239,6 +1319,9 @@ function renderRail(): void {
 
       item.addEventListener('click', () => {
         if (runningAll) return
+        if (idx !== selectedReqIdx) {
+          cancelPendingAuthForReq(activeRequest().id)
+        }
         selectedReqIdx = idx
         pickedJsonLeaf = null
         restoreMatchingResponse()
@@ -1381,6 +1464,35 @@ function renderRail(): void {
     varBar.append(box)
   }
   rail.append(varBar)
+
+  // File-level # @auth-default inheritance disclosure
+  const defaultAuthBar = renderFileDefaultAuthBar(
+    httpDoc,
+    (nextDefault) => {
+      const prevType = httpDoc.defaultAuth?.type || 'none'
+      const nextType = nextDefault?.type || 'none'
+      const nextDoc: HttpDocument = { ...httpDoc }
+      if (nextDefault && nextDefault.type !== 'none') {
+        nextDoc.defaultAuth = nextDefault
+      } else {
+        delete nextDoc.defaultAuth
+      }
+      commitDoc(nextDoc, true, prevType !== nextType ? 0 : 450)
+      if (prevType !== nextType) {
+        renderRail()
+        if (reqTab === 'auth') renderRequestPane()
+      }
+    },
+    {
+      locked: isReadOnly || runningAll,
+      expanded: showFileAuth,
+      onToggle: (open) => {
+        showFileAuth = open
+        renderRail()
+      }
+    }
+  )
+  rail.append(defaultAuthBar)
 }
 
 function renderTopBar(): void {
@@ -1511,7 +1623,7 @@ function renderTopBar(): void {
         onSelect: () => {
           if (httpDoc.requests.length <= 1) return
           const removed = activeRequest()
-          cancelPendingPkce(removed.id)
+          cancelPendingAuthForReq(removed.id)
           const next = httpDoc.requests.filter((_, i) => i !== selectedReqIdx)
           selectedReqIdx = Math.max(0, selectedReqIdx - 1)
           commitDoc({ ...httpDoc, requests: next })
@@ -1624,14 +1736,22 @@ function renderRequestPane(): void {
   const req = activeRequest()
   const locked = isReadOnly || runningAll
   const parsedQuery = parseQueryParams(req.url)
+  const detectedPathParams = extractPathParams(req.url)
+  const hasScripts = Boolean(req.preScript?.trim() || req.postScript?.trim())
 
   const tabBtns = new Map<ReqTab, HTMLButtonElement>()
   const tabs: { id: ReqTab; label: string }[] = [
-    { id: 'params', label: `Params (${parsedQuery.params.length})` },
+    { id: 'params', label: `Params (${detectedPathParams.length + parsedQuery.params.length})` },
     { id: 'headers', label: `Headers (${req.headers.filter((h) => h.enabled).length})` },
-    { id: 'auth', label: `Auth${req.auth.type !== 'none' ? ` · ${req.auth.type}` : ''}` },
+    {
+      id: 'auth',
+      label: `Auth${req.auth.type !== 'none' ? ` · ${authSchemeLabel(req.auth, httpDoc.defaultAuth)}` : ''}`
+    },
     { id: 'body', label: getBodyTabLabel(req) },
-    { id: 'tests', label: `Tests (${req.expects.length + (req.captures?.length || 0)})` }
+    {
+      id: 'tests',
+      label: `Tests (${req.expects.length + (req.captures?.length || 0)}${hasScripts ? ' · JS' : ''})`
+    }
   ]
 
   const tablist = document.createElement('div')
@@ -1661,6 +1781,98 @@ function renderRequestPane(): void {
   content.setAttribute('aria-labelledby', `req-tab-${reqTab}`)
 
   if (reqTab === 'params') {
+    if (detectedPathParams.length > 0) {
+      const pathBanner = document.createElement('div')
+      pathBanner.className = 'path-params-banner'
+
+      const pHead = document.createElement('div')
+      pHead.className = 'row wrap'
+      const pTitle = document.createElement('strong')
+      pTitle.style.fontSize = '0.75rem'
+      pTitle.textContent = 'Path Parameters'
+      const pCount = document.createElement('span')
+      pCount.className = 'path-param-chip'
+      pCount.textContent = plural(detectedPathParams.length, 'param')
+      const pHint = document.createElement('span')
+      pHint.className = 'muted grow'
+      pHint.style.fontSize = '0.72rem'
+      pHint.textContent = 'Substituted into :param / {param} URL segments (# @path).'
+      pHead.append(pTitle, pCount, pHint)
+      pathBanner.append(pHead)
+
+      const existingMap = new Map(
+        (req.pathParams || []).map((row) => [row.key.trim(), { ...row }])
+      )
+      const pathRows = detectedPathParams.map((name) => {
+        const cur = existingMap.get(name)
+        return cur ? { key: name, value: cur.value, enabled: cur.enabled } : { key: name, value: '', enabled: true }
+      })
+
+      const syncPathRows = (coalesceMs = 450) => {
+        const nextRows = pathRows.filter((row) => row.value.trim() !== '' || !row.enabled)
+        updateActiveRequest(
+          (r) => {
+            const next = { ...r }
+            if (nextRows.length > 0) next.pathParams = nextRows.map((x) => ({ ...x }))
+            else delete next.pathParams
+            return next
+          },
+          false,
+          coalesceMs
+        )
+        updateUrlPreview()
+      }
+
+      const pGrid = document.createElement('div')
+      pGrid.className = 'kv-table'
+      pathRows.forEach((pRow, idx) => {
+        const cb = document.createElement('input')
+        cb.type = 'checkbox'
+        cb.checked = pRow.enabled
+        cb.disabled = locked
+        const cbWrap = createCheckboxHitbox(cb, `Enable path parameter ${pRow.key}`)
+
+        const kChip = document.createElement('code')
+        kChip.className = 'path-param-chip truncate'
+        kChip.textContent = `:${pRow.key}`
+
+        const valInp = document.createElement('input')
+        valInp.type = 'text'
+        valInp.className = 'mono'
+        valInp.value = pRow.value
+        valInp.placeholder = `value for ${pRow.key} or {{VAR}}`
+        valInp.setAttribute('aria-label', `Path parameter ${pRow.key} value`)
+        valInp.disabled = locked
+
+        const clrBtn = createIconButton({
+          icon: 'close',
+          label: `Clear path parameter ${pRow.key}`,
+          disabled: locked || !pRow.value,
+          onClick: () => {
+            pRow.value = ''
+            valInp.value = ''
+            clrBtn.disabled = true
+            syncPathRows(0)
+          }
+        })
+
+        cb.addEventListener('change', () => {
+          pRow.enabled = cb.checked
+          syncPathRows(0)
+        })
+        valInp.addEventListener('input', () => {
+          pRow.value = valInp.value
+          clrBtn.disabled = locked || !pRow.value
+          syncPathRows(450)
+        })
+        pGrid.append(cbWrap, kChip, valInp, clrBtn)
+        void idx
+      })
+
+      pathBanner.append(pGrid)
+      content.append(pathBanner)
+    }
+
     const { baseUrl, params, hash } = parsedQuery
     const grid = document.createElement('div')
     grid.className = 'kv-table'
@@ -1706,7 +1918,7 @@ function renderRequestPane(): void {
         if (urlInputEl) urlInputEl.value = nextUrl
         updateUrlPreview()
         const pb = tabBtns.get('params')
-        if (pb) pb.textContent = `Params (${params.length})`
+        if (pb) pb.textContent = `Params (${detectedPathParams.length + params.length})`
       }
       cb.addEventListener('change', () => {
         p.enabled = cb.checked
@@ -1835,591 +2047,44 @@ function renderRequestPane(): void {
     actions.append(add, jsonPreset)
     content.append(actions)
   } else if (reqTab === 'auth') {
-    const authTypeId = nextUid('auth-type')
-    const typeGroup = document.createElement('div')
-    typeGroup.className = 'field-group'
-    const lbl = document.createElement('label')
-    lbl.htmlFor = authTypeId
-    lbl.className = 'field-label'
-    lbl.textContent = 'Auth Type'
-    const sel = document.createElement('select')
-    sel.id = authTypeId
-    sel.disabled = locked
-    for (const [val, text] of [
-      ['none', 'No Auth'],
-      ['bearer', 'Bearer Token'],
-      ['basic', 'Basic Auth'],
-      ['apikey', 'API Key'],
-      ['oauth2', 'OAuth 2.0 (Token)']
-    ]) {
-      const opt = document.createElement('option')
-      opt.value = val
-      opt.textContent = text
-      opt.selected = req.auth.type === val
-      sel.append(opt)
-    }
-    sel.addEventListener('change', () => {
-      cancelPendingPkce(activeRequest().id)
-      const t = sel.value
-      const nextAuth =
-        t === 'bearer'
-          ? { type: 'bearer' as const, token: '{{API_TOKEN}}' }
-          : t === 'basic'
-            ? { type: 'basic' as const, username: '', password: '' }
-            : t === 'apikey'
-              ? {
-                  type: 'apikey' as const,
-                  in: 'header' as const,
-                  key: 'X-API-Key',
-                  value: '{{API_KEY}}'
-                }
-              : t === 'oauth2'
-                ? {
-                    type: 'oauth2' as const,
-                    tokenUrl: 'https://auth.example.com/oauth/token',
-                    grantType: 'client_credentials' as const,
-                    clientId: '{{OAUTH_CLIENT_ID}}',
-                    clientSecret: '{{OAUTH_CLIENT_SECRET}}',
-                    scope: ''
-                  }
-                : { type: 'none' as const }
-      updateActiveRequest((r) => ({ ...r, auth: nextAuth }))
-      renderRequestPane()
-    })
-    typeGroup.append(lbl, sel)
-    content.append(typeGroup)
-
-    const rawWarn = document.createElement('div')
-    rawWarn.className = 'field-warn'
-    rawWarn.setAttribute('role', 'status')
-    rawWarn.append(createIcon('alert', 14))
-    const rawWarnTxt = document.createElement('span')
-    rawWarnTxt.textContent =
-      'Literal secret detected in .http file. Use {{SECRET_KEY}} from API Studio sidebar → Env/Import to keep tokens out of Git.'
-    rawWarn.append(rawWarnTxt)
-    const updateRawWarn = (val: string) => {
-      rawWarn.style.display = looksLikeRawSecret(val) ? '' : 'none'
-    }
-
-    if (req.auth.type === 'bearer') {
-      const tid = nextUid('bearer-tok')
-      const g = document.createElement('div')
-      g.className = 'field-group'
-      const tl = document.createElement('label')
-      tl.htmlFor = tid
-      tl.className = 'field-label'
-      tl.textContent = 'Bearer Token'
-      const pw = createPasswordInput({
-        id: tid,
-        value: req.auth.token,
-        placeholder: '{{API_TOKEN}}',
-        ariaLabel: 'Bearer token',
-        disabled: locked,
-        onInput: (val) => {
-          updateActiveRequest((r) => ({ ...r, auth: { type: 'bearer', token: val } }), false, 450)
-          updateRawWarn(val)
-        }
-      })
-      updateRawWarn(req.auth.token)
-      g.append(tl, pw.root)
-      content.append(g, rawWarn)
-    } else if (req.auth.type === 'basic') {
-      const uid = nextUid('basic-user')
-      const pid = nextUid('basic-pass')
-      const ug = document.createElement('div')
-      ug.className = 'field-group'
-      const ul = document.createElement('label')
-      ul.htmlFor = uid
-      ul.className = 'field-label'
-      ul.textContent = 'Username'
-      const u = document.createElement('input')
-      u.id = uid
-      u.type = 'text'
-      u.value = req.auth.username
-      u.placeholder = 'Username'
-      u.disabled = locked
-      ug.append(ul, u)
-
-      const pg = document.createElement('div')
-      pg.className = 'field-group'
-      const pl = document.createElement('label')
-      pl.htmlFor = pid
-      pl.className = 'field-label'
-      pl.textContent = 'Password'
-      const pw = createPasswordInput({
-        id: pid,
-        value: req.auth.password,
-        placeholder: '{{PASSWORD}}',
-        ariaLabel: 'Basic auth password',
-        disabled: locked,
-        onInput: (val) => {
+    content.append(
+      renderAuthPanel({
+        scopeId: req.id,
+        auth: req.auth,
+        defaultAuth: httpDoc.defaultAuth,
+        locked,
+        allowInherit: true,
+        allowOAuth2: true,
+        fileVariables: fileVarsMap,
+        activeEnv: () => workspace?.activeEnv,
+        oauthStatusByScope: oauthStatusByReqId,
+        pkcePendingByScope: pkcePendingByReqId,
+        devicePendingByScope: devicePendingByReqId,
+        onChange: (nextAuth, changeOpts) => {
           updateActiveRequest(
-            (r) => ({ ...r, auth: { type: 'basic', username: u.value, password: val } }),
+            (r) => ({ ...r, auth: nextAuth }),
             false,
-            450
+            changeOpts?.coalesceMs ?? 450
           )
-          updateRawWarn(val)
-        }
-      })
-      u.addEventListener('input', () =>
-        updateActiveRequest(
-          (r) => ({ ...r, auth: { type: 'basic', username: u.value, password: pw.input.value } }),
-          false,
-          450
-        )
-      )
-      updateRawWarn(req.auth.password)
-      pg.append(pl, pw.root)
-      content.append(ug, pg, rawWarn)
-    } else if (req.auth.type === 'apikey') {
-      const kid = nextUid('ak-name')
-      const vid = nextUid('ak-val')
-      const lid = nextUid('ak-loc')
-
-      const kg = document.createElement('div')
-      kg.className = 'field-group'
-      const kl = document.createElement('label')
-      kl.htmlFor = kid
-      kl.className = 'field-label'
-      kl.textContent = 'Key Name'
-      const k = document.createElement('input')
-      k.id = kid
-      k.type = 'text'
-      k.value = req.auth.key
-      k.placeholder = 'X-API-Key'
-      k.disabled = locked
-      kg.append(kl, k)
-
-      const vg = document.createElement('div')
-      vg.className = 'field-group'
-      const vl = document.createElement('label')
-      vl.htmlFor = vid
-      vl.className = 'field-label'
-      vl.textContent = 'Key Value'
-      const pw = createPasswordInput({
-        id: vid,
-        value: req.auth.value,
-        placeholder: '{{API_KEY}}',
-        ariaLabel: 'API key value',
-        disabled: locked,
-        onInput: (val) => {
-          syncApiKey(val)
-          updateRawWarn(val)
-        }
-      })
-      vg.append(vl, pw.root)
-
-      const lg = document.createElement('div')
-      lg.className = 'field-group'
-      const ll = document.createElement('label')
-      ll.htmlFor = lid
-      ll.className = 'field-label'
-      ll.textContent = 'Add To'
-      const loc = document.createElement('select')
-      loc.id = lid
-      loc.disabled = locked
-      for (const [val, txt] of [
-        ['header', 'Header'],
-        ['query', 'Query Parameter']
-      ]) {
-        const opt = document.createElement('option')
-        opt.value = val
-        opt.textContent = txt
-        opt.selected = req.auth.in === val
-        loc.append(opt)
-      }
-      lg.append(ll, loc)
-
-      const syncApiKey = (valOverride?: string) =>
-        updateActiveRequest(
-          (r) => ({
-            ...r,
-            auth: {
-              type: 'apikey',
-              in: loc.value === 'query' ? 'query' : 'header',
-              key: k.value,
-              value: valOverride ?? pw.input.value
-            }
-          }),
-          false,
-          450
-        )
-      k.addEventListener('input', () => syncApiKey())
-      loc.addEventListener('change', () => syncApiKey())
-      updateRawWarn(req.auth.value)
-      content.append(kg, vg, lg, rawWarn)
-    } else if (req.auth.type === 'oauth2') {
-      const oa = req.auth
-      const gtId = nextUid('oa-grant')
-      const gtGrp = document.createElement('div')
-      gtGrp.className = 'field-group'
-      const gtLbl = document.createElement('label')
-      gtLbl.htmlFor = gtId
-      gtLbl.className = 'field-label'
-      gtLbl.textContent = 'Grant Type'
-      const gtSel = document.createElement('select')
-      gtSel.id = gtId
-      gtSel.disabled = locked
-      for (const [v, t] of [
-        ['client_credentials', 'Client Credentials'],
-        ['refresh_token', 'Refresh Token'],
-        ['authorization_code', 'Authorization Code (PKCE)']
-      ]) {
-        const o = document.createElement('option')
-        o.value = v
-        o.textContent = t
-        o.selected = oa.grantType === v
-        gtSel.append(o)
-      }
-      gtGrp.append(gtLbl, gtSel)
-
-      let authUrlGrp: HTMLDivElement | null = null
-      let redirGrp: HTMLDivElement | null = null
-      if (oa.grantType === 'authorization_code') {
-        const auId = nextUid('oa-aurl')
-        authUrlGrp = document.createElement('div')
-        authUrlGrp.className = 'field-group'
-        const auLbl = document.createElement('label')
-        auLbl.htmlFor = auId
-        auLbl.className = 'field-label'
-        auLbl.textContent = 'Authorize URL'
-        const auInp = document.createElement('input')
-        auInp.id = auId
-        auInp.type = 'text'
-        auInp.className = 'mono'
-        auInp.value = oa.authUrl || ''
-        auInp.placeholder = 'https://auth.example.com/oauth/authorize'
-        auInp.disabled = locked
-        auInp.addEventListener('input', () => syncOAuth({ authUrl: auInp.value }))
-        authUrlGrp.append(auLbl, auInp)
-
-        const rdId = nextUid('oa-redir')
-        redirGrp = document.createElement('div')
-        redirGrp.className = 'field-group'
-        const rdLbl = document.createElement('label')
-        rdLbl.htmlFor = rdId
-        rdLbl.className = 'field-label'
-        rdLbl.textContent = 'Redirect URI (optional; blank = auto 127.0.0.1)'
-        const rdInp = document.createElement('input')
-        rdInp.id = rdId
-        rdInp.type = 'text'
-        rdInp.className = 'mono'
-        rdInp.value = oa.redirectUri || ''
-        rdInp.placeholder = 'http://127.0.0.1:8787/callback'
-        rdInp.disabled = locked
-        rdInp.addEventListener('input', () => syncOAuth({ redirectUri: rdInp.value }))
-        redirGrp.append(rdLbl, rdInp)
-      }
-
-      const urlId = nextUid('oa-url')
-      const urlGrp = document.createElement('div')
-      urlGrp.className = 'field-group'
-      const urlLbl = document.createElement('label')
-      urlLbl.htmlFor = urlId
-      urlLbl.className = 'field-label'
-      urlLbl.textContent = 'Token URL'
-      const urlInp = document.createElement('input')
-      urlInp.id = urlId
-      urlInp.type = 'text'
-      urlInp.className = 'mono'
-      urlInp.value = oa.tokenUrl
-      urlInp.placeholder = 'https://auth.example.com/oauth/token'
-      urlInp.disabled = locked
-      urlGrp.append(urlLbl, urlInp)
-
-      const cidId = nextUid('oa-cid')
-      const cidGrp = document.createElement('div')
-      cidGrp.className = 'field-group'
-      const cidLbl = document.createElement('label')
-      cidLbl.htmlFor = cidId
-      cidLbl.className = 'field-label'
-      cidLbl.textContent = 'Client ID'
-      const cidInp = document.createElement('input')
-      cidInp.id = cidId
-      cidInp.type = 'text'
-      cidInp.className = 'mono'
-      cidInp.value = oa.clientId
-      cidInp.placeholder = '{{OAUTH_CLIENT_ID}}'
-      cidInp.disabled = locked
-      cidGrp.append(cidLbl, cidInp)
-
-      const csecId = nextUid('oa-csec')
-      const csecGrp = document.createElement('div')
-      csecGrp.className = 'field-group'
-      const csecLbl = document.createElement('label')
-      csecLbl.htmlFor = csecId
-      csecLbl.className = 'field-label'
-      csecLbl.textContent = 'Client Secret'
-      const csecPw = createPasswordInput({
-        id: csecId,
-        value: oa.clientSecret,
-        placeholder: '{{OAUTH_CLIENT_SECRET}}',
-        ariaLabel: 'OAuth client secret',
-        disabled: locked,
-        onInput: (val) => {
-          syncOAuth({ clientSecret: val })
-          updateRawWarn(val)
-        }
-      })
-      csecGrp.append(csecLbl, csecPw.root)
-
-      let rtPw: { root: HTMLDivElement; input: HTMLInputElement } | null = null
-      let rtGrp: HTMLDivElement | null = null
-      if (oa.grantType === 'refresh_token') {
-        const rtId = nextUid('oa-rt')
-        rtGrp = document.createElement('div')
-        rtGrp.className = 'field-group'
-        const rtLbl = document.createElement('label')
-        rtLbl.htmlFor = rtId
-        rtLbl.className = 'field-label'
-        rtLbl.textContent = 'Refresh Token'
-        rtPw = createPasswordInput({
-          id: rtId,
-          value: oa.refreshToken || '',
-          placeholder: '{{OAUTH_REFRESH_TOKEN}}',
-          ariaLabel: 'OAuth refresh token',
-          disabled: locked,
-          onInput: (val) => syncOAuth({ refreshToken: val })
-        })
-        rtGrp.append(rtLbl, rtPw.root)
-      }
-
-      const scId = nextUid('oa-scope')
-      const scGrp = document.createElement('div')
-      scGrp.className = 'field-group'
-      const scLbl = document.createElement('label')
-      scLbl.htmlFor = scId
-      scLbl.className = 'field-label'
-      scLbl.textContent = 'Scope (optional)'
-      const scInp = document.createElement('input')
-      scInp.id = scId
-      scInp.type = 'text'
-      scInp.className = 'mono'
-      scInp.value = oa.scope || ''
-      scInp.placeholder = 'read:items write:items'
-      scInp.disabled = locked
-      scGrp.append(scLbl, scInp)
-
-      const syncOAuth = (
-        patch: Partial<Extract<typeof oa, { type: 'oauth2' }>>,
-        rerender = false
-      ) => {
-        updateActiveRequest(
-          (r) => {
-            const base = r.auth.type === 'oauth2' ? r.auth : oa
-            return {
-              ...r,
-              auth: {
-                ...base,
-                ...patch
-              }
-            }
-          },
-          false,
-          rerender ? 0 : 450
-        )
-        if (rerender) renderRequestPane()
-      }
-
-      gtSel.addEventListener('change', () => {
-        cancelPendingPkce(activeRequest().id)
-        syncOAuth(
-          {
-            grantType:
-              gtSel.value === 'refresh_token'
-                ? 'refresh_token'
-                : gtSel.value === 'authorization_code'
-                  ? 'authorization_code'
-                  : 'client_credentials'
-          },
-          true
-        )
-      })
-      urlInp.addEventListener('input', () => syncOAuth({ tokenUrl: urlInp.value }))
-      cidInp.addEventListener('input', () => syncOAuth({ clientId: cidInp.value }))
-      scInp.addEventListener('input', () => syncOAuth({ scope: scInp.value }))
-
-      const fetchRow = document.createElement('div')
-      fetchRow.className = 'row wrap'
-      const pendingPkce = pkcePendingByReqId.get(req.id)
-
-      if (oa.grantType === 'authorization_code') {
-        const pkceBtn = document.createElement('button')
-        pkceBtn.type = 'button'
-        pkceBtn.className = pendingPkce ? 'sm danger' : 'sm primary'
-        pkceBtn.textContent = pendingPkce
-          ? pendingPkce.starting
-            ? 'Starting…'
-            : 'Cancel Sign-In'
-          : 'Sign In (Browser PKCE)'
-        pkceBtn.disabled = locked || Boolean(pendingPkce?.starting)
-        pkceBtn.addEventListener('click', async () => {
-          const targetReq = activeRequest()
-          const reqId = targetReq.id
-          const existing = pkcePendingByReqId.get(reqId)
-          if (existing) {
-            if (existing.starting) return
-            cancelPendingPkce(reqId)
-            if (activeRequest().id === reqId && reqTab === 'auth') renderRequestPane()
-            return
+          const ab = tabBtns.get('auth')
+          if (ab) {
+            ab.textContent = `Auth${
+              nextAuth.type !== 'none'
+                ? ` · ${authSchemeLabel(nextAuth, httpDoc.defaultAuth)}`
+                : ''
+            }`
           }
-          const curAuth = targetReq.auth
-          if (curAuth.type !== 'oauth2') return
-          const abort = new AbortController()
-          pkcePendingByReqId.set(reqId, {
-            authorizeUrl: '',
-            callbackUrl: '',
-            abort,
-            starting: true
-          })
-          if (activeRequest().id === reqId && reqTab === 'auth') renderRequestPane()
-          try {
-            const started = await orca.plugin.request('auth.startOAuthPkce', {
-              authUrl: curAuth.authUrl || '',
-              tokenUrl: curAuth.tokenUrl,
-              clientId: curAuth.clientId,
-              clientSecret: curAuth.clientSecret,
-              ...(curAuth.redirectUri ? { redirectUri: curAuth.redirectUri } : {}),
-              ...(curAuth.scope ? { scope: curAuth.scope } : {}),
-              ...(curAuth.audience ? { audience: curAuth.audience } : {}),
-              fileVariables: fileVarsMap(),
-              ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-            })
-            // Start worker await immediately BEFORE shell.openExternal so abort reaches worker reliably
-            const awaitPromise = orca.plugin.request(
-              'auth.awaitOAuthPkce',
-              { sessionId: started.sessionId },
-              { signal: abort.signal }
-            )
-            if (abort.signal.aborted) {
-              await awaitPromise.catch(() => undefined)
-              return
-            }
-            pkcePendingByReqId.set(reqId, {
-              authorizeUrl: started.authorizeUrl,
-              callbackUrl: started.callbackUrl,
-              abort,
-              starting: false
-            })
-            if (activeRequest().id === reqId && reqTab === 'auth') renderRequestPane()
-            try {
-              await orca.host.call('shell.openExternal', { url: started.authorizeUrl })
-            } catch {
-              await copyText(started.authorizeUrl)
-              showToast('Authorize URL copied — open it in your browser to finish sign-in.', 'info')
-            }
-            const tok = await awaitPromise
-            oauthStatusByReqId.set(reqId, {
-              expiresAt: tok.expiresAt,
-              scope: tok.scope
-            })
-            showToast(
-              `PKCE sign-in complete${tok.expiresIn ? ` (expires in ${Math.round(tok.expiresIn / 60)}m)` : ''}`,
-              'ok'
-            )
-          } catch (err) {
-            if (abort.signal.aborted) {
-              showToast('PKCE sign-in cancelled.', 'info')
-            } else {
-              showToast(err instanceof Error ? err.message : 'PKCE sign-in failed', 'err')
-            }
-          } finally {
-            if (pkcePendingByReqId.get(reqId)?.abort === abort) {
-              pkcePendingByReqId.delete(reqId)
-            }
-            if (activeRequest().id === reqId && reqTab === 'auth') renderRequestPane()
-          }
-        })
-        fetchRow.append(pkceBtn)
-
-        if (pendingPkce && pendingPkce.authorizeUrl) {
-          const openBtn = document.createElement('button')
-          openBtn.type = 'button'
-          openBtn.className = 'sm ghost'
-          openBtn.textContent = 'Open URL'
-          openBtn.addEventListener('click', async () => {
-            try {
-              await orca.host.call('shell.openExternal', { url: pendingPkce.authorizeUrl })
-            } catch {
-              await copyText(pendingPkce.authorizeUrl)
-              showToast('Authorize URL copied to clipboard', 'ok')
-            }
-          })
-          const cpBtn = document.createElement('button')
-          cpBtn.type = 'button'
-          cpBtn.className = 'sm ghost'
-          cpBtn.textContent = 'Copy URL'
-          cpBtn.addEventListener('click', async () => {
-            await copyText(pendingPkce.authorizeUrl)
-            showToast('Authorize URL copied to clipboard', 'ok')
-          })
-          fetchRow.append(openBtn, cpBtn)
+          if (changeOpts?.rerender) renderRequestPane()
+        },
+        onRequestRerender: () => {
+          if (reqTab === 'auth') renderRequestPane()
+        },
+        onEditFileDefault: () => {
+          showFileAuth = true
+          renderRail()
         }
-      } else {
-        const fetchBtn = document.createElement('button')
-        fetchBtn.type = 'button'
-        fetchBtn.className = 'sm'
-        fetchBtn.textContent = 'Fetch Token Now'
-        fetchBtn.disabled = locked
-        fetchBtn.addEventListener('click', async () => {
-          const targetReq = activeRequest()
-          const reqId = targetReq.id
-          const curAuth = targetReq.auth
-          if (curAuth.type !== 'oauth2') return
-          fetchBtn.disabled = true
-          try {
-            const tok = await orca.plugin.request('auth.fetchOAuthToken', {
-              tokenUrl: curAuth.tokenUrl,
-              grantType: curAuth.grantType === 'refresh_token' ? 'refresh_token' : 'client_credentials',
-              clientId: curAuth.clientId,
-              clientSecret: curAuth.clientSecret,
-              ...(curAuth.refreshToken ? { refreshToken: curAuth.refreshToken } : {}),
-              ...(curAuth.scope ? { scope: curAuth.scope } : {}),
-              ...(curAuth.audience ? { audience: curAuth.audience } : {}),
-              fileVariables: fileVarsMap(),
-              ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-            })
-            oauthStatusByReqId.set(reqId, {
-              expiresAt: tok.expiresAt,
-              scope: tok.scope
-            })
-            showToast(
-              `OAuth token cached${tok.expiresIn ? ` (expires in ${Math.round(tok.expiresIn / 60)}m)` : ''}`,
-              'ok'
-            )
-            if (activeRequest().id === reqId) renderRequestPane()
-          } catch (err) {
-            showToast(err instanceof Error ? err.message : 'OAuth token fetch failed', 'err')
-            if (fetchBtn.isConnected) fetchBtn.disabled = false
-          }
-        })
-        fetchRow.append(fetchBtn)
-      }
-
-      const tokInfo = oauthStatusByReqId.get(req.id)
-      if (tokInfo?.expiresAt) {
-        const remMin = Math.max(0, Math.round((tokInfo.expiresAt - Date.now()) / 60_000))
-        const statusB = document.createElement('span')
-        statusB.className = `badge ${remMin > 0 ? 'st-2xx' : 'st-4xx'}`
-        statusB.textContent = remMin > 0 ? `Token cached · ${remMin}m left` : 'Token expired'
-        fetchRow.append(statusB)
-      }
-
-      updateRawWarn(oa.clientSecret)
-      content.append(gtGrp)
-      if (authUrlGrp) content.append(authUrlGrp)
-      content.append(urlGrp, cidGrp, csecGrp)
-      if (redirGrp) content.append(redirGrp)
-      if (rtGrp) content.append(rtGrp)
-      content.append(scGrp, fetchRow, rawWarn)
-    }
-
-    const hint = document.createElement('p')
-    hint.className = 'muted'
-    hint.style.margin = '4px 0 0'
-    hint.textContent =
-      'Tip: Store real tokens as {{SECRET_KEY}} in API Studio sidebar → Env/Import. Authorization headers and API keys are automatically redacted from History and Agent handoffs.'
-    content.append(hint)
+      })
+    )
   } else if (reqTab === 'body') {
     const activeKind: BodyKind = req.bodyKind || 'raw'
     introspectBtnEl = null
@@ -2432,6 +2097,7 @@ function renderRequestPane(): void {
       ['raw', 'Raw / JSON'],
       ['form', 'Form'],
       ['multipart', 'Multipart'],
+      ['binary', 'Binary (< ./file)'],
       ['graphql', 'GraphQL']
     ] as [BodyKind, string][]) {
       const mBtn = document.createElement('button')
@@ -2446,6 +2112,7 @@ function renderRequestPane(): void {
           let nextHeaders = [...r.headers]
           let nextBody = r.body
           let nextFields = r.formFields
+          let nextBinary = r.binaryFilePath
 
           if (mode === 'raw') {
             nextHeaders = nextHeaders.filter((h) => {
@@ -2477,6 +2144,16 @@ function renderRequestPane(): void {
             if (!nextFields || nextFields.length === 0) {
               nextFields = [{ key: '', value: '', kind: 'text' as const, enabled: true }]
             }
+          } else if (mode === 'binary') {
+            nextHeaders = nextHeaders.filter((h) => {
+              if (h.key.trim().toLowerCase() !== 'content-type') return true
+              const low = h.value.toLowerCase()
+              return (
+                !low.includes('application/x-www-form-urlencoded') &&
+                !low.includes('multipart/form-data')
+              )
+            })
+            if (!nextBinary) nextBinary = './payload.bin'
           } else if (mode === 'graphql') {
             nextHeaders = [
               ...nextHeaders.filter((h) => h.key.trim().toLowerCase() !== 'content-type'),
@@ -2490,6 +2167,7 @@ function renderRequestPane(): void {
             headers: nextHeaders,
             body: nextBody,
             ...(nextFields ? { formFields: nextFields } : {}),
+            ...(nextBinary !== undefined ? { binaryFilePath: nextBinary } : {}),
             ...(mode === 'graphql' && r.method === 'GET' ? { method: 'POST' as HttpMethod } : {})
           }
         })
@@ -2502,6 +2180,11 @@ function renderRequestPane(): void {
     tools.append(modeSeg)
 
     if (activeKind === 'raw') {
+      const lintBar = document.createElement('div')
+      lintBar.className = 'json-lint-bar'
+      lintBar.setAttribute('role', 'alert')
+      lintBar.style.display = 'none'
+
       const ta = document.createElement('textarea')
       ta.className = 'code'
       ta.rows = 12
@@ -2510,18 +2193,8 @@ function renderRequestPane(): void {
       ta.disabled = locked
       ta.setAttribute('aria-label', 'Raw request body')
       ta.placeholder = '{\n  "example": "{{$isoTimestamp}}"\n}'
-      ta.addEventListener('input', () => {
-        updateActiveRequest((r) => ({ ...r, body: ta.value }), false, 450)
-        const bb = tabBtns.get('body')
-        if (bb) bb.textContent = getBodyTabLabel(activeRequest())
-      })
 
-      const fmtBtn = document.createElement('button')
-      fmtBtn.type = 'button'
-      fmtBtn.className = 'sm'
-      fmtBtn.textContent = 'Format JSON'
-      fmtBtn.disabled = locked
-      fmtBtn.addEventListener('click', () => {
+      const runFormatJson = () => {
         const res = tryFormatJson(ta.value)
         if (!res.isJson) {
           showToast('Body is not valid JSON.', 'warn')
@@ -2529,9 +2202,99 @@ function renderRequestPane(): void {
         }
         ta.value = res.formatted
         updateActiveRequest((r) => ({ ...r, body: res.formatted }))
+        refreshLint()
+      }
+
+      const refreshLint = () => {
+        const check = checkRawJsonLint(ta.value, activeRequest().headers)
+        lintBar.textContent = ''
+        if (!check.checked || !check.error) {
+          lintBar.style.display = 'none'
+          return
+        }
+        lintBar.style.display = ''
+        lintBar.append(createIcon('alertTriangle', 14))
+        const errSpan = document.createElement('span')
+        errSpan.className = 'mono grow'
+        errSpan.textContent = `JSON lint: ${check.error}`
+        lintBar.append(errSpan)
+      }
+
+      ta.addEventListener('input', () => {
+        updateActiveRequest((r) => ({ ...r, body: ta.value }), false, 450)
+        const bb = tabBtns.get('body')
+        if (bb) bb.textContent = getBodyTabLabel(activeRequest())
+        refreshLint()
       })
+
+      const fmtBtn = document.createElement('button')
+      fmtBtn.type = 'button'
+      fmtBtn.className = 'sm'
+      fmtBtn.textContent = 'Format JSON'
+      fmtBtn.disabled = locked
+      fmtBtn.addEventListener('click', runFormatJson)
       tools.append(fmtBtn)
-      content.append(tools, ta)
+      refreshLint()
+      content.append(tools, lintBar, ta)
+    } else if (activeKind === 'binary') {
+      content.append(tools)
+      const binCard = document.createElement('div')
+      binCard.className = 'card stack-sm'
+
+      const binId = nextUid('bin-path')
+      const binLbl = document.createElement('label')
+      binLbl.htmlFor = binId
+      binLbl.className = 'field-label'
+      binLbl.textContent = 'Workspace-relative binary file path (serialized as < ./file.bin)'
+
+      const binInp = document.createElement('input')
+      binInp.id = binId
+      binInp.type = 'text'
+      binInp.className = 'mono'
+      binInp.value = req.binaryFilePath || ''
+      binInp.placeholder = './fixtures/payload.bin'
+      binInp.disabled = locked
+      binInp.addEventListener('input', () => {
+        updateActiveRequest((r) => ({ ...r, binaryFilePath: binInp.value }), false, 450)
+        const bb = tabBtns.get('body')
+        if (bb) bb.textContent = getBodyTabLabel(activeRequest())
+      })
+
+      const presetRow = document.createElement('div')
+      presetRow.className = 'row wrap'
+      const pLbl = document.createElement('span')
+      pLbl.className = 'muted'
+      pLbl.style.fontSize = '0.72rem'
+      pLbl.textContent = 'Set Content-Type:'
+      presetRow.append(pLbl)
+      for (const ct of ['application/octet-stream', 'application/pdf', 'image/png']) {
+        const b = document.createElement('button')
+        b.type = 'button'
+        b.className = 'sm ghost'
+        b.textContent = ct
+        b.disabled = locked
+        b.addEventListener('click', () => {
+          updateActiveRequest((r) => ({
+            ...r,
+            headers: [
+              ...r.headers.filter((h) => h.key.trim().toLowerCase() !== 'content-type'),
+              { key: 'Content-Type', value: ct, enabled: true }
+            ]
+          }))
+          renderRequestPane()
+          showToast(`Content-Type set to ${ct}`, 'ok')
+        })
+        presetRow.append(b)
+      }
+
+      const binHint = document.createElement('p')
+      binHint.className = 'muted'
+      binHint.style.margin = '0'
+      binHint.textContent =
+        'Reads raw bytes from the active workspace (max 10 MiB). Symlinks and paths outside the workspace root are blocked.'
+
+      binCard.append(binLbl, binInp, presetRow, binHint)
+      content.append(binCard)
     } else if (activeKind === 'form' || activeKind === 'multipart') {
       content.append(tools)
       const initialFields =
@@ -3254,6 +3017,35 @@ function renderRequestPane(): void {
     flowRow.append(slpGrp, rtyGrp, bkfGrp)
     content.append(flowRow)
 
+    // Pre/Post Scripts (# @pre-script / # @post-script) with allowScripts security gate
+    content.append(
+      renderScriptEditorSection(
+        req,
+        Boolean(workspace?.allowScripts),
+        (patch, coalesceMs) => {
+          updateActiveRequest(
+            (item) => {
+              const next = { ...item }
+              if (patch.preScript?.trim()) next.preScript = patch.preScript
+              else delete next.preScript
+              if (patch.postScript?.trim()) next.postScript = patch.postScript
+              else delete next.postScript
+              return next
+            },
+            false,
+            coalesceMs ?? 450
+          )
+          const tb = tabBtns.get('tests')
+          if (tb) {
+            const curR = activeRequest()
+            const anyScript = Boolean(curR.preScript?.trim() || curR.postScript?.trim())
+            tb.textContent = `Tests (${curR.expects.length + (curR.captures?.length || 0)}${anyScript ? ' · JS' : ''})`
+          }
+        },
+        { locked }
+      )
+    )
+
     const liveEntries = Object.entries(chainedVars)
     if (liveEntries.length > 0) {
       const liveCard = document.createElement('div')
@@ -3364,6 +3156,7 @@ function renderBenchmarkPanel(content: HTMLElement): void {
         'http.benchmark',
         {
           request: reqNow,
+          ...(httpDoc.defaultAuth ? { defaultAuth: httpDoc.defaultAuth } : {}),
           fileVariables: fileVarsMap(),
           ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {}),
           count: benchCount,
@@ -3540,10 +3333,11 @@ function renderResponsePane(): void {
   st.className = `badge ${stInfo.className}`
   st.textContent = stInfo.label
 
-  const metaTxt = document.createElement('span')
-  metaTxt.className = 'mono muted'
-  metaTxt.textContent = `${r.timing.totalMs} ms · ${formatBytes(r.sizeBytes)}`
-  line1.append(st, metaTxt)
+  const timingTrigger = renderTimingPopoverTrigger(r)
+  const sizeTxt = document.createElement('span')
+  sizeTxt.className = 'mono muted'
+  sizeTxt.textContent = formatBytes(r.sizeBytes)
+  line1.append(st, timingTrigger, sizeTxt)
 
   if (r.attempts && r.attempts > 1) {
     const attB = document.createElement('span')
@@ -3963,7 +3757,7 @@ function renderResponsePane(): void {
       for (const hop of r.redirects) {
         const p = document.createElement('div')
         p.className = 'mono muted'
-        p.textContent = `${hop.status}: ${hop.from} → ${hop.to}`
+        p.textContent = `${hop.status}: ${hop.from} → ${hop.to}${hop.latencyMs !== undefined ? ` (${hop.latencyMs} ms)` : ''}`
         redBox.append(p)
       }
       content.append(redBox)
@@ -3975,14 +3769,20 @@ function renderResponsePane(): void {
         .map(([k, v]) => `${k}: ${v}`)
         .join('\n') || '(no headers)'
     content.append(pre)
+    const sentWireEl = renderSentWireSection(r)
+    if (sentWireEl) content.append(sentWireEl)
   } else if (resTab === 'timing') {
-    content.append(renderTimingWaterfall(r.timing))
+    content.append(renderTimingTab(r))
   } else if (resTab === 'tests') {
-    if (r.assertions.length === 0) {
+    const scriptConsoleEl = renderScriptConsoleSection(
+      r.scriptResult,
+      r.capturedVars ? Object.keys(r.capturedVars).length : undefined
+    )
+    if (r.assertions.length === 0 && !scriptConsoleEl) {
       const empty = document.createElement('div')
       empty.className = 'empty-state'
       empty.textContent =
-        'No # @expect rules on this request. Add assertions in the Request → Tests tab.'
+        'No # @expect rules on this request. Add assertions or scripts in the Request → Tests tab.'
       content.append(empty)
     } else {
       for (const a of r.assertions) {
@@ -4000,6 +3800,7 @@ function renderResponsePane(): void {
         card.append(b, txt, act)
         content.append(card)
       }
+      if (scriptConsoleEl) content.append(scriptConsoleEl)
     }
   } else if (resTab === 'diff') {
     const others = history.filter((h) => h.id !== lastEntry?.id)
@@ -4154,6 +3955,53 @@ function restoreMatchingResponse(): void {
   }
 }
 
+function applyFocusTarget(target: RequestFocusTarget | null | undefined, retireToken: boolean): boolean {
+  if (!target || !target.token || target.token === lastHandledFocusToken) return false
+
+  let matchIdx = -1
+  if (target.requestId) {
+    matchIdx = httpDoc.requests.findIndex((r) => r.id === target.requestId)
+  }
+  if (
+    matchIdx < 0 &&
+    target.requestIndex >= 0 &&
+    target.requestIndex < httpDoc.requests.length
+  ) {
+    const candidate = httpDoc.requests[target.requestIndex]
+    const methodMatches = !target.requestMethod || candidate.method === target.requestMethod
+    const urlMatches = !target.requestUrl || candidate.url === target.requestUrl
+    const nameMatches = !target.requestName || candidate.name === target.requestName
+    const countMatches =
+      target.requestCount === undefined || target.requestCount === httpDoc.requests.length
+    if ((methodMatches && urlMatches && nameMatches) || (countMatches && methodMatches && urlMatches)) {
+      matchIdx = target.requestIndex
+    }
+  }
+  if (matchIdx < 0 && target.requestMethod && target.requestUrl) {
+    matchIdx = httpDoc.requests.findIndex(
+      (r) =>
+        r.method === target.requestMethod &&
+        r.url === target.requestUrl &&
+        (!target.requestName || r.name === target.requestName)
+    )
+  }
+  if (matchIdx < 0) return false
+
+  lastHandledFocusToken = target.token
+  if (matchIdx !== selectedReqIdx) {
+    cancelPendingAuthForReq(activeRequest().id)
+    selectedReqIdx = matchIdx
+    pickedJsonLeaf = null
+    restoreMatchingResponse()
+    render()
+  }
+  rail.querySelector<HTMLElement>('.list-item.active')?.scrollIntoView({ block: 'nearest' })
+  if (retireToken) {
+    void orca.plugin.request('editor.consumePendingFocus', { token: target.token }).catch(() => undefined)
+  }
+  return true
+}
+
 async function boot(): Promise<void> {
   try {
     session = await startHttpEditorSession()
@@ -4180,9 +4028,16 @@ async function boot(): Promise<void> {
 
   render()
 
+  orca.plugin.on('editor.focusRequest', (target) => {
+    applyFocusTarget(target, true)
+  })
   orca.plugin.on('workspace.updated', (snap) => {
+    const prevScripts = workspace?.allowScripts
     workspace = snap
     syncEnvDropdown()
+    if (prevScripts !== snap.allowScripts && reqTab === 'tests') {
+      renderRequestPane()
+    }
   })
   orca.plugin.on('history.updated', ({ latest }) => {
     history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 50)
@@ -4191,14 +4046,25 @@ async function boot(): Promise<void> {
     history = []
   })
 
-  const [snapRes, histRes, goldRes] = await Promise.allSettled([
+  const signatures = httpDoc.requests.map((r) => ({
+    id: r.id,
+    method: r.method,
+    url: r.url,
+    name: r.name
+  }))
+
+  const [snapRes, histRes, goldRes, focusRes] = await Promise.allSettled([
     orca.plugin.request('workspace.snapshot', {}),
     orca.plugin.request('history.list', { limit: 30 }),
-    orca.plugin.request('golden.list', undefined)
+    orca.plugin.request('golden.list', undefined),
+    orca.plugin.request('editor.consumePendingFocus', { signatures })
   ])
   if (snapRes.status === 'fulfilled') workspace = snapRes.value
   if (histRes.status === 'fulfilled') history = histRes.value.entries
   if (goldRes.status === 'fulfilled') goldens = goldRes.value.snapshots
+  if (focusRes.status === 'fulfilled' && focusRes.value.focus) {
+    applyFocusTarget(focusRes.value.focus, false)
+  }
 
   if (
     snapRes.status === 'rejected' ||
@@ -4210,6 +4076,7 @@ async function boot(): Promise<void> {
 
   restoreMatchingResponse()
   syncEnvDropdown()
+  if (reqTab === 'tests') renderRequestPane()
   renderResponsePane()
 }
 

@@ -7,8 +7,11 @@ export type HttpMethod =
   | 'HEAD'
   | 'OPTIONS'
 
+export type JwtAlgorithm = 'HS256' | 'HS384' | 'HS512' | 'RS256' | 'ES256'
+
 export type AuthConfig =
   | { type: 'none' }
+  | { type: 'inherit' }
   | { type: 'bearer'; token: string }
   | { type: 'basic'; username: string; password: string }
   | { type: 'apikey'; key: string; value: string; in: 'header' | 'query' }
@@ -16,14 +19,40 @@ export type AuthConfig =
       type: 'oauth2'
       tokenUrl: string
       authUrl?: string
+      deviceAuthUrl?: string
       redirectUri?: string
-      grantType: 'client_credentials' | 'refresh_token' | 'authorization_code'
+      grantType: 'client_credentials' | 'refresh_token' | 'authorization_code' | 'device_code'
       clientId: string
       clientSecret: string
       refreshToken?: string
       scope?: string
       audience?: string
     }
+  | {
+      type: 'aws-sigv4'
+      accessKeyId: string
+      secretAccessKey: string
+      sessionToken?: string
+      region: string
+      service: string
+      unsignedPayload?: boolean
+    }
+  | {
+      type: 'digest'
+      username: string
+      password: string
+      algorithm?: 'MD5' | 'SHA-256'
+    }
+  | {
+      type: 'oauth1'
+      consumerKey: string
+      consumerSecret: string
+      token?: string
+      tokenSecret?: string
+      signatureMethod?: 'HMAC-SHA1' | 'HMAC-SHA256'
+    }
+
+export type EffectiveAuthConfig = Exclude<AuthConfig, { type: 'inherit' }>
 
 export interface KeyValueRow {
   key: string
@@ -52,7 +81,7 @@ export interface FormFieldRow {
   enabled: boolean
 }
 
-export type BodyKind = 'raw' | 'form' | 'multipart' | 'graphql'
+export type BodyKind = 'raw' | 'form' | 'multipart' | 'graphql' | 'binary'
 
 export interface HttpRequestBlock {
   id: string
@@ -60,12 +89,16 @@ export interface HttpRequestBlock {
   method: HttpMethod
   url: string
   headers: KeyValueRow[]
+  pathParams?: KeyValueRow[]
   body: string
   bodyKind?: BodyKind
+  binaryFilePath?: string
   formFields?: FormFieldRow[]
   auth: AuthConfig
   expects: ExpectRule[]
   captures?: CaptureRule[]
+  preScript?: string
+  postScript?: string
   sleepMs?: number
   retryCount?: number
   retryDelayMs?: number
@@ -90,6 +123,7 @@ export interface HttpDocument {
   variables: KeyValueRow[]
   requests: HttpRequestBlock[]
   preamble: string[]
+  defaultAuth?: EffectiveAuthConfig
 }
 
 export interface TimingBreakdown {
@@ -101,6 +135,50 @@ export interface TimingBreakdown {
   totalMs: number
 }
 
+export type HttpTiming = TimingBreakdown
+
+export interface TlsCertInfo {
+  subject: string
+  issuer: string
+  validFrom?: string
+  validTo: string
+  daysRemaining: number
+  protocol: string
+  cipher: string
+  sans: string[]
+  authorized?: boolean
+}
+
+export type TlsInfo = TlsCertInfo
+
+export interface SentWireSnapshot {
+  method: string
+  url: string
+  headers: Record<string, string>
+  bodyPreview: string
+  bodyBytes: number
+  truncated?: boolean
+}
+
+export interface ScriptLogEntry {
+  level: 'log' | 'info' | 'warn' | 'error'
+  phase: 'pre' | 'post'
+  message: string
+  timestamp: number
+}
+
+export interface ScriptRunResult {
+  skipped?: boolean
+  skippedReason?: string
+  preDurationMs?: number
+  postDurationMs?: number
+  preError?: string
+  postError?: string
+  logs: ScriptLogEntry[]
+}
+
+export type ScriptExecutionSummary = ScriptRunResult
+
 export interface AssertionResult {
   rule: string
   passed: boolean
@@ -111,6 +189,7 @@ export interface RedirectHop {
   status: number
   from: string
   to: string
+  latencyMs?: number
 }
 
 export interface HttpResponseRecord {
@@ -127,6 +206,9 @@ export interface HttpResponseRecord {
   contentType: string
   sizeBytes: number
   timing: TimingBreakdown
+  tlsInfo?: TlsCertInfo
+  sentWire?: SentWireSnapshot
+  scriptResult?: ScriptRunResult
   redirects: RedirectHop[]
   assertions: AssertionResult[]
   capturedVars?: Record<string, string>
@@ -159,10 +241,50 @@ export interface WorkspaceHttpFile {
   requests: { name: string; method: string; url: string }[]
 }
 
+export interface WorkspaceProtoFile {
+  relativePath: string
+  fullPath: string
+  name: string
+}
+
+export interface WorkspaceGraphqlOperation {
+  name: string
+  kind: 'query' | 'mutation' | 'subscription'
+}
+
+export interface WorkspaceGraphqlFile {
+  relativePath: string
+  fullPath: string
+  name: string
+  operations: WorkspaceGraphqlOperation[]
+}
+
+export interface EnvNetworkOverride {
+  proxyUrl?: string
+  bypassProxy?: boolean
+  customCaPath?: string
+  clientCertPath?: string
+  clientKeyPath?: string
+  allowInsecureLocalhost?: boolean
+}
+
+export interface RequestFocusTarget {
+  token: string
+  relativePath: string
+  requestIndex: number
+  requestId?: string
+  requestName?: string
+  requestMethod?: HttpMethod
+  requestUrl?: string
+  requestCount?: number
+  createdAt: number
+}
+
 export interface EnvironmentProfile {
   name: string
   source: 'dotenv' | 'http-client' | 'custom'
   variables: Record<string, string>
+  network?: EnvNetworkOverride
 }
 
 export interface WorkspaceSnapshot {
@@ -171,11 +293,15 @@ export interface WorkspaceSnapshot {
   branch: string | null
   rootPath: string | null
   files: WorkspaceHttpFile[]
+  protoFiles?: WorkspaceProtoFile[]
+  graphqlFiles?: WorkspaceGraphqlFile[]
   environments: EnvironmentProfile[]
   customEnvs?: Record<string, Record<string, string>>
+  envNetworkOverrides?: Record<string, EnvNetworkOverride>
   activeEnv: string
   secretKeys: string[]
   secretsAvailable: boolean
+  allowScripts?: boolean
 }
 
 export interface StreamMessage {

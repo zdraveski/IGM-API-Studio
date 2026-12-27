@@ -8,19 +8,39 @@ import * as tls from 'node:tls'
 import * as zlib from 'node:zlib'
 import {
   appendQueryParamSafe,
+  applyPathParams,
   buildEffectiveHeaders,
-  resolveTemplate
+  resolveEffectiveAuth,
+  resolveTemplate,
+  type ResolveTemplateOptions
 } from '../shared/http-parser'
+import { redactScriptResult, redactSentWire } from '../shared/redaction'
 import type {
   AssertionResult,
   BenchmarkResult,
+  EffectiveAuthConfig,
   ExpectRule,
   FormFieldRow,
+  HttpMethod,
   HttpRequestBlock,
   HttpResponseRecord,
+  JwtAlgorithm,
   RedirectHop,
-  TimingBreakdown
+  ScriptLogEntry,
+  ScriptRunResult,
+  SentWireSnapshot,
+  TimingBreakdown,
+  TlsCertInfo
 } from '../shared/types'
+import {
+  buildDigestAuthHeader,
+  parseDigestChallenge,
+  sha256Hex,
+  signAwsSigV4,
+  signJwtToken,
+  signOAuth1Header
+} from './auth-signer'
+import { runPostScript, runPreScript } from './script-runner'
 
 export interface ExecuteOptions {
   variables: Record<string, string>
@@ -37,16 +57,50 @@ export interface ExecuteOptions {
   getCookieHeader?: (url: string) => string | null
   storeSetCookies?: (url: string, setCookies: string[]) => void
   signal?: AbortSignal
+  defaultAuth?: EffectiveAuthConfig
+  allowScripts?: boolean
+  secretValues?: string[]
 }
 
 const MAX_PEM_FILE_BYTES = 1024 * 1024
+const VALID_TEMPLATE_JWT_ALGS = new Set<string>(['HS256', 'HS384', 'HS512', 'RS256', 'ES256'])
 
 function nodeHmac(alg: string, secret: string, data: string): string {
   return crypto.createHmac(alg, secret).update(data, 'utf8').digest('hex')
 }
 
+function nodeSignJwt(alg: string, secret: string, payloadJson: string): string {
+  const upperAlg = alg.trim().toUpperCase()
+  if (!VALID_TEMPLATE_JWT_ALGS.has(upperAlg)) {
+    throw new Error(`Unsupported JWT template algorithm: ${alg}`)
+  }
+  const parsed: unknown = JSON.parse(payloadJson)
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('JWT template payload must be a JSON object.')
+  }
+  return signJwtToken({
+    algorithm: upperAlg as JwtAlgorithm,
+    payload: parsed as Record<string, unknown>,
+    secret
+  }).token
+}
+
+const NODE_TEMPLATE_OPTIONS: ResolveTemplateOptions = {
+  hmac: nodeHmac,
+  sha256: sha256Hex,
+  jwt: nodeSignJwt
+}
+
 export function resolveTemplateNode(input: string, variables: Record<string, string>): string {
-  return resolveTemplate(input, variables, { hmac: nodeHmac })
+  return resolveTemplate(input, variables, NODE_TEMPLATE_OPTIONS)
+}
+
+function isInsideRoot(realRoot: string, realTarget: string): boolean {
+  const rel = path.relative(realRoot, realTarget)
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false
+  }
+  return true
 }
 
 export function loadWorkspacePemFile(
@@ -68,8 +122,7 @@ export function loadWorkspacePemFile(
     throw new Error(`${label} not found: ${clean}`)
   }
   const realTarget = fs.realpathSync(candidate)
-  const rel = path.relative(realRoot, realTarget)
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (!isInsideRoot(realRoot, realTarget)) {
     throw new Error(`${label} path must stay inside the active workspace.`)
   }
   const stat = fs.statSync(realTarget)
@@ -174,6 +227,8 @@ const MAX_RAW_DRAIN_BYTES = 4 * 1024 * 1024
 const MAX_BINARY_PREVIEW_BYTES = 256 * 1024
 const MAX_REDIRECTS = 10
 const MAX_UPLOAD_FILE_BYTES = 16 * 1024 * 1024
+const MAX_BINARY_BODY_BYTES = 10 * 1024 * 1024
+const MAX_WIRE_PREVIEW_CHARS = 8192
 
 export function formatNetError(err: unknown): string {
   if (typeof AggregateError !== 'undefined' && err instanceof AggregateError) {
@@ -285,31 +340,146 @@ function guessMime(fileName: string): string {
   return map[ext] || 'application/octet-stream'
 }
 
-function resolveSafeUploadPath(cleanPath: string, workspaceRoot?: string | null): string {
+function resolveSafeUploadPath(
+  cleanPath: string,
+  workspaceRoot?: string | null,
+  maxBytes = MAX_UPLOAD_FILE_BYTES,
+  label = 'Upload file'
+): string {
   if (!workspaceRoot) {
-    throw new Error('File uploads require an active local workspace.')
+    throw new Error(`${label}s require an active local workspace.`)
   }
   const realRoot = fs.realpathSync(workspaceRoot)
-  if (path.isAbsolute(cleanPath)) {
-    throw new Error('Upload file path must be relative to the active workspace.')
+  if (!cleanPath || path.isAbsolute(cleanPath)) {
+    throw new Error(`${label} path must be relative to the active workspace.`)
   }
   const candidate = path.resolve(realRoot, cleanPath)
   if (!fs.existsSync(candidate)) {
-    throw new Error(`Upload file not found: ${cleanPath}`)
+    throw new Error(`${label} not found: ${cleanPath}`)
   }
   const realTarget = fs.realpathSync(candidate)
-  const rel = path.relative(realRoot, realTarget)
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new Error('Upload file path must stay inside the active workspace.')
+  if (!isInsideRoot(realRoot, realTarget)) {
+    throw new Error(`${label} path must stay inside the active workspace.`)
   }
   const stat = fs.statSync(realTarget)
   if (!stat.isFile()) {
-    throw new Error(`Upload target must be a regular file: ${cleanPath}`)
+    throw new Error(`${label} target must be a regular file: ${cleanPath}`)
   }
-  if (stat.size > MAX_UPLOAD_FILE_BYTES) {
-    throw new Error(`Upload file exceeds 16 MB limit: ${path.basename(realTarget)}`)
+  if (stat.size > maxBytes) {
+    const mb = Math.round(maxBytes / (1024 * 1024))
+    throw new Error(`${label} exceeds ${mb} MB limit: ${path.basename(realTarget)}`)
   }
   return realTarget
+}
+
+function formatCertDn(dn: tls.PeerCertificate['subject'] | undefined): string {
+  if (!dn || typeof dn !== 'object') return ''
+  const orderedKeys = ['CN', 'O', 'OU', 'L', 'ST', 'C']
+  const seen = new Set<string>()
+  const parts: string[] = []
+  const record = dn as unknown as Record<string, string | string[] | undefined>
+  const pushKey = (key: string) => {
+    const val = record[key]
+    if (val === undefined) return
+    const text = Array.isArray(val) ? val.filter(Boolean).join(', ') : String(val)
+    if (text.trim()) parts.push(`${key}=${text.trim()}`)
+  }
+  for (const key of orderedKeys) {
+    seen.add(key)
+    pushKey(key)
+  }
+  for (const key of Object.keys(record)) {
+    if (!seen.has(key)) pushKey(key)
+  }
+  return parts.join(', ')
+}
+
+function parseCertDate(raw: string | undefined): { iso?: string; ms?: number } {
+  if (!raw || typeof raw !== 'string') return {}
+  const ms = Date.parse(raw)
+  if (!Number.isFinite(ms)) return {}
+  return { iso: new Date(ms).toISOString(), ms }
+}
+
+function extractTlsCertInfo(socket: net.Socket | null | undefined): TlsCertInfo | undefined {
+  if (!socket) return undefined
+  const maybeTls = socket as unknown as Partial<tls.TLSSocket>
+  if (typeof maybeTls.getPeerCertificate !== 'function') return undefined
+  try {
+    const cert = maybeTls.getPeerCertificate(false)
+    if (!cert || Object.keys(cert).length === 0) return undefined
+    const validFromParsed = parseCertDate(cert.valid_from)
+    const validToParsed = parseCertDate(cert.valid_to)
+    const daysRemaining =
+      validToParsed.ms !== undefined
+        ? Math.floor((validToParsed.ms - Date.now()) / 86_400_000)
+        : 0
+    const sans =
+      typeof cert.subjectaltname === 'string' && cert.subjectaltname.trim()
+        ? cert.subjectaltname
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .slice(0, 32)
+        : []
+    const protocol =
+      typeof maybeTls.getProtocol === 'function' ? maybeTls.getProtocol() || '' : ''
+    const cipherObj =
+      typeof maybeTls.getCipher === 'function' ? maybeTls.getCipher() : undefined
+    const cipher = cipherObj?.name || ''
+    return {
+      subject: formatCertDn(cert.subject) || '(unknown)',
+      issuer: formatCertDn(cert.issuer) || '(unknown)',
+      ...(validFromParsed.iso ? { validFrom: validFromParsed.iso } : {}),
+      validTo: validToParsed.iso || cert.valid_to || '',
+      daysRemaining,
+      protocol,
+      cipher,
+      sans,
+      ...(typeof maybeTls.authorized === 'boolean' ? { authorized: maybeTls.authorized } : {})
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function buildRedactedSentWire(params: {
+  method: string
+  url: string
+  headers: Record<string, string>
+  bodyBuffer: Buffer | null
+  bodySummary?: string
+}): SentWireSnapshot {
+  const effectiveBuf =
+    params.bodyBuffer && !['GET', 'HEAD'].includes(params.method.toUpperCase())
+      ? params.bodyBuffer
+      : null
+  const bodyBytes = effectiveBuf ? effectiveBuf.byteLength : 0
+  let bodyPreview = ''
+  let truncated = false
+  if (params.bodySummary !== undefined) {
+    bodyPreview = params.bodySummary
+    if (bodyPreview.length > MAX_WIRE_PREVIEW_CHARS) {
+      bodyPreview = bodyPreview.slice(0, MAX_WIRE_PREVIEW_CHARS)
+      truncated = true
+    }
+  } else if (effectiveBuf && bodyBytes > 0) {
+    const text = effectiveBuf.toString('utf8')
+    if (text.length > MAX_WIRE_PREVIEW_CHARS) {
+      bodyPreview = text.slice(0, MAX_WIRE_PREVIEW_CHARS)
+      truncated = true
+    } else {
+      bodyPreview = text
+    }
+  }
+  return redactSentWire({
+    method: params.method.toUpperCase(),
+    url: params.url,
+    headers: params.headers,
+    bodyPreview,
+    bodyBytes,
+    ...(truncated ? { truncated: true } : {})
+  })
 }
 
 function buildMultipartBody(
@@ -502,6 +672,7 @@ async function performSingleRequest(params: {
   method: string
   headers: Record<string, string>
   bodyBuffer: Buffer | null
+  bodySummary?: string
   timeoutMs: number
   allowInsecureLocalhost: boolean
   proxyUrl?: string | null
@@ -509,6 +680,7 @@ async function performSingleRequest(params: {
   cert?: Buffer
   key?: Buffer
   signal?: AbortSignal
+  onSentWire?: (wire: SentWireSnapshot) => void
 }): Promise<{
   status: number
   statusText: string
@@ -520,6 +692,8 @@ async function performSingleRequest(params: {
   bodyBase64?: string
   sizeBytes: number
   timing: TimingBreakdown
+  tlsInfo?: TlsCertInfo
+  sentWire: SentWireSnapshot
 }> {
   if (params.signal?.aborted) {
     throw new Error('Request cancelled')
@@ -582,10 +756,11 @@ async function performSingleRequest(params: {
     let tConnect = t0
     let tTls = t0
     let tFirstByte = t0
+    let capturedTlsInfo: TlsCertInfo | undefined
 
     const reqHeaders: Record<string, string> = {
       'Accept-Encoding': 'gzip, deflate, br',
-      'User-Agent': 'Orca-API-Studio/1.1.0',
+      'User-Agent': 'Orca-API-Studio/2.0.0',
       ...params.headers
     }
 
@@ -651,6 +826,15 @@ async function performSingleRequest(params: {
       }
     }
 
+    const sentWire = buildRedactedSentWire({
+      method: params.method,
+      url: params.url,
+      headers: reqHeaders,
+      bodyBuffer: bodyBuf,
+      bodySummary: params.bodySummary
+    })
+    params.onSentWire?.(sentWire)
+
     if (isHttps) {
       if (params.ca) reqOptions.ca = params.ca
       if (params.cert) reqOptions.cert = params.cert
@@ -662,6 +846,9 @@ async function performSingleRequest(params: {
 
     const onResponse = (res: http.IncomingMessage) => {
       tFirstByte = performance.now()
+      if (isHttps && !capturedTlsInfo) {
+        capturedTlsInfo = extractTlsCertInfo(res.socket)
+      }
       const headers: Record<string, string> = {}
       const rawSetCookies: string[] = []
       for (const [k, v] of Object.entries(res.headers)) {
@@ -719,7 +906,9 @@ async function performSingleRequest(params: {
           isBinary: binary,
           ...(bodyBase64 ? { bodyBase64 } : {}),
           sizeBytes: reportedBytes,
-          timing: { dnsMs, tcpMs, tlsMs, ttfbMs, downloadMs, totalMs }
+          timing: { dnsMs, tcpMs, tlsMs, ttfbMs, downloadMs, totalMs },
+          ...(capturedTlsInfo ? { tlsInfo: capturedTlsInfo } : {}),
+          sentWire
         })
       }
 
@@ -826,9 +1015,14 @@ async function performSingleRequest(params: {
       ? transport.request(reqOptions, onResponse)
       : transport.request(parsedUrl, reqOptions, onResponse)
 
-    // Prevent EventEmitter listener leak on reused keep-alive sockets
+    // Prevent EventEmitter listener leak on reused keep-alive sockets while still capturing TLS cert info
     req.on('socket', (socket) => {
-      if (!socket.connecting) return
+      if (!socket.connecting) {
+        if (isHttps && !capturedTlsInfo) {
+          capturedTlsInfo = extractTlsCertInfo(socket)
+        }
+        return
+      }
       const onLookup = () => {
         tLookup = performance.now()
       }
@@ -838,6 +1032,9 @@ async function performSingleRequest(params: {
       }
       const onSecure = () => {
         tTls = performance.now()
+        if (isHttps) {
+          capturedTlsInfo = extractTlsCertInfo(socket)
+        }
       }
       socket.once('lookup', onLookup)
       socket.once('connect', onConnect)
@@ -895,6 +1092,7 @@ export async function executeHttpRequest(
   resolvedHeaders: Record<string, string>
   resolvedBody: string
   setCookies: string[]
+  mutatedVars?: Record<string, string>
   response: HttpResponseRecord
 }> {
   const sleepMs = Math.min(60_000, Math.max(0, Math.round(request.sleepMs || 0)))
@@ -948,6 +1146,9 @@ export async function executeHttpRequest(
       return result
     }
     const r = result.response
+    if (r.statusText === 'Scripts Disabled' || r.statusText === 'Pre-Script Error') {
+      return result
+    }
     const hasFailedAssertion = r.assertions.some((a) => !a.passed)
     const shouldRetry =
       Boolean(r.error && !/cancel|abort/i.test(r.error)) ||
@@ -979,30 +1180,202 @@ async function executeHttpRequestOnce(
   resolvedHeaders: Record<string, string>
   resolvedBody: string
   setCookies: string[]
+  mutatedVars?: Record<string, string>
   response: HttpResponseRecord
 }> {
-  const tpl = (s: string) => (options.skipTemplate ? s : resolveTemplateNode(s, options.variables))
-  let resolvedUrl = tpl(request.url.trim())
+  const startedAt = Date.now()
+  const vars: Record<string, string> = { ...(options.variables || {}) }
+  const scriptLogs: ScriptLogEntry[] = []
+  const scriptMutatedVars: Record<string, string> = {}
+  const preAssertions: AssertionResult[] = []
+  let preDurationMs: number | undefined
+  let postDurationMs: number | undefined
+  let preError: string | undefined
+  let postError: string | undefined
+  let scriptSkipped = false
+  let scriptSkippedReason: string | undefined
+
+  const hasPreScript = Boolean(request.preScript?.trim())
+  const hasPostScript = Boolean(request.postScript?.trim())
+
+  let effectiveRequest: HttpRequestBlock = request
+
+  if (hasPreScript) {
+    const rawPreHeaders: Record<string, string> = {}
+    for (const h of request.headers || []) {
+      if (h.enabled && h.key.trim()) rawPreHeaders[h.key.trim()] = h.value
+    }
+    const preOut = runPreScript(
+      request.preScript || '',
+      {
+        method: request.method,
+        url: request.url,
+        headers: rawPreHeaders,
+        body: request.body || ''
+      },
+      {
+        allowScripts: options.allowScripts === true,
+        vars,
+        secretValues: options.secretValues,
+        resolveTemplate: resolveTemplateNode
+      }
+    )
+
+    preDurationMs = preOut.durationMs
+    if (preOut.logs.length > 0) scriptLogs.push(...preOut.logs)
+    if (preOut.assertions.length > 0) preAssertions.push(...preOut.assertions)
+    for (const [k, v] of Object.entries(preOut.mutatedVars || {})) {
+      vars[k] = v
+      scriptMutatedVars[k] = v
+    }
+    for (const k of preOut.unsetVars || []) {
+      delete vars[k]
+    }
+
+    if (options.allowScripts !== true) {
+      const reason =
+        preOut.error || 'Scripts are disabled in API Studio Settings (allowScripts: false).'
+      const safeScriptResult = redactScriptResult({
+        skipped: true,
+        skippedReason: reason,
+        preError: reason,
+        logs: scriptLogs
+      })
+      return {
+        resolvedUrl: request.url,
+        resolvedHeaders: rawPreHeaders,
+        resolvedBody: request.body || '',
+        setCookies: [],
+        response: {
+          ok: false,
+          status: 0,
+          statusText: 'Scripts Disabled',
+          url: request.url,
+          method: request.method,
+          headers: {},
+          body: '',
+          bodyTruncated: false,
+          contentType: '',
+          sizeBytes: 0,
+          timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 0, downloadMs: 0, totalMs: 0 },
+          scriptResult: safeScriptResult,
+          redirects: [],
+          assertions: (request.expects || []).map((rule) => ({
+            rule: rule.raw,
+            passed: false,
+            actual: reason
+          })),
+          error: reason,
+          errorHint:
+            'Enable "Allow pre/post request scripts" (allowScripts) in API Studio Settings to execute # @pre-script blocks.',
+          timestamp: startedAt
+        }
+      }
+    }
+
+    if (!preOut.ok) {
+      preError = preOut.error || 'Pre-script failed'
+      const safeScriptResult = redactScriptResult({
+        preDurationMs,
+        preError,
+        logs: scriptLogs
+      })
+      return {
+        resolvedUrl: request.url,
+        resolvedHeaders: rawPreHeaders,
+        resolvedBody: request.body || '',
+        setCookies: [],
+        ...(Object.keys(scriptMutatedVars).length > 0 ? { mutatedVars: scriptMutatedVars } : {}),
+        response: {
+          ok: false,
+          status: 0,
+          statusText: 'Pre-Script Error',
+          url: request.url,
+          method: request.method,
+          headers: {},
+          body: '',
+          bodyTruncated: false,
+          contentType: '',
+          sizeBytes: 0,
+          timing: {
+            dnsMs: 0,
+            tcpMs: 0,
+            tlsMs: 0,
+            ttfbMs: 0,
+            downloadMs: 0,
+            totalMs: roundMs(preOut.durationMs)
+          },
+          scriptResult: safeScriptResult,
+          redirects: [],
+          assertions: [
+            ...preAssertions,
+            ...(request.expects || []).map((rule) => ({
+              rule: rule.raw,
+              passed: false,
+              actual: preError || 'Pre-script failed'
+            }))
+          ],
+          ...(Object.keys(scriptMutatedVars).length > 0
+            ? { capturedVars: { ...scriptMutatedVars } }
+            : {}),
+          error: preError,
+          errorHint: 'Check the Script Console in the Tests tab to inspect your # @pre-script error.',
+          timestamp: startedAt
+        }
+      }
+    }
+
+    if (preOut.mutatedReq) {
+      effectiveRequest = {
+        ...request,
+        method: preOut.mutatedReq.method as HttpMethod,
+        url: preOut.mutatedReq.url,
+        body: preOut.mutatedReq.body,
+        headers: Object.entries(preOut.mutatedReq.headers).map(([key, value]) => ({
+          key,
+          value,
+          enabled: true
+        }))
+      }
+    }
+  }
+
+  const tpl = (s: string) => (options.skipTemplate ? s : resolveTemplateNode(s, vars))
+  const effectiveAuth = resolveEffectiveAuth(effectiveRequest.auth, options.defaultAuth)
+
+  const urlWithPathParams = options.skipTemplate
+    ? applyPathParams(effectiveRequest.url.trim(), effectiveRequest.pathParams)
+    : applyPathParams(
+        effectiveRequest.url.trim(),
+        effectiveRequest.pathParams,
+        vars,
+        NODE_TEMPLATE_OPTIONS
+      )
+  let resolvedUrl = tpl(urlWithPathParams)
   if (!/^https?:\/\//i.test(resolvedUrl)) {
     resolvedUrl = `http://${resolvedUrl}`
   }
-  const auth = request.auth || { type: 'none' }
-  if (auth.type === 'apikey' && auth.in === 'query' && auth.key.trim()) {
+  if (effectiveAuth.type === 'apikey' && effectiveAuth.in === 'query' && effectiveAuth.key.trim()) {
     resolvedUrl = appendQueryParamSafe(
       resolvedUrl,
-      auth.key.trim(),
-      tpl(auth.value)
+      effectiveAuth.key.trim(),
+      tpl(effectiveAuth.value)
     )
   }
 
   let initialHeaders: Record<string, string>
   if (options.skipTemplate) {
     initialHeaders = {}
-    for (const h of request.headers || []) {
+    for (const h of effectiveRequest.headers || []) {
       if (h.enabled && h.key.trim()) initialHeaders[h.key.trim()] = h.value
     }
   } else {
-    initialHeaders = buildEffectiveHeaders(request, options.variables, { hmac: nodeHmac })
+    initialHeaders = buildEffectiveHeaders(
+      effectiveRequest,
+      vars,
+      NODE_TEMPLATE_OPTIONS,
+      options.defaultAuth
+    )
   }
   const userProvidedCookie = Object.keys(initialHeaders).some(
     (k) => k.toLowerCase() === 'cookie'
@@ -1023,13 +1396,15 @@ async function executeHttpRequestOnce(
 
   let resolvedBody = ''
   let bodyBuffer: Buffer | null = null
-  const startedAt = Date.now()
+  let bodySummaryForWire: string | undefined
   const redirects: RedirectHop[] = []
   const allSetCookies: string[] = []
   let currentUrl = resolvedUrl
-  let currentMethod = request.method
+  let currentMethod = effectiveRequest.method
+  let finalSentWire: SentWireSnapshot | undefined
+  let finalTlsInfo: TlsCertInfo | undefined
 
-  // Overall deadline across all redirect hops
+  // Overall deadline across all redirect hops & digest retries
   const deadlineAc = new AbortController()
   let timedOutOverall = false
   const deadlineTimer = setTimeout(() => {
@@ -1055,22 +1430,23 @@ async function executeHttpRequestOnce(
       'Client key file'
     )
 
-    if (request.bodyKind === 'multipart') {
-      const fields = request.formFields || []
+    if (effectiveRequest.bodyKind === 'multipart') {
+      const fields = effectiveRequest.formFields || []
       const mp = buildMultipartBody(
         fields,
-        options.variables,
+        vars,
         options.workspaceRoot,
         Boolean(options.skipTemplate)
       )
       bodyBuffer = mp.buffer
       resolvedBody = mp.summary
+      bodySummaryForWire = mp.summary
       deleteHeaderCaseInsensitive(hopHeaders, 'content-type')
       deleteHeaderCaseInsensitive(resolvedHeaders, 'content-type')
       hopHeaders['Content-Type'] = mp.contentType
       resolvedHeaders['Content-Type'] = mp.contentType
-    } else if (request.bodyKind === 'form') {
-      const fields = request.formFields || []
+    } else if (effectiveRequest.bodyKind === 'form') {
+      const fields = effectiveRequest.formFields || []
       resolvedBody = fields
         .filter((f) => f.enabled && f.key.trim())
         .map(
@@ -1083,12 +1459,80 @@ async function executeHttpRequestOnce(
       deleteHeaderCaseInsensitive(resolvedHeaders, 'content-type')
       hopHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
       resolvedHeaders['Content-Type'] = 'application/x-www-form-urlencoded'
+    } else if (effectiveRequest.bodyKind === 'binary') {
+      const cleanPath = tpl(effectiveRequest.binaryFilePath || '').trim()
+      if (!cleanPath) {
+        throw new Error('Binary body requires a workspace-relative file path.')
+      }
+      const filePath = resolveSafeUploadPath(
+        cleanPath,
+        options.workspaceRoot,
+        MAX_BINARY_BODY_BYTES,
+        'Binary body file'
+      )
+      bodyBuffer = fs.readFileSync(filePath)
+      const fileName = path.basename(filePath)
+      resolvedBody = `[Binary file: ${fileName} (${bodyBuffer.byteLength} bytes)]`
+      bodySummaryForWire = resolvedBody
+      if (!Object.keys(hopHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+        const mime = guessMime(fileName)
+        hopHeaders['Content-Type'] = mime
+        resolvedHeaders['Content-Type'] = mime
+      }
     } else {
-      resolvedBody = tpl(request.body || '')
+      resolvedBody = tpl(effectiveRequest.body || '')
       bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null
     }
 
+    // Apply request-level cryptographic signing AFTER exact URL + bodyBuffer are finalized
+    if (effectiveAuth.type === 'aws-sigv4') {
+      const signed = signAwsSigV4({
+        method: currentMethod,
+        url: currentUrl,
+        headers: hopHeaders,
+        body: bodyBuffer,
+        config: {
+          accessKeyId: tpl(effectiveAuth.accessKeyId),
+          secretAccessKey: tpl(effectiveAuth.secretAccessKey),
+          ...(effectiveAuth.sessionToken
+            ? { sessionToken: tpl(effectiveAuth.sessionToken) }
+            : {}),
+          region: tpl(effectiveAuth.region),
+          service: tpl(effectiveAuth.service),
+          unsignedPayload: effectiveAuth.unsignedPayload
+        }
+      })
+      for (const k of Object.keys(hopHeaders)) delete hopHeaders[k]
+      Object.assign(hopHeaders, signed.headers)
+      for (const k of Object.keys(resolvedHeaders)) delete resolvedHeaders[k]
+      Object.assign(resolvedHeaders, signed.headers)
+    } else if (effectiveAuth.type === 'oauth1') {
+      const ctEntry = Object.entries(hopHeaders).find(
+        ([k]) => k.toLowerCase() === 'content-type'
+      )
+      const oauthHeader = signOAuth1Header({
+        method: currentMethod,
+        url: currentUrl,
+        contentType: ctEntry ? ctEntry[1] : undefined,
+        body: bodyBuffer,
+        config: {
+          consumerKey: tpl(effectiveAuth.consumerKey),
+          consumerSecret: tpl(effectiveAuth.consumerSecret),
+          ...(effectiveAuth.token ? { token: tpl(effectiveAuth.token) } : {}),
+          ...(effectiveAuth.tokenSecret
+            ? { tokenSecret: tpl(effectiveAuth.tokenSecret) }
+            : {}),
+          signatureMethod: effectiveAuth.signatureMethod
+        }
+      })
+      deleteHeaderCaseInsensitive(hopHeaders, 'authorization')
+      deleteHeaderCaseInsensitive(resolvedHeaders, 'authorization')
+      hopHeaders['Authorization'] = oauthHeader
+      resolvedHeaders['Authorization'] = oauthHeader
+    }
+
     let currentBuf = bodyBuffer
+    const initialOrigin = new URL(currentUrl).origin
     const visited = new Set<string>([`${currentMethod} ${currentUrl}`])
 
     let lastResult = await performSingleRequest({
@@ -1096,22 +1540,89 @@ async function executeHttpRequestOnce(
       method: currentMethod,
       headers: hopHeaders,
       bodyBuffer: currentBuf,
+      bodySummary: bodySummaryForWire,
       timeoutMs: options.timeoutMs,
       allowInsecureLocalhost: options.allowInsecureLocalhost,
       proxyUrl: options.proxyUrl,
       ca: caBuf,
       cert: certBuf,
       key: keyBuf,
-      signal: deadlineAc.signal
+      signal: deadlineAc.signal,
+      onSentWire: (wire) => {
+        finalSentWire = wire
+      }
     })
+    finalSentWire = lastResult.sentWire
+    if (lastResult.tlsInfo) finalTlsInfo = lastResult.tlsInfo
     if (lastResult.setCookies.length > 0) {
       allSetCookies.push(...lastResult.setCookies)
       options.storeSetCookies?.(currentUrl, lastResult.setCookies)
     }
 
+    // Transparent RFC 7616 HTTP Digest 401 challenge-response (same-origin only, max 1 retry + 1 stale retry)
+    let digestRetries = 0
+    let digestStaleRetries = 0
+    const maybeRetryDigest = async (): Promise<void> => {
+      if (effectiveAuth.type !== 'digest') return
+      while (lastResult.status === 401 && lastResult.headers['www-authenticate']) {
+        if (new URL(currentUrl).origin !== initialOrigin) return
+        const challenge = parseDigestChallenge(lastResult.headers['www-authenticate'])
+        if (!challenge) return
+        if (digestRetries === 0) {
+          digestRetries += 1
+        } else if (challenge.stale === true && digestStaleRetries === 0) {
+          digestStaleRetries += 1
+        } else {
+          return
+        }
+        const digestHeader = buildDigestAuthHeader({
+          username: tpl(effectiveAuth.username),
+          password: tpl(effectiveAuth.password),
+          method: currentMethod,
+          uri: currentUrl,
+          challenge,
+          algorithm: effectiveAuth.algorithm,
+          body: currentBuf,
+          nc: 1
+        })
+        deleteHeaderCaseInsensitive(hopHeaders, 'authorization')
+        deleteHeaderCaseInsensitive(resolvedHeaders, 'authorization')
+        hopHeaders['Authorization'] = digestHeader
+        resolvedHeaders['Authorization'] = digestHeader
+        const remainingMs = Math.max(100, options.timeoutMs - (Date.now() - startedAt))
+        lastResult = await performSingleRequest({
+          url: currentUrl,
+          method: currentMethod,
+          headers: hopHeaders,
+          bodyBuffer: currentBuf,
+          bodySummary: bodySummaryForWire,
+          timeoutMs: remainingMs,
+          allowInsecureLocalhost: options.allowInsecureLocalhost,
+          proxyUrl: options.proxyUrl,
+          ca: caBuf,
+          cert: certBuf,
+          key: keyBuf,
+          signal: deadlineAc.signal,
+          onSentWire: (wire) => {
+            finalSentWire = wire
+          }
+        })
+        finalSentWire = lastResult.sentWire
+        if (lastResult.tlsInfo) finalTlsInfo = lastResult.tlsInfo
+        if (lastResult.setCookies.length > 0) {
+          allSetCookies.push(...lastResult.setCookies)
+          options.storeSetCookies?.(currentUrl, lastResult.setCookies)
+        }
+      }
+    }
+
+    await maybeRetryDigest()
+
     const apiKeyHeaderLower =
-      auth.type === 'apikey' && auth.in === 'header' && auth.key.trim()
-        ? auth.key.trim().toLowerCase()
+      effectiveAuth.type === 'apikey' &&
+      effectiveAuth.in === 'header' &&
+      effectiveAuth.key.trim()
+        ? effectiveAuth.key.trim().toLowerCase()
         : null
 
     while (
@@ -1126,7 +1637,12 @@ async function executeHttpRequestOnce(
         throw new Error(`Blocked redirect to unsupported protocol: ${nextParsed.protocol}`)
       }
       const nextUrl = nextParsed.toString()
-      redirects.push({ status: lastResult.status, from: currentUrl, to: nextUrl })
+      redirects.push({
+        status: lastResult.status,
+        from: currentUrl,
+        to: nextUrl,
+        latencyMs: lastResult.timing.totalMs
+      })
 
       const isCrossOrigin = nextParsed.origin !== prevParsed.origin
       if (isCrossOrigin) {
@@ -1134,6 +1650,9 @@ async function executeHttpRequestOnce(
         deleteHeaderCaseInsensitive(hopHeaders, 'proxy-authorization')
         deleteHeaderCaseInsensitive(hopHeaders, 'cookie')
         deleteHeaderCaseInsensitive(hopHeaders, 'host')
+        deleteHeaderCaseInsensitive(hopHeaders, 'x-amz-security-token')
+        deleteHeaderCaseInsensitive(hopHeaders, 'x-amz-date')
+        deleteHeaderCaseInsensitive(hopHeaders, 'x-amz-content-sha256')
         if (apiKeyHeaderLower) deleteHeaderCaseInsensitive(hopHeaders, apiKeyHeaderLower)
       }
 
@@ -1143,6 +1662,7 @@ async function executeHttpRequestOnce(
       ) {
         currentMethod = 'GET'
         currentBuf = null
+        bodySummaryForWire = undefined
         deleteHeaderCaseInsensitive(hopHeaders, 'content-length')
         deleteHeaderCaseInsensitive(hopHeaders, 'content-type')
         deleteHeaderCaseInsensitive(hopHeaders, 'content-encoding')
@@ -1172,6 +1692,7 @@ async function executeHttpRequestOnce(
         method: currentMethod,
         headers: hopHeaders,
         bodyBuffer: currentBuf,
+        bodySummary: bodySummaryForWire,
         timeoutMs: remainingMs,
         allowInsecureLocalhost: options.allowInsecureLocalhost,
         proxyUrl: options.proxyUrl,
@@ -1180,10 +1701,12 @@ async function executeHttpRequestOnce(
         key: keyBuf,
         signal: deadlineAc.signal
       })
+      if (lastResult.tlsInfo) finalTlsInfo = lastResult.tlsInfo
       if (lastResult.setCookies.length > 0) {
         allSetCookies.push(...lastResult.setCookies)
         options.storeSetCookies?.(currentUrl, lastResult.setCookies)
       }
+      await maybeRetryDigest()
     }
 
     if (
@@ -1209,13 +1732,18 @@ async function executeHttpRequestOnce(
       contentType: lastResult.headers['content-type'] || '',
       sizeBytes: lastResult.sizeBytes,
       timing: lastResult.timing,
+      ...(finalTlsInfo ? { tlsInfo: finalTlsInfo } : {}),
+      ...(finalSentWire ? { sentWire: finalSentWire } : {}),
       redirects,
       timestamp: startedAt
     }
 
-    const assertions = evaluateAssertions(request.expects || [], baseResponse)
-    const capturedVars: Record<string, string> = {}
-    if (request.captures && request.captures.length > 0) {
+    const assertions: AssertionResult[] = [
+      ...preAssertions,
+      ...evaluateAssertions(effectiveRequest.expects || [], baseResponse)
+    ]
+    const capturedVars: Record<string, string> = { ...scriptMutatedVars }
+    if (effectiveRequest.captures && effectiveRequest.captures.length > 0) {
       let parsedBody: unknown = undefined
       let bodyParsed = false
       const getParsedBody = () => {
@@ -1229,7 +1757,7 @@ async function executeHttpRequestOnce(
         }
         return parsedBody
       }
-      for (const cap of request.captures) {
+      for (const cap of effectiveRequest.captures) {
         const expr = (cap.jsonPath || '').trim()
         if (!cap.varName.trim() || !expr) continue
         if (expr.toLowerCase() === 'status') {
@@ -1261,8 +1789,65 @@ async function executeHttpRequestOnce(
       }
     }
 
+    if (hasPostScript) {
+      if (options.allowScripts !== true) {
+        scriptSkipped = true
+        scriptSkippedReason = 'Scripts are disabled in API Studio Settings (allowScripts: false).'
+      } else {
+        const postVars: Record<string, string> = { ...vars, ...capturedVars }
+        const postOut = runPostScript(
+          effectiveRequest.postScript || '',
+          {
+            method: currentMethod,
+            url: currentUrl,
+            headers: resolvedHeaders,
+            body: resolvedBody
+          },
+          {
+            status: baseResponse.status,
+            statusText: baseResponse.statusText,
+            ok: baseResponse.ok,
+            url: baseResponse.url,
+            headers: baseResponse.headers,
+            body: baseResponse.body,
+            timing: baseResponse.timing
+          },
+          {
+            allowScripts: true,
+            vars: postVars,
+            secretValues: options.secretValues,
+            resolveTemplate: resolveTemplateNode
+          }
+        )
+        postDurationMs = postOut.durationMs
+        if (postOut.logs.length > 0) scriptLogs.push(...postOut.logs)
+        if (postOut.assertions.length > 0) assertions.push(...postOut.assertions)
+        for (const [k, v] of Object.entries(postOut.mutatedVars || {})) {
+          capturedVars[k] = v
+          scriptMutatedVars[k] = v
+        }
+        if (!postOut.ok) {
+          postError = postOut.error || 'Post-script failed'
+        }
+      }
+    }
+
+    let scriptResult: ScriptRunResult | undefined
+    if (hasPreScript || hasPostScript) {
+      scriptResult = redactScriptResult({
+        ...(scriptSkipped ? { skipped: true } : {}),
+        ...(scriptSkippedReason ? { skippedReason: scriptSkippedReason } : {}),
+        ...(preDurationMs !== undefined ? { preDurationMs } : {}),
+        ...(postDurationMs !== undefined ? { postDurationMs } : {}),
+        ...(preError ? { preError } : {}),
+        ...(postError ? { postError } : {}),
+        logs: scriptLogs
+      })
+    }
+
     const response: HttpResponseRecord = {
       ...baseResponse,
+      ...(scriptResult ? { scriptResult } : {}),
       assertions,
       ...(Object.keys(capturedVars).length > 0 ? { capturedVars } : {})
     }
@@ -1271,6 +1856,7 @@ async function executeHttpRequestOnce(
       resolvedHeaders,
       resolvedBody,
       setCookies: allSetCookies,
+      ...(Object.keys(scriptMutatedVars).length > 0 ? { mutatedVars: scriptMutatedVars } : {}),
       response
     }
   } catch (err) {
@@ -1280,6 +1866,16 @@ async function executeHttpRequestOnce(
         ? `Request timed out after ${options.timeoutMs}ms`
         : rawMsg
     const isCancelled = Boolean(options.signal?.aborted) || /cancel|abort/i.test(msg)
+    const errScriptResult =
+      hasPreScript || hasPostScript
+        ? redactScriptResult({
+            ...(scriptSkipped ? { skipped: true } : {}),
+            ...(scriptSkippedReason ? { skippedReason: scriptSkippedReason } : {}),
+            ...(preDurationMs !== undefined ? { preDurationMs } : {}),
+            ...(preError ? { preError } : {}),
+            logs: scriptLogs
+          })
+        : undefined
     const response: HttpResponseRecord = {
       ok: false,
       status: 0,
@@ -1299,12 +1895,21 @@ async function executeHttpRequestOnce(
         downloadMs: 0,
         totalMs: roundMs(Date.now() - startedAt)
       },
+      ...(finalTlsInfo ? { tlsInfo: finalTlsInfo } : {}),
+      ...(finalSentWire ? { sentWire: finalSentWire } : {}),
+      ...(errScriptResult ? { scriptResult: errScriptResult } : {}),
       redirects,
-      assertions: (request.expects || []).map((rule) => ({
-        rule: rule.raw,
-        passed: false,
-        actual: msg
-      })),
+      assertions: [
+        ...preAssertions,
+        ...(effectiveRequest.expects || []).map((rule) => ({
+          rule: rule.raw,
+          passed: false,
+          actual: msg
+        }))
+      ],
+      ...(Object.keys(scriptMutatedVars).length > 0
+        ? { capturedVars: { ...scriptMutatedVars } }
+        : {}),
       error: msg,
       errorHint: diagnoseNetworkError(msg, currentUrl),
       timestamp: startedAt
@@ -1314,6 +1919,7 @@ async function executeHttpRequestOnce(
       resolvedHeaders,
       resolvedBody,
       setCookies: allSetCookies,
+      ...(Object.keys(scriptMutatedVars).length > 0 ? { mutatedVars: scriptMutatedVars } : {}),
       response
     }
   } finally {
@@ -1345,12 +1951,23 @@ export async function runHttpBenchmark(
   let nextIdx = 0
   let resolvedUrl = request.url
 
+  // Never spin VM sandboxes during load benchmarks
+  const benchmarkReq: HttpRequestBlock = {
+    ...request,
+    preScript: undefined,
+    postScript: undefined
+  }
+  const benchmarkOpts: ExecuteOptions = {
+    ...options,
+    allowScripts: false
+  }
+
   const startedAt = performance.now()
   const runWorker = async () => {
     while (true) {
       const idx = nextIdx++
       if (idx >= count || options.signal?.aborted) break
-      const res = await executeHttpRequest(request, options)
+      const res = await executeHttpRequest(benchmarkReq, benchmarkOpts)
       resolvedUrl = res.resolvedUrl
       latencies.push(res.response.timing.totalMs)
       const stKey = res.response.status ? String(res.response.status) : 'ERR'

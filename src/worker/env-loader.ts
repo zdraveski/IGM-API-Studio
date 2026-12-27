@@ -264,12 +264,313 @@ export function scanWorkspaceHttpFiles(
   return results
 }
 
+export interface WorkspaceProtoFile {
+  relativePath: string
+  fullPath: string
+  name: string
+}
+
+export interface WorkspaceGraphqlOperation {
+  name: string
+  kind: 'query' | 'mutation' | 'subscription'
+}
+
+export interface WorkspaceGraphqlFile {
+  relativePath: string
+  fullPath: string
+  name: string
+  operations: WorkspaceGraphqlOperation[]
+}
+
 function lstatIfExists(p: string): fs.Stats | null {
   try {
     return fs.lstatSync(p)
   } catch {
     return null
   }
+}
+
+function walkWorkspaceFiles(
+  rootPath: string | null,
+  options: {
+    extensions: readonly string[]
+    maxFiles: number
+    maxDepth: number
+  },
+  onFile: (
+    info: { relativePath: string; fullPath: string; name: string },
+    stat: fs.Stats
+  ) => void
+): void {
+  if (!rootPath || !fs.existsSync(rootPath)) return
+  let realRoot: string
+  try {
+    realRoot = fs.realpathSync(rootPath)
+  } catch {
+    return
+  }
+
+  let count = 0
+  const visitedDirs = new Set<string>([realRoot])
+
+  function walk(dir: string, depth: number): void {
+    if (depth > options.maxDepth || count >= options.maxFiles) return
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name))
+    for (const entry of entries) {
+      if (count >= options.maxFiles) break
+      if (entry.isSymbolicLink()) continue
+      const candidate = path.join(dir, entry.name)
+      const lst = lstatIfExists(candidate)
+      if (!lst || lst.isSymbolicLink()) continue
+
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name) || entry.name.startsWith('.')) continue
+        let realDir: string
+        try {
+          realDir = fs.realpathSync(candidate)
+        } catch {
+          continue
+        }
+        if (!isInsideRoot(realRoot, realDir) || visitedDirs.has(realDir)) continue
+        visitedDirs.add(realDir)
+        walk(realDir, depth + 1)
+      } else if (entry.isFile()) {
+        const lower = entry.name.toLowerCase()
+        if (!options.extensions.some((ext) => lower.endsWith(ext))) continue
+        let realFull: string
+        try {
+          realFull = fs.realpathSync(candidate)
+        } catch {
+          continue
+        }
+        if (!isInsideRoot(realRoot, realFull)) continue
+        let stat: fs.Stats
+        try {
+          stat = fs.statSync(realFull)
+          if (!stat.isFile()) continue
+        } catch {
+          continue
+        }
+        const relativePath = path.relative(realRoot, realFull).replace(/\\/g, '/')
+        count += 1
+        onFile({ relativePath, fullPath: realFull, name: entry.name }, stat)
+      }
+    }
+  }
+
+  walk(realRoot, 0)
+}
+
+export function scanWorkspaceProtoFiles(
+  rootPath: string | null,
+  maxFiles = 100,
+  maxDepth = 6
+): WorkspaceProtoFile[] {
+  const results: WorkspaceProtoFile[] = []
+  walkWorkspaceFiles(
+    rootPath,
+    { extensions: ['.proto'], maxFiles, maxDepth },
+    (info) => {
+      results.push(info)
+    }
+  )
+  results.sort((a, b) => a.relativePath.localeCompare(b.relativePath))
+  return results
+}
+
+function isGqlIdentStart(ch: string): boolean {
+  const code = ch.charCodeAt(0)
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
+}
+
+function isGqlIdentPart(ch: string): boolean {
+  const code = ch.charCodeAt(0)
+  return isGqlIdentStart(ch) || (code >= 48 && code <= 57)
+}
+
+function skipGqlWsAndComments(src: string, start: number): number {
+  let i = start
+  const len = src.length
+  while (i < len) {
+    const ch = src[i]
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ',' || ch === '\uFEFF') {
+      i += 1
+      continue
+    }
+    if (ch === '#') {
+      while (i < len && src[i] !== '\n') i += 1
+      continue
+    }
+    break
+  }
+  return i
+}
+
+function readGqlIdent(src: string, start: number): { ident: string; end: number } | null {
+  if (start >= src.length || !isGqlIdentStart(src[start])) return null
+  let end = start + 1
+  while (end < src.length && isGqlIdentPart(src[end])) end += 1
+  return { ident: src.slice(start, end), end }
+}
+
+function skipGqlStringLiteral(src: string, start: number): number {
+  const len = src.length
+  if (src.startsWith('"""', start)) {
+    let i = start + 3
+    while (i < len) {
+      if (src[i] === '\\' && src.startsWith('"""', i + 1)) {
+        i += 4
+        continue
+      }
+      if (src.startsWith('"""', i)) {
+        return i + 3
+      }
+      i += 1
+    }
+    return len
+  }
+  let i = start + 1
+  while (i < len) {
+    const ch = src[i]
+    if (ch === '\\') {
+      i += 2
+      continue
+    }
+    if (ch === '"' || ch === '\n' || ch === '\r') {
+      return ch === '"' ? i + 1 : i
+    }
+    i += 1
+  }
+  return len
+}
+
+const GQL_SDL_PREV_TOKENS = new Set([
+  '@',
+  '$',
+  ':',
+  'on',
+  'type',
+  'interface',
+  'input',
+  'enum',
+  'union',
+  'scalar',
+  'fragment'
+])
+
+export function extractGraphqlOperations(content: string): WorkspaceGraphqlOperation[] {
+  const ops: WorkspaceGraphqlOperation[] = []
+  const seen = new Set<string>()
+  const len = content.length
+  let i = 0
+  let braceDepth = 0
+  let parenDepth = 0
+  let prevToken = ''
+
+  while (i < len) {
+    i = skipGqlWsAndComments(content, i)
+    if (i >= len) break
+    const ch = content[i]
+
+    if (ch === '"') {
+      i = skipGqlStringLiteral(content, i)
+      prevToken = '""'
+      continue
+    }
+    if (ch === '{') {
+      braceDepth += 1
+      prevToken = '{'
+      i += 1
+      continue
+    }
+    if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1)
+      prevToken = '}'
+      i += 1
+      continue
+    }
+    if (ch === '(') {
+      parenDepth += 1
+      prevToken = '('
+      i += 1
+      continue
+    }
+    if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1)
+      prevToken = ')'
+      i += 1
+      continue
+    }
+
+    if (isGqlIdentStart(ch)) {
+      const tok = readGqlIdent(content, i)
+      if (tok) {
+        i = tok.end
+        if (
+          braceDepth === 0 &&
+          parenDepth === 0 &&
+          !GQL_SDL_PREV_TOKENS.has(prevToken) &&
+          (tok.ident === 'query' || tok.ident === 'mutation' || tok.ident === 'subscription')
+        ) {
+          const namePos = skipGqlWsAndComments(content, i)
+          const nameTok = readGqlIdent(content, namePos)
+          if (nameTok) {
+            const afterName = skipGqlWsAndComments(content, nameTok.end)
+            const nextCh = content[afterName]
+            if (nextCh === '{' || nextCh === '(' || nextCh === '@') {
+              const key = `${tok.ident}:${nameTok.ident}`
+              if (!seen.has(key)) {
+                seen.add(key)
+                ops.push({ name: nameTok.ident, kind: tok.ident })
+              }
+              i = nameTok.end
+              prevToken = nameTok.ident
+              continue
+            }
+          }
+        }
+        prevToken = tok.ident
+        continue
+      }
+    }
+
+    prevToken = ch
+    i += 1
+  }
+
+  return ops
+}
+
+export function scanWorkspaceGraphqlFiles(
+  rootPath: string | null,
+  maxFiles = 100,
+  maxDepth = 6
+): WorkspaceGraphqlFile[] {
+  const results: WorkspaceGraphqlFile[] = []
+  walkWorkspaceFiles(
+    rootPath,
+    { extensions: ['.graphql', '.gql'], maxFiles, maxDepth },
+    (info, stat) => {
+      let operations: WorkspaceGraphqlOperation[] = []
+      if (stat.size <= 512 * 1024) {
+        try {
+          const content = fs.readFileSync(info.fullPath, 'utf8')
+          operations = extractGraphqlOperations(content)
+        } catch {
+          // Keep entry with empty operations if unreadable
+        }
+      }
+      results.push({ ...info, operations })
+    }
+  )
+  results.sort((a, b) => a.relativePath.localeCompare(b.relativePath))
+  return results
 }
 
 function assertNoSymlinkSegments(realRoot: string, targetPath: string): void {
@@ -309,7 +610,19 @@ export function safeWriteWorkspaceFile(
     .replace(/^\/+/, '')
     .trim()
   const lower = cleanName.toLowerCase()
-  const allowedExts = ['.http', '.rest', '.mjs', '.yml', '.yaml']
+  const allowedExts = [
+    '.http',
+    '.rest',
+    '.mjs',
+    '.yml',
+    '.yaml',
+    '.json',
+    '.xml',
+    '.md',
+    '.html',
+    '.graphql',
+    '.gql'
+  ]
   const finalName = allowedExts.some((ext) => lower.endsWith(ext))
     ? cleanName
     : `${cleanName || 'requests'}.http`

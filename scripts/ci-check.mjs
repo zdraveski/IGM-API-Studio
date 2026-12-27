@@ -10,6 +10,7 @@
  *      llm-stream, importers, cookie-jar, env-loader, http-runner, and webhook-server
  */
 import assert from 'node:assert/strict'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as mod from 'node:module'
@@ -100,22 +101,67 @@ for (const relPath of assetPaths) {
 }
 console.log(`PASS 2/5 MANIFEST (${assetPaths.length} assets verified, v${manifest.version})`)
 
-// 3. 100% RPC wiring parity
+// 3. 100% RPC wiring parity (recursively scans all non-test .ts files across UI & shared dirs)
 const workerSrc = fs.readFileSync(path.join(ROOT, 'src/worker.ts'), 'utf8')
-const workerHandlers = new Set([...workerSrc.matchAll(/orca\.panels\.handle\(\s*'([^']+)'/g)].map((m) => m[1]))
-const uiFiles = ['src/editor/main.ts', 'src/graphql-editor/main.ts', 'src/panel/main.ts']
+const workerHandlers = new Set(
+  [...workerSrc.matchAll(/orca\.panels\.handle\(\s*['"]([^'"]+)['"]/g)].map((m) => m[1])
+)
+const uiRpcDirs = ['src/editor', 'src/graphql-editor', 'src/panel', 'src/shared']
+const uiFiles = uiRpcDirs.flatMap((relDir) => {
+  const absDir = path.join(ROOT, relDir)
+  if (!fs.existsSync(absDir)) return []
+  return walkTs(absDir).filter((file) => !file.endsWith('.test.ts') && !file.endsWith('.spec.ts'))
+})
 const uiRequests = new Set()
-for (const f of uiFiles) {
-  const s = fs.readFileSync(path.join(ROOT, f), 'utf8')
-  for (const m of s.matchAll(/orca\.plugin\.request\(\s*'([^']+)'/g)) uiRequests.add(m[1])
+for (const file of uiFiles) {
+  const s = fs.readFileSync(file, 'utf8')
+  for (const m of s.matchAll(/orca\.plugin\.request\(\s*['"]([^'"]+)['"]/g)) uiRequests.add(m[1])
 }
 const missingWorker = [...uiRequests].filter((r) => !workerHandlers.has(r))
 const missingUi = [...workerHandlers].filter((r) => !uiRequests.has(r))
 assert.deepEqual(missingWorker, [], `UI requests missing worker handler: ${missingWorker.join(', ')}`)
 assert.deepEqual(missingUi, [], `Worker handlers unused by UI: ${missingUi.join(', ')}`)
-console.log(`PASS 3/5 RPC_AUDIT (${workerHandlers.size} RPCs 100% matched)`)
+console.log(`PASS 3/5 RPC_AUDIT (${workerHandlers.size} RPCs 100% matched across ${uiFiles.length} UI/shared files)`)
 
 // 4. Pure-module unit & security smoke checks
+// Helper registry so Milestone A/B/C pure-Node unit & security checks can be added
+// cleanly as named sub-checks without breaking Node 22.18+ strip-mode compatibility.
+const registeredUnitChecks = []
+
+function addUnitCheck(name, fn) {
+  if (typeof name !== 'string' || !name.trim()) {
+    throw new Error('Unit check name must be a non-empty string')
+  }
+  if (typeof fn !== 'function') {
+    throw new Error(`Unit check "${name}" must provide a function`)
+  }
+  registeredUnitChecks.push({ name: name.trim(), fn })
+}
+
+async function withTempWorkspace(fn, prefix = 'api-studio-ci-unit-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  try {
+    return await fn(dir)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function runRegisteredUnitChecks() {
+  const passed = []
+  for (const check of registeredUnitChecks) {
+    try {
+      await check.fn()
+      passed.push(check.name)
+    } catch (err) {
+      const detail = err instanceof Error ? err.stack || err.message : String(err)
+      console.error(`UNIT_CHECK_FAIL [${check.name}]: ${detail}`)
+      throw err
+    }
+  }
+  return passed
+}
+
 const httpParser = await import('../src/shared/http-parser.ts')
 const gqlSync = await import('../src/graphql-editor/sync.ts')
 const llmStream = await import('../src/shared/llm-stream.ts')
@@ -126,60 +172,411 @@ const importers = await import('../src/shared/importers.ts')
 const protoParser = await import('../src/shared/proto-parser.ts')
 const envLoader = await import('../src/worker/env-loader.ts')
 const httpRunner = await import('../src/worker/http-runner.ts')
+const authSigner = await import('../src/worker/auth-signer.ts')
+const scriptRunner = await import('../src/worker/script-runner.ts')
 const { WebhookCatcherServer } = await import('../src/worker/webhook-server.ts')
 const { CookieJar } = await import('../src/worker/cookie-jar.ts')
 
-// Parser + nested templates + bracket JSONPaths + GraphQL canonical merge
-const parsed = httpParser.parseHttpDocument(`### Demo
+addUnitCheck('parser+ci-export', () => {
+  const parsed = httpParser.parseHttpDocument(`### Demo
 # @expect status 200
 # @expect json $.user["first-name"] == Ada
 # @set fn = $.user["first-name"]
 # @auth oauth2 {"tokenUrl":"https://auth.test/tok","grantType":"client_credentials","clientId":"id","clientSecret":"RAW_SEC"}
 GET https://api.test/v1
 `)
-assert.equal(parsed.requests[0].auth.type, 'oauth2')
-assert.equal(parsed.requests[0].expects[1].target, '$.user["first-name"]')
+  assert.equal(parsed.requests[0].auth.type, 'oauth2')
+  assert.equal(parsed.requests[0].expects[1].target, '$.user["first-name"]')
 
-const ciScript = ciExport.generateCiTestScript(parsed, [], { API_TOKEN: 'STRIP_ME' })
-assert.ok(!ciScript.includes('RAW_SEC') && !ciScript.includes('STRIP_ME'))
+  const ciScript = ciExport.generateCiTestScript(parsed, [], { API_TOKEN: 'STRIP_ME' })
+  assert.ok(!ciScript.includes('RAW_SEC') && !ciScript.includes('STRIP_ME'))
 
-const gBase = gqlSync.parseGraphqlDocument('# @endpoint https://gql.test\n# @auth apikey header X-Key {{K}}\n\nquery A { a }\n')
-const gOut = gqlSync.parseGraphqlDocument('# @endpoint https://gql.test\n# @auth bearer {{TOK}}\n\nquery A { a }\n')
-const gMine = { ...gBase, query: 'query A { a b }', auth: { type: 'apikey', key: 'X-Key', value: '{{K}}', in: 'header' } }
-const gMerged = gqlSync.mergeGraphqlDocuments(gBase, gOut, gMine)
-assert.equal(gMerged.auth?.type, 'bearer')
-assert.equal(gMerged.query, 'query A { a b }')
+  const flowDoc = httpParser.parseHttpDocument('### Retry\n# @sleep 25ms\n# @retry 2 50ms\nGET https://a.test/z\n')
+  assert.equal(flowDoc.requests[0].sleepMs, 25)
+  assert.equal(flowDoc.requests[0].retryCount, 2)
+})
 
-assert.deepEqual(
-  llmStream.extractLlmDelta(JSON.stringify({ choices: [{ delta: { content: '', reasoning_content: 'ok' } }] })),
-  { provider: 'openai', text: 'ok', done: false }
-)
-assert.equal(jsonHl.extractJsonPaths('{"a-b":1}')[0].path, '$["a-b"]')
-assert.ok(!redaction.redactUrl('https://u:pw@api.test/?api_key=SECRET').includes('SECRET'))
-assert.ok(importers.importOpenApiToMockRoutes('openapi: 3.0.0\npaths:\n  /x/{id}:\n    get:\n      responses:\n        "200":\n          description: ok\n').length === 1)
+addUnitCheck('graphql-sync', () => {
+  const gBase = gqlSync.parseGraphqlDocument('# @endpoint https://gql.test\n# @auth apikey header X-Key {{K}}\n\nquery A { a }\n')
+  const gOut = gqlSync.parseGraphqlDocument('# @endpoint https://gql.test\n# @auth bearer {{TOK}}\n\nquery A { a }\n')
+  const gMine = { ...gBase, query: 'query A { a b }', auth: { type: 'apikey', key: 'X-Key', value: '{{K}}', in: 'header' } }
+  const gMerged = gqlSync.mergeGraphqlDocuments(gBase, gOut, gMine)
+  assert.equal(gMerged.auth?.type, 'bearer')
+  assert.equal(gMerged.query, 'query A { a b }')
+})
 
-const jar = new CookieJar()
-jar.storeFromSetCookie('https://api.test/a', ['s=1; Secure; Path=/'])
-assert.equal(jar.getCookieHeader('http://api.test/a'), null)
-assert.equal(jar.getCookieHeader('https://api.test/a'), 's=1')
+addUnitCheck('llm+redaction+jsonpath', () => {
+  assert.deepEqual(
+    llmStream.extractLlmDelta(JSON.stringify({ choices: [{ delta: { content: '', reasoning_content: 'ok' } }] })),
+    { provider: 'openai', text: 'ok', done: false }
+  )
+  assert.equal(jsonHl.extractJsonPaths('{"a-b":1}')[0].path, '$["a-b"]')
+  assert.ok(!redaction.redactUrl('https://u:pw@api.test/?api_key=SECRET').includes('SECRET'))
+})
 
-// v1.2 smoke: HAR, Insomnia, # @sleep/# @retry, Protobuf wire round-trip
-const harRes = importers.importHarArchive(
-  JSON.stringify({ log: { entries: [{ request: { method: 'GET', url: 'https://a.test/x', headers: [{ name: 'Cookie', value: 's=1' }] } }] } })
-)
-assert.equal(harRes.requests.length, 1)
-assert.equal(harRes.requests[0].headers.length, 0)
-const insRes = importers.importInsomniaExport(
-  JSON.stringify({ _type: 'export', resources: [{ _id: 'r1', _type: 'request', method: 'GET', url: 'https://a.test/y', headers: [] }] })
-)
-assert.equal(insRes.requests.length, 1)
-const flowDoc = httpParser.parseHttpDocument('### Retry\n# @sleep 25ms\n# @retry 2 50ms\nGET https://a.test/z\n')
-assert.equal(flowDoc.requests[0].sleepMs, 25)
-assert.equal(flowDoc.requests[0].retryCount, 2)
-const pSchema = protoParser.parseProtoSchema(protoParser.SAMPLE_GRPC_PROTO)
-const pBytes = protoParser.encodeProtoMessage(pSchema, 'HelloRequest', { name: 'CI', count: 2, tags: ['ok'] })
-assert.deepEqual(protoParser.decodeProtoMessage(pSchema, 'HelloRequest', pBytes), { name: 'CI', count: 2, tags: ['ok'] })
-console.log('PASS 4/5 CORE_UNITS (parser, sync, redaction, ci-export, llm, importers, proto, cookie-jar)')
+addUnitCheck('importers', () => {
+  assert.ok(importers.importOpenApiToMockRoutes('openapi: 3.0.0\npaths:\n  /x/{id}:\n    get:\n      responses:\n        "200":\n          description: ok\n').length === 1)
+  const harRes = importers.importHarArchive(
+    JSON.stringify({ log: { entries: [{ request: { method: 'GET', url: 'https://a.test/x', headers: [{ name: 'Cookie', value: 's=1' }] } }] } })
+  )
+  assert.equal(harRes.requests.length, 1)
+  assert.equal(harRes.requests[0].headers.length, 0)
+  const insRes = importers.importInsomniaExport(
+    JSON.stringify({ _type: 'export', resources: [{ _id: 'r1', _type: 'request', method: 'GET', url: 'https://a.test/y', headers: [] }] })
+  )
+  assert.equal(insRes.requests.length, 1)
+})
+
+addUnitCheck('cookie-jar', () => {
+  const jar = new CookieJar()
+  jar.storeFromSetCookie('https://api.test/a', ['s=1; Secure; Path=/'])
+  assert.equal(jar.getCookieHeader('http://api.test/a'), null)
+  assert.equal(jar.getCookieHeader('https://api.test/a'), 's=1')
+})
+
+addUnitCheck('proto-parser', () => {
+  const pSchema = protoParser.parseProtoSchema(protoParser.SAMPLE_GRPC_PROTO)
+  const pBytes = protoParser.encodeProtoMessage(pSchema, 'HelloRequest', { name: 'CI', count: 2, tags: ['ok'] })
+  assert.deepEqual(protoParser.decodeProtoMessage(pSchema, 'HelloRequest', pBytes), { name: 'CI', count: 2, tags: ['ok'] })
+})
+
+addUnitCheck('env-loader-security-and-scanners', async () => {
+  await withTempWorkspace(async (wsDir) => {
+    await withTempWorkspace(async (outsideDir) => {
+      // Expanded safeWriteWorkspaceFile extensions + containment
+      for (const ext of ['.json', '.xml', '.md', '.html', '.graphql', '.gql', '.http', '.rest', '.mjs', '.yml', '.yaml']) {
+        const rel = envLoader.safeWriteWorkspaceFile(wsDir, `exports/out${ext}`, `sample ${ext}`, true)
+        assert.equal(rel, `exports/out${ext}`)
+      }
+      // Disallowed extension falls back to .http
+      const fallback = envLoader.safeWriteWorkspaceFile(wsDir, 'exports/script.sh', '# safe', true)
+      assert.equal(fallback, 'exports/script.sh.http')
+      // Escape traversal & symlink/junction writes blocked
+      assert.throws(() => envLoader.safeWriteWorkspaceFile(wsDir, '../escape.json', '{}', true), /workspace/i)
+      assert.throws(() => envLoader.safeWriteWorkspaceFile(wsDir, '../escape.graphql', 'query A { a }', true), /workspace/i)
+      fs.writeFileSync(path.join(outsideDir, 'secret.proto'), 'syntax = "proto3";\n')
+      fs.writeFileSync(path.join(outsideDir, 'secret.graphql'), 'query Secret { id }\n')
+      const linkDir = path.join(wsDir, 'linked-out')
+      fs.symlinkSync(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+      assert.throws(() => envLoader.safeWriteWorkspaceFile(wsDir, 'linked-out/pwn.json', '{}', true), /symlink|workspace/i)
+      assert.equal(fs.existsSync(path.join(outsideDir, 'pwn.json')), false)
+
+      // scanWorkspaceProtoFiles: depth cap 6, IGNORED_DIRS, symlink exclusion, sorted, max 100
+      fs.mkdirSync(path.join(wsDir, 'node_modules', 'pkg'), { recursive: true })
+      fs.writeFileSync(path.join(wsDir, 'node_modules', 'pkg', 'ignored.proto'), 'syntax = "proto3";\n')
+      fs.mkdirSync(path.join(wsDir, '.hidden'), { recursive: true })
+      fs.writeFileSync(path.join(wsDir, '.hidden', 'ignored.proto'), 'syntax = "proto3";\n')
+      const depth6Dir = path.join(wsDir, 'd1', 'd2', 'd3', 'd4', 'd5', 'd6')
+      const depth7Dir = path.join(depth6Dir, 'd7')
+      fs.mkdirSync(depth7Dir, { recursive: true })
+      fs.writeFileSync(path.join(wsDir, 'z.proto'), 'syntax = "proto3";\n')
+      fs.writeFileSync(path.join(depth6Dir, 'ok6.proto'), 'syntax = "proto3";\n')
+      fs.writeFileSync(path.join(depth7Dir, 'too-deep.proto'), 'syntax = "proto3";\n')
+
+      const protos = envLoader.scanWorkspaceProtoFiles(wsDir)
+      assert.deepEqual(
+        protos.map((p) => p.relativePath),
+        ['d1/d2/d3/d4/d5/d6/ok6.proto', 'z.proto']
+      )
+      assert.equal(protos[0].name, 'ok6.proto')
+      assert.ok(path.isAbsolute(protos[0].fullPath))
+
+      // scanWorkspaceGraphqlFiles: .graphql + .gql, named op extraction, comment/string/SDL safety
+      fs.writeFileSync(path.join(wsDir, 'node_modules', 'pkg', 'ignored.graphql'), 'query Ignored { id }\n')
+      fs.writeFileSync(path.join(depth7Dir, 'too-deep.gql'), 'query TooDeep { id }\n')
+      fs.writeFileSync(
+        path.join(wsDir, 'ops.graphql'),
+        [
+          '# @endpoint https://api.test/graphql',
+          '# query CommentedOut { id }',
+          '"""',
+          'mutation InsideBlockString { id }',
+          '"""',
+          'schema { query: Query mutation: Mutation }',
+          'type Query { query: String }',
+          'query GetUser($id: ID! = "subscription FakeInString { id }") {',
+          '  user(id: $id) { id }',
+          '}',
+          'mutation UpdateUser($name: String!) @auth { updateUser(name: $name) { id } }',
+          'subscription OnTick { tick }',
+          'query ($anon: ID) { node(id: $anon) { id } }',
+          '{ shorthand { id } }'
+        ].join('\n')
+      )
+      fs.writeFileSync(path.join(depth6Dir, 'sub.gql'), 'subscription LiveFeed @live { feed }\n')
+
+      const gqlFiles = envLoader.scanWorkspaceGraphqlFiles(wsDir)
+      const rels = gqlFiles.map((g) => g.relativePath)
+      assert.deepEqual(rels, [
+        'd1/d2/d3/d4/d5/d6/sub.gql',
+        'exports/out.gql',
+        'exports/out.graphql',
+        'ops.graphql'
+      ])
+      const opsEntry = gqlFiles.find((g) => g.relativePath === 'ops.graphql')
+      assert.deepEqual(opsEntry.operations, [
+        { name: 'GetUser', kind: 'query' },
+        { name: 'UpdateUser', kind: 'mutation' },
+        { name: 'OnTick', kind: 'subscription' }
+      ])
+      const subEntry = gqlFiles.find((g) => g.relativePath === 'd1/d2/d3/d4/d5/d6/sub.gql')
+      assert.deepEqual(subEntry.operations, [{ name: 'LiveFeed', kind: 'subscription' }])
+
+      // Max 100 cap check for both scanners
+      const bulkDir = path.join(wsDir, 'bulk')
+      fs.mkdirSync(bulkDir, { recursive: true })
+      for (let i = 0; i < 105; i++) {
+        const tag = String(i).padStart(3, '0')
+        fs.writeFileSync(path.join(bulkDir, `p${tag}.proto`), 'syntax = "proto3";\n')
+        fs.writeFileSync(path.join(bulkDir, `q${tag}.graphql`), `query Q${tag} { id }\n`)
+      }
+      assert.equal(envLoader.scanWorkspaceProtoFiles(wsDir).length, 100)
+      assert.equal(envLoader.scanWorkspaceGraphqlFiles(wsDir).length, 100)
+    }, 'api-studio-ci-outside-')
+  }, 'api-studio-ci-ws-unit-')
+})
+
+addUnitCheck('auth-signer-core', () => {
+  // AWS SigV4: S3 single-encode vs non-S3 double-encode, UNSIGNED-PAYLOAD, stale strip
+  const fixedDate = new Date('2026-01-15T12:34:56.000Z')
+  const s3Res = authSigner.signAwsSigV4({
+    method: 'PUT',
+    url: 'https://s3.us-east-1.amazonaws.com/bkt/a%20b/f+1.txt?z=2&a=1',
+    headers: { Authorization: 'Bearer STALE', 'X-Amz-Date': '19990101T000000Z' },
+    body: 'payload',
+    date: fixedDate,
+    config: {
+      accessKeyId: 'AKIAEXAMPLE',
+      secretAccessKey: 'SECRETEXAMPLE',
+      sessionToken: 'SESS1',
+      region: 'us-east-1',
+      service: 's3',
+      unsignedPayload: true
+    }
+  })
+  assert.equal(s3Res.payloadHash, 'UNSIGNED-PAYLOAD')
+  assert.equal(s3Res.headers['X-Amz-Date'], '20260115T123456Z')
+  assert.equal(s3Res.headers['X-Amz-Security-Token'], 'SESS1')
+  assert.ok(s3Res.authorization.startsWith('AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20260115/us-east-1/s3/aws4_request'))
+
+  const nonS3Res = authSigner.signAwsSigV4({
+    method: 'GET',
+    url: 'https://api.us-east-1.amazonaws.com/v1//a%20b',
+    date: fixedDate,
+    config: { accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'SECRETEXAMPLE', region: 'us-east-1', service: 'execute-api' }
+  })
+  assert.equal(nonS3Res.payloadHash, authSigner.sha256Hex(''))
+  assert.notEqual(nonS3Res.authorization, s3Res.authorization)
+
+  // HTTP Digest RFC 7616: multi-scheme + quoted comma preference for SHA-256 + MD5/SHA-256 headers
+  const ch = authSigner.parseDigestChallenge(
+    'Basic realm="x", Digest realm="r, \\"q\\"", nonce="n1", algorithm=MD5, qop="auth", Digest realm="r, \\"q\\"", nonce="n2", algorithm=SHA-256, qop="auth, auth-int", stale=true'
+  )
+  assert.ok(ch)
+  assert.equal(ch.algorithm, 'SHA-256')
+  assert.equal(ch.nonce, 'n2')
+  assert.equal(ch.stale, true)
+  const digSha = authSigner.buildDigestAuthHeader({
+    username: 'alice',
+    password: 'pw',
+    method: 'GET',
+    uri: '/items?a=1',
+    challenge: ch,
+    cnonce: 'fixedcnonce'
+  })
+  assert.ok(digSha.startsWith('Digest ') && digSha.includes('algorithm=SHA-256') && digSha.includes('qop=auth'))
+  const digMd5 = authSigner.buildDigestAuthHeader({
+    username: 'alice',
+    password: 'pw',
+    method: 'GET',
+    uri: '/items',
+    challenge: { realm: 'r', nonce: 'n1', algorithm: 'MD5', qop: ['auth'] },
+    cnonce: 'fixedcnonce'
+  })
+  assert.ok(digMd5.startsWith('Digest ') && digMd5.includes('algorithm=MD5'))
+
+  // OAuth 1.0a HMAC-SHA1 & HMAC-SHA256 with form body merge
+  for (const sigMethod of ['HMAC-SHA1', 'HMAC-SHA256']) {
+    const o1 = authSigner.signOAuth1Header({
+      method: 'POST',
+      url: 'https://api.test/v1/items?a=1',
+      contentType: 'application/x-www-form-urlencoded',
+      body: 'b=two%20words',
+      nonce: 'n123',
+      timestamp: '1700000000',
+      config: {
+        consumerKey: 'ck',
+        consumerSecret: 'cs',
+        token: 'tk',
+        tokenSecret: 'ts',
+        signatureMethod: sigMethod
+      }
+    })
+    assert.ok(o1.startsWith('OAuth ') && o1.includes(`oauth_signature_method="${sigMethod}"`) && o1.includes('oauth_signature="'))
+  }
+
+  // JWT HS256 / RS256 / ES256 (IEEE P1363 64-byte sig) + decode + alg:"none" rejected
+  const hs = authSigner.signJwtToken({
+    algorithm: 'HS256',
+    payload: { sub: 'ci-user' },
+    header: { alg: 'none' },
+    secret: 'ci-secret',
+    expiresInSec: 300
+  })
+  assert.equal(hs.header.alg, 'HS256')
+  assert.equal(authSigner.decodeJwtToken(`Bearer ${hs.token}`).payload.sub, 'ci-user')
+
+  const rsa = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 })
+  const rs = authSigner.signJwtToken({
+    algorithm: 'RS256',
+    payload: { sub: 'ci-rsa' },
+    secret: rsa.privateKey.export({ type: 'pkcs8', format: 'pem' })
+  })
+  const [rh, rp, rsig] = rs.token.split('.')
+  assert.equal(crypto.verify('sha256', Buffer.from(`${rh}.${rp}`), rsa.publicKey, Buffer.from(rsig, 'base64url')), true)
+
+  const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const es = authSigner.signJwtToken({
+    algorithm: 'ES256',
+    payload: { sub: 'ci-ec' },
+    secret: ec.privateKey.export({ type: 'pkcs8', format: 'pem' })
+  })
+  const [eh, ep, esig] = es.token.split('.')
+  const esSigBuf = Buffer.from(esig, 'base64url')
+  assert.equal(esSigBuf.byteLength, 64)
+  assert.equal(
+    crypto.verify('sha256', Buffer.from(`${eh}.${ep}`), { key: ec.publicKey, dsaEncoding: 'ieee-p1363' }, esSigBuf),
+    true
+  )
+  assert.throws(
+    () => authSigner.signJwtToken({ algorithm: 'none', payload: { sub: 'bad' }, secret: 'x' }),
+    /Unsupported JWT algorithm/i
+  )
+})
+
+addUnitCheck('script-runner-security', () => {
+  const baseReq = { method: 'POST', url: 'https://api.test/v1', headers: {}, body: '{"a":1}' }
+
+  // Default disabled gate
+  const disabled = scriptRunner.runPreScript("env.set('x', '1')", baseReq, { allowScripts: false, vars: {} })
+  assert.equal(disabled.ok, false)
+  assert.ok(/allowScripts: false/i.test(disabled.error || ''))
+
+  // Enabled pre/post mutations, assertions, and secret masking in console logs
+  const pre = scriptRunner.runPreScript(
+    "req.headers['X-Sig'] = crypto.hmacSha256(env.get('SEC'), req.body); env.set('k', 'v'); console.log('val:', env.get('SEC')); assert(true, 'ok')",
+    baseReq,
+    { allowScripts: true, vars: { SEC: 'CI_SECRET_999999' }, secretValues: ['CI_SECRET_999999'] }
+  )
+  assert.equal(pre.ok, true)
+  assert.equal(pre.mutatedVars.k, 'v')
+  assert.equal(pre.mutatedReq?.headers['X-Sig'], crypto.createHmac('sha256', 'CI_SECRET_999999').update('{"a":1}').digest('hex'))
+  assert.ok(pre.logs[0]?.message.includes('[REDACTED]') && !pre.logs[0]?.message.includes('CI_SECRET_999999'))
+
+  const post = scriptRunner.runPostScript(
+    "const j = res.json(); assert.equal(j.ok, true, 'ok'); env.set('id', j.id)",
+    baseReq,
+    { status: 200, statusText: 'OK', ok: true, url: 'https://api.test/v1', headers: {}, body: '{"ok":true,"id":"9"}' },
+    { allowScripts: true, vars: {} }
+  )
+  assert.equal(post.ok, true)
+  assert.equal(post.mutatedVars.id, '9')
+  assert.equal(post.assertions[0]?.passed, true)
+
+  // Timeout (sync loop + microtask starvation) & escape blocks
+  const timedOut = scriptRunner.runPreScript('while (true) {}', baseReq, { allowScripts: true, vars: {}, timeoutMs: 100 })
+  assert.equal(timedOut.ok, false)
+  const microTimedOut = scriptRunner.runPreScript(
+    'function spin(){ Promise.resolve().then(spin); } spin();',
+    baseReq,
+    { allowScripts: true, vars: {}, timeoutMs: 100 }
+  )
+  assert.equal(microTimedOut.ok, false)
+  for (const escapeCode of [
+    "({}).constructor.constructor('return process')()",
+    "env.get.constructor.constructor('return process')()",
+    "eval('1+1')",
+    "new Function('return 1')()",
+    'new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))',
+    "throw new Proxy({}, { get() { while (true) {} } })",
+    "req.headers['X-Bad'] = 'a\\r\\nb'"
+  ]) {
+    const res = scriptRunner.runPreScript(escapeCode, baseReq, { allowScripts: true, vars: {}, timeoutMs: 100 })
+    assert.equal(res.ok, false, `Expected sandbox block for: ${escapeCode}`)
+  }
+})
+
+addUnitCheck('milestone-a-parser-redaction-ci-scrub', () => {
+  const doc = httpParser.parseHttpDocument(`# @auth-default aws-sigv4 {"accessKeyId":"AKIA_CI_RAW","secretAccessKey":"AWS_CI_SECRET_99","sessionToken":"AWS_CI_SESS_99","region":"us-east-1","service":"s3"}
+
+### Inherited
+# @path id = 42
+# @pre-script
+env.set('p', '1')
+# @end-script
+# @post-script
+assert.equal(res.status, 200)
+# @end-script
+GET https://api.test/items/:id
+
+### OptOut Binary
+# @auth none
+POST https://api.test/blob
+
+< ./payload.bin
+
+### Digest Req
+# @auth digest {"username":"u","password":"DIGEST_CI_RAW_99","algorithm":"SHA-256"}
+GET https://api.test/digest
+
+### OAuth1 Req
+# @auth oauth1 {"consumerKey":"ck","consumerSecret":"O1_CS_CI_RAW_99","token":"O1_TK_CI_RAW_99","tokenSecret":"O1_TS_CI_RAW_99"}
+GET https://api.test/o1
+
+### Device Req
+# @auth oauth2 {"deviceAuthUrl":"https://auth.test/dev","tokenUrl":"https://auth.test/tok","grantType":"device_code","clientId":"cli","clientSecret":"DEV_CS_CI_RAW_99"}
+GET https://api.test/dev
+`)
+  assert.equal(doc.defaultAuth?.type, 'aws-sigv4')
+  assert.equal(doc.requests[0].auth.type, 'inherit')
+  assert.equal(httpParser.resolveEffectiveAuth(doc.requests[0].auth, doc.defaultAuth).type, 'aws-sigv4')
+  assert.equal(doc.requests[1].auth.type, 'none')
+  assert.equal(doc.requests[1].bodyKind, 'binary')
+  assert.equal(doc.requests[1].binaryFilePath, './payload.bin')
+  assert.equal(httpParser.applyPathParams(doc.requests[0].url, doc.requests[0].pathParams), 'https://api.test/items/42')
+
+  // Round-trip + 3-way merge defaultAuth preservation
+  const rt = httpParser.parseHttpDocument(httpParser.serializeHttpDocument(doc))
+  assert.deepEqual(rt.defaultAuth, doc.defaultAuth)
+  assert.equal(rt.requests[0].preScript, "env.set('p', '1')")
+  assert.equal(rt.requests[0].postScript, 'assert.equal(res.status, 200)')
+  const mine = structuredClone(rt)
+  mine.defaultAuth = { type: 'bearer', token: '{{NEW_TOK}}' }
+  const merged = httpParser.mergeHttpDocuments(rt, rt, mine)
+  assert.deepEqual(merged.defaultAuth, { type: 'bearer', token: '{{NEW_TOK}}' })
+
+  // CI scrubbing strips all literal AWS/Digest/OAuth1/Device secrets
+  const ciMjs = ciExport.generateCiTestScript(doc)
+  for (const s of ['AKIA_CI_RAW', 'AWS_CI_SECRET_99', 'AWS_CI_SESS_99', 'DIGEST_CI_RAW_99', 'O1_CS_CI_RAW_99', 'O1_TK_CI_RAW_99', 'O1_TS_CI_RAW_99', 'DEV_CS_CI_RAW_99']) {
+    assert.ok(!ciMjs.includes(s), `CI script leaked ${s}`)
+  }
+  assert.ok(ciMjs.includes('{{OAUTH_ACCESS_TOKEN}}'))
+
+  // Redaction of sentWire & scriptResult
+  const wire = redaction.redactSentWire({
+    method: 'GET',
+    url: 'https://api.test/x?x-amz-signature=RAW_SIG',
+    headers: { Authorization: 'Digest username="a", response="abc"' },
+    bodyPreview: 'oauth_signature=RAW_O1_SIG',
+    bodyBytes: 26
+  })
+  assert.equal(wire.headers.Authorization, 'Digest [REDACTED]')
+  assert.ok(!wire.url.includes('RAW_SIG') && !wire.bodyPreview.includes('RAW_O1_SIG'))
+})
+
+// Future Milestone A/B/C pure-Node unit & security sub-checks can be added above via addUnitCheck(name, fn)
+const passedUnits = await runRegisteredUnitChecks()
+console.log(`PASS 4/5 CORE_UNITS (${passedUnits.length} checks: ${passedUnits.join(', ')})`)
 
 // 5. Live loopback HTTP runner + mock server + workspace write containment check
 const wh = new WebhookCatcherServer(() => undefined, () => undefined)
