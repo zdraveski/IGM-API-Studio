@@ -414,17 +414,17 @@ async function sendQuery(): Promise<void> {
     epInpEl?.focus()
     return
   }
-  let variables: unknown = undefined
   const trimmed = (gqlDoc.variables || '').trim()
   if (trimmed && trimmed !== '{}') {
     try {
-      variables = JSON.parse(trimmed)
+      JSON.parse(trimmed)
     } catch {
       showToast('Variables must be valid JSON before sending.', 'err')
       return
     }
   }
 
+  pickedGqlLeaf = null
   sending = true
   activeAbort = new AbortController()
   narrowPane = 'response'
@@ -848,7 +848,7 @@ function renderLeftPane(): void {
           : t === 'basic'
             ? { type: 'basic', username: '', password: '' }
             : t === 'apikey'
-              ? { type: 'apikey', key: 'X-API-Key', value: '{{API_KEY}}', in: 'header' }
+              ? { type: 'apikey', in: 'header', key: 'X-API-Key', value: '{{API_KEY}}' }
               : { type: 'none' }
       commit({ ...gqlDoc, auth: nextAuth })
       renderLeftPane()
@@ -1000,9 +1000,9 @@ function renderLeftPane(): void {
             ...gqlDoc,
             auth: {
               type: 'apikey',
+              in: loc.value === 'query' ? 'query' : 'header',
               key: k.value,
-              value: valOverride ?? pw.input.value,
-              in: loc.value === 'query' ? 'query' : 'header'
+              value: valOverride ?? pw.input.value
             }
           },
           true,

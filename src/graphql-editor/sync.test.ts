@@ -1,5 +1,6 @@
 import { assert, mockEditorHost, test } from 'orca/testing'
 import {
+  mergeGraphqlDocuments,
   parseGraphqlDocument,
   serializeGraphqlDocument,
   startGraphqlEditorSession
@@ -57,7 +58,6 @@ test('persists # @variables directive and 3-way merges local variable edits with
   session.dispose()
   host.dispose()
 })
-
 
 test('parses directives after leading comments and preserves disabled headers losslessly', () => {
   const src = `# Leading file description\n# @endpoint https://api.example.com/graphql\n# @header Authorization: Bearer {{TOKEN}}\n# @header-disabled X-Debug: 1\n\nquery Ping {\n  __typename\n}\n`
@@ -126,4 +126,75 @@ test('round-trips # @auth bearer, basic, and apikey directives and 3-way merges 
 
   session.dispose()
   host.dispose()
+})
+
+test('preserves colons/spaces in Basic passwords, round-trips apikey query, and merges auth canonically regardless of key order', () => {
+  // 1. Non-templated Basic password with colon and internal/trailing spaces
+  const basicSrc = serializeGraphqlDocument({
+    endpoint: 'https://gql.test/v1',
+    headers: [],
+    auth: { type: 'basic', username: 'alice', password: 'p:a ss word ' },
+    variables: '{}',
+    query: 'query Ping { __typename }'
+  })
+  const basicReparsed = parseGraphqlDocument(basicSrc)
+  assert.deepEqual(basicReparsed.auth, {
+    type: 'basic',
+    username: 'alice',
+    password: 'p:a ss word '
+  })
+
+  // 2. Templated Basic auth & apikey query round-trip
+  const tplBasic = parseGraphqlDocument(
+    serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v1',
+      headers: [],
+      auth: { type: 'basic', username: '{{USER}}', password: '{{PASS}}:v2' },
+      variables: '{}',
+      query: 'query Ping { __typename }'
+    })
+  )
+  assert.deepEqual(tplBasic.auth, {
+    type: 'basic',
+    username: '{{USER}}',
+    password: '{{PASS}}:v2'
+  })
+
+  const qKey = parseGraphqlDocument(
+    serializeGraphqlDocument({
+      endpoint: 'https://gql.test/v1',
+      headers: [],
+      auth: { type: 'apikey', in: 'query', key: 'api_key', value: '{{KEY}}' },
+      variables: '{}',
+      query: 'query Ping { __typename }'
+    })
+  )
+  assert.deepEqual(qKey.auth, {
+    type: 'apikey',
+    in: 'query',
+    key: 'api_key',
+    value: '{{KEY}}'
+  })
+
+  // 3. Canonical auth comparison: different JS property order in mine.auth must NOT clobber outside.auth
+  const base = parseGraphqlDocument(
+    `# @endpoint https://gql.test/v1\n# @auth apikey header X-Key {{K1}}\n\nquery Ping { __typename }\n`
+  )
+  const outside = parseGraphqlDocument(
+    `# @endpoint https://gql.test/v1\n# @auth bearer {{AGENT_TOKEN}}\n\nquery Ping { __typename }\n`
+  )
+  const mine = {
+    ...base,
+    auth: { type: 'apikey' as const, key: 'X-Key', value: '{{K1}}', in: 'header' as const }
+  }
+  const merged = mergeGraphqlDocuments(base, outside, mine)
+  assert.deepEqual(merged.auth, { type: 'bearer', token: '{{AGENT_TOKEN}}' })
+
+  // 4. Conflicting auth edit: local edit wins over outside edit
+  const mineChanged = {
+    ...base,
+    auth: { type: 'bearer' as const, token: '{{MY_TOKEN}}' }
+  }
+  const conflictMerged = mergeGraphqlDocuments(base, outside, mineChanged)
+  assert.deepEqual(conflictMerged.auth, { type: 'bearer', token: '{{MY_TOKEN}}' })
 })

@@ -68,11 +68,21 @@ export function extractJsonPaths(text: string, maxPaths = 200): JsonPathLeaf[] {
   return out
 }
 
+const MAX_INTERACTIVE_DEPTH = 32
+const MAX_INTERACTIVE_LEAVES = 1500
+const delegatedPickers = new WeakMap<HTMLElement, { handler: (e: MouseEvent) => void }>()
+const leafByButton = new WeakMap<HTMLButtonElement, JsonPathLeaf>()
+
 export function renderHighlightedJson(
   container: HTMLElement,
   text: string,
   onPickLeaf?: (leaf: JsonPathLeaf) => void
 ): void {
+  const prevDelegate = delegatedPickers.get(container)
+  if (prevDelegate) {
+    container.removeEventListener('click', prevDelegate.handler)
+    delegatedPickers.delete(container)
+  }
   container.textContent = ''
   if (!text) {
     container.textContent = '(empty body)'
@@ -90,9 +100,21 @@ export function renderHighlightedJson(
       const parsed = JSON.parse(trimmed) as unknown
       const frag = document.createDocumentFragment()
       const indent = (lvl: number) => '  '.repeat(lvl)
+      let leafCount = 0
+      let exceededCap = false
 
       const renderNode = (node: unknown, curPath: string, level: number) => {
+        if (exceededCap) return
+        if (level > MAX_INTERACTIVE_DEPTH) {
+          exceededCap = true
+          return
+        }
         if (node === null || typeof node !== 'object') {
+          leafCount += 1
+          if (leafCount > MAX_INTERACTIVE_LEAVES) {
+            exceededCap = true
+            return
+          }
           const btn = document.createElement('button')
           btn.type = 'button'
           btn.className = `json-pick ${
@@ -107,13 +129,11 @@ export function renderHighlightedJson(
           btn.textContent = JSON.stringify(node)
           btn.title = `Click to assert or capture ${curPath}`
           btn.setAttribute('aria-label', `Select ${curPath} (${formatLeafValue(node)})`)
-          btn.addEventListener('click', () => {
-            onPickLeaf({
-              path: curPath,
-              value: node,
-              suggestedVar: suggestVarName(curPath),
-              displayValue: formatLeafValue(node)
-            })
+          leafByButton.set(btn, {
+            path: curPath,
+            value: node,
+            suggestedVar: suggestVarName(curPath),
+            displayValue: formatLeafValue(node)
           })
           frag.append(btn)
           return
@@ -124,11 +144,12 @@ export function renderHighlightedJson(
             return
           }
           frag.append(document.createTextNode('[\n'))
-          node.forEach((item, i) => {
+          for (let i = 0; i < node.length; i++) {
             frag.append(document.createTextNode(indent(level + 1)))
-            renderNode(item, `${curPath}[${i}]`, level + 1)
+            renderNode(node[i], `${curPath}[${i}]`, level + 1)
+            if (exceededCap) return
             frag.append(document.createTextNode(i < node.length - 1 ? ',\n' : '\n'))
-          })
+          }
           frag.append(document.createTextNode(`${indent(level)}]`))
           return
         }
@@ -138,7 +159,8 @@ export function renderHighlightedJson(
           return
         }
         frag.append(document.createTextNode('{\n'))
-        entries.forEach(([k, v], i) => {
+        for (let i = 0; i < entries.length; i++) {
+          const [k, v] = entries[i]
           frag.append(document.createTextNode(indent(level + 1)))
           const kSpan = document.createElement('span')
           kSpan.className = 'tok-key'
@@ -148,14 +170,26 @@ export function renderHighlightedJson(
             ? `${curPath}.${k}`
             : `${curPath}[${JSON.stringify(k)}]`
           renderNode(v, nextPath, level + 1)
+          if (exceededCap) return
           frag.append(document.createTextNode(i < entries.length - 1 ? ',\n' : '\n'))
-        })
+        }
         frag.append(document.createTextNode(`${indent(level)}}`))
       }
 
       renderNode(parsed, '$', 0)
-      container.append(frag)
-      return
+      if (!exceededCap) {
+        const handler = (e: MouseEvent) => {
+          const target = e.target as HTMLElement | null
+          const btn = target?.closest?.('button.json-pick') as HTMLButtonElement | null
+          if (!btn || !container.contains(btn)) return
+          const leaf = leafByButton.get(btn)
+          if (leaf) onPickLeaf(leaf)
+        }
+        container.addEventListener('click', handler)
+        delegatedPickers.set(container, { handler })
+        container.append(frag)
+        return
+      }
     } catch {
       // fall through to tokenizer
     }

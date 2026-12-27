@@ -1,9 +1,104 @@
 import { endpointContractKey } from './contract-diff'
-import type { GoldenSnapshot, HttpDocument } from './types'
+import { SENSITIVE_HEADER_RE, SENSITIVE_JSON_KEY_RE, SENSITIVE_PARAM_RE } from './redaction'
+import type { AuthConfig, GoldenSnapshot, HttpDocument } from './types'
+
+function toEnvPlaceholder(prefix: string, name: string): string {
+  const clean = name
+    .replace(/[^A-Za-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toUpperCase()
+  return `{{${prefix}${clean ? `_${clean}` : ''}}}`
+}
+
+function scrubIfLiteralSecret(val: string, placeholder: string): string {
+  const trimmed = (val || '').trim()
+  if (!trimmed || trimmed.includes('{{')) return val
+  return placeholder
+}
+
+function scrubAuthForCi(auth: AuthConfig): AuthConfig {
+  if (auth.type === 'bearer') {
+    return {
+      type: 'bearer',
+      token: scrubIfLiteralSecret(auth.token, '{{API_TOKEN}}')
+    }
+  }
+  if (auth.type === 'basic') {
+    return {
+      type: 'basic',
+      username: auth.username,
+      password: scrubIfLiteralSecret(auth.password, '{{API_PASSWORD}}')
+    }
+  }
+  if (auth.type === 'apikey') {
+    return {
+      type: 'apikey',
+      in: auth.in,
+      key: auth.key,
+      value: scrubIfLiteralSecret(auth.value, toEnvPlaceholder('API_KEY', auth.key))
+    }
+  }
+  if (auth.type === 'oauth2') {
+    return {
+      type: 'oauth2',
+      tokenUrl: auth.tokenUrl,
+      grantType: auth.grantType,
+      clientId: auth.clientId,
+      clientSecret: scrubIfLiteralSecret(auth.clientSecret, '{{OAUTH_CLIENT_SECRET}}'),
+      ...(auth.refreshToken
+        ? { refreshToken: scrubIfLiteralSecret(auth.refreshToken, '{{OAUTH_REFRESH_TOKEN}}') }
+        : {}),
+      ...(auth.scope ? { scope: auth.scope } : {}),
+      ...(auth.audience ? { audience: auth.audience } : {})
+    }
+  }
+  return auth
+}
+
+function scrubUrlForCi(rawUrl: string): string {
+  if (!rawUrl) return rawUrl
+  let out = rawUrl.replace(/(:\/\/)([^/@\s]+)(@)/g, (full, p1: string, userinfo: string, p3: string) => {
+    if (userinfo.includes('{{')) return full
+    const sep = userinfo.indexOf(':')
+    if (sep >= 0) {
+      const user = userinfo.slice(0, sep)
+      const pass = userinfo.slice(sep + 1)
+      return pass ? `${p1}${user}:{{URL_PASSWORD}}${p3}` : `${p1}{{URL_TOKEN}}:${p3}`
+    }
+    return `${p1}{{URL_TOKEN}}${p3}`
+  })
+  const qIdx = out.indexOf('?')
+  if (qIdx >= 0) {
+    const hashIdx = out.indexOf('#', qIdx)
+    const before = out.slice(0, qIdx)
+    const query = hashIdx >= 0 ? out.slice(qIdx + 1, hashIdx) : out.slice(qIdx + 1)
+    const hash = hashIdx >= 0 ? out.slice(hashIdx) : ''
+    const nextParts = query.split('&').map((part) => {
+      const eq = part.indexOf('=')
+      if (eq <= 0) return part
+      const k = part.slice(0, eq)
+      const v = part.slice(eq + 1)
+      if (!v || v.includes('{{')) return part
+      let decodedKey = k
+      try {
+        decodedKey = decodeURIComponent(k)
+      } catch {
+        // keep raw
+      }
+      if (SENSITIVE_PARAM_RE.test(decodedKey)) {
+        return `${k}=${toEnvPlaceholder('PARAM', decodedKey)}`
+      }
+      return part
+    })
+    out = `${before}?${nextParts.join('&')}${hash}`
+  }
+  return out
+}
 
 /**
  * Generates a standalone, zero-dependency Node.js test suite (`node --test api-studio.test.mjs`)
  * from an API Studio .http document + optional pinned Golden Contract snapshots.
+ * Literal credentials are scrubbed to `{{ENV_VAR}}` placeholders read from `process.env`.
  */
 export function generateCiTestScript(
   doc: HttpDocument,
@@ -18,7 +113,7 @@ export function generateCiTestScript(
   // Strip sensitive default values so generated CI tests pull secrets from process.env
   const safeInitialVars: Record<string, string> = {}
   for (const [k, v] of Object.entries({ ...initialEnvVars, ...fileVars })) {
-    if (/(secret|token|key|pass|auth)/i.test(k)) continue
+    if (SENSITIVE_JSON_KEY_RE.test(k) || SENSITIVE_HEADER_RE.test(k)) continue
     safeInitialVars[k] = v
   }
 
@@ -29,12 +124,21 @@ export function generateCiTestScript(
 
   const requestsSpec = doc.requests.map((r) => {
     const key = endpointContractKey(r.method, r.url)
+    const safeHeaders = r.headers
+      .filter((h) => h.enabled && h.key.trim())
+      .map((h) => {
+        if (!SENSITIVE_HEADER_RE.test(h.key.trim()) || h.value.includes('{{')) return h
+        if (h.key.trim().toLowerCase() === 'authorization' && /^Bearer\s+/i.test(h.value.trim())) {
+          return { ...h, value: 'Bearer {{API_TOKEN}}' }
+        }
+        return { ...h, value: toEnvPlaceholder('HEADER', h.key.trim()) }
+      })
     return {
       name: r.name || `${r.method} ${r.url}`,
       method: r.method,
-      url: r.url,
-      headers: r.headers.filter((h) => h.enabled && h.key.trim()),
-      auth: r.auth,
+      url: scrubUrlForCi(r.url),
+      headers: safeHeaders,
+      auth: scrubAuthForCi(r.auth),
       bodyKind: r.bodyKind || 'raw',
       body: r.body,
       formFields: r.formFields || [],
@@ -58,48 +162,91 @@ const runtimeVars = { ...BASE_VARS }
 for (const [k, v] of Object.entries(process.env)) {
   if (typeof v === 'string') runtimeVars[k] = v
 }
+const oauthCache = new Map()
 
-function resolveTemplate(input) {
-  if (!input || !input.includes('{{')) return input
-  return input.replace(/\\{\\{\\s*([^}]+?)\\s*\\}\\}/g, (full, expr) => {
-    const t = expr.trim()
-    if (t === '$timestamp') return String(Math.floor(Date.now() / 1000))
-    if (t === '$isoTimestamp') return new Date().toISOString()
-    if (t === '$guid' || t === '$uuid') return crypto.randomUUID()
-    if (t.startsWith('$randomInt')) {
-      const p = t.split(/\\s+/)
-      const min = p.length >= 3 ? Number(p[1]) : 0
-      const max = p.length >= 3 ? Number(p[2]) : 1000
+function evalTemplateExpr(full, expr, depth) {
+  const t = expr.trim()
+  if (t === '$timestamp') return String(Math.floor(Date.now() / 1000))
+  if (t === '$isoTimestamp') return new Date().toISOString()
+  if (t === '$guid' || t === '$uuid') return crypto.randomUUID()
+  if (t.startsWith('$randomInt')) {
+    const p = t.split(/\\s+/)
+    const min = p.length >= 3 ? Number(p[1]) : 0
+    const max = p.length >= 3 ? Number(p[2]) : 1000
+    if (Number.isFinite(min) && Number.isFinite(max) && max >= min) {
       return String(Math.floor(Math.random() * (max - min + 1)) + min)
     }
-    if (t.startsWith('$base64 ')) return Buffer.from(resolveTemplate(t.slice(8)), 'utf8').toString('base64')
-    if (t.startsWith('$env ')) {
-      const name = t.slice(5).trim()
-      return Object.prototype.hasOwnProperty.call(runtimeVars, name) ? runtimeVars[name] : full
+    return String(Math.floor(Math.random() * 1000))
+  }
+  if (t.startsWith('$base64 ')) {
+    return Buffer.from(resolveTemplate(t.slice(8), depth + 1), 'utf8').toString('base64')
+  }
+  if (t.startsWith('$env ')) {
+    const name = t.slice(5).trim()
+    return Object.prototype.hasOwnProperty.call(runtimeVars, name) ? runtimeVars[name] : full
+  }
+  if (t.startsWith('$hmac ')) {
+    const m = t.match(/^\\$hmac\\s+(sha256|sha512|sha1)\\s+(\\S+)\\s+([\\s\\S]+)$/i)
+    if (m) {
+      const alg = m[1].toLowerCase()
+      const sk = m[2].trim()
+      const secret = Object.prototype.hasOwnProperty.call(runtimeVars, sk) ? runtimeVars[sk] : sk
+      const data = resolveTemplate(m[3].trim(), depth + 1)
+      return crypto.createHmac(alg, secret).update(data, 'utf8').digest('hex')
     }
-    if (t.startsWith('$hmac ')) {
-      const m = t.match(/^\\$hmac\\s+(sha256|sha512|sha1)\\s+(\\S+)\\s+([\\s\\S]+)$/i)
-      if (m) {
-        const alg = m[1].toLowerCase()
-        const sk = m[2].trim()
-        const secret = Object.prototype.hasOwnProperty.call(runtimeVars, sk) ? runtimeVars[sk] : sk
-        const data = resolveTemplate(m[3].trim())
-        return crypto.createHmac(alg, secret).update(data, 'utf8').digest('hex')
+  }
+  return Object.prototype.hasOwnProperty.call(runtimeVars, t) ? runtimeVars[t] : full
+}
+
+function resolveTemplate(input, depth = 0) {
+  if (!input || !input.includes('{{') || depth > 5) return input
+  let out = ''
+  let i = 0
+  while (i < input.length) {
+    const open = input.indexOf('{{', i)
+    if (open === -1) {
+      out += input.slice(i)
+      break
+    }
+    out += input.slice(i, open)
+    let nest = 1
+    let j = open + 2
+    while (j < input.length && nest > 0) {
+      if (input[j] === '{' && input[j + 1] === '{') {
+        nest += 1
+        j += 2
+      } else if (input[j] === '}' && input[j + 1] === '}') {
+        nest -= 1
+        j += 2
+      } else {
+        j += 1
       }
     }
-    return Object.prototype.hasOwnProperty.call(runtimeVars, t) ? runtimeVars[t] : full
-  })
+    if (nest !== 0) {
+      out += input.slice(open)
+      break
+    }
+    out += evalTemplateExpr(input.slice(open, j), input.slice(open + 2, j - 2), depth)
+    i = j
+  }
+  return out
+}
+
+function unescapeBracketKey(raw, quote) {
+  return raw.replace(new RegExp('\\\\\\\\([' + quote + '\\\\\\\\])', 'g'), '$1')
 }
 
 function resolveJsonPath(obj, pathExpr) {
   const norm = pathExpr.replace(/^\\$\\.?/, '')
   if (!norm) return { found: true, value: obj }
   const segs = []
-  const re = /([^.[\\]]+)|\\[(\\d+)\\]/g
+  const re = /\\["((?:\\\\.|[^"\\\\])*)"\\]|\\['((?:\\\\.|[^'\\\\])*)'\\]|\\[(\\d+)\\]|([^.[\\]]+)/g
   let m
   while ((m = re.exec(norm)) !== null) {
-    if (m[1] !== undefined) segs.push(m[1])
-    else if (m[2] !== undefined) segs.push(Number(m[2]))
+    if (m[1] !== undefined) segs.push(unescapeBracketKey(m[1], '"'))
+    else if (m[2] !== undefined) segs.push(unescapeBracketKey(m[2], "'"))
+    else if (m[3] !== undefined) segs.push(Number(m[3]))
+    else if (m[4] !== undefined) segs.push(m[4])
   }
   let cur = obj
   for (const s of segs) {
@@ -113,6 +260,46 @@ function resolveJsonPath(obj, pathExpr) {
     }
   }
   return { found: true, value: cur }
+}
+
+async function fetchOAuth2AccessToken(auth) {
+  const tokenUrl = resolveTemplate(auth.tokenUrl || '').trim()
+  const grantType = auth.grantType === 'refresh_token' ? 'refresh_token' : 'client_credentials'
+  const clientId = resolveTemplate(auth.clientId || '').trim()
+  const clientSecret = resolveTemplate(auth.clientSecret || '').trim()
+  const refreshToken = resolveTemplate(auth.refreshToken || '').trim()
+  const scope = resolveTemplate(auth.scope || '').trim()
+  const audience = resolveTemplate(auth.audience || '').trim()
+  const secretHash = crypto.createHash('sha256').update(clientSecret).digest('hex')
+  const refreshHash = crypto.createHash('sha256').update(refreshToken).digest('hex')
+  const cacheKey = JSON.stringify([tokenUrl, grantType, clientId, scope, audience, secretHash, refreshHash])
+  const cached = oauthCache.get(cacheKey)
+  if (cached && cached.expiresAt > Date.now() + 30_000) return cached.accessToken
+
+  const form = new URLSearchParams()
+  form.set('grant_type', grantType)
+  if (clientId) form.set('client_id', clientId)
+  if (clientSecret) form.set('client_secret', clientSecret)
+  const effectiveRefresh = cached?.refreshToken || refreshToken
+  if (grantType === 'refresh_token' && effectiveRefresh) form.set('refresh_token', effectiveRefresh)
+  if (scope) form.set('scope', scope)
+  if (audience) form.set('audience', audience)
+
+  const res = await fetch(tokenUrl, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form
+  })
+  assert.ok(res.status < 400, \`OAuth2 token request failed with HTTP \${res.status}\`)
+  const data = await res.json()
+  assert.ok(typeof data.access_token === 'string' && data.access_token, 'OAuth2 response missing access_token')
+  const expiresIn = Number.isFinite(Number(data.expires_in)) && Number(data.expires_in) > 0 ? Number(data.expires_in) : 3600
+  oauthCache.set(cacheKey, {
+    accessToken: data.access_token,
+    expiresAt: Date.now() + expiresIn * 1000,
+    refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : effectiveRefresh
+  })
+  return data.access_token
 }
 
 function compareNum(actual, op, exp) {
@@ -167,6 +354,9 @@ test('API Studio .http suite', async (t) => {
         } else {
           headers[req.auth.key] = val
         }
+      } else if (req.auth?.type === 'oauth2') {
+        const accessToken = await fetchOAuth2AccessToken(req.auth)
+        headers['Authorization'] = \`Bearer \${accessToken}\`
       }
 
       let body = undefined
@@ -191,21 +381,20 @@ test('API Studio .http suite', async (t) => {
 
       // Variable captures (# @set)
       for (const cap of req.captures) {
-        const expr = cap.jsonPath
-        if (expr === 'status') {
+        const expr = (cap.jsonPath || '').trim()
+        if (expr.toLowerCase() === 'status') {
           runtimeVars[cap.varName] = String(res.status)
         } else if (expr.toLowerCase().startsWith('header.')) {
           const val = res.headers.get(expr.slice(7))
           if (val !== null) runtimeVars[cap.varName] = val
         } else if (expr.toLowerCase().startsWith('cookie.')) {
-          const cName = expr.slice(7)
+          const cName = expr.slice(7).trim()
           const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : []
           for (const sc of setCookies) {
             const first = sc.split(';')[0] || ''
             const eq = first.indexOf('=')
             if (eq > 0 && first.slice(0, eq).trim() === cName) {
               runtimeVars[cap.varName] = first.slice(eq + 1).trim()
-              break
             }
           }
         } else if (json !== undefined) {
@@ -237,7 +426,7 @@ test('API Studio .http suite', async (t) => {
             assert.ok(found, \`Missing JSONPath \${exp.target}\`)
             const s = typeof value === 'string' ? value : JSON.stringify(value)
             if (exp.operator === 'contains') assert.ok(s.toLowerCase().includes(exp.expected.toLowerCase()))
-            else if (typeof value === 'number' && Number.isFinite(Number(exp.expected))) {
+            else if (typeof value === 'number' && exp.expected.trim() !== '' && Number.isFinite(Number(exp.expected))) {
               assert.ok(compareNum(value, exp.operator || '==', Number(exp.expected)), \`Expected \${exp.raw}, got \${value}\`)
             } else if (exp.operator === '!=') assert.notEqual(s, exp.expected)
             else assert.equal(s, exp.expected, \`Expected \${exp.raw}, got \${s}\`)
@@ -266,6 +455,8 @@ test('API Studio .http suite', async (t) => {
 }
 
 export function generateGithubActionsWorkflow(scriptPath = 'tests/api-studio.test.mjs'): string {
+  const cleanPath = scriptPath.replace(/[\r\n]/g, '').trim() || 'tests/api-studio.test.mjs'
+  const safeArg = `'${cleanPath.replace(/'/g, "'\\''")}'`
   return `name: API Studio Contract Tests
 
 on:
@@ -285,6 +476,6 @@ jobs:
         env:
           baseUrl: \${{ secrets.API_BASE_URL || 'http://localhost:3000' }}
           API_TOKEN: \${{ secrets.API_TOKEN }}
-        run: node --test ${scriptPath}
+        run: node --test ${safeArg}
 `
 }

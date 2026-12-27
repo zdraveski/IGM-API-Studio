@@ -2,6 +2,8 @@ import { execFile } from 'node:child_process'
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
+import * as https from 'node:https'
+import * as net from 'node:net'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
@@ -420,7 +422,7 @@ test('worker supports Cookie Jar, multipart upload, multi-route mock server, and
     const chunks: Buffer[] = []
     req.on('data', (c: Buffer) => chunks.push(c))
     req.on('end', () => {
-      if (req.url === '/login') {
+      if (req.url?.startsWith('/login')) {
         res.writeHead(200, {
           'Content-Type': 'application/json',
           'Set-Cookie': 'sid=orca-session-42; Path=/; HttpOnly'
@@ -1569,6 +1571,12 @@ test('extracts interactive JSONPaths, parses multi-provider LLM SSE deltas, and 
     { provider: 'openai', text: 'Hello', done: false }
   )
   assert.deepEqual(
+    extractLlmDelta(
+      JSON.stringify({ choices: [{ delta: { content: '', reasoning_content: 'step 1' }, finish_reason: null }] })
+    ),
+    { provider: 'openai', text: 'step 1', done: false }
+  )
+  assert.deepEqual(
     extractLlmDelta(JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })),
     { provider: 'openai', text: '', done: true }
   )
@@ -1653,32 +1661,49 @@ paths:
   }
 })
 
-test('generates runnable zero-dependency CI .mjs test suites with # @set, # @expect, HMAC, Golden checks, and secret stripping', async () => {
+test('generates runnable zero-dependency CI .mjs test suites with # @set, # @expect, HMAC, OAuth2, bracket JSONPath, Golden checks, and secret scrubbing', async () => {
   const srv = http.createServer((req, res) => {
-    if (req.url === '/login') {
-      res.writeHead(200, {
-        'Content-Type': 'application/json',
-        'X-Csrf-Token': 'csrf-abc',
-        'Set-Cookie': 'sid=cookie-999; Path=/; HttpOnly'
-      })
-      res.end(JSON.stringify({ token: 'tok-live', user: { id: 7 } }))
-      return
-    }
-    if (req.url === '/profile') {
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(
-        JSON.stringify({
-          csrf: req.headers['x-csrf-token'],
-          sid: req.headers['x-sid'],
-          sig: req.headers['x-sig'],
-          statusWas: req.headers['x-prev-status'],
-          auth: req.headers['authorization']
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(c as Buffer))
+    req.on('end', () => {
+      if (req.url === '/oauth/token') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ access_token: 'ci-oauth-tok', token_type: 'Bearer', expires_in: 3600 }))
+        return
+      }
+      if (req.url?.startsWith('/login')) {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'X-Csrf-Token': 'csrf-abc',
+          'Set-Cookie': ['sid=cookie-old; Path=/', 'sid=cookie-999; Path=/; HttpOnly']
         })
-      )
-      return
-    }
-    res.writeHead(404)
-    res.end('not found')
+        res.end(
+          JSON.stringify({
+            token: 'tok-live',
+            user: { id: 7, 'first-name': 'Ada' },
+            'user name': 'Ada Lovelace'
+          })
+        )
+        return
+      }
+      if (req.url?.startsWith('/profile')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            csrf: req.headers['x-csrf-token'],
+            sid: req.headers['x-sid'],
+            sig: req.headers['x-sig'],
+            firstName: req.headers['x-first'],
+            fullName: req.headers['x-full'],
+            statusWas: req.headers['x-prev-status'],
+            auth: req.headers['authorization']
+          })
+        )
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
   })
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
   const port = (srv.address() as { port: number }).port
@@ -1687,26 +1712,37 @@ test('generates runnable zero-dependency CI .mjs test suites with # @set, # @exp
   try {
     const httpSrc = `@baseUrl = http://127.0.0.1:${port}
 @API_SECRET = DO_NOT_EMBED_ME
+@payload = hello-world
 
 ### Login
 # @expect status 200
+# @expect json $.user["first-name"] == Ada
+# @expect json $["user name"] == "Ada Lovelace"
 # @set authToken = $.token
+# @set firstName = $.user["first-name"]
+# @set fullName = $["user name"]
 # @set csrf = header.x-csrf-token
 # @set sid = cookie.sid
-# @set prevStatus = status
-POST {{baseUrl}}/login
+# @set prevStatus = STATUS
+POST {{baseUrl}}/login?api_key=RAW_QUERY_SECRET
+X-Custom-Secret: RAW_HDR_SECRET
 
 ### Profile
+# @auth oauth2 {"tokenUrl":"http://127.0.0.1:${port}/oauth/token","grantType":"client_credentials","clientId":"cid","clientSecret":"RAW_OAUTH_SECRET"}
 # @expect status 200
 # @expect json $.csrf == csrf-abc
 # @expect json $.sid == cookie-999
+# @expect json $.firstName == Ada
+# @expect json $.fullName == "Ada Lovelace"
 # @expect json $.statusWas == 200
+# @expect json $.auth == "Bearer ci-oauth-tok"
 GET {{baseUrl}}/profile
-Authorization: Bearer {{authToken}}
 X-Csrf-Token: {{csrf}}
 X-Sid: {{sid}}
+X-First: {{firstName}}
+X-Full: {{fullName}}
 X-Prev-Status: {{prevStatus}}
-X-Sig: {{$hmac sha256 SIGN_KEY hello}}
+X-Sig: {{$hmac sha256 SIGN_KEY {{payload}}}}
 `
     const doc = parseHttpDocument(httpSrc)
     const golden = {
@@ -1715,30 +1751,56 @@ X-Sig: {{$hmac sha256 SIGN_KEY hello}}
       method: 'GET' as const,
       url: '{{baseUrl}}/profile',
       status: 200,
-      body: JSON.stringify({ csrf: 'x', sid: 'y', sig: 'z', statusWas: '200', auth: 'Bearer x' }),
+      body: JSON.stringify({
+        csrf: 'x',
+        sid: 'y',
+        sig: 'z',
+        firstName: 'x',
+        fullName: 'x',
+        statusWas: '200',
+        auth: 'Bearer x'
+      }),
       savedAt: Date.now()
     }
     const script = generateCiTestScript(doc, [golden], { API_TOKEN: 'SHOULD_STRIP' })
     assert.ok(!script.includes('DO_NOT_EMBED_ME'))
     assert.ok(!script.includes('SHOULD_STRIP'))
+    assert.ok(!script.includes('RAW_OAUTH_SECRET'))
+    assert.ok(!script.includes('RAW_HDR_SECRET'))
+    assert.ok(!script.includes('RAW_QUERY_SECRET'))
 
-    const wf = generateGithubActionsWorkflow('tests/api.test.mjs')
-    assert.ok(wf.includes('node --test tests/api.test.mjs'))
+    const wf = generateGithubActionsWorkflow('tests/my suite.test.mjs\necho pwned')
+    assert.ok(wf.includes("node --test 'tests/my suite.test.mjsecho pwned'"))
+    assert.ok(!wf.includes('\necho pwned'))
 
     const scriptPath = path.join(tmpDir, 'api-studio.test.mjs')
     fs.writeFileSync(scriptPath, script, 'utf8')
 
-    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, SIGN_KEY: 'my-hmac-key' }
-    delete cleanEnv.NODE_TEST_CONTEXT
+    // Isolated allowlisted env + fixture HOME/USERPROFILE + cwd=tmpDir (never leaks real user home/env)
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH || '',
+      HOME: tmpDir,
+      USERPROFILE: tmpDir,
+      TEMP: tmpDir,
+      TMP: tmpDir,
+      SIGN_KEY: 'my-hmac-key',
+      OAUTH_CLIENT_SECRET: 'env-client-secret'
+    }
+    if (process.env.SYSTEMROOT) isolatedEnv.SYSTEMROOT = process.env.SYSTEMROOT
+    if (process.env.COMSPEC) isolatedEnv.COMSPEC = process.env.COMSPEC
+    if (process.env.WINDIR) isolatedEnv.WINDIR = process.env.WINDIR
+    if (process.env.PATHEXT) isolatedEnv.PATHEXT = process.env.PATHEXT
+
     const { stdout, stderr } = await execFileAsync(
       process.execPath,
       ['--test', '--test-reporter=tap', scriptPath],
-      { env: cleanEnv, timeout: 15000 }
+      { env: isolatedEnv, cwd: tmpDir, timeout: 15000 }
     )
     const combined = `${stdout}\n${stderr}`
     assert.ok(combined.includes('ok ') && combined.includes('Login'), combined)
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
+    srv.closeAllConnections?.()
     await new Promise<void>((r) => srv.close(() => r()))
   }
 })
@@ -1852,10 +1914,11 @@ test('supports header/cookie/status # @set captures, dynamic $base64/$env/$hmac/
   }
 })
 
-test('worker executes OAuth 2.0 token caching/refresh, .http # @auth oauth2 round-trip, and MCP Streamable HTTP RPCs', async () => {
+test('worker executes OAuth 2.0 token caching/isolation/invalidation, .http # @auth oauth2 round-trip, and hardened MCP Streamable HTTP RPCs', async () => {
   let tokenFetches = 0
   let lastSeenAuth = ''
   let lastMcpSession = ''
+  let lastMcpBody = ''
 
   const srv = http.createServer((req, res) => {
     const chunks: Buffer[] = []
@@ -1867,12 +1930,15 @@ test('worker executes OAuth 2.0 token caching/refresh, .http # @auth oauth2 roun
         tokenFetches += 1
         const params = new URLSearchParams(bodyStr)
         const grant = params.get('grant_type')
+        const rt = params.get('refresh_token') || ''
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
-            access_token: grant === 'refresh_token' ? `refreshed-${tokenFetches}` : `cc-tok-${tokenFetches}`,
+            access_token:
+              grant === 'refresh_token' ? `refreshed-${rt}-${tokenFetches}` : `cc-tok-${tokenFetches}`,
             token_type: 'Bearer',
             expires_in: 3600,
+            ...(grant === 'refresh_token' ? { refresh_token: `rotated-${rt}-${tokenFetches}` } : {}),
             scope: params.get('scope') || 'read'
           })
         )
@@ -1886,8 +1952,15 @@ test('worker executes OAuth 2.0 token caching/refresh, .http # @auth oauth2 roun
         return
       }
 
+      if (req.url === '/mcp-html') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end('<html><body>Login required</body></html>')
+        return
+      }
+
       if (req.url === '/mcp') {
         lastMcpSession = String(req.headers['mcp-session-id'] || '')
+        lastMcpBody = bodyStr
         const rpc = JSON.parse(bodyStr) as { id: number; method: string; params?: Record<string, unknown> }
         if (rpc.method === 'initialize') {
           res.writeHead(200, {
@@ -1904,18 +1977,32 @@ test('worker executes OAuth 2.0 token caching/refresh, .http # @auth oauth2 roun
           return
         }
         if (rpc.method === 'tools/call') {
-          // Respond using Streamable HTTP text/event-stream envelope
+          // Respond using multi-line Streamable HTTP text/event-stream envelope
+          const pretty = JSON.stringify(
+            {
+              jsonrpc: '2.0',
+              id: rpc.id,
+              result: {
+                content: [
+                  {
+                    type: 'text',
+                    text: `ran ${(rpc.params as { name?: string })?.name}`
+                  }
+                ]
+              }
+            },
+            null,
+            2
+          )
+          const sse = pretty
+            .split('\n')
+            .map((line) => `data: ${line}`)
+            .join('\n')
           res.writeHead(200, {
             'Content-Type': 'text/event-stream',
             'Mcp-Session-Id': 'mcp-sess-1'
           })
-          res.end(
-            `event: message\ndata: ${JSON.stringify({
-              jsonrpc: '2.0',
-              id: rpc.id,
-              result: { content: [{ type: 'text', text: `ran ${(rpc.params as { name?: string })?.name}` }] }
-            })}\n\n`
-          )
+          res.end(`event: message\n${sse}\n\n`)
           return
         }
         res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -1936,12 +2023,17 @@ test('worker executes OAuth 2.0 token caching/refresh, .http # @auth oauth2 roun
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
   const port = (srv.address() as { port: number }).port
 
-  // Verify # @auth oauth2 round-trip in .http parser & codegen placeholder
+  // Verify # @auth oauth2 round-trip both before AND after the request line
   const oauthDoc = parseHttpDocument(`### Protected API
 # @auth oauth2 {"tokenUrl":"http://127.0.0.1:${port}/oauth/token","grantType":"client_credentials","clientId":"cid","clientSecret":"csec","scope":"api.read"}
 GET http://127.0.0.1:${port}/protected
+
+### After Request Line
+GET http://127.0.0.1:${port}/protected
+# @auth oauth2 {"tokenUrl":"http://127.0.0.1:${port}/oauth/token","grantType":"client_credentials","clientId":"cid2","clientSecret":"csec2"}
 `)
   assert.equal(oauthDoc.requests[0].auth.type, 'oauth2')
+  assert.equal(oauthDoc.requests[1].auth.type, 'oauth2')
   const reserialized = serializeHttpDocument(oauthDoc)
   assert.ok(reserialized.includes('# @auth oauth2'))
   const curlOauth = toCurlCommand(oauthDoc.requests[0], {})
@@ -1959,6 +2051,9 @@ GET http://127.0.0.1:${port}/protected
   const worker = await mountWorker(workerModule, { host })
 
   try {
+    // Store a secret so we can prove MCP tool arguments never expand worker secrets
+    await worker.request('secret.set', { key: 'TOP_SECRET', value: 'ULTRA_PRIVATE_999' })
+
     // 1. Two http.send calls with same oauth2 config must cache token (only 1 token endpoint hit)
     const r1 = await worker.request('http.send', { request: oauthDoc.requests[0] })
     const r2 = await worker.request('http.send', { request: oauthDoc.requests[0] })
@@ -1967,17 +2062,46 @@ GET http://127.0.0.1:${port}/protected
     assert.equal(lastSeenAuth, 'Bearer cc-tok-1')
     assert.equal(tokenFetches, 1)
 
-    // 2. Explicit auth.fetchOAuthToken forces refresh and supports refresh_token grant
-    const refreshed = await worker.request('auth.fetchOAuthToken', {
+    // 2. Two refresh_token users sharing same clientId must NOT share cached tokens
+    const rtReqA = {
+      ...oauthDoc.requests[0],
+      auth: {
+        type: 'oauth2' as const,
+        tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+        grantType: 'refresh_token' as const,
+        clientId: 'pub-client',
+        clientSecret: '',
+        refreshToken: 'userA'
+      }
+    }
+    const rtReqB = {
+      ...rtReqA,
+      auth: { ...rtReqA.auth, refreshToken: 'userB' }
+    }
+    await worker.request('http.send', { request: rtReqA })
+    assert.equal(lastSeenAuth, 'Bearer refreshed-userA-2')
+    await worker.request('http.send', { request: rtReqB })
+    assert.equal(lastSeenAuth, 'Bearer refreshed-userB-3')
+
+    // 3. secret.set invalidates oauthCache
+    await worker.request('secret.set', { key: 'ROTATED', value: 'v2' })
+    await worker.request('http.send', { request: oauthDoc.requests[0] })
+    assert.equal(tokenFetches, 4)
+
+    // 4. auth.fetchOAuthToken never leaks raw accessToken or refreshToken across IPC
+    const meta = await worker.request('auth.fetchOAuthToken', {
       tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
       grantType: 'refresh_token',
       clientId: 'cid',
       refreshToken: 'rt-1'
     })
-    assert.equal(refreshed.accessToken, 'refreshed-2')
-    assert.equal(tokenFetches, 2)
+    assert.equal(meta.ok, true)
+    assert.equal(meta.tokenType, 'Bearer')
+    assert.ok(typeof meta.tokenPreview === 'string' && meta.tokenPreview.includes('…'))
+    assert.equal('accessToken' in meta, false)
+    assert.equal('refreshToken' in meta, false)
 
-    // 3. MCP initialize (JSON) + tools/call (Streamable HTTP SSE) + session propagation + error
+    // 5. MCP initialize (JSON) + multi-line SSE tools/call + literal {{TOP_SECRET}} + HTML 200 error
     const initRes = await worker.request('mcp.call', {
       url: `http://127.0.0.1:${port}/mcp`,
       method: 'initialize',
@@ -1991,14 +2115,23 @@ GET http://127.0.0.1:${port}/protected
       url: `http://127.0.0.1:${port}/mcp`,
       method: 'tools/call',
       sessionId: initRes.sessionId,
-      params: { name: 'search_docs', arguments: { q: 'orca' } }
+      params: { name: 'search_docs', arguments: { q: '{{TOP_SECRET}}' } }
     })
     assert.equal(callRes.ok, true)
     assert.equal(lastMcpSession, 'mcp-sess-1')
+    assert.ok(lastMcpBody.includes('{{TOP_SECRET}}'))
+    assert.ok(!lastMcpBody.includes('ULTRA_PRIVATE_999'))
     assert.equal(
       (callRes.result as { content: { text: string }[] }).content[0].text,
       'ran search_docs'
     )
+
+    const htmlRes = await worker.request('mcp.call', {
+      url: `http://127.0.0.1:${port}/mcp-html`,
+      method: 'tools/list'
+    })
+    assert.equal(htmlRes.ok, false)
+    assert.ok((htmlRes.error?.message || '').includes('non-JSON-RPC'))
 
     const errRes = await worker.request('mcp.call', {
       url: `http://127.0.0.1:${port}/mcp`,
@@ -2009,5 +2142,252 @@ GET http://127.0.0.1:${port}/protected
   } finally {
     await worker.deactivate()
     await new Promise<void>((r) => srv.close(() => r()))
+  }
+})
+
+// Pure-Node minimal self-signed ECDSA P-256 X.509 v3 certificate for 127.0.0.1 (zero external tools)
+function generateLocalhostSelfSignedPem(): { certPem: string; keyPem: string } {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer
+  const keyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string
+
+  const derLen = (n: number): Buffer => {
+    if (n < 128) return Buffer.from([n])
+    const bytes: number[] = []
+    let x = n
+    while (x > 0) {
+      bytes.unshift(x & 0xff)
+      x >>= 8
+    }
+    return Buffer.from([0x80 | bytes.length, ...bytes])
+  }
+  const tlv = (tag: number, body: Buffer): Buffer => Buffer.concat([Buffer.from([tag]), derLen(body.length), body])
+  const seq = (...parts: Buffer[]) => tlv(0x30, Buffer.concat(parts))
+  const set = (...parts: Buffer[]) => tlv(0x31, Buffer.concat(parts))
+  const oid = (nums: number[]) => {
+    const out = [nums[0] * 40 + nums[1]]
+    for (let i = 2; i < nums.length; i++) {
+      let v = nums[i]
+      const seg = [v & 0x7f]
+      v >>= 7
+      while (v > 0) {
+        seg.unshift((v & 0x7f) | 0x80)
+        v >>= 7
+      }
+      out.push(...seg)
+    }
+    return tlv(0x06, Buffer.from(out))
+  }
+  const intBuf = (buf: Buffer) => {
+    const padded = buf[0] & 0x80 ? Buffer.concat([Buffer.from([0]), buf]) : buf
+    return tlv(0x02, padded)
+  }
+  const utc = (d: Date) => {
+    const p = (n: number) => String(n).padStart(2, '0')
+    const s = `${p(d.getUTCFullYear() % 100)}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}Z`
+    return tlv(0x17, Buffer.from(s, 'ascii'))
+  }
+  const algId = seq(oid([1, 2, 840, 10045, 4, 3, 2])) // ecdsa-with-SHA256
+  const name = seq(set(seq(oid([2, 5, 4, 3]), tlv(0x0c, Buffer.from('localhost', 'utf8')))))
+  const now = new Date()
+  const validity = seq(
+    utc(new Date(now.getTime() - 3600_000)),
+    utc(new Date(now.getTime() + 24 * 3600_000))
+  )
+  // Extensions: basicConstraints CA:TRUE + subjectAltName IP:127.0.0.1, DNS:localhost
+  const basicConstraints = seq(oid([2, 5, 29, 19]), tlv(0x01, Buffer.from([0xff])), tlv(0x04, seq(tlv(0x01, Buffer.from([0xff])))))
+  const sanVal = seq(tlv(0x87, Buffer.from([127, 0, 0, 1])), tlv(0x82, Buffer.from('localhost', 'ascii')))
+  const sanExt = seq(oid([2, 5, 29, 17]), tlv(0x04, sanVal))
+  const exts = tlv(0xa3, seq(basicConstraints, sanExt))
+
+  const tbs = seq(
+    tlv(0xa0, intBuf(Buffer.from([2]))), // v3
+    intBuf(crypto.randomBytes(8)),
+    algId,
+    name,
+    validity,
+    name,
+    spki,
+    exts
+  )
+  const sig = crypto.sign('sha256', tbs, privateKey)
+  const certDer = seq(tbs, algId, tlv(0x03, Buffer.concat([Buffer.from([0]), sig])))
+  const b64 = certDer.toString('base64').match(/.{1,64}/g)!.join('\n')
+  return {
+    certPem: `-----BEGIN CERTIFICATE-----\n${b64}\n-----END CERTIFICATE-----\n`,
+    keyPem
+  }
+}
+
+test('performs real TLS handshake over HTTPS CONNECT proxy with custom CA, cleans up aborted tunnels, blocks symlink writes, and handles nested templates + bracket JSONPaths', async () => {
+  // 1. Nested {{...}} inside $hmac and $base64 + $hmac in Basic Auth + bracket JSONPath round-trip
+  const nestedOut = resolveTemplateNode(
+    '{{$base64 {{u}}:{{p}}}}|{{$hmac sha256 SEC {{msg}}}}',
+    { u: 'ada', p: 'pw', SEC: 'k9', msg: 'hello' }
+  )
+  const [b64Part, hmacPart] = nestedOut.split('|')
+  assert.equal(b64Part, Buffer.from('ada:pw', 'utf8').toString('base64'))
+  assert.equal(hmacPart, crypto.createHmac('sha256', 'k9').update('hello', 'utf8').digest('hex'))
+
+  // Extra instruction redaction in buildAgentBrief
+  const brief = buildAgentBrief(
+    'debug',
+    {
+      id: 'b1',
+      name: 'Fail',
+      method: 'GET',
+      url: 'https://api.test/x',
+      resolvedUrl: 'https://api.test/x',
+      requestHeaders: {},
+      requestBody: '',
+      envName: 'dev',
+      response: {
+        ok: false,
+        status: 500,
+        statusText: 'ERR',
+        url: 'https://api.test/x',
+        method: 'GET',
+        headers: {},
+        body: '{}',
+        bodyTruncated: false,
+        contentType: 'application/json',
+        sizeBytes: 2,
+        timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 0, downloadMs: 0, totalMs: 1 },
+        redirects: [],
+        assertions: [],
+        timestamp: 1
+      }
+    },
+    'Check https://api.test/x?api_key=LEAK_ME with Bearer TOK_LEAK_99'
+  )
+  assert.ok(!brief.includes('LEAK_ME') && !brief.includes('TOK_LEAK_99'))
+
+  // 2. Real HTTPS server behind a real HTTP CONNECT proxy
+  const { certPem, keyPem } = generateLocalhostSelfSignedPem()
+  let seenAuthHeader = ''
+  const httpsSrv = https.createServer({ cert: certPem, key: keyPem }, (req, res) => {
+    seenAuthHeader = String(req.headers.authorization || '')
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ 'first-name': 'Ada', 'user name': 'Ada L', 'a.b': 9 }))
+  })
+  await new Promise<void>((r) => httpsSrv.listen(0, '127.0.0.1', r))
+  const httpsPort = (httpsSrv.address() as { port: number }).port
+
+  let connectCalls = 0
+  let holdConnect = false
+  const openSockets = new Set<net.Socket>()
+  const proxySrv = http.createServer((_req, res) => {
+    res.writeHead(405)
+    res.end()
+  })
+  proxySrv.on('connect', (req, clientSocket, head) => {
+    connectCalls += 1
+    openSockets.add(clientSocket)
+    clientSocket.on('close', () => openSockets.delete(clientSocket))
+    if (holdConnect) return // intentionally hang to test abort cleanup
+    const [host, portStr] = (req.url || '').split(':')
+    const upstream = net.connect(Number(portStr), host, () => {
+      openSockets.add(upstream)
+      upstream.on('close', () => openSockets.delete(upstream))
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head && head.length) upstream.write(head)
+      upstream.pipe(clientSocket)
+      clientSocket.pipe(upstream)
+    })
+    openSockets.add(upstream)
+    upstream.on('close', () => openSockets.delete(upstream))
+    upstream.on('error', () => clientSocket.destroy())
+    clientSocket.on('error', () => upstream.destroy())
+  })
+  await new Promise<void>((r) => proxySrv.listen(0, '127.0.0.1', r))
+  const proxyPort = (proxySrv.address() as { port: number }).port
+
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-tls-'))
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-out-'))
+  try {
+    fs.writeFileSync(path.join(wsDir, 'ca.pem'), certPem, 'utf8')
+
+    // Feed extractJsonPaths bracket paths directly into # @expect & # @set
+    const sampleJson = JSON.stringify({ 'first-name': 'Ada', 'user name': 'Ada L', 'a.b': 9 })
+    const leaves = extractJsonPaths(sampleJson)
+    const firstLeaf = leaves.find((l) => l.displayValue === 'Ada')!
+    const spaceLeaf = leaves.find((l) => l.displayValue === 'Ada L')!
+    const dotLeaf = leaves.find((l) => l.displayValue === '9')!
+    const parsedDoc = parseHttpDocument(`### HTTPS via Proxy
+# @expect status 200
+# @expect json ${firstLeaf.path} == Ada
+# @expect json ${spaceLeaf.path} == "Ada L"
+# @expect json ${dotLeaf.path} == 9
+# @set fn = ${firstLeaf.path}
+# @set un = ${spaceLeaf.path}
+GET https://127.0.0.1:${httpsPort}/secret
+Authorization: Basic user:{{$hmac sha256 SEC ok}}
+`)
+
+    // 2a. Valid custom CA over CONNECT proxy succeeds with REAL TLS + Basic $hmac + bracket assertions
+    const okRes = await executeHttpRequest(parsedDoc.requests[0], {
+      variables: { SEC: 'k1' },
+      timeoutMs: 5000,
+      followRedirects: true,
+      allowInsecureLocalhost: false,
+      workspaceRoot: wsDir,
+      proxyUrl: `http://127.0.0.1:${proxyPort}`,
+      customCaPath: 'ca.pem'
+    })
+    assert.equal(okRes.response.status, 200, okRes.response.error || 'expected 200')
+    assert.equal(connectCalls, 1)
+    assert.ok(okRes.response.assertions.every((a) => a.passed), JSON.stringify(okRes.response.assertions))
+    assert.equal(okRes.response.capturedVars?.fn, 'Ada')
+    assert.equal(okRes.response.capturedVars?.un, 'Ada L')
+    const expectedBasic = Buffer.from(
+      `user:${crypto.createHmac('sha256', 'k1').update('ok', 'utf8').digest('hex')}`,
+      'utf8'
+    ).toString('base64')
+    assert.equal(seenAuthHeader, `Basic ${expectedBasic}`)
+
+    // 2b. Without custom CA and allowInsecureLocalhost=false, TLS verification MUST fail (proves real TLS)
+    const untrusted = await executeHttpRequest(parsedDoc.requests[0], {
+      variables: { SEC: 'k1' },
+      timeoutMs: 5000,
+      followRedirects: true,
+      allowInsecureLocalhost: false,
+      proxyUrl: `http://127.0.0.1:${proxyPort}`
+    })
+    assert.equal(untrusted.response.status, 0)
+    assert.ok((untrusted.response.error || '').length > 0)
+
+    // 2c. Aborting during a hanging CONNECT tunnel fails cleanly without hanging
+    holdConnect = true
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 60)
+    const aborted = await executeHttpRequest(parsedDoc.requests[0], {
+      variables: { SEC: 'k1' },
+      timeoutMs: 5000,
+      followRedirects: true,
+      allowInsecureLocalhost: false,
+      workspaceRoot: wsDir,
+      proxyUrl: `http://127.0.0.1:${proxyPort}`,
+      customCaPath: 'ca.pem',
+      signal: ac.signal
+    })
+    assert.equal(aborted.response.status, 0)
+    assert.ok(/cancel/i.test(aborted.response.error || ''))
+
+    // 3. safeWriteWorkspaceFile blocks symlink/junction segments pointing outside workspace
+    const linkDir = path.join(wsDir, 'linked-out')
+    fs.symlinkSync(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+    assert.throws(
+      () => safeWriteWorkspaceFile(wsDir, 'linked-out/escape.mjs', 'export {}', true),
+      /symlink|workspace/i
+    )
+    assert.equal(fs.existsSync(path.join(outsideDir, 'escape.mjs')), false)
+  } finally {
+    for (const s of openSockets) s.destroy()
+    fs.rmSync(wsDir, { recursive: true, force: true })
+    fs.rmSync(outsideDir, { recursive: true, force: true })
+    httpsSrv.closeAllConnections?.()
+    proxySrv.closeAllConnections?.()
+    await new Promise<void>((r) => httpsSrv.close(() => r()))
+    await new Promise<void>((r) => proxySrv.close(() => r()))
   }
 })

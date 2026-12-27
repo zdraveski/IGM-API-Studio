@@ -85,13 +85,20 @@ let streamNewestFirst = true
 let streamDraft = '{"type":"ping"}'
 
 // Live AI / LLM SSE stream reassembly state
+const MAX_LLM_ASSEMBLED_CHARS = 200_000
 let llmProvider = ''
 let llmAssembled = ''
+let llmTruncated = false
 let llmChunkCount = 0
 let llmStreamStartMs = 0
 let llmFirstTokenMs = 0
 let llmLastTokenMs = 0
 let llmBoxEl: HTMLDivElement | null = null
+let llmBadgeEl: HTMLSpanElement | null = null
+let llmMetaEl: HTMLSpanElement | null = null
+let llmPreEl: HTMLPreElement | null = null
+let llmRafId: number | null = null
+let streamClearBtnEl: HTMLButtonElement | null = null
 
 // MCP Server Inspector state
 interface McpToolDef {
@@ -99,6 +106,7 @@ interface McpToolDef {
   description?: string
   inputSchema?: Record<string, unknown>
 }
+let mcpDiscoveredUrl = ''
 let mcpSessionId = ''
 let mcpServerInfo = ''
 let mcpTools: McpToolDef[] = []
@@ -108,6 +116,7 @@ let mcpArgsJson = '{}'
 let mcpBusy = false
 let mcpLastOutput = ''
 let mcpLastLatencyMs = 0
+let showAllMockRoutes = false
 let webhookStatus: WebhookServerStatus = {
   running: false,
   port: null,
@@ -1164,52 +1173,89 @@ function updateStreamStatusText(): void {
   }
 }
 
-function resetLlmMetrics(): void {
+function resetLlmMetrics(startNow = false): void {
   llmProvider = ''
   llmAssembled = ''
+  llmTruncated = false
   llmChunkCount = 0
-  llmStreamStartMs = Date.now()
+  llmStreamStartMs = startNow ? Date.now() : 0
   llmFirstTokenMs = 0
   llmLastTokenMs = 0
 }
 
+function resetMcpState(): void {
+  mcpDiscoveredUrl = ''
+  mcpSessionId = ''
+  mcpServerInfo = ''
+  mcpTools = []
+  mcpResources = []
+  mcpSelectedTool = ''
+  mcpArgsJson = '{}'
+  mcpLastOutput = ''
+  mcpLastLatencyMs = 0
+}
+
 function updateLlmInspectorBox(): void {
   if (!llmBoxEl) return
-  llmBoxEl.textContent = ''
   if (!llmAssembled && llmChunkCount === 0) {
     llmBoxEl.style.display = 'none'
     return
   }
   llmBoxEl.style.display = ''
-  const head = document.createElement('div')
-  head.className = 'row wrap'
-  const badge = document.createElement('span')
-  badge.className = 'badge m-PATCH'
-  badge.textContent = `AI Stream · ${llmProvider || 'LLM'}`
-  const ttft = llmFirstTokenMs && llmStreamStartMs ? Math.max(0, llmFirstTokenMs - llmStreamStartMs) : 0
+  if (!llmPreEl || !llmBoxEl.contains(llmPreEl)) {
+    llmBoxEl.textContent = ''
+    const head = document.createElement('div')
+    head.className = 'row wrap'
+    const badge = document.createElement('span')
+    badge.className = 'badge m-PATCH'
+    llmBadgeEl = badge
+    const meta = document.createElement('span')
+    meta.className = 'mono muted grow'
+    llmMetaEl = meta
+    const cpBtn = document.createElement('button')
+    cpBtn.type = 'button'
+    cpBtn.className = 'sm ghost'
+    cpBtn.textContent = 'Copy Text'
+    cpBtn.addEventListener('click', async () => {
+      await copyText(llmAssembled)
+      showToast('Assembled AI stream text copied', 'ok')
+    })
+    head.append(badge, meta, cpBtn)
+
+    const pre = document.createElement('pre')
+    pre.className = 'code-view'
+    pre.style.maxBlockSize = '160px'
+    llmPreEl = pre
+    llmBoxEl.append(head, pre)
+  }
+
+  if (llmBadgeEl) llmBadgeEl.textContent = `AI Stream · ${llmProvider || 'LLM'}`
+  const ttft =
+    llmFirstTokenMs && llmStreamStartMs ? Math.max(0, llmFirstTokenMs - llmStreamStartMs) : 0
   const spanSec =
     llmFirstTokenMs && llmLastTokenMs > llmFirstTokenMs
       ? (llmLastTokenMs - llmFirstTokenMs) / 1000
       : 0
-  const rate = spanSec > 0.05 ? `${(llmChunkCount / spanSec).toFixed(1)} chunks/s` : `${llmChunkCount} chunks`
-  const meta = document.createElement('span')
-  meta.className = 'mono muted grow'
-  meta.textContent = `TTFT ${ttft} ms · ${llmChunkCount} chunks · ${rate}`
-  const cpBtn = document.createElement('button')
-  cpBtn.type = 'button'
-  cpBtn.className = 'sm ghost'
-  cpBtn.textContent = 'Copy Text'
-  cpBtn.addEventListener('click', async () => {
-    await copyText(llmAssembled)
-    showToast('Assembled AI stream text copied', 'ok')
-  })
-  head.append(badge, meta, cpBtn)
+  const rate =
+    spanSec > 0.05 ? `${(llmChunkCount / spanSec).toFixed(1)} chunks/s` : `${llmChunkCount} chunks`
+  if (llmMetaEl) {
+    llmMetaEl.textContent = `TTFT ${ttft} ms · ${llmChunkCount} chunks · ${rate}${llmTruncated ? ' (capped 200 KB)' : ''}`
+  }
+  if (llmPreEl) {
+    llmPreEl.textContent = llmAssembled
+      ? llmTruncated
+        ? `${llmAssembled}\n\n… [stream preview capped at 200 KB]`
+        : llmAssembled
+      : '(streaming…)'
+  }
+}
 
-  const pre = document.createElement('pre')
-  pre.className = 'code-view'
-  pre.style.maxBlockSize = '160px'
-  pre.textContent = llmAssembled || '(streaming…)'
-  llmBoxEl.append(head, pre)
+function scheduleLlmInspectorUpdate(): void {
+  if (llmRafId !== null) return
+  llmRafId = window.requestAnimationFrame(() => {
+    llmRafId = null
+    if (activeTab === 'streams') updateLlmInspectorBox()
+  })
 }
 
 function parseRawHeaders(raw: string): Record<string, string> {
@@ -1225,13 +1271,16 @@ function parseRawHeaders(raw: string): Record<string, string> {
 }
 
 async function discoverMcpServer(): Promise<void> {
-  if (mcpBusy || !streamUrl.trim()) return
+  const targetUrl = streamUrl.trim()
+  if (mcpBusy || !targetUrl) return
+  resetMcpState()
   mcpBusy = true
-  renderBody()
+  if (activeTab === 'streams') renderBody()
   const hdrs = parseRawHeaders(streamHeadersRaw)
+  const envName = workspace?.activeEnv
   try {
     const initRes = await orca.plugin.request('mcp.call', {
-      url: streamUrl.trim(),
+      url: targetUrl,
       method: 'initialize',
       params: {
         protocolVersion: '2025-03-26',
@@ -1239,13 +1288,14 @@ async function discoverMcpServer(): Promise<void> {
         clientInfo: { name: 'orca-api-studio', version: '1.1.0' }
       },
       headers: hdrs,
-      ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+      ...(envName ? { envName } : {})
     })
     if (!initRes.ok) {
       mcpLastOutput = initRes.error?.message || `HTTP ${initRes.status}: ${initRes.rawBody}`
       showToast(mcpLastOutput, 'err')
       return
     }
+    mcpDiscoveredUrl = targetUrl
     mcpSessionId = initRes.sessionId || ''
     const srv = (initRes.result as { serverInfo?: { name?: string; version?: string } } | undefined)
       ?.serverInfo
@@ -1253,27 +1303,27 @@ async function discoverMcpServer(): Promise<void> {
 
     const [toolsRes, resRes] = await Promise.allSettled([
       orca.plugin.request('mcp.call', {
-        url: streamUrl.trim(),
+        url: targetUrl,
         method: 'tools/list',
         params: {},
         headers: hdrs,
         ...(mcpSessionId ? { sessionId: mcpSessionId } : {}),
-        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+        ...(envName ? { envName } : {})
       }),
       orca.plugin.request('mcp.call', {
-        url: streamUrl.trim(),
+        url: targetUrl,
         method: 'resources/list',
         params: {},
         headers: hdrs,
         ...(mcpSessionId ? { sessionId: mcpSessionId } : {}),
-        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+        ...(envName ? { envName } : {})
       })
     ])
 
     if (toolsRes.status === 'fulfilled' && toolsRes.value.ok) {
       const rawTools = (toolsRes.value.result as { tools?: McpToolDef[] } | undefined)?.tools
       mcpTools = Array.isArray(rawTools) ? rawTools : []
-      if (mcpTools[0] && !mcpTools.some((t) => t.name === mcpSelectedTool)) {
+      if (mcpTools[0]) {
         mcpSelectedTool = mcpTools[0].name
         mcpArgsJson = buildMcpSampleArgs(mcpTools[0].inputSchema)
       }
@@ -1293,7 +1343,7 @@ async function discoverMcpServer(): Promise<void> {
     showToast(err instanceof Error ? err.message : 'MCP connection failed', 'err')
   } finally {
     mcpBusy = false
-    renderBody()
+    if (activeTab === 'streams') renderBody()
   }
 }
 
@@ -1313,7 +1363,8 @@ function buildMcpSampleArgs(schema?: Record<string, unknown>): string {
 }
 
 async function invokeMcpTool(): Promise<void> {
-  if (mcpBusy || !mcpSelectedTool) return
+  const targetUrl = streamUrl.trim()
+  if (mcpBusy || !mcpSelectedTool || !targetUrl) return
   let parsedArgs: Record<string, unknown> = {}
   try {
     const raw = mcpArgsJson.trim()
@@ -1322,15 +1373,16 @@ async function invokeMcpTool(): Promise<void> {
     showToast('MCP tool arguments must be valid JSON.', 'err')
     return
   }
+  const sessionToSend = mcpDiscoveredUrl === targetUrl ? mcpSessionId : ''
   mcpBusy = true
-  renderBody()
+  if (activeTab === 'streams') renderBody()
   try {
     const res = await orca.plugin.request('mcp.call', {
-      url: streamUrl.trim(),
+      url: targetUrl,
       method: 'tools/call',
       params: { name: mcpSelectedTool, arguments: parsedArgs },
       headers: parseRawHeaders(streamHeadersRaw),
-      ...(mcpSessionId ? { sessionId: mcpSessionId } : {}),
+      ...(sessionToSend ? { sessionId: sessionToSend } : {}),
       ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
     })
     mcpLastLatencyMs = res.latencyMs
@@ -1345,7 +1397,7 @@ async function invokeMcpTool(): Promise<void> {
     showToast(err instanceof Error ? err.message : 'MCP tool call failed', 'err')
   } finally {
     mcpBusy = false
-    renderBody()
+    if (activeTab === 'streams') renderBody()
   }
 }
 
@@ -1397,6 +1449,9 @@ function renderStreamsTab(): void {
   urlInp.setAttribute('aria-label', streamKind === 'mcp' ? 'MCP server URL' : 'Stream endpoint URL')
   urlInp.addEventListener('input', () => {
     streamUrl = urlInp.value
+    if (streamKind === 'mcp' && mcpDiscoveredUrl && streamUrl.trim() !== mcpDiscoveredUrl) {
+      resetMcpState()
+    }
   })
 
   if (streamKind === 'mcp') {
@@ -1543,7 +1598,6 @@ function renderStreamsTab(): void {
         await orca.plugin.request('stream.disconnect', { connectionId: activeConn.connectionId })
         return
       }
-      resetLlmMetrics()
       const headers = parseRawHeaders(streamHeadersRaw)
       const status = await orca.plugin.request('stream.connect', {
         kind: streamKind === 'sse' ? 'sse' : 'ws',
@@ -1551,6 +1605,7 @@ function renderStreamsTab(): void {
         headers,
         ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
       })
+      resetLlmMetrics(true)
       activeStreamId = status.connectionId
       streamConnections = [
         status,
@@ -1656,9 +1711,10 @@ function renderStreamsTab(): void {
   clearBtn.className = 'sm ghost'
   clearBtn.textContent = 'Clear'
   clearBtn.disabled = streamMessages.length === 0 && llmChunkCount === 0
+  streamClearBtnEl = clearBtn
   clearBtn.addEventListener('click', () => {
     streamMessages = []
-    resetLlmMetrics()
+    resetLlmMetrics(false)
     renderBody()
   })
   logHead.append(statusLabel, orderBtn, clearBtn)
@@ -1920,7 +1976,10 @@ function renderWebhooksTab(): void {
       'Add custom routes (e.g. GET /api/users/:id → 200 with {{params.id}} & optional latency ms) to mock backend APIs locally.'
     mockCard.append(mHint)
   } else {
-    webhookStatus.mockRoutes.forEach((rule, idx) => {
+    const visibleMockRoutes = showAllMockRoutes
+      ? webhookStatus.mockRoutes
+      : webhookStatus.mockRoutes.slice(0, 30)
+    visibleMockRoutes.forEach((rule, idx) => {
       const item = document.createElement('div')
       item.className = idx > 0 ? 'stack-sm card-divider' : 'stack-sm'
 
@@ -1935,7 +1994,16 @@ function renderWebhooksTab(): void {
       const mSel = document.createElement('select')
       mSel.setAttribute('aria-label', `Mock route ${idx + 1} HTTP method`)
       mSel.className = 'mono'
-      for (const m of ['ANY', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE'] as ('ANY' | HttpMethod)[]) {
+      for (const m of [
+        'ANY',
+        'GET',
+        'POST',
+        'PUT',
+        'PATCH',
+        'DELETE',
+        'HEAD',
+        'OPTIONS'
+      ] as ('ANY' | HttpMethod)[]) {
         const o = document.createElement('option')
         o.value = m
         o.textContent = m
@@ -2060,6 +2128,23 @@ function renderWebhooksTab(): void {
       item.append(r1, r2, bTa)
       mockCard.append(item)
     })
+    if (webhookStatus.mockRoutes.length > 30) {
+      const toggleRow = document.createElement('div')
+      toggleRow.className = 'row'
+      toggleRow.style.justifyContent = 'center'
+      const toggleBtn = document.createElement('button')
+      toggleBtn.type = 'button'
+      toggleBtn.className = 'sm ghost'
+      toggleBtn.textContent = showAllMockRoutes
+        ? 'Show first 30 routes'
+        : `Show all ${webhookStatus.mockRoutes.length} routes`
+      toggleBtn.addEventListener('click', () => {
+        showAllMockRoutes = !showAllMockRoutes
+        renderBody()
+      })
+      toggleRow.append(toggleBtn)
+      mockCard.append(toggleRow)
+    }
   }
   body.append(mockCard)
 
@@ -2758,13 +2843,19 @@ function openOpenApiMockDialog(): void {
       const generated = importOpenApiToMockRoutes(ta.value)
       errEl.style.display = 'none'
       applyBtn.disabled = true
+      const capped = generated.slice(0, 100)
       webhookStatus = await orca.plugin.request('mock.setRoutes', {
-        routes: [...webhookStatus.mockRoutes, ...generated]
+        routes: [...webhookStatus.mockRoutes, ...capped].slice(0, 200)
       })
       dlg.close('applied')
       renderHeader()
       renderBody()
-      showToast(`Generated ${plural(generated.length, 'mock route')} from OpenAPI`, 'ok')
+      showToast(
+        generated.length > capped.length
+          ? `Added first ${capped.length} of ${generated.length} OpenAPI mock routes`
+          : `Generated ${plural(capped.length, 'mock route')} from OpenAPI`,
+        'ok'
+      )
     } catch (err) {
       errEl.style.display = ''
       errEl.textContent = err instanceof Error ? err.message : 'Failed to parse OpenAPI spec'
@@ -2786,7 +2877,11 @@ function openOpenApiMockDialog(): void {
 function renderBody(): void {
   streamLogBoxEl = null
   streamStatusLabelEl = null
+  streamClearBtnEl = null
   llmBoxEl = null
+  llmBadgeEl = null
+  llmMetaEl = null
+  llmPreEl = null
   webhookHitsContainerEl = null
   quickUrlInputEl = null
   body.textContent = ''
@@ -2849,7 +2944,9 @@ async function boot(): Promise<void> {
     })
 
     orca.plugin.on('stream.message', (msg) => {
+      if (activeStreamId && msg.connectionId !== activeStreamId) return
       streamMessages = [msg, ...streamMessages].slice(0, 200)
+      if (streamClearBtnEl) streamClearBtnEl.disabled = false
       if (msg.direction === 'in') {
         const delta = extractLlmDelta(msg.data)
         if (delta) {
@@ -2859,9 +2956,19 @@ async function boot(): Promise<void> {
             if (!llmFirstTokenMs) llmFirstTokenMs = now
             llmLastTokenMs = now
             llmChunkCount += 1
-            llmAssembled += delta.text
+            if (llmAssembled.length < MAX_LLM_ASSEMBLED_CHARS) {
+              const rem = MAX_LLM_ASSEMBLED_CHARS - llmAssembled.length
+              if (delta.text.length <= rem) {
+                llmAssembled += delta.text
+              } else {
+                llmAssembled += delta.text.slice(0, rem)
+                llmTruncated = true
+              }
+            } else {
+              llmTruncated = true
+            }
           }
-          if (activeTab === 'streams') updateLlmInspectorBox()
+          if (activeTab === 'streams') scheduleLlmInspectorUpdate()
         }
       }
       if (activeTab === 'streams' && streamLogBoxEl) {

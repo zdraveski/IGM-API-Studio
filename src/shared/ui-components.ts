@@ -980,9 +980,12 @@ export function createSplitResizer(opts: {
 
   let current = opts.defaultValue
   try {
-    const saved = Number(localStorage.getItem(opts.storageKey))
-    if (Number.isFinite(saved) && saved >= opts.min && saved <= opts.max) {
-      current = saved
+    const raw = localStorage.getItem(opts.storageKey)
+    if (raw !== null && raw.trim() !== '') {
+      const saved = Number(raw)
+      if (Number.isFinite(saved) && saved >= opts.min && saved <= opts.max) {
+        current = saved
+      }
     }
   } catch {
     // ignore storage restriction
@@ -1035,7 +1038,7 @@ export function createSplitResizer(opts: {
   })
 
   sep.addEventListener('pointermove', (e) => {
-    if (!dragging) return
+    if (!dragging || (activePointerId !== null && e.pointerId !== activePointerId)) return
     const rect = opts.container.getBoundingClientRect()
     if (rect.width <= 0) return
     const offsetPx = e.clientX - rect.left
@@ -1046,8 +1049,12 @@ export function createSplitResizer(opts: {
     }
   })
 
-  sep.addEventListener('pointerup', stopDrag)
-  sep.addEventListener('pointercancel', stopDrag)
+  sep.addEventListener('pointerup', (e) => {
+    if (activePointerId === null || e.pointerId === activePointerId) stopDrag()
+  })
+  sep.addEventListener('pointercancel', (e) => {
+    if (activePointerId === null || e.pointerId === activePointerId) stopDrag()
+  })
   sep.addEventListener('lostpointercapture', stopDrag)
   sep.addEventListener('blur', stopDrag)
 

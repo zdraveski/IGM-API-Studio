@@ -1037,7 +1037,7 @@ button.json-pick:hover {
 .ed-shell {
   --as-rail-w: clamp(200px, 24cqi, 256px);
   display: grid;
-  grid-template-columns: var(--as-rail-w) 6px minmax(0, 1fr);
+  grid-template-columns: min(var(--as-rail-w), 40cqi) 6px minmax(0, 1fr);
   block-size: 100%;
   inline-size: 100%;
 }
@@ -1061,7 +1061,7 @@ button.json-pick:hover {
 .ed-split {
   --as-split-left: 50%;
   display: grid;
-  grid-template-columns: minmax(220px, var(--as-split-left)) 6px minmax(220px, 1fr);
+  grid-template-columns: minmax(0, min(var(--as-split-left), calc(100% - 226px))) 6px minmax(0, 1fr);
   min-inline-size: 0;
   min-block-size: 0;
 }

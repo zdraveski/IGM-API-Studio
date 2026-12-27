@@ -1,8 +1,9 @@
 import './protocol'
+import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { parseHttpDocument, resolveTemplate } from './shared/http-parser'
+import { parseHttpDocument } from './shared/http-parser'
 import { buildAgentBrief, redactBody, redactHistoryEntry } from './shared/redaction'
 import type {
   EnvironmentProfile,
@@ -212,7 +213,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const scope = resolveTemplateNode((params.scope || '').trim(), variables)
     const audience = resolveTemplateNode((params.audience || '').trim(), variables)
 
-    const cacheKey = `${tokenUrl}|${params.grantType}|${clientId}|${scope}|${audience}`
+    const secretHash = crypto.createHash('sha256').update(clientSecret, 'utf8').digest('hex')
+    const refreshHash = crypto.createHash('sha256').update(refreshToken, 'utf8').digest('hex')
+    const cacheKey = JSON.stringify([
+      tokenUrl,
+      params.grantType,
+      clientId,
+      scope,
+      audience,
+      secretHash,
+      refreshHash
+    ])
     const cached = oauthCache.get(cacheKey)
     if (!forceRefresh && cached && cached.expiresAt > Date.now() + 30_000) {
       return {
@@ -225,11 +236,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
+    const effectiveRefreshToken = cached?.refreshToken || refreshToken
     const formPairs: [string, string][] = [['grant_type', params.grantType]]
     if (clientId) formPairs.push(['client_id', clientId])
     if (clientSecret) formPairs.push(['client_secret', clientSecret])
-    if (params.grantType === 'refresh_token' && refreshToken) {
-      formPairs.push(['refresh_token', refreshToken])
+    if (params.grantType === 'refresh_token' && effectiveRefreshToken) {
+      formPairs.push(['refresh_token', effectiveRefreshToken])
     }
     if (scope) formPairs.push(['scope', scope])
     if (audience) formPairs.push(['audience', audience])
@@ -675,6 +687,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!key) throw new Error('Secret key is required.')
     const value = typeof input?.value === 'string' ? input.value : String(input?.value ?? '')
     await orca.secrets.set(key, value)
+    oauthCache.clear()
     const keys = await withStorageLock(STORAGE_SECRET_KEYS, async () => {
       const current = await getSecretKeys()
       if (!current.includes(key)) {
@@ -693,6 +706,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const key = typeof input?.key === 'string' ? input.key.trim() : ''
     if (!key) throw new Error('Secret key is required.')
     await orca.secrets.delete(key)
+    oauthCache.clear()
     const keys = await withStorageLock(STORAGE_SECRET_KEYS, async () => {
       const filtered = (await getSecretKeys()).filter((k) => k !== key)
       await orca.storage.set(STORAGE_SECRET_KEYS, filtered)
@@ -1192,7 +1206,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       throw new Error('tokenUrl and grantType are required.')
     }
     const { merged } = await resolveVariables(input.envName, input.fileVariables)
-    return await fetchOAuth2Token(
+    const tok = await fetchOAuth2Token(
       {
         tokenUrl: input.tokenUrl,
         grantType: input.grantType === 'refresh_token' ? 'refresh_token' : 'client_credentials',
@@ -1206,6 +1220,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       true,
       ctx.signal
     )
+    const preview =
+      tok.accessToken.length > 8
+        ? `${tok.accessToken.slice(0, 4)}…${tok.accessToken.slice(-4)}`
+        : '••••'
+    return {
+      ok: true,
+      tokenType: tok.tokenType,
+      ...(tok.expiresIn !== undefined ? { expiresIn: tok.expiresIn } : {}),
+      ...(tok.expiresAt !== undefined ? { expiresAt: tok.expiresAt } : {}),
+      ...(tok.scope ? { scope: tok.scope } : {}),
+      tokenPreview: preview
+    }
   })
 
   let mcpSeq = 0
@@ -1220,6 +1246,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const snap = cachedSnapshot || (await buildWorkspaceSnapshot())
     const { merged } = await resolveVariables(input.envName)
 
+    const resolvedUrl = resolveTemplateNode(input.url.trim(), merged)
     const headers: { key: string; value: string; enabled: boolean }[] = [
       { key: 'Content-Type', value: 'application/json', enabled: true },
       { key: 'Accept', value: 'application/json, text/event-stream', enabled: true }
@@ -1230,22 +1257,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     for (const [k, v] of Object.entries(input.headers || {})) {
       const low = k.trim().toLowerCase()
       if (!low || low === 'content-type' || low === 'accept' || low === 'mcp-session-id') continue
-      headers.push({ key: k.trim(), value: String(v), enabled: true })
+      headers.push({ key: k.trim(), value: resolveTemplateNode(String(v), merged), enabled: true })
     }
 
+    const reqId = ++mcpSeq
     const rpcBody = JSON.stringify({
       jsonrpc: '2.0',
-      id: ++mcpSeq,
+      id: reqId,
       method: input.method.trim(),
       params: input.params && typeof input.params === 'object' ? input.params : {}
     })
 
+    // Pass empty variables so MCP tool arguments are NEVER template-expanded with worker secrets
     const exec = await executeHttpRequest(
       {
-        id: `mcp-${mcpSeq}`,
+        id: `mcp-${reqId}`,
         name: `MCP ${input.method}`,
         method: 'POST',
-        url: input.url.trim(),
+        url: resolvedUrl,
         headers,
         body: rpcBody,
         bodyKind: 'raw',
@@ -1254,7 +1283,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         comments: []
       },
       {
-        variables: merged,
+        variables: {},
         timeoutMs: settings.defaultTimeoutMs,
         followRedirects: settings.followRedirects,
         allowInsecureLocalhost: settings.allowInsecureLocalhost,
@@ -1282,35 +1311,55 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     }
 
-    // Parse either direct JSON-RPC response or Streamable HTTP SSE `data:` envelope
-    let rpcPayload: { result?: unknown; error?: { code?: number; message?: string; data?: unknown } } | null = null
+    // Parse direct JSON-RPC response or multi-line Streamable HTTP SSE events
+    type McpRpcEnvelope = {
+      id?: number | string | null
+      result?: unknown
+      error?: { code?: number; message?: string; data?: unknown }
+    }
+    let rpcPayload: McpRpcEnvelope | null = null
     const rawText = res.body.trim()
-    if (rawText.startsWith('{')) {
+    const isSse =
+      res.contentType.toLowerCase().includes('text/event-stream') ||
+      (!rawText.startsWith('{') && /(?:^|\n)data:/m.test(rawText))
+
+    if (!isSse && rawText.startsWith('{')) {
       try {
-        rpcPayload = JSON.parse(rawText) as typeof rpcPayload
+        const parsed = JSON.parse(rawText) as McpRpcEnvelope
+        if (parsed && typeof parsed === 'object' && (parsed.result !== undefined || parsed.error !== undefined)) {
+          rpcPayload = parsed
+        }
       } catch {
         rpcPayload = null
       }
-    } else if (rawText.includes('data:')) {
-      const dataLines = rawText
-        .split(/\r?\n/)
-        .filter((l) => l.startsWith('data:'))
-        .map((l) => l.slice(5).trim())
-        .filter((l) => l && l !== '[DONE]')
-      for (let i = dataLines.length - 1; i >= 0; i--) {
+    } else if (isSse) {
+      const eventBlocks = rawText.split(/\r?\n\r?\n/)
+      let fallbackPayload: McpRpcEnvelope | null = null
+      for (const block of eventBlocks) {
+        const dataLines = block
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).replace(/^ /, ''))
+        if (dataLines.length === 0) continue
+        const joined = dataLines.join('\n').trim()
+        if (!joined || joined === '[DONE]') continue
         try {
-          const parsed = JSON.parse(dataLines[i]) as typeof rpcPayload
-          if (parsed && (parsed.result !== undefined || parsed.error !== undefined)) {
-            rpcPayload = parsed
-            break
+          const parsed = JSON.parse(joined) as McpRpcEnvelope
+          if (parsed && typeof parsed === 'object' && (parsed.result !== undefined || parsed.error !== undefined)) {
+            if (parsed.id === reqId) {
+              rpcPayload = parsed
+              break
+            }
+            fallbackPayload = parsed
           }
         } catch {
-          // keep scanning
+          // ignore non-JSON SSE comments/keepalives
         }
       }
+      if (!rpcPayload) rpcPayload = fallbackPayload
     }
 
-    if (res.status >= 400 || rpcPayload?.error) {
+    if (res.status >= 400 || rpcPayload?.error || !rpcPayload) {
       return {
         ok: false,
         status: res.status,
@@ -1321,7 +1370,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               message: rpcPayload.error.message || 'MCP RPC error',
               ...(rpcPayload.error.data !== undefined ? { data: rpcPayload.error.data } : {})
             }
-          : { message: `HTTP ${res.status} ${res.statusText}` },
+          : res.status >= 400
+            ? { message: `HTTP ${res.status} ${res.statusText}` }
+            : { message: 'MCP server returned an invalid or non-JSON-RPC response.' },
         latencyMs: res.timing.totalMs,
         rawBody: res.body
       }
@@ -1331,7 +1382,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ok: true,
       status: res.status,
       ...(sessionHdr ? { sessionId: sessionHdr } : {}),
-      ...(rpcPayload && rpcPayload.result !== undefined ? { result: rpcPayload.result } : {}),
+      ...(rpcPayload.result !== undefined ? { result: rpcPayload.result } : {}),
       latencyMs: res.timing.totalMs,
       rawBody: res.body
     }

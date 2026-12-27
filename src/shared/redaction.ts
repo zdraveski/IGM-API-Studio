@@ -1,13 +1,13 @@
 import type { AgentHandoffGoal, HistoryEntry } from './types'
 
-const SENSITIVE_HEADER_RE =
+export const SENSITIVE_HEADER_RE =
   /(auth|token|secret|api[-_]?key|signature|cookie|session|password|credential|private[-_]?key|subscription[-_]?key|functions[-_]?key)/i
 
-const SENSITIVE_PARAM_RE =
+export const SENSITIVE_PARAM_RE =
   /^(api[_-]?key|token|access[_-]?token|refresh[_-]?token|auth|secret|password|passwd|key|sig|signature|client[_-]?secret|session[_-]?id)$/i
 
-const SENSITIVE_JSON_KEY_RE =
-  /(token|password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|auth(?:orization)?|bearer|jwt|cookie|credential|session[_-]?id)/i
+export const SENSITIVE_JSON_KEY_RE =
+  /(token|password|passwd|passphrase|secret|api[_-]?key|private[_-]?key|auth(?:orization)?|bearer|jwt|cookie|credential|session[_-]?id|sig(?:nature)?)/i
 
 const FORM_SECRET_RE =
   /(^|[&\n])((?:client[_-]?secret|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|auth|signature|sig)=)([^&\n]+)/gi
@@ -183,7 +183,16 @@ export function buildAgentBrief(
   ]
 
   if (extraInstruction?.trim()) {
-    lines.push('', `Additional user note: ${extraInstruction.trim()}`)
+    const cleanNote = redactTextSecrets(
+      extraInstruction
+        .trim()
+        .replace(/https?:\/\/[^\s`"')>]+/gi, (u) => redactUrl(u))
+    )
+    const clipped =
+      cleanNote.length > 2400
+        ? `${cleanNote.slice(0, 2400)}\n... [truncated ${cleanNote.length - 2400} chars]`
+        : cleanNote
+    lines.push('', `Additional user note: ${clipped}`)
   }
 
   lines.push(

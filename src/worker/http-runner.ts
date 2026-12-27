@@ -2,7 +2,9 @@ import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
 import * as https from 'node:https'
+import * as net from 'node:net'
 import * as path from 'node:path'
+import * as tls from 'node:tls'
 import * as zlib from 'node:zlib'
 import {
   appendQueryParamSafe,
@@ -82,8 +84,12 @@ async function openProxyConnectTunnel(
   targetPort: number,
   timeoutMs: number,
   signal?: AbortSignal
-): Promise<import('node:net').Socket> {
+): Promise<{ socket: net.Socket; detachEarlyError: () => void }> {
+  if (signal?.aborted) {
+    throw new Error('Request cancelled')
+  }
   return await new Promise((resolve, reject) => {
+    let settled = false
     const headers: Record<string, string> = {
       Host: `${targetHost}:${targetPort}`
     }
@@ -103,27 +109,60 @@ async function openProxyConnectTunnel(
       headers,
       timeout: timeoutMs
     })
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort)
+      proxyReq.removeAllListeners('connect')
+      proxyReq.removeAllListeners('timeout')
+      proxyReq.removeAllListeners('error')
+      proxyReq.on('error', () => {
+        // absorb late error events emitted by proxyReq.destroy() after settlement
+      })
+    }
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
     const onAbort = () => {
-      proxyReq.destroy(new Error('Request cancelled'))
-      reject(new Error('Request cancelled'))
+      fail(new Error('Request cancelled'))
+      proxyReq.destroy()
     }
     signal?.addEventListener('abort', onAbort, { once: true })
     proxyReq.once('connect', (res, socket) => {
-      signal?.removeEventListener('abort', onAbort)
+      if (settled) {
+        socket.destroy()
+        return
+      }
+      settled = true
+      cleanup()
+      socket.setTimeout(0)
+      if (signal?.aborted) {
+        socket.destroy()
+        reject(new Error('Request cancelled'))
+        return
+      }
       if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-        resolve(socket)
+        const earlyErr = () => {
+          socket.destroy()
+        }
+        socket.on('error', earlyErr)
+        resolve({
+          socket,
+          detachEarlyError: () => socket.off('error', earlyErr)
+        })
       } else {
         socket.destroy()
         reject(new Error(`Proxy CONNECT failed: HTTP ${res.statusCode || 0}`))
       }
     })
     proxyReq.once('timeout', () => {
-      signal?.removeEventListener('abort', onAbort)
-      proxyReq.destroy(new Error(`Proxy tunnel timed out after ${timeoutMs}ms`))
+      const err = new Error(`Proxy tunnel timed out after ${timeoutMs}ms`)
+      proxyReq.destroy(err)
+      fail(err)
     })
     proxyReq.once('error', (err) => {
-      signal?.removeEventListener('abort', onAbort)
-      reject(err)
+      fail(err instanceof Error ? err : new Error(String(err)))
     })
     proxyReq.end()
   })
@@ -283,8 +322,8 @@ function buildMultipartBody(
 
   for (const field of fields) {
     if (!field.enabled || !field.key.trim()) continue
-    const fieldName = resolveTemplate(field.key.trim(), variables).replace(/["\r\n]/g, '')
-    const resolvedVal = resolveTemplate(field.value, variables)
+    const fieldName = resolveTemplateNode(field.key.trim(), variables).replace(/["\r\n]/g, '')
+    const resolvedVal = resolveTemplateNode(field.value, variables)
 
     if (field.kind === 'file') {
       const cleanPath = resolvedVal.replace(/^@/, '').trim()
@@ -320,15 +359,21 @@ function buildMultipartBody(
   }
 }
 
+function unescapeBracketKey(raw: string, quote: string): string {
+  return raw.replace(new RegExp(`\\\\([${quote}\\\\])`, 'g'), '$1')
+}
+
 function resolveJsonPath(obj: unknown, pathExpr: string): { found: boolean; value: unknown } {
   const normalized = pathExpr.replace(/^\$\.?/, '')
   if (!normalized) return { found: true, value: obj }
   const segments: (string | number)[] = []
-  const tokenRe = /([^.[\]]+)|\[(\d+)\]/g
+  const tokenRe = /\["((?:\\.|[^"\\])*)"\]|\['((?:\\.|[^'\\])*)'\]|\[(\d+)\]|([^.[\]]+)/g
   let m: RegExpExecArray | null
   while ((m = tokenRe.exec(normalized)) !== null) {
-    if (m[1] !== undefined) segments.push(m[1])
-    else if (m[2] !== undefined) segments.push(Number(m[2]))
+    if (m[1] !== undefined) segments.push(unescapeBracketKey(m[1], '"'))
+    else if (m[2] !== undefined) segments.push(unescapeBracketKey(m[2], "'"))
+    else if (m[3] !== undefined) segments.push(Number(m[3]))
+    else if (m[4] !== undefined) segments.push(m[4])
   }
   let cur: unknown = obj
   for (const seg of segments) {
@@ -491,16 +536,20 @@ async function performSingleRequest(params: {
     }
   }
 
-  let tunneledSocket: import('node:net').Socket | undefined
+  let tunnel: { socket: net.Socket; detachEarlyError: () => void } | undefined
   if (proxyParsed && isHttps) {
     const targetPort = parsedUrl.port ? Number(parsedUrl.port) : 443
-    tunneledSocket = await openProxyConnectTunnel(
+    tunnel = await openProxyConnectTunnel(
       proxyParsed,
       parsedUrl.hostname,
       targetPort,
       params.timeoutMs,
       params.signal
     )
+    if (params.signal?.aborted) {
+      tunnel.socket.destroy()
+      throw new Error('Request cancelled')
+    }
   }
 
   const transport =
@@ -518,7 +567,7 @@ async function performSingleRequest(params: {
       if (settled) return
       settled = true
       if (err) {
-        tunneledSocket?.destroy()
+        tunnel?.socket.destroy()
         reject(err)
       } else {
         resolve(val!)
@@ -565,7 +614,11 @@ async function performSingleRequest(params: {
         headers: reqHeaders,
         timeout: params.timeoutMs
       }
-    } else if (tunneledSocket && isHttps) {
+    } else if (tunnel && isHttps) {
+      const allowInsecure = Boolean(
+        params.allowInsecureLocalhost && isLocalHostname(parsedUrl.hostname)
+      )
+      const servername = net.isIP(parsedUrl.hostname) ? undefined : parsedUrl.hostname
       reqOptions = {
         host: parsedUrl.hostname,
         port: parsedUrl.port ? Number(parsedUrl.port) : 443,
@@ -573,8 +626,18 @@ async function performSingleRequest(params: {
         method: params.method,
         headers: reqHeaders,
         timeout: params.timeoutMs,
-        createConnection: () => tunneledSocket!,
-        servername: parsedUrl.hostname
+        agent: false,
+        createConnection: () => {
+          tunnel!.detachEarlyError()
+          return tls.connect({
+            socket: tunnel!.socket,
+            ...(servername ? { servername } : {}),
+            ...(params.ca ? { ca: params.ca } : {}),
+            ...(params.cert ? { cert: params.cert } : {}),
+            ...(params.key ? { key: params.key } : {}),
+            ...(allowInsecure ? { rejectUnauthorized: false } : {})
+          })
+        }
       }
     } else {
       reqOptions = {
@@ -827,10 +890,7 @@ export async function executeHttpRequest(
     )
   }
 
-  const initialHeaders = buildEffectiveHeaders(request, options.variables)
-  for (const [hk, hv] of Object.entries(initialHeaders)) {
-    if (hv.includes('{{')) initialHeaders[hk] = resolveTemplateNode(hv, options.variables)
-  }
+  const initialHeaders = buildEffectiveHeaders(request, options.variables, { hmac: nodeHmac })
   const userProvidedCookie = Object.keys(initialHeaders).some(
     (k) => k.toLowerCase() === 'cookie'
   )

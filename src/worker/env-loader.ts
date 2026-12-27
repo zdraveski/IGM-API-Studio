@@ -264,6 +264,30 @@ export function scanWorkspaceHttpFiles(
   return results
 }
 
+function lstatIfExists(p: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(p)
+  } catch {
+    return null
+  }
+}
+
+function assertNoSymlinkSegments(realRoot: string, targetPath: string): void {
+  const rel = path.relative(realRoot, targetPath)
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error('File path must stay inside the active workspace.')
+  }
+  const parts = rel.split(path.sep).filter(Boolean)
+  let cur = realRoot
+  for (const part of parts) {
+    cur = path.join(cur, part)
+    const st = lstatIfExists(cur)
+    if (st && st.isSymbolicLink()) {
+      throw new Error('Refusing to write through a symlink inside the workspace.')
+    }
+  }
+}
+
 function findExistingAncestorRealpath(targetPath: string): string {
   let cur = targetPath
   while (!fs.existsSync(cur)) {
@@ -296,28 +320,45 @@ export function safeWriteWorkspaceFile(
     throw new Error('File path must stay inside the active workspace.')
   }
 
+  // Block any existing or dangling symlink along the target path
+  assertNoSymlinkSegments(realRoot, target)
+
   // Verify existing ancestor symlink does not escape workspace root
   const realAncestor = findExistingAncestorRealpath(target)
   if (!isInsideRoot(realRoot, realAncestor)) {
     throw new Error('File path must stay inside the active workspace.')
   }
 
-  if (!overwrite && fs.existsSync(target)) {
+  if (!overwrite && lstatIfExists(target)) {
     const ext = path.extname(target)
     const base = target.slice(0, target.length - ext.length)
     let suffix = 2
-    while (fs.existsSync(`${base}-${suffix}${ext}`) && suffix < 500) {
+    while (lstatIfExists(`${base}-${suffix}${ext}`) && suffix < 500) {
       suffix += 1
     }
     target = `${base}-${suffix}${ext}`
+    assertNoSymlinkSegments(realRoot, target)
   }
 
   fs.mkdirSync(path.dirname(target), { recursive: true })
-  // Re-verify target parent realpath after mkdir
+  // Re-verify target parent realpath and target symlink state right before write
   const realDir = fs.realpathSync(path.dirname(target))
   if (!isInsideRoot(realRoot, realDir)) {
     throw new Error('File path must stay inside the active workspace.')
   }
-  fs.writeFileSync(target, content, 'utf8')
+  const finalStat = lstatIfExists(target)
+  if (finalStat && finalStat.isSymbolicLink()) {
+    throw new Error('Refusing to write through a symlink inside the workspace.')
+  }
+
+  const noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | noFollow
+  const fd = fs.openSync(target, flags, 0o644)
+  try {
+    fs.writeFileSync(fd, content, 'utf8')
+  } finally {
+    fs.closeSync(fd)
+  }
   return path.relative(realRoot, target).replace(/\\/g, '/')
 }

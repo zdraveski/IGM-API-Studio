@@ -115,23 +115,30 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
   }
 }
 
+function serializeAuthDirective(auth?: AuthConfig): string {
+  if (!auth || auth.type === 'none') return ''
+  if (auth.type === 'bearer' && auth.token.trim()) {
+    return `# @auth bearer ${auth.token.trim()}`
+  }
+  if (auth.type === 'basic' && (auth.username || auth.password)) {
+    if (auth.username.includes('{{') || auth.password.includes('{{')) {
+      return `# @auth basic ${auth.username}:${auth.password}`
+    }
+    return `# @auth basic ${encodeBase64Utf8(`${auth.username}:${auth.password}`)}`
+  }
+  if (auth.type === 'apikey' && auth.key.trim()) {
+    return `# @auth apikey ${auth.in} ${auth.key.trim()} ${auth.value}`.trimEnd()
+  }
+  return ''
+}
+
 export function serializeGraphqlDocument(doc: GraphqlDocument): string {
   const out: string[] = []
   if (doc.endpoint.trim()) {
     out.push(`# @endpoint ${doc.endpoint.trim()}`)
   }
-  const auth = doc.auth
-  if (auth && auth.type === 'bearer' && auth.token.trim()) {
-    out.push(`# @auth bearer ${auth.token.trim()}`)
-  } else if (auth && auth.type === 'basic' && (auth.username || auth.password)) {
-    if (auth.username.includes('{{') || auth.password.includes('{{')) {
-      out.push(`# @auth basic ${auth.username}:${auth.password}`)
-    } else {
-      out.push(`# @auth basic ${encodeBase64Utf8(`${auth.username}:${auth.password}`)}`)
-    }
-  } else if (auth && auth.type === 'apikey' && auth.key.trim()) {
-    out.push(`# @auth apikey ${auth.in} ${auth.key.trim()} ${auth.value}`.trimEnd())
-  }
+  const authLine = serializeAuthDirective(doc.auth)
+  if (authLine) out.push(authLine)
   for (const h of doc.headers) {
     if (!h.key.trim()) continue
     if (h.enabled) out.push(`# @header ${h.key.trim()}: ${h.value}`)
@@ -214,8 +221,8 @@ export function mergeGraphqlDocuments(
   const myText = serializeGraphqlDocument(mine)
   if (myText === baseText) return outside
   if (outText === baseText) return mine
-  const baseAuth = JSON.stringify(base.auth || { type: 'none' })
-  const mineAuth = JSON.stringify(mine.auth || { type: 'none' })
+  const baseAuth = serializeAuthDirective(base.auth)
+  const mineAuth = serializeAuthDirective(mine.auth)
   const resolvedAuth = mineAuth !== baseAuth ? mine.auth : outside.auth
   return {
     endpoint: mine.endpoint !== base.endpoint ? mine.endpoint : outside.endpoint,

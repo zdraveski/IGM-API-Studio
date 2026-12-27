@@ -223,12 +223,12 @@ declare module 'orca' {
         fileVariables?: Record<string, string>
       }
       output: {
-        accessToken: string
+        ok: boolean
         tokenType: string
         expiresIn?: number
         expiresAt?: number
-        refreshToken?: string
         scope?: string
+        tokenPreview?: string
       }
     }
   }
