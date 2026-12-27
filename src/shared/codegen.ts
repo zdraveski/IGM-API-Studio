@@ -46,6 +46,20 @@ function escShellSingle(s: string): string {
   return s.replace(/'/g, "'\\''")
 }
 
+function phpStringLiteral(s: string): string {
+  if (/[\r\n\t]/.test(s)) {
+    const escaped = s
+      .replace(/\\/g, '\\\\')
+      .replace(/"/g, '\\"')
+      .replace(/\$/g, '\\$')
+      .replace(/\r/g, '\\r')
+      .replace(/\n/g, '\\n')
+      .replace(/\t/g, '\\t')
+    return `"${escaped}"`
+  }
+  return `'${escSingle(s)}'`
+}
+
 function toPythonLiteral(val: unknown, indent = 0): string {
   const pad = '  '.repeat(indent)
   const childPad = '  '.repeat(indent + 1)
@@ -517,20 +531,20 @@ export function generateCodeSnippet(
             `    '${escSingle(f.key)}' => new CURLFile('${escSingle(f.value.replace(/^@/, ''))}'),`
           )
         } else {
-          lines.push(`    '${escSingle(f.key)}' => '${escSingle(f.value)}',`)
+          lines.push(`    '${escSingle(f.key)}' => ${phpStringLiteral(f.value)},`)
         }
       }
       lines.push(`]);`)
     } else if (isForm) {
       lines.push(`curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query([`)
       for (const f of activeFields) {
-        lines.push(`    '${escSingle(f.key)}' => '${escSingle(f.value)}',`)
+        lines.push(`    '${escSingle(f.key)}' => ${phpStringLiteral(f.value)},`)
       }
       lines.push(`]));`)
     } else if (isBinary) {
       lines.push(`curl_setopt($ch, CURLOPT_POSTFIELDS, file_get_contents('${escSingle(binaryPath)}'));`)
     } else if (hasRawBody) {
-      lines.push(`curl_setopt($ch, CURLOPT_POSTFIELDS, '${escSingle(body)}');`)
+      lines.push(`curl_setopt($ch, CURLOPT_POSTFIELDS, ${phpStringLiteral(body)});`)
     }
     lines.push(
       `$response = curl_exec($ch);`,

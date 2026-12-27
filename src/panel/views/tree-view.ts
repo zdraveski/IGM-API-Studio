@@ -7,7 +7,7 @@ import type {
   WorkspaceProtoFile,
   WorkspaceSnapshot
 } from '../../shared/types'
-import { createIconButton, debounce, plural } from '../../shared/ui-components'
+import { createIconButton, debounce, methodBadgeClass, plural } from '../../shared/ui-components'
 
 export interface WorkspaceTreeState {
   filterText: string
@@ -25,7 +25,6 @@ export interface WorkspaceTreeOptions {
   onSendRequest?: (relativePath: string, requestIndex: number) => void | Promise<void>
   onOpenGraphqlFile?: (relativePath: string, operationName?: string) => void | Promise<void>
   onOpenProtoFile?: (relativePath: string) => void | Promise<void>
-  onRequestRerender?: () => void
 }
 
 export function createWorkspaceTreeState(): WorkspaceTreeState {
@@ -43,14 +42,6 @@ function splitPathParts(relPath: string): { dir: string; base: string } {
   const idx = norm.lastIndexOf('/')
   if (idx < 0) return { dir: '', base: norm }
   return { dir: norm.slice(0, idx + 1), base: norm.slice(idx + 1) }
-}
-
-function methodBadgeClass(method: string): string {
-  const m = method.toUpperCase()
-  if (['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(m)) {
-    return `m-${m}`
-  }
-  return 'm-HEAD'
 }
 
 function gqlKindBadge(kind: 'query' | 'mutation' | 'subscription'): {

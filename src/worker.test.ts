@@ -65,9 +65,22 @@ import {
 } from './shared/proto-parser'
 import { findUnresolvedVarsInDocument } from './editor/views/env-matrix'
 import { computeRunSummaryStats } from './editor/views/runner-modal'
+import {
+  applyGraphqlSubEvent,
+  createGraphqlSubscriptionState,
+  startGraphqlSubscription,
+  stopGraphqlSubscription
+} from './graphql-editor/views/subscriptions-view'
 import { groupCookiesByDomain } from './panel/views/cookies-view'
+import { applyGrpcStreamEvent, createGrpcStudioState } from './panel/views/grpc-studio'
 import { buildHistoryEntryHttpText, filterHistoryEntries } from './panel/views/history-view'
 import { generateMcpSmokeHttp } from './panel/views/mcp-studio'
+import {
+  cancelPendingAuthFlows,
+  renderAuthPanel,
+  type DevicePendingState,
+  type PkcePendingState
+} from './shared/auth-panel'
 import {
   buildAgentBrief,
   redactBody,
@@ -77,7 +90,11 @@ import {
   redactSentWire,
   redactUrl
 } from './shared/redaction'
-import { evaluateJsonPathExpression, parseCsvPreviewRows } from './shared/response-preview'
+import {
+  buildSandboxedPreviewSrcdoc,
+  evaluateJsonPathExpression,
+  parseCsvPreviewRows
+} from './shared/response-preview'
 import {
   generateJsonSchema,
   generateResponseSchema,
@@ -97,7 +114,8 @@ import {
 } from './worker/auth-signer'
 import { CookieJar } from './worker/cookie-jar'
 import { loadWorkspaceEnvironments, parseDotEnv, safeWriteWorkspaceFile } from './worker/env-loader'
-import { executeHttpRequest, resolveTemplateNode } from './worker/http-runner'
+import { executeGrpcUnaryCall, GrpcStreamManager } from './worker/grpc-client'
+import { executeHttpRequest, resolveTemplateNode, runHttpBenchmark } from './worker/http-runner'
 import { RecordingProxyServer } from './worker/recording-proxy'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
 import { runPostScript, runPreScript } from './worker/script-runner'
@@ -3417,7 +3435,65 @@ test('executes live loopback AWS SigV4, RFC 7616 HTTP Digest (MD5/SHA-256/stale)
     .digest('hex')
   assert.ok(apiGwSigned.authorization.endsWith(`Signature=${expectedApiGwSig}`))
 
-  // 2. OAuth 1.0a RFC 5849 §1.2 exact vector + HMAC-SHA256
+  // 2. OAuth 1.0a RFC 5849 §3.4.1.1 exact vector + independently verified HMAC-SHA1 & HMAC-SHA256
+  const oauthPctEncode = (s: string): string =>
+    encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  const computeIndependentOAuth1Sig = (params: {
+    method: string
+    url: string
+    contentType?: string
+    body?: string
+    consumerKey: string
+    consumerSecret: string
+    token?: string
+    tokenSecret?: string
+    nonce: string
+    timestamp: string
+    signatureMethod: 'HMAC-SHA1' | 'HMAC-SHA256'
+  }): string => {
+    const parsed = new URL(params.url)
+    const pairs: [string, string][] = []
+    const parseFormOrQuery = (raw: string, plusAsSpace: boolean) => {
+      if (!raw) return
+      for (const seg of raw.split('&')) {
+        if (!seg) continue
+        const eq = seg.indexOf('=')
+        const rawK = eq >= 0 ? seg.slice(0, eq) : seg
+        const rawV = eq >= 0 ? seg.slice(eq + 1) : ''
+        const dec = (x: string) => decodeURIComponent(plusAsSpace ? x.replace(/\+/g, ' ') : x)
+        pairs.push([dec(rawK), dec(rawV)])
+      }
+    }
+    parseFormOrQuery(parsed.search.replace(/^\?/, ''), false)
+    if (
+      params.body &&
+      (params.contentType || '').toLowerCase().split(';')[0].trim() === 'application/x-www-form-urlencoded'
+    ) {
+      parseFormOrQuery(params.body, true)
+    }
+    pairs.push(
+      ['oauth_consumer_key', params.consumerKey],
+      ['oauth_nonce', params.nonce],
+      ['oauth_signature_method', params.signatureMethod],
+      ['oauth_timestamp', params.timestamp],
+      ['oauth_version', '1.0']
+    )
+    if (params.token) pairs.push(['oauth_token', params.token])
+    const encoded = pairs
+      .map(([k, v]) => [oauthPctEncode(k), oauthPctEncode(v)] as [string, string])
+      .sort((a, b) => (a[0] === b[0] ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0) : a[0] < b[0] ? -1 : 1))
+    const normParams = encoded.map(([k, v]) => `${k}=${v}`).join('&')
+    const defaultPort =
+      (parsed.protocol === 'http:' && parsed.port === '80') ||
+      (parsed.protocol === 'https:' && parsed.port === '443')
+    const hostPort = parsed.port && !defaultPort ? `${parsed.hostname.toLowerCase()}:${parsed.port}` : parsed.hostname.toLowerCase()
+    const baseUrl = `${parsed.protocol.toLowerCase()}//${hostPort}${parsed.pathname || '/'}`
+    const baseString = `${params.method.toUpperCase()}&${oauthPctEncode(baseUrl)}&${oauthPctEncode(normParams)}`
+    const signingKey = `${oauthPctEncode(params.consumerSecret)}&${oauthPctEncode(params.tokenSecret || '')}`
+    const alg = params.signatureMethod === 'HMAC-SHA256' ? 'sha256' : 'sha1'
+    return oauthPctEncode(crypto.createHmac(alg, signingKey).update(baseString, 'utf8').digest('base64'))
+  }
+
   const rfcOauth1 = signOAuth1Header({
     method: 'POST',
     url: 'http://example.com/request?b5=%3D%253D&a3=a&c%40=&a2=r%20b',
@@ -3435,6 +3511,43 @@ test('executes live loopback AWS SigV4, RFC 7616 HTTP Digest (MD5/SHA-256/stale)
   })
   assert.ok(rfcOauth1.startsWith('OAuth '))
   assert.ok(rfcOauth1.includes('oauth_signature_method="HMAC-SHA1"'))
+  assert.ok(
+    rfcOauth1.includes('oauth_signature="IpqNm3Zqpg283x9lOhs8ksRcr%2BQ%3D"'),
+    `Expected exact RFC 5849 §3.4.1.1 HMAC-SHA1 signature, got: ${rfcOauth1}`
+  )
+
+  const rfcOauth1Sha256 = signOAuth1Header({
+    method: 'POST',
+    url: 'http://example.com/request?b5=%3D%253D&a3=a&c%40=&a2=r%20b',
+    contentType: 'application/x-www-form-urlencoded',
+    body: 'c2&a3=2+q',
+    nonce: '9e36095838982124',
+    timestamp: '137131201',
+    config: {
+      consumerKey: '9djdj82h48djs9d2',
+      consumerSecret: 'j49sk3j29djd',
+      token: 'kkk9d7dh3k39sjv7',
+      tokenSecret: 'dh893hdasih9',
+      signatureMethod: 'HMAC-SHA256'
+    }
+  })
+  const expectedSha256Sig = computeIndependentOAuth1Sig({
+    method: 'POST',
+    url: 'http://example.com/request?b5=%3D%253D&a3=a&c%40=&a2=r%20b',
+    contentType: 'application/x-www-form-urlencoded',
+    body: 'c2&a3=2+q',
+    nonce: '9e36095838982124',
+    timestamp: '137131201',
+    consumerKey: '9djdj82h48djs9d2',
+    consumerSecret: 'j49sk3j29djd',
+    token: 'kkk9d7dh3k39sjv7',
+    tokenSecret: 'dh893hdasih9',
+    signatureMethod: 'HMAC-SHA256'
+  })
+  assert.ok(
+    rfcOauth1Sha256.includes(`oauth_signature="${expectedSha256Sig}"`),
+    `Expected independently computed HMAC-SHA256 signature ${expectedSha256Sig}, got: ${rfcOauth1Sha256}`
+  )
 
   // 3. Live loopback servers: Server A (primary) & Server B (cross-origin target)
   let serverBSeenHeaders: http.IncomingHttpHeaders = {}
@@ -3574,22 +3687,19 @@ test('executes live loopback AWS SigV4, RFC 7616 HTTP Digest (MD5/SHA-256/stale)
       }
       if (req.url?.startsWith('/oauth1-check')) {
         const kv = parseAuthKv(auth)
-        const expectedHdr = signOAuth1Header({
+        const expectedSig = computeIndependentOAuth1Sig({
           method: req.method || 'POST',
           url: `http://127.0.0.1:${(serverA.address() as { port: number }).port}${req.url}`,
           contentType: String(req.headers['content-type'] || ''),
           body: bodyStr,
           nonce: decodeURIComponent(kv.oauth_nonce || ''),
           timestamp: decodeURIComponent(kv.oauth_timestamp || ''),
-          config: {
-            consumerKey: 'ck-live',
-            consumerSecret: 'cs-live-secret',
-            token: 'tk-live',
-            tokenSecret: 'ts-live-secret',
-            signatureMethod: (kv.oauth_signature_method as 'HMAC-SHA1' | 'HMAC-SHA256') || 'HMAC-SHA1'
-          }
+          consumerKey: 'ck-live',
+          consumerSecret: 'cs-live-secret',
+          token: 'tk-live',
+          tokenSecret: 'ts-live-secret',
+          signatureMethod: (kv.oauth_signature_method as 'HMAC-SHA1' | 'HMAC-SHA256') || 'HMAC-SHA1'
         })
-        const expectedSig = parseAuthKv(expectedHdr).oauth_signature
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -7438,11 +7548,10 @@ GET https://cyc.test/b?x={{x}}
     })
     assert.equal(step1.response.capturedVars?.authToken, 'chained-tok-77')
 
-    const runtimeVars = Object.assign(Object.create(null), {
-      authToken: step1.response.capturedVars!.authToken,
-      orderId: 'ord-9',
-      __proto__: 'ignored'
-    }) as Record<string, string>
+    const runtimeVars = JSON.parse(
+      `{"authToken":${JSON.stringify(step1.response.capturedVars!.authToken)},"orderId":"ord-9","__proto__":{"polluted":true}}`
+    ) as Record<string, string>
+    assert.equal(Object.prototype.hasOwnProperty.call(runtimeVars, '__proto__'), true)
 
     const step2 = await worker.request('http.sendFromFile', {
       relativePath: 'chain.http',
@@ -7452,6 +7561,7 @@ GET https://cyc.test/b?x={{x}}
     assert.equal(step2.response.status, 200)
     assert.equal(seenAuth, 'Bearer chained-tok-77')
     assert.equal(seenOrderHeader, 'ord-9')
+    assert.equal(({} as Record<string, unknown>).polluted, undefined)
 
     const bench = await worker.request('http.benchmark', {
       request: {
@@ -7811,4 +7921,1352 @@ test('VM script runner async/Promise/queueMicrotask lockdown inside async node:t
   const benignPost = runPostScript(benignCode, baseReq, baseRes, { allowScripts: true, vars: {}, timeoutMs: 250 })
   assert.equal(benignPost.ok, true, benignPost.error || 'Benign post-script failed')
   assert.equal(benignPost.mutatedVars.benignOk, 'true')
+})
+
+test('Round 1 regression: script-runner double-Proxy timeout escape, async/Promise bypasses, and boundary secret scrubbing', async () => {
+  const baseReq = {
+    method: 'POST',
+    url: 'https://api.test/v1/items',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{"ok":true}'
+  }
+
+  // 1. Double-Proxy thrown error cannot spin in host past timeoutMs or throw uncaught (#90-#1)
+  const spinProxyCode = `
+    const inner = new Proxy({}, {
+      getOwnPropertyDescriptor() {
+        const end = Date.now() + 600;
+        while (Date.now() < end) {}
+        return undefined;
+      },
+      get() {
+        const end = Date.now() + 600;
+        while (Date.now() < end) {}
+        return 'spin';
+      }
+    });
+    const outer = new Proxy({}, {
+      getPrototypeOf() { throw inner; },
+      get() { throw inner; }
+    });
+    throw outer;
+  `
+  const tProxy0 = performance.now()
+  const spinRes = runPreScript(spinProxyCode, baseReq, { allowScripts: true, vars: {}, timeoutMs: 120 })
+  const proxyElapsed = performance.now() - tProxy0
+  assert.equal(spinRes.ok, false)
+  assert.ok(proxyElapsed < 450, `Double-Proxy escaped VM timeout (${proxyElapsed.toFixed(1)}ms)`)
+
+  const throwInDescCode = `
+    const inner = new Proxy({}, {
+      getOwnPropertyDescriptor() { throw new Error('host-trap'); }
+    });
+    throw new Proxy({}, { getPrototypeOf() { throw inner; }, get() { throw inner; } });
+  `
+  const trapRes = runPreScript(throwInDescCode, baseReq, { allowScripts: true, vars: {}, timeoutMs: 120 })
+  assert.equal(trapRes.ok, false)
+  assert.ok(trapRes.error && trapRes.error.length > 0)
+
+  // 2. Async/Promise lockdown bypasses blocked cleanly with zero unhandledRejection (#90-#2)
+  const unhandled: unknown[] = []
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason)
+  }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const bypassPayloads = [
+      "import('node:fs')",
+      'class C { async #m() { throw new Error("boom") } } new C()',
+      'if (true) /`/; (async () => { throw new Error("boom") })()',
+      '{ } /`/; (async () => { throw new Error("boom") })()',
+      'new Promise.prototype.constructor(() => {})',
+      'Promise.prototype.constructor.reject(new Error("boom"))',
+      'const a = `unterminated',
+      'const s = "unterminated'
+    ]
+    for (const code of bypassPayloads) {
+      const res = runPreScript(code, baseReq, { allowScripts: true, vars: {}, timeoutMs: 150 })
+      assert.equal(res.ok, false, `Expected async/Promise bypass to be blocked: ${code}`)
+    }
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(unhandled, [], 'Blocked async payloads must not trigger unhandledRejection')
+
+    // Legitimate sync regex after if(...) and division after (...) / {...} continue to pass
+    const syncOk = runPreScript(
+      `
+        let hit = false;
+        if (true) /abc/.test('abc') && (hit = true);
+        const div = (10 + 2) / 3;
+        env.set('ok', String(hit && div === 4));
+      `,
+      baseReq,
+      { allowScripts: true, vars: {}, timeoutMs: 150 }
+    )
+    assert.equal(syncOk.ok, true, syncOk.error || 'Sync regex/division failed')
+    assert.equal(syncOk.mutatedVars.ok, 'true')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+
+  // 3. Secret straddling index 500 (assert) & 2000 (thrown error) scrubbed BEFORE slice (#90-#4)
+  const sec = 'SECRET_STRADDLE_BOUNDARY_TOKEN_999'
+  const assertBoundaryRes = runPreScript(
+    `assert(false, '${'x'.repeat(490)}' + env.get('SEC') + '${'y'.repeat(20)}')`,
+    baseReq,
+    { allowScripts: true, vars: { SEC: sec }, secretValues: [sec], timeoutMs: 150 }
+  )
+  assert.equal(assertBoundaryRes.ok, true)
+  assert.equal(assertBoundaryRes.assertions.length, 1)
+  assert.equal(assertBoundaryRes.assertions[0].passed, false)
+  assert.ok(assertBoundaryRes.assertions[0].rule.includes('[REDACTED]'))
+  assert.ok(!assertBoundaryRes.assertions[0].rule.includes('SECRET_STRADDLE'))
+
+  const errBoundaryRes = runPreScript(
+    `throw new Error('${'z'.repeat(1990)}' + env.get('SEC') + '${'w'.repeat(20)}')`,
+    baseReq,
+    { allowScripts: true, vars: { SEC: sec }, secretValues: [sec], timeoutMs: 150 }
+  )
+  assert.equal(errBoundaryRes.ok, false)
+  assert.ok((errBoundaryRes.error || '').includes('[REDACTED]'))
+  assert.ok(!(errBoundaryRes.error || '').includes('SECRET_STRADDLE'))
+})
+
+test('Round 1 regression: GET/HEAD empty-body signing, RPC URL secret redaction, allowScripts:false OAuth short-circuit, full-pinned history, and env.deleteCustom override cleanup', async () => {
+  const emptySha256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+  const oauthPct = (s: string): string =>
+    encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  const parseKv = (header: string): Record<string, string> => {
+    const out: Record<string, string> = {}
+    const body = header.replace(/^(Digest|OAuth)\s+/i, '')
+    for (const m of body.matchAll(/([A-Za-z0-9_]+)=(?:"((?:\\.|[^"\\])*)"|([^,\s]+))/g)) {
+      out[m[1]] = m[2] !== undefined ? m[2].replace(/\\(.)/g, '$1') : m[3]
+    }
+    return out
+  }
+
+  let oauthTokenHits = 0
+  let headSigPayloadHash = ''
+  let headWireBytes = -1
+  let digestAuthIntVerified = false
+
+  const srv = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c: Buffer) => chunks.push(c))
+    req.on('end', () => {
+      const wireBuf = Buffer.concat(chunks)
+      const urlPath = (req.url || '/').split('?')[0]
+      if (urlPath === '/oauth/token') {
+        oauthTokenHits += 1
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ access_token: 'tok-live', expires_in: 300 }))
+        return
+      }
+      if (urlPath === '/sigv4-empty') {
+        const amzSha = String(req.headers['x-amz-content-sha256'] || '')
+        if (req.method === 'HEAD') {
+          headSigPayloadHash = amzSha
+          headWireBytes = wireBuf.byteLength
+          res.writeHead(200, { 'X-Payload-Hash': amzSha })
+          res.end()
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ wireBytes: wireBuf.byteLength, payloadHash: amzSha }))
+        return
+      }
+      if (urlPath === '/oauth1-empty') {
+        const kv = parseKv(String(req.headers.authorization || ''))
+        const portNow = (srv.address() as { port: number }).port
+        const baseUrl = `http://127.0.0.1:${portNow}/oauth1-empty`
+        const pairs: [string, string][] = [
+          ['a', '1'],
+          ['oauth_consumer_key', 'ck-get'],
+          ['oauth_nonce', decodeURIComponent(kv.oauth_nonce || '')],
+          ['oauth_signature_method', 'HMAC-SHA256'],
+          ['oauth_timestamp', decodeURIComponent(kv.oauth_timestamp || '')],
+          ['oauth_token', 'tk-get'],
+          ['oauth_version', '1.0']
+        ]
+        pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+        const norm = pairs.map(([k, v]) => `${oauthPct(k)}=${oauthPct(v)}`).join('&')
+        const base = `GET&${oauthPct(baseUrl)}&${oauthPct(norm)}`
+        const expected = oauthPct(
+          crypto
+            .createHmac('sha256', `${oauthPct('cs-get')}&${oauthPct('ts-get')}`)
+            .update(base, 'utf8')
+            .digest('base64')
+        )
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ wireBytes: wireBuf.byteLength, verifiedEmptyBody: kv.oauth_signature === expected }))
+        return
+      }
+      if (urlPath === '/digest-int') {
+        const auth = String(req.headers.authorization || '')
+        if (!auth.startsWith('Digest ')) {
+          res.writeHead(401, {
+            'WWW-Authenticate': 'Digest realm="int-realm", nonce="nonce-int-1", qop="auth-int", algorithm=SHA-256'
+          })
+          res.end('challenge')
+          return
+        }
+        const kv = parseKv(auth)
+        const h = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex')
+        const ha1 = h('alice:int-realm:pw-int')
+        const ha2 = h(`GET:/digest-int:${emptySha256}`)
+        const expected = h(`${ha1}:nonce-int-1:${kv.nc}:${kv.cnonce}:auth-int:${ha2}`)
+        digestAuthIntVerified = kv.response === expected && wireBuf.byteLength === 0
+        res.writeHead(digestAuthIntVerified ? 200 : 403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: digestAuthIntVerified }))
+        return
+      }
+      if (urlPath === '/openapi.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            openapi: '3.0.3',
+            info: { title: 'Redacted OA', version: '1.0' },
+            paths: { '/ping': { get: { responses: { '200': { description: 'ok' } } } } }
+          })
+        )
+        return
+      }
+      if (urlPath === '/graphql') {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            data: {
+              __schema: {
+                queryType: { name: 'Query' },
+                mutationType: null,
+                subscriptionType: null,
+                types: [{ kind: 'OBJECT', name: 'Query', fields: [{ name: 'ok', args: [], type: { kind: 'SCALAR', name: 'Boolean' } }] }]
+              }
+            }
+          })
+        )
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+  })
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r))
+  const port = (srv.address() as { port: number }).port
+
+  const wsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-r1-worker-'))
+  fs.writeFileSync(path.join(wsDir, '.env.diskenv'), 'DISK_VAR=1\n', 'utf8')
+  fs.writeFileSync(
+    path.join(wsDir, 'blocked-oauth.http'),
+    [
+      '### Blocked Script + OAuth',
+      `# @auth oauth2 {"tokenUrl":"http://127.0.0.1:${port}/oauth/token","grantType":"client_credentials","clientId":"cid","clientSecret":"csec"}`,
+      '# @pre-script',
+      "env.set('x', '1')",
+      '# @end-script',
+      `GET http://127.0.0.1:${port}/ping`,
+      ''
+    ].join('\n'),
+    'utf8'
+  )
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-r1', branch: 'main', displayName: 'r1', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws-r1', kind: 'folder', name: 'r1', path: wsDir, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true }
+    },
+    settings: {
+      defaultTimeoutMs: 5000,
+      followRedirects: true,
+      allowInsecureLocalhost: true,
+      allowScripts: false,
+      maxHistory: 10
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+
+  try {
+    // 1. GET & HEAD with draft body sign empty SHA-256 in AWS SigV4 / ignore form body in OAuth1 / hash '' in Digest auth-int (#90-#3)
+    const getSig = await executeHttpRequest(
+      {
+        id: 'r1-sig-get',
+        name: 'GET Draft Body SigV4',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/sigv4-empty`,
+        headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+        body: '{"stale":"draft"}',
+        auth: {
+          type: 'aws-sigv4',
+          accessKeyId: 'AKIAEXAMPLE',
+          secretAccessKey: 'SECRETEXAMPLE',
+          region: 'us-east-1',
+          service: 'execute-api'
+        },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(getSig.response.status, 200)
+    assert.deepEqual(JSON.parse(getSig.response.body), { wireBytes: 0, payloadHash: emptySha256 })
+
+    const headSig = await executeHttpRequest(
+      {
+        id: 'r1-sig-head',
+        name: 'HEAD Draft Body SigV4',
+        method: 'HEAD',
+        url: `http://127.0.0.1:${port}/sigv4-empty`,
+        headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+        body: '{"stale":"draft"}',
+        auth: {
+          type: 'aws-sigv4',
+          accessKeyId: 'AKIAEXAMPLE',
+          secretAccessKey: 'SECRETEXAMPLE',
+          region: 'us-east-1',
+          service: 'execute-api'
+        },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(headSig.response.status, 200)
+    assert.equal(headWireBytes, 0)
+    assert.equal(headSigPayloadHash, emptySha256)
+
+    const getOauth1 = await executeHttpRequest(
+      {
+        id: 'r1-o1-get',
+        name: 'GET Draft Form OAuth1',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/oauth1-empty?a=1`,
+        headers: [{ key: 'Content-Type', value: 'application/x-www-form-urlencoded', enabled: true }],
+        body: 'stale_draft=should_be_ignored',
+        auth: {
+          type: 'oauth1',
+          consumerKey: 'ck-get',
+          consumerSecret: 'cs-get',
+          token: 'tk-get',
+          tokenSecret: 'ts-get',
+          signatureMethod: 'HMAC-SHA256'
+        },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(getOauth1.response.status, 200)
+    assert.deepEqual(JSON.parse(getOauth1.response.body), { wireBytes: 0, verifiedEmptyBody: true })
+
+    const getDigestInt = await executeHttpRequest(
+      {
+        id: 'r1-dig-int',
+        name: 'GET Draft Digest auth-int',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/digest-int`,
+        headers: [{ key: 'Content-Type', value: 'application/json', enabled: true }],
+        body: '{"stale":"draft"}',
+        auth: { type: 'digest', username: 'alice', password: 'pw-int', algorithm: 'SHA-256' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.equal(getDigestInt.response.status, 200)
+    assert.equal(digestAuthIntVerified, true)
+
+    // 2. openapi.fetchUrl / graphql.introspect / runHttpBenchmark redact URL secrets (#90-#5)
+    const oaFetched = await worker.request('openapi.fetchUrl', {
+      url: `http://127.0.0.1:${port}/openapi.json?api_key=RAW_OA_SECRET_11&ver=1`
+    })
+    assert.ok(!oaFetched.url.includes('RAW_OA_SECRET_11'), `openapi.fetchUrl leaked URL secret: ${oaFetched.url}`)
+
+    const gqlIntro = await worker.request('graphql.introspect', {
+      url: `http://127.0.0.1:${port}/graphql?token=RAW_GQL_SECRET_22&op=1`
+    })
+    assert.ok(!gqlIntro.url.includes('RAW_GQL_SECRET_22'), `graphql.introspect leaked URL secret: ${gqlIntro.url}`)
+
+    const benchRes = await runHttpBenchmark(
+      {
+        id: 'r1-bench',
+        name: 'Bench Secret',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/ping?api_key=RAW_BENCH_SECRET_33`,
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true },
+      2,
+      1
+    )
+    assert.ok(!benchRes.url.includes('RAW_BENCH_SECRET_33'), `runHttpBenchmark leaked URL secret: ${benchRes.url}`)
+
+    // 3. allowScripts: false + preScript skips OAuth token fetch in BOTH http.send and http.sendFromFile (#90-#6)
+    oauthTokenHits = 0
+    const blockedSend = await worker.request('http.send', {
+      request: {
+        id: 'r1-blocked-send',
+        name: 'Blocked Send',
+        method: 'GET',
+        url: `http://127.0.0.1:${port}/ping`,
+        headers: [],
+        body: '',
+        preScript: "env.set('x', '1')",
+        auth: {
+          type: 'oauth2',
+          tokenUrl: `http://127.0.0.1:${port}/oauth/token`,
+          grantType: 'client_credentials',
+          clientId: 'cid',
+          clientSecret: 'csec'
+        },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(blockedSend.response.ok, false)
+    assert.ok(/allowScripts|Scripts Disabled/i.test(`${blockedSend.response.statusText} ${blockedSend.response.error || ''}`))
+    assert.equal(oauthTokenHits, 0, 'http.send must not fetch OAuth token when preScript is blocked')
+
+    const blockedFile = await worker.request('http.sendFromFile', {
+      relativePath: 'blocked-oauth.http',
+      requestIndex: 0
+    })
+    assert.equal(blockedFile.response.ok, false)
+    assert.ok(/allowScripts|Scripts Disabled/i.test(`${blockedFile.response.statusText} ${blockedFile.response.error || ''}`))
+    assert.equal(oauthTokenHits, 0, 'http.sendFromFile must not fetch OAuth token when preScript is blocked')
+
+    // 4. appendHistory does not broadcast an evicted entry when all maxHistory slots are pinned (#90-#9)
+    for (let i = 0; i < 10; i++) {
+      const pEntry = await worker.request('http.send', {
+        request: { id: `pin-${i}`, name: `Pin ${i}`, method: 'GET', url: `http://127.0.0.1:${port}/ping`, headers: [], body: '', auth: { type: 'none' }, expects: [], comments: [] }
+      })
+      await worker.request('history.togglePin', { id: pEntry.entry.id, pinned: true })
+    }
+    const postsBeforeEvict = worker.posts.filter((p) => p.event === 'history.updated').length
+    await worker.request('http.send', {
+      request: { id: 'evicted-c', name: 'Evicted C', method: 'GET', url: `http://127.0.0.1:${port}/ping`, headers: [], body: '', auth: { type: 'none' }, expects: [], comments: [] }
+    })
+    assert.equal(
+      worker.posts.filter((p) => p.event === 'history.updated').length,
+      postsBeforeEvict,
+      'appendHistory must not emit history.updated for an immediately evicted entry'
+    )
+
+    // 5. env.deleteCustom cleans orphaned network override while keeping disk-backed env override (#90-#10)
+    await worker.request('env.saveCustom', { name: 'ephemeral', variables: { A: '1' } })
+    await worker.request('env.saveNetworkOverride', {
+      name: 'ephemeral',
+      override: { proxyUrl: 'http://127.0.0.1:8888' }
+    })
+    await worker.request('env.saveCustom', { name: 'diskenv', variables: { B: '2' } })
+    await worker.request('env.saveNetworkOverride', {
+      name: 'diskenv',
+      override: { proxyUrl: 'http://127.0.0.1:9999' }
+    })
+
+    await worker.request('env.deleteCustom', { name: 'ephemeral' })
+    await worker.request('env.deleteCustom', { name: 'diskenv' })
+    const snapAfterDel = await worker.request('workspace.snapshot', { refresh: true })
+    assert.equal(snapAfterDel.envNetworkOverrides?.ephemeral, undefined)
+    assert.equal(snapAfterDel.envNetworkOverrides?.diskenv?.proxyUrl, 'http://127.0.0.1:9999')
+
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+    srv.closeAllConnections?.()
+    await new Promise<void>((r) => srv.close(() => r()))
+    fs.rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('Round 1 regression: Envoy padded grpc-web-text trailers, export/CI scrubbing + live SigV4/OAuth1/Digest CI execution, ReDoS + 4KiB cap, IPv6 proxy 508, proto lexical scope, GraphQL sub error cleanup, gRPC timeoutMs & RST_STREAM', async () => {
+  // 1. Envoy-style padded grpc-web-text (= / == boundary) decodes 0x80 trailer status 7 in unary + chunk-split stream (#89-#1)
+  const chatProto = `syntax = "proto3";
+package envoy.v1;
+message Msg { string text = 1; }
+service Echo {
+  rpc Say (Msg) returns (Msg);
+  rpc Watch (Msg) returns (stream Msg);
+  rpc Hang (Msg) returns (stream Msg);
+}
+`
+  const chatSchema = parseProtoSchema(chatProto)
+  // 2-byte payload (0x0a 0x00 or text="x" -> 3 bytes; empty string -> 0 bytes -> 5+2=7 bytes: 7 % 3 === 1 -> ends in "==")
+  // Use raw 2-byte proto field `tag=0x0a, len=0x00` (5 + 2 = 7 bytes -> 12-char base64 ending with "==")
+  const twoByteProto = Buffer.from([0x0a, 0x00])
+  const paddedFrame7 = frameGrpcPayload(twoByteProto)
+  assert.equal(paddedFrame7.byteLength, 7)
+  const frame7B64 = paddedFrame7.toString('base64')
+  assert.ok(frame7B64.endsWith('=='))
+  const msg2Frame = frameGrpcPayload(encodeProtoMessage(chatSchema, 'Msg', { text: 'second' }))
+  const trailerStatus7 = frameGrpcWebTrailers({
+    'grpc-status': '7',
+    'grpc-message': 'Permission%20Denied'
+  })
+  const envoyUnaryB64 = frame7B64 + trailerStatus7.toString('base64')
+  const envoyStreamB64 = frame7B64 + msg2Frame.toString('base64') + trailerStatus7.toString('base64')
+
+  const envoySrv = http.createServer((req, res) => {
+    const bufs: Buffer[] = []
+    req.on('data', (c: Buffer) => bufs.push(c))
+    req.on('end', () => {
+      if (req.url === '/envoy.v1.Echo/Hang') {
+        // Deliberately hang without headers to test gRPC-Web timeoutMs
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/grpc-web-text+proto' })
+      if (req.url === '/envoy.v1.Echo/Watch') {
+        // Split right across the '==' boundary (11 chars, then 3 chars, then rest)
+        res.write(envoyStreamB64.slice(0, 11))
+        res.write(envoyStreamB64.slice(11, 14))
+        res.end(envoyStreamB64.slice(14))
+        return
+      }
+      res.end(envoyUnaryB64)
+    })
+  })
+  await new Promise<void>((r) => envoySrv.listen(0, '127.0.0.1', r))
+  const envoyPort = (envoySrv.address() as { port: number }).port
+
+  // Hanging + RST_STREAM HTTP/2 server for #89-#7 & #89-#9
+  const h2Sessions = new Set<http2.ServerHttp2Session>()
+  const h2Srv = http2.createServer()
+  h2Srv.on('session', (sess) => {
+    h2Sessions.add(sess)
+    sess.on('close', () => h2Sessions.delete(sess))
+  })
+  h2Srv.on('stream', (stream, headers) => {
+    stream.on('error', () => {})
+    const p = String(headers[':path'] || '')
+    if (p === '/envoy.v1.Echo/Watch') {
+      // Respond with 200 headers (waitForTrailers) then reset mid-stream with NGHTTP2_CANCEL (8)
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true })
+      stream.write(frameGrpcPayload(encodeProtoMessage(chatSchema, 'Msg', { text: 'before-rst' })))
+      setTimeout(() => {
+        try {
+          stream.close(http2.constants.NGHTTP2_CANCEL)
+        } catch {
+          // ignore
+        }
+      }, 25)
+      return
+    }
+    // Any other path hangs without sending headers -> tests HTTP/2 timeoutMs (code 4)
+  })
+  await new Promise<void>((r) => h2Srv.listen(0, '127.0.0.1', r))
+  const h2Port = (h2Srv.address() as { port: number }).port
+
+  // Failing GraphQL WS server for #89-#8 (sends error without complete and never closes from server side)
+  const gqlWsClosedClients = new Set<object>()
+  const gqlWsSrv = createMinimalWsServer((client) => {
+    client.onClose(() => {
+      gqlWsClosedClients.add(client)
+    })
+    client.onMessage((raw) => {
+      const msg = JSON.parse(raw) as { id?: string; type?: string }
+      if (msg.type === 'connection_init') {
+        client.sendText(JSON.stringify({ type: 'connection_ack' }))
+      } else if (msg.type === 'subscribe') {
+        client.sendText(
+          JSON.stringify({
+            id: msg.id || '1',
+            type: 'error',
+            payload: [{ message: 'Query failed' }]
+          })
+        )
+      }
+    })
+    return { protocol: 'graphql-transport-ws' }
+  })
+  await new Promise<void>((r) => gqlWsSrv.server.listen(0, '127.0.0.1', r))
+  const gqlWsPort = (gqlWsSrv.server.address() as { port: number }).port
+
+  // Live CI .mjs auth server verifying SigV4, OAuth 1.0a HMAC-SHA256, and RFC 7616 Digest 401 challenge (#89-#6)
+  const ciAuthHits = { sigv4: false, oauth1: false, digest: false }
+  const ciAuthSrv = http.createServer((req, res) => {
+    const bufs: Buffer[] = []
+    req.on('data', (c: Buffer) => bufs.push(c))
+    req.on('end', () => {
+      const bodyStr = Buffer.concat(bufs).toString('utf8')
+      const auth = String(req.headers.authorization || '')
+      if (req.url === '/ci-sigv4') {
+        const amzDate = String(req.headers['x-amz-date'] || '')
+        const amzSha = String(req.headers['x-amz-content-sha256'] || '')
+        if (auth.startsWith('AWS4-HMAC-SHA256 Credential=AKIA_CI_LIVE/') && amzDate.length === 16 && amzSha === sha256Hex(bodyStr)) {
+          ciAuthHits.sigv4 = true
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.writeHead(401)
+        res.end('bad sigv4')
+        return
+      }
+      if (req.url === '/ci-oauth1') {
+        const kv: Record<string, string> = {}
+        for (const m of auth.replace(/^OAuth\s+/i, '').matchAll(/([A-Za-z0-9_]+)="([^"]*)"/g)) {
+          kv[m[1]] = m[2]
+        }
+        if (auth.startsWith('OAuth ') && kv.oauth_signature_method === 'HMAC-SHA256' && kv.oauth_consumer_key === 'ck-ci') {
+          const pct = (s: string) =>
+            encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+          const pPort = (ciAuthSrv.address() as { port: number }).port
+          const pairs: [string, string][] = [
+            ['oauth_consumer_key', 'ck-ci'],
+            ['oauth_nonce', decodeURIComponent(kv.oauth_nonce || '')],
+            ['oauth_signature_method', 'HMAC-SHA256'],
+            ['oauth_timestamp', decodeURIComponent(kv.oauth_timestamp || '')],
+            ['oauth_token', 'tk-ci'],
+            ['oauth_version', '1.0']
+          ]
+          pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+          const norm = pairs.map(([k, v]) => `${pct(k)}=${pct(v)}`).join('&')
+          const base = `GET&${pct(`http://127.0.0.1:${pPort}/ci-oauth1`)}&${pct(norm)}`
+          const expected = pct(
+            crypto
+              .createHmac('sha256', `${pct('cs-ci-secret')}&${pct('ts-ci-secret')}`)
+              .update(base, 'utf8')
+              .digest('base64')
+          )
+          if (kv.oauth_signature === expected) {
+            ciAuthHits.oauth1 = true
+            res.writeHead(200, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: true }))
+            return
+          }
+        }
+        res.writeHead(401)
+        res.end('bad oauth1')
+        return
+      }
+      if (req.url === '/ci-digest') {
+        if (!auth.startsWith('Digest ')) {
+          res.writeHead(401, {
+            'WWW-Authenticate': 'Digest realm="ci-realm", nonce="ci-nonce-1", qop="auth", algorithm=SHA-256'
+          })
+          res.end('challenge')
+          return
+        }
+        const kv: Record<string, string> = {}
+        for (const m of auth.replace(/^Digest\s+/i, '').matchAll(/([A-Za-z0-9_]+)=(?:"([^"]*)"|([^,\s]+))/g)) {
+          kv[m[1]] = m[2] ?? m[3]
+        }
+        const h = (s: string) => crypto.createHash('sha256').update(s, 'utf8').digest('hex')
+        const ha1 = h('alice:ci-realm:ci-digest-pass')
+        const ha2 = h('GET:/ci-digest')
+        const expected = h(`${ha1}:ci-nonce-1:${kv.nc}:${kv.cnonce}:auth:${ha2}`)
+        if (kv.response === expected) {
+          ciAuthHits.digest = true
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.writeHead(403)
+        res.end('bad digest')
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise<void>((r) => ciAuthSrv.listen(0, '127.0.0.1', r))
+  const ciAuthPort = (ciAuthSrv.address() as { port: number }).port
+
+  const proxy = new RecordingProxyServer()
+  const tmpCiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-r1-ci-'))
+  const grpcEvents: { streamId: string; kind: string; grpcStatus?: number; payloadJson?: unknown }[] = []
+  const grpcMgr = new GrpcStreamManager((ev) => grpcEvents.push(ev))
+  const gqlSubEvents: { subscriptionId: string; kind: string; error?: string }[] = []
+  const streamMgr = new StreamManager(
+    () => {},
+    () => {}
+  )
+
+  try {
+    // 1a. Envoy padded grpc-web-text unary call decodes 0x80 trailer status 7
+    const unaryRes = await executeGrpcUnaryCall({
+      targetUrl: `http://127.0.0.1:${envoyPort}`,
+      protoSchema: chatSchema,
+      serviceName: 'envoy.v1.Echo',
+      methodName: 'Say',
+      payloadJson: '{"text":"hi"}',
+      transport: 'grpc-web-text',
+      variables: {},
+      timeoutMs: 3000,
+      allowInsecureLocalhost: true
+    })
+    assert.equal(unaryRes.ok, false)
+    assert.equal(unaryRes.grpcStatus, 7)
+    assert.equal(unaryRes.grpcStatusName, 'PERMISSION_DENIED')
+
+    // 1b. Envoy padded grpc-web-text chunk-split stream decodes both messages + status 7 trailer
+    const webStream = grpcMgr.openStream({
+      targetUrl: `http://127.0.0.1:${envoyPort}`,
+      protoSchema: chatSchema,
+      serviceName: 'envoy.v1.Echo',
+      methodName: 'Watch',
+      initialPayloadJson: '{"text":"watch"}',
+      transport: 'grpc-web-text',
+      variables: {},
+      timeoutMs: 3000,
+      allowInsecureLocalhost: true
+    })
+    await waitForCondition(
+      () => grpcEvents.some((e) => e.streamId === webStream.streamId && e.kind === 'close'),
+      3000,
+      'envoy chunk-split grpc-web-text close'
+    )
+    const wsEvs = grpcEvents.filter((e) => e.streamId === webStream.streamId)
+    assert.equal(wsEvs.filter((e) => e.kind === 'message').length, 2)
+    assert.ok(wsEvs.some((e) => e.kind === 'error' && e.grpcStatus === 7))
+    assert.ok(wsEvs.some((e) => e.kind === 'close' && e.grpcStatus === 7))
+
+    // 2. Zero secrets leaked in Postman multipart/GraphQL/urlencoded, OpenAPI servers[0].url, and CI .mjs body/formFields (#89-#2)
+    const leakDoc = parseHttpDocument(`
+@baseUrl = https://admin:OA_BASE_PASS_1@api.leak.test
+@customEndpoint = https://u:CI_VAR_PASS_2@api.leak.test/v1?api_key=CI_VAR_KEY_3
+
+### Multipart Secret
+POST https://u:OA_REQ_PASS_4@api.leak.test/upload
+Content-Type: multipart/form-data; boundary=----B
+
+------B
+Content-Disposition: form-data; name="client_secret"
+
+PM_MP_SEC_5
+------B
+Content-Disposition: form-data; name="note"
+
+Bearer PM_MP_BEARER_6
+------B--
+
+### Form Secret
+POST {{baseUrl}}/form
+Content-Type: application/x-www-form-urlencoded
+
+api_key=PM_FORM_KEY_7&memo=Bearer+PM_FORM_BEARER_8
+
+### GraphQL Secret
+# @graphql
+POST {{baseUrl}}/graphql
+Content-Type: application/json
+
+{"query":"mutation { login(password: \\"PM_GQL_INLINE_9\\") { ok } }","variables":{"password":"PM_GQL_VAR_10"}}
+
+###
+POST https://u:CI_NAME_PASS_11@api.leak.test/raw?token=CI_NAME_TOK_12
+Content-Type: application/json
+
+{"password":"CI_BODY_PASS_13"}
+`)
+    const pmExport = exportToPostmanV21(leakDoc, { name: 'LeakCheck' })
+    const oaExport = exportToOpenApi31(leakDoc, { title: 'LeakCheck', version: '1.0' })
+    const harExport = exportToHar12(leakDoc)
+    const ciExportSrc = generateCiTestScript(leakDoc)
+    const leakSecrets = [
+      'OA_BASE_PASS_1',
+      'CI_VAR_PASS_2',
+      'CI_VAR_KEY_3',
+      'OA_REQ_PASS_4',
+      'PM_MP_SEC_5',
+      'PM_MP_BEARER_6',
+      'PM_FORM_KEY_7',
+      'PM_FORM_BEARER_8',
+      'PM_GQL_INLINE_9',
+      'PM_GQL_VAR_10',
+      'CI_NAME_PASS_11',
+      'CI_NAME_TOK_12',
+      'CI_BODY_PASS_13'
+    ]
+    for (const [label, out] of [
+      ['Postman v2.1', pmExport],
+      ['OpenAPI 3.1', oaExport],
+      ['HAR 1.2', harExport],
+      ['CI .mjs', ciExportSrc]
+    ]) {
+      for (const s of leakSecrets) {
+        assert.ok(!out.includes(s), `${label} leaked secret: ${s}`)
+      }
+    }
+    const oaServers = (JSON.parse(oaExport) as { servers?: { url: string }[] }).servers || []
+    assert.ok(oaServers.length > 0 && !oaServers[0].url.includes('OA_BASE_PASS_1') && !oaServers[0].url.includes('OA_REQ_PASS_4'))
+
+    // 2b. Live CI .mjs execution with AWS SigV4, OAuth 1.0a HMAC-SHA256, and HTTP Digest (#89-#6)
+    const ciAuthDoc = parseHttpDocument(`
+### CI SigV4
+# @auth aws-sigv4 {"accessKeyId":"{{AWS_ACCESS_KEY_ID}}","secretAccessKey":"{{AWS_SECRET_ACCESS_KEY}}","region":"us-east-1","service":"execute-api"}
+# @expect status 200
+POST http://127.0.0.1:${ciAuthPort}/ci-sigv4
+Content-Type: application/json
+
+{"ping":1}
+
+### CI OAuth1
+# @auth oauth1 {"consumerKey":"ck-ci","consumerSecret":"{{OAUTH1_CONSUMER_SECRET}}","token":"{{OAUTH1_TOKEN}}","tokenSecret":"{{OAUTH1_TOKEN_SECRET}}","signatureMethod":"HMAC-SHA256"}
+# @expect status 200
+GET http://127.0.0.1:${ciAuthPort}/ci-oauth1
+
+### CI Digest
+# @auth digest {"username":"alice","password":"{{DIGEST_PASSWORD}}","algorithm":"SHA-256"}
+# @expect status 200
+GET http://127.0.0.1:${ciAuthPort}/ci-digest
+`)
+    const ciAuthPath = path.join(tmpCiDir, 'ci-auth.test.mjs')
+    fs.writeFileSync(ciAuthPath, generateCiTestScript(ciAuthDoc), 'utf8')
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH || '',
+      HOME: tmpCiDir,
+      USERPROFILE: tmpCiDir,
+      TEMP: tmpCiDir,
+      TMP: tmpCiDir,
+      AWS_ACCESS_KEY_ID: 'AKIA_CI_LIVE',
+      AWS_SECRET_ACCESS_KEY: 'AWS_CI_LIVE_SECRET',
+      OAUTH1_CONSUMER_SECRET: 'cs-ci-secret',
+      OAUTH1_TOKEN: 'tk-ci',
+      OAUTH1_TOKEN_SECRET: 'ts-ci-secret',
+      DIGEST_PASSWORD: 'ci-digest-pass'
+    }
+    if (process.env.SYSTEMROOT) isolatedEnv.SYSTEMROOT = process.env.SYSTEMROOT
+    if (process.env.COMSPEC) isolatedEnv.COMSPEC = process.env.COMSPEC
+    if (process.env.WINDIR) isolatedEnv.WINDIR = process.env.WINDIR
+    if (process.env.PATHEXT) isolatedEnv.PATHEXT = process.env.PATHEXT
+    await execFileAsync(process.execPath, ['--test', '--test-reporter=tap', ciAuthPath], {
+      env: isolatedEnv,
+      cwd: tmpCiDir,
+      timeout: 15000
+    })
+    assert.deepEqual(ciAuthHits, { sigv4: true, oauth1: true, digest: true })
+
+    // 3. ReDoS ([a-z]|a)+$, (a?a)+$, (?<x>a|aa)+$ rejected in <50ms + 4 KiB input cap (#89-#3)
+    const redosSpec = JSON.stringify({
+      openapi: '3.0.3',
+      info: { title: 'ReDoS', version: '1.0' },
+      paths: {
+        '/check': {
+          get: {
+            responses: {
+              '200': {
+                description: 'ok',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        p1: { type: 'string', pattern: '([a-z]|a)+$' },
+                        p2: { type: 'string', pattern: '(a?a)+$' },
+                        p3: { type: 'string', pattern: '(?<x>a|aa)+$' },
+                        safe: { type: 'string', pattern: '^[a-z]+$' }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    })
+    const tRedos0 = performance.now()
+    const redosVal = validateResponseAgainstOpenApi(
+      redosSpec,
+      'GET',
+      'https://r1.test/check',
+      200,
+      JSON.stringify({
+        p1: `${'a'.repeat(28)}!`,
+        p2: `${'a'.repeat(28)}!`,
+        p3: `${'a'.repeat(28)}!`,
+        safe: 'a'.repeat(4097)
+      }),
+      'application/json'
+    )
+    const redosMs = performance.now() - tRedos0
+    assert.ok(redosMs < 50, `ReDoS validation took ${redosMs.toFixed(1)}ms (expected <50ms)`)
+    assert.equal(redosVal.valid, false)
+    assert.equal(redosVal.issues.length, 4)
+    assert.ok(redosVal.issues.every((i) => i.keyword === 'pattern'))
+
+    // 4. Recording proxy IPv6-mapped [::ffff:7f00:1] & expanded form return 508 Loop Detected (#89-#4)
+    const proxySt = await proxy.start({ port: 0 })
+    const proxyPort = proxySt.port!
+    const sendRawConnect = (targetHost: string) =>
+      new Promise<string>((resolve, reject) => {
+        const sock = net.connect(proxyPort, '127.0.0.1', () => {
+          sock.write(`CONNECT ${targetHost}:${proxyPort} HTTP/1.1\r\nHost: ${targetHost}:${proxyPort}\r\n\r\n`)
+        })
+        let data = ''
+        sock.on('data', (c) => {
+          data += c.toString('utf8')
+        })
+        sock.on('end', () => resolve(data))
+        sock.on('error', reject)
+      })
+    assert.ok((await sendRawConnect('[::ffff:7f00:1]')).startsWith('HTTP/1.1 508'))
+    assert.ok((await sendRawConnect('[0:0:0:0:0:ffff:7f00:1]')).startsWith('HTTP/1.1 508'))
+    const httpIpv6Loop = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        { host: '127.0.0.1', port: proxyPort, path: `http://[::ffff:7f00:1]:${proxyPort}/loop`, method: 'GET' },
+        (res) => {
+          res.resume()
+          res.on('end', () => resolve(res.statusCode || 0))
+        }
+      )
+      req.on('error', reject)
+      req.end()
+    })
+    assert.equal(httpIpv6Loop, 508)
+
+    // 5. proto-parser.ts lexical enclosing-scope Order.Status vs Payment.Status (#89-#5)
+    const scopedProto = `syntax = "proto3";
+package shop.v1;
+message Order {
+  enum Status {
+    ORDER_OPEN = 0;
+    ORDER_PAID = 1;
+  }
+  message Item { string order_sku = 1; }
+  Status status = 1;
+  Item item = 2;
+}
+message Payment {
+  enum Status {
+    PAY_PENDING = 0;
+    PAY_FAILED = 1;
+  }
+  message Item { int32 cents = 1; }
+  Status status = 1;
+  Item item = 2;
+}
+`
+    const scopedSchema = parseProtoSchema(scopedProto)
+    const payBytes = encodeProtoMessage(scopedSchema, 'shop.v1.Payment', {
+      status: 'PAY_FAILED',
+      item: { cents: 499 }
+    })
+    assert.deepEqual(decodeProtoMessage(scopedSchema, 'shop.v1.Payment', payBytes), {
+      status: 'PAY_FAILED',
+      item: { cents: 499 }
+    })
+    const ordBytes = encodeProtoMessage(scopedSchema, 'shop.v1.Order', {
+      status: 'ORDER_PAID',
+      item: { order_sku: 'SKU-7' }
+    })
+    assert.deepEqual(decodeProtoMessage(scopedSchema, 'shop.v1.Order', ordBytes), {
+      status: 'ORDER_PAID',
+      item: { order_sku: 'SKU-7' }
+    })
+
+    // 6. 10 sequential failing GraphQL subscriptions close WS & succeed past 8-slot cap (#89-#8)
+    for (let i = 0; i < 10; i++) {
+      const started = streamMgr.startGraphqlSubscription(
+        {
+          url: `ws://127.0.0.1:${gqlWsPort}/gql`,
+          query: 'subscription { fail }'
+        },
+        (ev) => gqlSubEvents.push(ev)
+      )
+      await waitForCondition(
+        () => gqlSubEvents.some((e) => e.subscriptionId === started.subscriptionId && e.kind === 'error'),
+        3000,
+        `gql error sub #${i + 1}`
+      )
+    }
+    await waitForCondition(() => gqlWsClosedClients.size === 10, 3000, 'all 10 failing GraphQL WS closed')
+    assert.equal(gqlWsClosedClients.size, 10)
+
+    // 7. Hanging gRPC streams respect timeoutMs (grpcStatus: 4) + HTTP/2 RST_STREAM emits error (#89-#7, #9)
+    const h2Timeout = grpcMgr.openStream({
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoSchema: chatSchema,
+      serviceName: 'envoy.v1.Echo',
+      methodName: 'Say',
+      initialPayloadJson: '{"text":"hang"}',
+      transport: 'grpc',
+      variables: {},
+      timeoutMs: 180,
+      allowInsecureLocalhost: true
+    })
+    await waitForCondition(
+      () => grpcEvents.some((e) => e.streamId === h2Timeout.streamId && e.kind === 'close'),
+      2000,
+      'h2 stream timeout close'
+    )
+    assert.ok(grpcEvents.some((e) => e.streamId === h2Timeout.streamId && e.kind === 'error' && e.grpcStatus === 4))
+
+    const webTimeout = grpcMgr.openStream({
+      targetUrl: `http://127.0.0.1:${envoyPort}`,
+      protoSchema: chatSchema,
+      serviceName: 'envoy.v1.Echo',
+      methodName: 'Hang',
+      initialPayloadJson: '{"text":"hang"}',
+      transport: 'grpc-web',
+      variables: {},
+      timeoutMs: 180,
+      allowInsecureLocalhost: true
+    })
+    await waitForCondition(
+      () => grpcEvents.some((e) => e.streamId === webTimeout.streamId && e.kind === 'close'),
+      2000,
+      'grpc-web stream timeout close'
+    )
+    assert.ok(grpcEvents.some((e) => e.streamId === webTimeout.streamId && e.kind === 'error' && e.grpcStatus === 4))
+
+    const h2Rst = grpcMgr.openStream({
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoSchema: chatSchema,
+      serviceName: 'envoy.v1.Echo',
+      methodName: 'Watch',
+      initialPayloadJson: '{"text":"rst"}',
+      transport: 'grpc',
+      variables: {},
+      timeoutMs: 3000,
+      allowInsecureLocalhost: true
+    })
+    await waitForCondition(
+      () => grpcEvents.some((e) => e.streamId === h2Rst.streamId && e.kind === 'close'),
+      3000,
+      'h2 RST_STREAM close'
+    )
+    const rstEvs = grpcEvents.filter((e) => e.streamId === h2Rst.streamId)
+    const rstErr = rstEvs.find((e) => e.kind === 'error')
+    assert.ok(rstErr && rstErr.grpcStatus && rstErr.grpcStatus !== 0, `Expected non-zero error on HTTP/2 RST_STREAM: ${JSON.stringify(rstEvs)}`)
+  } finally {
+    grpcMgr.closeAll()
+    streamMgr.closeAll()
+    await proxy.stop()
+    await gqlWsSrv.closeAll()
+    envoySrv.closeAllConnections?.()
+    await new Promise<void>((r) => envoySrv.close(() => r()))
+    ciAuthSrv.closeAllConnections?.()
+    await new Promise<void>((r) => ciAuthSrv.close(() => r()))
+    for (const s of h2Sessions) s.destroy()
+    await new Promise<void>((r) => h2Srv.close(() => r()))
+    fs.rmSync(tmpCiDir, { recursive: true, force: true })
+  }
+})
+
+test('Round 1 regression: UI pure-state guards (JSONPath >500 nodes, sandboxed srcdoc, GraphQL sub race, Device Code cancel, gRPC early events, MCP & History redaction)', async () => {
+  // 1. evaluateJsonPathExpression $..total on >500-node tree finds matches (#87-#8, #11)
+  const bigTree = {
+    items: Array.from({ length: 250 }, (_, i) => ({ id: i, a: i * 2, b: `v${i}` })),
+    meta: { total: 42 }
+  }
+  assert.deepEqual(evaluateJsonPathExpression(bigTree, '$..total'), { ok: true, matches: [42] })
+
+  // 2. buildSandboxedPreviewSrcdoc strips <meta http-equiv="refresh">, <base>, <script> (#87-#9)
+  const srcdoc = buildSandboxedPreviewSrcdoc(
+    '<!doctype html><html><head><base href="https://evil.test/"><meta http-equiv="Refresh" content="0;url=https://evil.test/leak"><script>alert(1)</script></head><body><p>Safe</p></body></html>',
+    false
+  )
+  assert.ok(srcdoc.includes('Content-Security-Policy'))
+  assert.ok(srcdoc.includes('<p>Safe</p>'))
+  assert.ok(!/<base\b/i.test(srcdoc), 'srcdoc must strip <base>')
+  assert.ok(!/<script\b/i.test(srcdoc), 'srcdoc must strip <script>')
+  assert.ok(!/http-equiv\s*=\s*["']?refresh/i.test(srcdoc), 'srcdoc must strip meta refresh')
+
+  // 3. startGraphqlSubscription + early applyGraphqlSubEvent + concurrent double-call guard (#87-#3, #11)
+  const g = globalThis as unknown as {
+    orca?: { plugin: { request: (method: string, input?: unknown, opts?: { signal?: AbortSignal }) => Promise<unknown> } }
+    document?: unknown
+  }
+  const origOrca = g.orca
+  const origDocument = g.document
+  try {
+    let subStartCalls = 0
+    const subStopCalls: string[] = []
+    let resolveSubStart!: (v: { subscriptionId: string; url: string }) => void
+    g.orca = {
+      plugin: {
+        request: (method: string, input?: unknown) => {
+          if (method === 'graphql.subStart') {
+            subStartCalls += 1
+            return new Promise((resolve) => {
+              resolveSubStart = resolve
+            })
+          }
+          if (method === 'graphql.subStop') {
+            subStopCalls.push((input as { subscriptionId: string }).subscriptionId)
+            return Promise.resolve({ ok: true })
+          }
+          return Promise.resolve({})
+        }
+      }
+    }
+
+    const subState = createGraphqlSubscriptionState()
+    const p1 = startGraphqlSubscription({
+      state: subState,
+      url: 'ws://127.0.0.1:9999/graphql',
+      query: 'subscription { tick }',
+      onUpdate: () => {}
+    })
+    assert.equal(subState.starting, true)
+    // Concurrent double-call must be ignored
+    const p2 = startGraphqlSubscription({
+      state: subState,
+      url: 'ws://127.0.0.1:9999/graphql',
+      query: 'subscription { tick }',
+      onUpdate: () => {}
+    })
+    assert.equal(subStartCalls, 1)
+
+    // Early events arriving before graphql.subStart resolves are buffered & replayed
+    applyGraphqlSubEvent(subState, { subscriptionId: 'sub-early-1', kind: 'connected', timestamp: 1 })
+    applyGraphqlSubEvent(subState, { subscriptionId: 'sub-early-1', kind: 'next', data: '{"n":1}', timestamp: 2 })
+    assert.equal(subState.pendingEvents.length, 2)
+
+    resolveSubStart({ subscriptionId: 'sub-early-1', url: 'ws://127.0.0.1:9999/graphql' })
+    await Promise.all([p1, p2])
+    assert.equal(subState.starting, false)
+    assert.equal(subState.activeSubId, 'sub-early-1')
+    assert.equal(subState.status, 'connected')
+    assert.equal(subState.events.length, 2)
+
+    // Stopping while starting cancels cleanly and calls graphql.subStop once start resolves
+    const subState2 = createGraphqlSubscriptionState()
+    const p3 = startGraphqlSubscription({
+      state: subState2,
+      url: 'ws://127.0.0.1:9999/graphql',
+      query: 'subscription { tick }',
+      onUpdate: () => {}
+    })
+    await stopGraphqlSubscription(subState2, () => {})
+    resolveSubStart({ subscriptionId: 'sub-cancelled-2', url: 'ws://127.0.0.1:9999/graphql' })
+    await p3
+    assert.equal(subState2.activeSubId, null)
+    assert.equal(subState2.status, 'closed')
+    assert.deepEqual(subStopCalls, ['sub-cancelled-2'])
+
+    // 4. cancelPendingAuthFlows during in-flight startOAuthDevice (#87-#2, #11)
+    type MiniEl = {
+      tag: string
+      className: string
+      textContent: string
+      value: string
+      type: string
+      id: string
+      htmlFor: string
+      placeholder: string
+      title: string
+      disabled: boolean
+      checked: boolean
+      isConnected: boolean
+      style: Record<string, string>
+      classList: { add: (...c: string[]) => void; remove: (...c: string[]) => void; toggle: (c: string) => void }
+      attrs: Record<string, string>
+      children: MiniEl[]
+      listeners: Record<string, ((ev?: unknown) => unknown)[]>
+      append: (...nodes: (MiniEl | string)[]) => void
+      setAttribute: (k: string, v: string) => void
+      getAttribute: (k: string) => string | null
+      addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void
+      click: () => Promise<void>
+      querySelector: () => null
+      remove: () => void
+    }
+    const mkEl = (tag: string): MiniEl => {
+      const el: MiniEl = {
+        tag,
+        className: '',
+        textContent: '',
+        value: '',
+        type: '',
+        id: '',
+        htmlFor: '',
+        placeholder: '',
+        title: '',
+        disabled: false,
+        checked: false,
+        isConnected: true,
+        style: {},
+        classList: { add() {}, remove() {}, toggle() {} },
+        attrs: {},
+        children: [],
+        listeners: {},
+        append(...nodes) {
+          for (const n of nodes) {
+            if (typeof n !== 'string') el.children.push(n)
+          }
+        },
+        setAttribute(k, v) {
+          el.attrs[k] = v
+        },
+        getAttribute(k) {
+          return el.attrs[k] ?? null
+        },
+        addEventListener(ev, fn) {
+          ;(el.listeners[ev] ||= []).push(fn)
+        },
+        async click() {
+          for (const fn of el.listeners.click || []) await fn({ target: el, preventDefault() {} })
+        },
+        querySelector: () => null,
+        remove() {}
+      }
+      return el
+    }
+    const bodyEl = mkEl('body')
+    g.document = {
+      body: bodyEl,
+      createElement: (tag: string) => mkEl(tag),
+      createElementNS: (_ns: string, tag: string) => mkEl(tag)
+    }
+
+    let deviceSignal: AbortSignal | undefined
+    let resolveDeviceStart!: (v: unknown) => void
+    let pollCalls = 0
+    g.orca = {
+      plugin: {
+        request: (method: string, _input?: unknown, opts?: { signal?: AbortSignal }) => {
+          if (method === 'auth.startOAuthDevice') {
+            deviceSignal = opts?.signal
+            return new Promise((resolve) => {
+              resolveDeviceStart = resolve
+            })
+          }
+          if (method === 'auth.pollOAuthDevice') {
+            pollCalls += 1
+            return Promise.resolve({ status: 'pending' })
+          }
+          return Promise.resolve({})
+        }
+      }
+    }
+
+    const pkceMap = new Map<string, PkcePendingState>()
+    const deviceMap = new Map<string, DevicePendingState>()
+    let rerenderCount = 0
+    const panel = renderAuthPanel({
+      scopeId: 'req-dev-1',
+      auth: {
+        type: 'oauth2',
+        grantType: 'device_code',
+        deviceAuthUrl: 'https://auth.test/device',
+        tokenUrl: 'https://auth.test/token',
+        clientId: 'cid',
+        clientSecret: ''
+      },
+      pkcePendingByScope: pkceMap,
+      devicePendingByScope: deviceMap,
+      onChange: () => {},
+      onRequestRerender: () => {
+        rerenderCount += 1
+      }
+    }) as unknown as MiniEl
+    const findBtn = (node: MiniEl, label: string): MiniEl | null => {
+      if (node.tag === 'button' && node.textContent === label) return node
+      for (const ch of node.children) {
+        const hit = findBtn(ch, label)
+        if (hit) return hit
+      }
+      return null
+    }
+    const startBtn = findBtn(panel, 'Start Device Flow')
+    assert.ok(startBtn, 'Start Device Flow button should render')
+    const clickPromise = startBtn!.click()
+    assert.equal(deviceMap.get('req-dev-1')?.starting, true)
+    assert.equal(startBtn!.disabled, true)
+
+    cancelPendingAuthFlows('req-dev-1', pkceMap, deviceMap)
+    assert.equal(deviceSignal?.aborted, true)
+    assert.equal(deviceMap.has('req-dev-1'), false)
+
+    resolveDeviceStart({
+      sessionId: 'ghost-sess',
+      userCode: 'ABCD-1234',
+      verificationUri: 'https://auth.test/verify',
+      expiresIn: 600,
+      intervalSec: 2
+    })
+    await clickPromise
+    assert.equal(deviceMap.has('req-dev-1'), false, 'Cancelled device start must not schedule ghost polling state')
+    assert.equal(rerenderCount, 0)
+    assert.equal(pollCalls, 0)
+  } finally {
+    g.orca = origOrca
+    g.document = origDocument
+  }
+
+  // 5. applyGrpcStreamEvent early-event buffering + late closed-stream guard (#88-#1, #9)
+  const grpcState = createGrpcStudioState()
+  grpcState.openingStream = true
+  assert.equal(
+    applyGrpcStreamEvent(grpcState, { streamId: 'gs-early', kind: 'open', timestamp: 1 }),
+    false
+  )
+  assert.equal(
+    applyGrpcStreamEvent(grpcState, { streamId: 'gs-early', kind: 'message', payloadJson: { ok: 1 }, timestamp: 2 }),
+    false
+  )
+  assert.equal(
+    applyGrpcStreamEvent(grpcState, { streamId: 'gs-early', kind: 'close', grpcStatus: 0, grpcStatusName: 'OK', timestamp: 3 }),
+    false
+  )
+  assert.equal(grpcState.pendingStreamEvents.length, 3)
+
+  grpcState.openingStream = false
+  grpcState.activeStreamId = 'gs-early'
+  grpcState.lastStreamId = 'gs-early'
+  const buffered = grpcState.pendingStreamEvents.splice(0)
+  for (const ev of buffered) applyGrpcStreamEvent(grpcState, ev)
+  assert.equal(grpcState.streamFrames.length, 3)
+  assert.equal(grpcState.activeStreamId, null, 'Early close event must clear activeStreamId on replay')
+  assert.equal(
+    applyGrpcStreamEvent(grpcState, { streamId: 'gs-early', kind: 'error', error: 'late-err', timestamp: 4 }),
+    false,
+    'Late error on closed lastStreamId must be ignored'
+  )
+  assert.equal(grpcState.lastStreamError, '')
+
+  // 6. generateMcpSmokeHttp URL + header secret redaction (#88-#2, #9)
+  const mcpSmoke = generateMcpSmokeHttp(
+    'https://user:RAW_MCP_PASS@mcp.test/rpc?api_key=RAW_MCP_QKEY&ok=1',
+    'Authorization: Bearer RAW_MCP_TOK {{extra}}\nX-Signature: RAW_MCP_SIG\nX-Session-Token: {{PURE_SESSION}}\nX-Custom: keep-me',
+    [{ name: 'ping', inputSchema: { type: 'object', properties: {} } }],
+    'Demo'
+  )
+  for (const sec of ['RAW_MCP_PASS', 'RAW_MCP_QKEY', 'RAW_MCP_TOK', 'RAW_MCP_SIG']) {
+    assert.ok(!mcpSmoke.includes(sec), `generateMcpSmokeHttp leaked secret: ${sec}`)
+  }
+  assert.ok(mcpSmoke.includes('X-Session-Token: {{PURE_SESSION}}'))
+  assert.ok(mcpSmoke.includes('X-Custom: keep-me'))
+
+  // 7. buildHistoryEntryHttpText query-name redaction (#88-#2, #9)
+  const histNameHttp = buildHistoryEntryHttpText({
+    id: 'h-name-1',
+    name: 'GET https://api.test/v1/orders?api_key=RAW_NAME_KEY&token=RAW_NAME_TOK Bearer RAW_NAME_BEARER',
+    method: 'GET',
+    url: 'https://api.test/v1/orders?api_key=RAW_URL_KEY',
+    resolvedUrl: 'https://api.test/v1/orders?api_key=RAW_URL_KEY',
+    requestHeaders: {},
+    requestBody: '',
+    envName: 'default',
+    workspaceName: 'ws',
+    response: {
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      url: 'https://api.test/v1/orders',
+      method: 'GET',
+      headers: {},
+      body: '{}',
+      bodyTruncated: false,
+      contentType: 'application/json',
+      sizeBytes: 2,
+      timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 1, downloadMs: 0, totalMs: 1 },
+      redirects: [],
+      assertions: [],
+      timestamp: 1
+    }
+  })
+  for (const sec of ['RAW_NAME_KEY', 'RAW_NAME_TOK', 'RAW_NAME_BEARER', 'RAW_URL_KEY']) {
+    assert.ok(!histNameHttp.includes(sec), `buildHistoryEntryHttpText leaked secret in title/url: ${sec}`)
+  }
 })

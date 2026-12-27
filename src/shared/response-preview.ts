@@ -16,8 +16,14 @@ export interface CsvPreviewData {
 
 const MAX_JSONPATH_DEPTH = 20
 const MAX_JSONPATH_RESULTS = 500
+const MAX_JSONPATH_VISITED = 10_000
 const MAX_PREVIEW_BYTES = 256 * 1024
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+const HTML_VOID_ELEMENTS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'
+])
+const HTML_RAW_TEXT_ELEMENTS = new Set(['style', 'title', 'textarea', 'xmp', 'noembed', 'noframes', 'plaintext'])
 
 const SANDBOX_CSP_META =
   `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none';">`
@@ -343,17 +349,17 @@ function evalFilterPredicate(item: unknown, expr: string): boolean {
 }
 
 function collectDescendants(node: unknown, depth: number, out: unknown[]): void {
-  if (depth > MAX_JSONPATH_DEPTH || out.length >= MAX_JSONPATH_RESULTS) return
+  if (depth > MAX_JSONPATH_DEPTH || out.length >= MAX_JSONPATH_VISITED) return
   out.push(node)
   if (Array.isArray(node)) {
     for (const el of node) {
-      if (out.length >= MAX_JSONPATH_RESULTS) break
+      if (out.length >= MAX_JSONPATH_VISITED) break
       collectDescendants(el, depth + 1, out)
     }
   } else if (isPlainRecord(node)) {
     for (const k of Object.keys(node)) {
       if (FORBIDDEN_KEYS.has(k)) continue
-      if (out.length >= MAX_JSONPATH_RESULTS) break
+      if (out.length >= MAX_JSONPATH_VISITED) break
       collectDescendants(node[k], depth + 1, out)
     }
   }
@@ -369,7 +375,7 @@ function applyStep(candidates: unknown[], step: JsonPathStep): unknown[] {
   if (step.recursive) {
     for (const c of candidates) {
       collectDescendants(c, 0, targets)
-      if (targets.length >= MAX_JSONPATH_RESULTS) break
+      if (targets.length >= MAX_JSONPATH_VISITED) break
     }
   } else {
     targets.push(...candidates)
@@ -624,6 +630,77 @@ function truncateUtf8(str: string, maxBytes: number): { text: string; totalBytes
   }
 }
 
+function escapeHtmlAttr(v: string): string {
+  return v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+function escapeHtmlText(v: string): string {
+  return v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+function serializeSanitizedNode(node: Node, insideRawTag = false): string {
+  if (node.nodeType === 3) {
+    const txt = node.nodeValue || ''
+    return insideRawTag ? txt : escapeHtmlText(txt)
+  }
+  if (node.nodeType !== 1) return ''
+  const el = node as Element
+  const tag = el.tagName.toLowerCase()
+  if (tag === 'script' || tag === 'base') return ''
+  if (tag === 'meta') {
+    const equiv = (el.getAttribute('http-equiv') || '').trim().toLowerCase()
+    if (equiv === 'refresh') return ''
+  }
+  let attrs = ''
+  for (const attr of Array.from(el.attributes)) {
+    attrs += ` ${attr.name}="${escapeHtmlAttr(attr.value)}"`
+  }
+  if (HTML_VOID_ELEMENTS.has(tag)) {
+    return `<${tag}${attrs}>`
+  }
+  const rawChild = HTML_RAW_TEXT_ELEMENTS.has(tag)
+  let inner = ''
+  for (const child of Array.from(el.childNodes)) {
+    inner += serializeSanitizedNode(child, rawChild)
+  }
+  return `<${tag}${attrs}>${inner}</${tag}>`
+}
+
+export function buildSandboxedPreviewSrcdoc(rawSource: string, isSvg: boolean): string {
+  const withoutDoctype = rawSource.replace(/^\s*<!doctype\b[^>]*>/i, '')
+  const wrapped = isSvg
+    ? `<head><style>html,body{margin:0;padding:12px;min-height:100vh;box-sizing:border-box;display:grid;place-items:center;background:#fff;}svg{max-width:100%;max-height:88vh;height:auto;}</style></head><body>${withoutDoctype}</body>`
+    : withoutDoctype
+
+  if (typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(wrapped, 'text/html')
+    for (const el of Array.from(doc.querySelectorAll('base, script'))) {
+      el.remove()
+    }
+    for (const meta of Array.from(doc.querySelectorAll('meta[http-equiv]'))) {
+      const equiv = (meta.getAttribute('http-equiv') || '').trim().toLowerCase()
+      if (equiv === 'refresh') meta.remove()
+    }
+    const cspMeta = doc.createElement('meta')
+    cspMeta.setAttribute('http-equiv', 'Content-Security-Policy')
+    cspMeta.setAttribute(
+      'content',
+      "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none';"
+    )
+    const head =
+      doc.head || doc.documentElement.insertBefore(doc.createElement('head'), doc.documentElement.firstChild)
+    head.insertBefore(cspMeta, head.firstChild)
+    return `<!doctype html>${serializeSanitizedNode(doc.documentElement)}`
+  }
+
+  // Fallback for non-DOM environments (Node unit tests)
+  const stripped = wrapped
+    .replace(/<base\b[^>]*>/gi, '')
+    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
+    .replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"[^"]*refresh[^"]*"|'[^']*refresh[^']*'|refresh\b)[^>]*>/gi, '')
+  return `<!doctype html>${SANDBOX_CSP_META}${stripped}`
+}
+
 /**
  * Renders untrusted HTML or SVG inside a strictly sandboxed `<iframe sandbox="">`
  * with a restrictive `default-src 'none'` CSP meta tag and 256 KiB cap.
@@ -664,16 +741,7 @@ export function renderSandboxedHtmlPreview(htmlOrSvg: string, contentType: strin
     wrap.append(warn)
   }
 
-  let srcdoc: string
-  if (isSvg) {
-    srcdoc =
-      `<!doctype html><head>${SANDBOX_CSP_META}` +
-      `<style>html,body{margin:0;padding:12px;min-height:100vh;box-sizing:border-box;display:grid;place-items:center;background:#fff;}svg{max-width:100%;max-height:88vh;height:auto;}</style>` +
-      `</head><body>${safeSrc}</body>`
-  } else {
-    const withoutDoctype = safeSrc.replace(/^\s*<!doctype\b[^>]*>/i, '')
-    srcdoc = `<!doctype html>${SANDBOX_CSP_META}${withoutDoctype}`
-  }
+  const srcdoc = buildSandboxedPreviewSrcdoc(safeSrc, isSvg)
 
   const iframe = document.createElement('iframe')
   iframe.className = 'preview-frame'
@@ -1066,7 +1134,10 @@ export function createResponseSearchBar(
     inp.focus()
   })
 
-  const debouncedRecompute = debounce(recompute, 120)
+  const debouncedRecompute = debounce(() => {
+    if (inp.value === currentQuery) return
+    recompute()
+  }, 120)
   inp.addEventListener('input', debouncedRecompute)
   inp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {

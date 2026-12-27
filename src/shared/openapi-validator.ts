@@ -56,6 +56,7 @@ const MAX_SCHEMA_DEPTH = 16
 const MAX_VALIDATION_ISSUES = 100
 const MAX_ARRAY_VALIDATE_ITEMS = 500
 const MAX_PATTERN_LENGTH = 200
+const MAX_PATTERN_INPUT_LENGTH = 4096
 const MAX_QUANTIFIER_BOUND = 1000
 
 const PARAM_SEG_RE =
@@ -675,6 +676,7 @@ function validateStringFormat(format: string, value: string): boolean {
 interface QuantifierToken {
   endIndex: number
   isRepeatable: boolean
+  isOptional: boolean
   isUnbounded: boolean
   tooLarge: boolean
 }
@@ -686,6 +688,7 @@ function readQuantifierAt(pattern: string, start: number): QuantifierToken | nul
     return {
       endIndex: start + 1 + lazy,
       isRepeatable: true,
+      isOptional: ch === '*',
       isUnbounded: true,
       tooLarge: false
     }
@@ -695,6 +698,7 @@ function readQuantifierAt(pattern: string, start: number): QuantifierToken | nul
     return {
       endIndex: start + 1 + lazy,
       isRepeatable: false,
+      isOptional: true,
       isUnbounded: false,
       tooLarge: false
     }
@@ -706,14 +710,42 @@ function readQuantifierAt(pattern: string, start: number): QuantifierToken | nul
     const hasComma = m[2] !== undefined
     const max = hasComma ? (m[2] === '' ? Infinity : Number(m[2])) : min
     const tooLarge = min > MAX_QUANTIFIER_BOUND || (Number.isFinite(max) && max > MAX_QUANTIFIER_BOUND)
+    const isRepeatable = max > 1
     return {
       endIndex: start + m[0].length,
-      isRepeatable: max > 1,
+      isRepeatable,
+      isOptional: !isRepeatable && min < max,
       isUnbounded: max === Infinity,
       tooLarge
     }
   }
   return null
+}
+
+function branchHasClassOrWildcard(branch: string): boolean {
+  for (let k = 0; k < branch.length; k++) {
+    const c = branch[k]
+    if (c === '\\') {
+      const nxt = branch[k + 1]
+      if (!nxt) break
+      if (
+        nxt === 'w' ||
+        nxt === 'W' ||
+        nxt === 'd' ||
+        nxt === 'D' ||
+        nxt === 's' ||
+        nxt === 'S' ||
+        nxt === 'p' ||
+        nxt === 'P'
+      ) {
+        return true
+      }
+      k += 1
+      continue
+    }
+    if (c === '[' || c === '.') return true
+  }
+  return false
 }
 
 /**
@@ -745,7 +777,7 @@ function checkPatternSafety(pattern: string): string | null {
     if (q.tooLarge) return `Regex quantifier bound exceeds safe limit of ${MAX_QUANTIFIER_BOUND}.`
     if (q.isRepeatable) {
       for (const frame of stack) frame.hasQuantifier = true
-    } else {
+    } else if (q.isOptional) {
       for (const frame of stack) frame.optionalCount += 1
     }
     if (q.isUnbounded) {
@@ -806,18 +838,30 @@ function checkPatternSafety(pattern: string): string | null {
     if (ch === '(') {
       prevUnboundedToken = null
       let bodyStart = i + 1
+      let nextCursor = i
       if (pattern[i + 1] === '?') {
         const mod = pattern[i + 2]
-        if (mod === '=' || mod === '!' || mod === '<') {
-          if (mod === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) {
+        if (mod === '=' || mod === '!') {
+          return 'Regex lookahead assertions are rejected for ReDoS safety.'
+        }
+        if (mod === '<') {
+          if (pattern[i + 3] === '=' || pattern[i + 3] === '!') {
             return 'Regex lookbehind assertions are rejected for ReDoS safety.'
           }
-          if (mod === '=' || mod === '!') {
-            return 'Regex lookahead assertions are rejected for ReDoS safety.'
+          const gtIdx = pattern.indexOf('>', i + 3)
+          if (gtIdx > i + 2) {
+            bodyStart = gtIdx + 1
+            nextCursor = gtIdx
           }
-        }
-        if (mod === ':') {
+        } else if (mod === ':') {
           bodyStart = i + 3
+          nextCursor = i + 2
+        } else {
+          const modMatch = pattern.slice(i + 2).match(/^[ims-]+:/)
+          if (modMatch) {
+            bodyStart = i + 2 + modMatch[0].length
+            nextCursor = bodyStart - 1
+          }
         }
       }
       stack.push({
@@ -828,6 +872,7 @@ function checkPatternSafety(pattern: string): string | null {
         branches: [],
         currentBranchStart: bodyStart
       })
+      i = nextCursor
       continue
     }
 
@@ -846,7 +891,7 @@ function checkPatternSafety(pattern: string): string | null {
       if (q) {
         if (q.tooLarge) return `Regex quantifier bound exceeds safe limit of ${MAX_QUANTIFIER_BOUND}.`
         if (frame && q.isRepeatable) {
-          if (frame.hasQuantifier || frame.optionalCount >= 2) {
+          if (frame.hasQuantifier || frame.optionalCount >= 1) {
             return 'Nested quantifiers (ReDoS risk) are rejected.'
           }
           if (frame.hasAlternation) {
@@ -854,6 +899,9 @@ function checkPatternSafety(pattern: string): string | null {
             const nonEmpty = frame.branches.map((b) => b.trim())
             if (nonEmpty.some((b) => b === '' || b === '.')) {
               return 'Quantified wildcard/empty alternation (ReDoS risk) is rejected.'
+            }
+            if (frame.branches.some((b) => branchHasClassOrWildcard(b))) {
+              return 'Quantified alternation with character classes or wildcards (ReDoS risk) is rejected.'
             }
             for (let a = 0; a < nonEmpty.length; a++) {
               for (let b = a + 1; b < nonEmpty.length; b++) {
@@ -868,6 +916,8 @@ function checkPatternSafety(pattern: string): string | null {
             }
           }
           for (const ancestor of stack) ancestor.hasQuantifier = true
+        } else if (q.isOptional) {
+          for (const ancestor of stack) ancestor.optionalCount += 1
         }
         const token = frame ? pattern.slice(frame.startIdx, i + 1) : '()'
         if (q.isUnbounded) {
@@ -1084,6 +1134,14 @@ function validateValueAgainstSchema(
           message: `Unsafe schema pattern rejected: ${unsafeReason}`,
           expected: 'ReDoS-safe pattern (<= 200 chars, no nested quantifiers)',
           actual: schema.pattern.slice(0, 60)
+        })
+      } else if (value.length > MAX_PATTERN_INPUT_LENGTH) {
+        issues.push({
+          path,
+          keyword: 'pattern',
+          message: `String length (${value.length}) exceeds safe pattern validation limit (${MAX_PATTERN_INPUT_LENGTH} chars).`,
+          expected: `<= ${MAX_PATTERN_INPUT_LENGTH} chars for pattern check`,
+          actual: `${value.length} chars`
         })
       } else {
         try {

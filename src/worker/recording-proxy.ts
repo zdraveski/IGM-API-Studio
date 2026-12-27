@@ -79,22 +79,88 @@ function stripIpv6Brackets(host: string): string {
   return trimmed
 }
 
+function expandIpv6ToWords(rawAddr: string): number[] | null {
+  let addr = rawAddr.trim().toLowerCase()
+  const zoneIdx = addr.indexOf('%')
+  if (zoneIdx >= 0) addr = addr.slice(0, zoneIdx)
+  if (!addr.includes(':')) return null
+
+  // Convert trailing embedded dotted-quad IPv4 (e.g. ::ffff:127.0.0.1) into two 16-bit hex words
+  const lastColon = addr.lastIndexOf(':')
+  const tail = addr.slice(lastColon + 1)
+  if (tail.includes('.')) {
+    const m = tail.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+    if (!m) return null
+    const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])]
+    if (octets.some((o) => o < 0 || o > 255)) return null
+    const wHi = ((octets[0] << 8) | octets[1]).toString(16)
+    const wLo = ((octets[2] << 8) | octets[3]).toString(16)
+    addr = `${addr.slice(0, lastColon + 1)}${wHi}:${wLo}`
+  }
+
+  const halves = addr.split('::')
+  if (halves.length > 2) return null
+
+  const parseGroups = (part: string): number[] | null => {
+    if (!part) return []
+    const tokens = part.split(':')
+    const out: number[] = []
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null
+      out.push(parseInt(tok, 16))
+    }
+    return out
+  }
+
+  const left = parseGroups(halves[0])
+  if (!left) return null
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null
+  }
+  const right = parseGroups(halves[1])
+  if (!right) return null
+  const missing = 8 - left.length - right.length
+  if (missing < 1) return null
+  return [...left, ...Array<number>(missing).fill(0), ...right]
+}
+
 function isLoopbackHost(rawHost: string): boolean {
   const host = stripIpv6Brackets(rawHost).toLowerCase().replace(/\.+$/, '')
   if (!host) return false
-  if (
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host === '::1' ||
-    host === '0:0:0:0:0:0:0:1' ||
-    host === '::ffff:127.0.0.1' ||
-    host === '0.0.0.0' ||
-    host === '::'
-  ) {
+  if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0') {
     return true
   }
   if (/^127(?:\.\d{1,3}){3}$/.test(host)) return true
-  if (/^::ffff:127(?:\.\d{1,3}){3}$/.test(host)) return true
+
+  if (host.includes(':')) {
+    const words = expandIpv6ToWords(host)
+    if (!words) return false
+    const prefixZero5 =
+      words[0] === 0 && words[1] === 0 && words[2] === 0 && words[3] === 0 && words[4] === 0
+    if (!prefixZero5) return false
+    // :: (unspecified) or ::1 (IPv6 loopback)
+    if (words[5] === 0 && words[6] === 0 && (words[7] === 0 || words[7] === 1)) {
+      return true
+    }
+    // IPv4-mapped (::ffff:127.0.0.0/8, ::ffff:7f00:0..::ffff:7fff:ffff, or ::ffff:0.0.0.0)
+    // and legacy IPv4-compatible (::127.0.0.0/8)
+    if (words[5] === 0xffff || words[5] === 0) {
+      const firstOctet = (words[6] >> 8) & 0xff
+      if (firstOctet === 127) return true
+      if (words[5] === 0xffff && words[6] === 0 && words[7] === 0) return true
+    }
+    return false
+  }
+
+  // Catch alternate IPv4 encodings (e.g. 127.1, 0x7f000001, 2130706433) via WHATWG URL host parser
+  try {
+    const normalized = new URL(`http://${host}/`).hostname
+    if (normalized === '0.0.0.0' || /^127(?:\.\d{1,3}){3}$/.test(normalized)) {
+      return true
+    }
+  } catch {
+    // ignore non-URL hostnames
+  }
   return false
 }
 
@@ -829,7 +895,10 @@ export class RecordingProxyServer {
     }
 
     let connectTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
-      connectTimer = null
+      if (connectTimer) {
+        this.pendingTimers.delete(connectTimer)
+        connectTimer = null
+      }
       if (connected || settled) return
       settled = true
       this.endConnectWithStatus(

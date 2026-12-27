@@ -116,8 +116,20 @@ function openEditForm(state: CookiesViewState, cookie: CookieEntry): void {
   state.draftExpires = formatEpochForInput(cookie.expiresAt)
 }
 
+let liveCookiesRef: { root: HTMLElement; refresh: (next: CookieEntry[]) => void } | null = null
+
+export function refreshCookiesViewInPlace(nextCookies: CookieEntry[]): boolean {
+  if (!liveCookiesRef || !liveCookiesRef.root.isConnected) {
+    liveCookiesRef = null
+    return false
+  }
+  liveCookiesRef.refresh(nextCookies)
+  return true
+}
+
 export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
-  const { state, cookies } = opts
+  const { state } = opts
+  let cookies = opts.cookies
   const root = document.createElement('div')
   root.className = 'stack-sm'
 
@@ -331,6 +343,11 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
         if (!Number.isFinite(parsedMs)) {
           formErr.style.display = ''
           formErr.textContent = 'Expires must be a valid ISO/UTC date or epoch milliseconds.'
+          return
+        }
+        if (parsedMs <= Date.now()) {
+          formErr.style.display = ''
+          formErr.textContent = 'Expires must be a future date/time, or leave blank for a Session cookie.'
           return
         }
         expiresAt = parsedMs
@@ -560,6 +577,14 @@ export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
   }, 120)
   filterInp.addEventListener('input', debouncedFilter)
   renderGroups()
+
+  liveCookiesRef = {
+    root,
+    refresh: (next) => {
+      cookies = next
+      renderGroups()
+    }
+  }
 
   return root
 }

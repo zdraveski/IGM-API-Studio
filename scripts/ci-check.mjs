@@ -179,12 +179,18 @@ const runnerModal = await import('../src/editor/views/runner-modal.ts')
 const envMatrix = await import('../src/editor/views/env-matrix.ts')
 const historyView = await import('../src/panel/views/history-view.ts')
 const cookiesView = await import('../src/panel/views/cookies-view.ts')
+const grpcStudio = await import('../src/panel/views/grpc-studio.ts')
+const mcpStudio = await import('../src/panel/views/mcp-studio.ts')
+const gqlSubsView = await import('../src/graphql-editor/views/subscriptions-view.ts')
+const authPanel = await import('../src/shared/auth-panel.ts')
 const protoParser = await import('../src/shared/proto-parser.ts')
 const envLoader = await import('../src/worker/env-loader.ts')
 const httpRunner = await import('../src/worker/http-runner.ts')
 const authSigner = await import('../src/worker/auth-signer.ts')
 const scriptRunner = await import('../src/worker/script-runner.ts')
 const protoLoader = await import('../src/worker/proto-loader.ts')
+const grpcClient = await import('../src/worker/grpc-client.ts')
+const { StreamManager } = await import('../src/worker/stream-manager.ts')
 const { RecordingProxyServer } = await import('../src/worker/recording-proxy.ts')
 const { WebhookCatcherServer } = await import('../src/worker/webhook-server.ts')
 const { CookieJar } = await import('../src/worker/cookie-jar.ts')
@@ -407,25 +413,67 @@ addUnitCheck('auth-signer-core', () => {
   })
   assert.ok(digMd5.startsWith('Digest ') && digMd5.includes('algorithm=MD5'))
 
-  // OAuth 1.0a HMAC-SHA1 & HMAC-SHA256 with form body merge
-  for (const sigMethod of ['HMAC-SHA1', 'HMAC-SHA256']) {
-    const o1 = authSigner.signOAuth1Header({
-      method: 'POST',
-      url: 'https://api.test/v1/items?a=1',
-      contentType: 'application/x-www-form-urlencoded',
-      body: 'b=two%20words',
-      nonce: 'n123',
-      timestamp: '1700000000',
-      config: {
-        consumerKey: 'ck',
-        consumerSecret: 'cs',
-        token: 'tk',
-        tokenSecret: 'ts',
-        signatureMethod: sigMethod
-      }
-    })
-    assert.ok(o1.startsWith('OAuth ') && o1.includes(`oauth_signature_method="${sigMethod}"`) && o1.includes('oauth_signature="'))
-  }
+  // OAuth 1.0a RFC 5849 §3.4.1.1 exact vector (HMAC-SHA1) + independently verified HMAC-SHA256
+  const pct = (s) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  const rfcSha1 = authSigner.signOAuth1Header({
+    method: 'POST',
+    url: 'http://example.com/request?b5=%3D%253D&a3=a&c%40=&a2=r%20b',
+    contentType: 'application/x-www-form-urlencoded',
+    body: 'c2&a3=2+q',
+    nonce: '9e36095838982124',
+    timestamp: '137131201',
+    config: {
+      consumerKey: '9djdj82h48djs9d2',
+      consumerSecret: 'j49sk3j29djd',
+      token: 'kkk9d7dh3k39sjv7',
+      tokenSecret: 'dh893hdasih9',
+      signatureMethod: 'HMAC-SHA1'
+    }
+  })
+  assert.ok(
+    rfcSha1.startsWith('OAuth ') &&
+      rfcSha1.includes('oauth_signature_method="HMAC-SHA1"') &&
+      rfcSha1.includes('oauth_signature="IpqNm3Zqpg283x9lOhs8ksRcr%2BQ%3D"'),
+    `RFC 5849 HMAC-SHA1 mismatch: ${rfcSha1}`
+  )
+
+  const o1Sha256 = authSigner.signOAuth1Header({
+    method: 'POST',
+    url: 'https://api.test/v1/items?a=1',
+    contentType: 'application/x-www-form-urlencoded',
+    body: 'b=two%20words',
+    nonce: 'n123',
+    timestamp: '1700000000',
+    config: {
+      consumerKey: 'ck',
+      consumerSecret: 'cs',
+      token: 'tk',
+      tokenSecret: 'ts',
+      signatureMethod: 'HMAC-SHA256'
+    }
+  })
+  const expectedSha256Params = [
+    ['a', '1'],
+    ['b', 'two words'],
+    ['oauth_consumer_key', 'ck'],
+    ['oauth_nonce', 'n123'],
+    ['oauth_signature_method', 'HMAC-SHA256'],
+    ['oauth_timestamp', '1700000000'],
+    ['oauth_token', 'tk'],
+    ['oauth_version', '1.0']
+  ]
+    .map(([k, v]) => `${pct(k)}=${pct(v)}`)
+    .join('&')
+  const expectedSha256Base = `POST&${pct('https://api.test/v1/items')}&${pct(expectedSha256Params)}`
+  const expectedSha256Sig = pct(
+    crypto.createHmac('sha256', `${pct('cs')}&${pct('ts')}`).update(expectedSha256Base, 'utf8').digest('base64')
+  )
+  assert.ok(
+    o1Sha256.startsWith('OAuth ') &&
+      o1Sha256.includes('oauth_signature_method="HMAC-SHA256"') &&
+      o1Sha256.includes(`oauth_signature="${expectedSha256Sig}"`),
+    `Independent OAuth1 HMAC-SHA256 mismatch: ${o1Sha256}`
+  )
 
   // JWT HS256 / RS256 / ES256 (IEEE P1363 64-byte sig) + decode + alg:"none" rejected
   const hs = authSigner.signJwtToken({
@@ -1283,6 +1331,464 @@ addUnitCheck('milestone-c-cookie-jar-and-vm-async-lockdown', () => {
     scriptRunner.runPreScript('const o = { async: true }; env.set("ok", String(o.async))', baseReq, { allowScripts: true, vars: {}, timeoutMs: 100 }).ok,
     true
   )
+})
+
+addUnitCheck('round1-script-runner-hardening', () => {
+  const baseReq = { method: 'POST', url: 'https://ci.test/v1', headers: {}, body: '{"ok":true}' }
+
+  // Double-Proxy timeout escape blocked cleanly (#90-#1)
+  const t0 = performance.now()
+  const proxyRes = scriptRunner.runPreScript(
+    `const inner = new Proxy({}, { getOwnPropertyDescriptor(){ const e = Date.now() + 600; while (Date.now() < e) {} } });
+     throw new Proxy({}, { getPrototypeOf(){ throw inner; }, get(){ throw inner; } });`,
+    baseReq,
+    { allowScripts: true, vars: {}, timeoutMs: 120 }
+  )
+  assert.equal(proxyRes.ok, false)
+  assert.ok(performance.now() - t0 < 450)
+
+  // Async/Promise bypasses (#90-#2)
+  for (const bad of [
+    "import('node:fs')",
+    'class C { async #m(){} }',
+    'if (true) /`/; (async () => {})()',
+    'new Promise.prototype.constructor(() => {})'
+  ]) {
+    assert.equal(
+      scriptRunner.runPreScript(bad, baseReq, { allowScripts: true, vars: {}, timeoutMs: 120 }).ok,
+      false,
+      `Expected block for ${bad}`
+    )
+  }
+
+  // Secret straddling index 500 & 2000 scrubbed BEFORE slice (#90-#4)
+  const sec = 'CI_BOUNDARY_SECRET_STRADDLE_999999'
+  const aRes = scriptRunner.runPreScript(
+    `assert(false, '${'x'.repeat(490)}' + env.get('S') + '${'y'.repeat(20)}')`,
+    baseReq,
+    { allowScripts: true, vars: { S: sec }, secretValues: [sec], timeoutMs: 120 }
+  )
+  assert.ok(aRes.assertions[0]?.rule.includes('[REDACTED]') && !aRes.assertions[0]?.rule.includes('CI_BOUNDARY_SECRET'))
+  const eRes = scriptRunner.runPreScript(
+    `throw new Error('${'z'.repeat(1990)}' + env.get('S') + '${'w'.repeat(20)}')`,
+    baseReq,
+    { allowScripts: true, vars: { S: sec }, secretValues: [sec], timeoutMs: 120 }
+  )
+  assert.equal(eRes.ok, false)
+  assert.ok((eRes.error || '').includes('[REDACTED]') && !(eRes.error || '').includes('CI_BOUNDARY_SECRET'))
+})
+
+addUnitCheck('round1-protocols-and-exports', async () => {
+  // 1. Export & CI secret scrubbing across multipart/GraphQL/urlencoded/OpenAPI servers[0].url/CI body & formFields (#89-#2, #6)
+  const leakDoc = httpParser.parseHttpDocument(`
+@baseUrl = https://admin:CI_R1_BASE_PASS@api.ci.test
+### MP
+POST https://u:CI_R1_REQ_PASS@api.ci.test/up
+Content-Type: multipart/form-data; boundary=----B
+
+------B
+Content-Disposition: form-data; name="client_secret"
+
+CI_R1_MP_SEC
+------B--
+### Form
+POST {{baseUrl}}/form
+Content-Type: application/x-www-form-urlencoded
+
+api_key=CI_R1_FORM_KEY&note=Bearer+CI_R1_FORM_TOK
+### GQL
+# @graphql
+POST {{baseUrl}}/gql
+Content-Type: application/json
+
+{"query":"mutation { x(password: \\"CI_R1_GQL_INL\\") }","variables":{"password":"CI_R1_GQL_VAR"}}
+### Body
+POST {{baseUrl}}/body
+Content-Type: application/json
+
+{"password":"CI_R1_BODY_PASS"}
+`)
+  const pmOut = importers.exportToPostmanV21(leakDoc, { name: 'CI' })
+  const oaOut = importers.exportToOpenApi31(leakDoc, { title: 'CI', version: '1.0' })
+  const harOut = importers.exportToHar12(leakDoc)
+  const ciOut = ciExport.generateCiTestScript(leakDoc)
+  for (const out of [pmOut, oaOut, harOut, ciOut]) {
+    for (const s of [
+      'CI_R1_BASE_PASS',
+      'CI_R1_REQ_PASS',
+      'CI_R1_MP_SEC',
+      'CI_R1_FORM_KEY',
+      'CI_R1_FORM_TOK',
+      'CI_R1_GQL_INL',
+      'CI_R1_GQL_VAR',
+      'CI_R1_BODY_PASS'
+    ]) {
+      assert.ok(!out.includes(s), `Export leaked ${s}`)
+    }
+  }
+  assert.ok(ciOut.includes('applyAwsSigV4') && ciOut.includes('signOAuth1Header') && ciOut.includes('buildDigestAuthHeader'))
+
+  // 2. ReDoS ([a-z]|a)+$, (a?a)+$, (?<x>a|aa)+$ rejected <50ms + 4 KiB cap (#89-#3)
+  const rSpec = JSON.stringify({
+    openapi: '3.0.3',
+    info: { title: 'R', version: '1' },
+    paths: {
+      '/r': {
+        get: {
+          responses: {
+            '200': {
+              description: 'ok',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      a: { type: 'string', pattern: '([a-z]|a)+$' },
+                      b: { type: 'string', pattern: '(a?a)+$' },
+                      c: { type: 'string', pattern: '(?<x>a|aa)+$' },
+                      d: { type: 'string', pattern: '^[a-z]+$' }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  })
+  const tR = performance.now()
+  const rv = openapiValidator.validateResponseAgainstOpenApi(
+    rSpec,
+    'GET',
+    'https://ci.test/r',
+    200,
+    JSON.stringify({ a: `${'a'.repeat(26)}!`, b: `${'a'.repeat(26)}!`, c: `${'a'.repeat(26)}!`, d: 'a'.repeat(4097) }),
+    'application/json'
+  )
+  assert.ok(performance.now() - tR < 50)
+  assert.equal(rv.valid, false)
+  assert.equal(rv.issues.length, 4)
+
+  // 3. proto-parser lexical enclosing-scope Order.Status vs Payment.Status (#89-#5)
+  const scoped = protoParser.parseProtoSchema(`syntax = "proto3";
+package s.v1;
+message Order { enum Status { O_OPEN = 0; O_PAID = 1; } Status status = 1; }
+message Payment { enum Status { P_WAIT = 0; P_FAIL = 1; } Status status = 1; }
+`)
+  const pEnc = protoParser.encodeProtoMessage(scoped, 's.v1.Payment', { status: 'P_FAIL' })
+  assert.deepEqual(protoParser.decodeProtoMessage(scoped, 's.v1.Payment', pEnc), { status: 'P_FAIL' })
+
+  // 4. Recording proxy IPv6-mapped [::ffff:7f00:1] -> 508 Loop Detected (#89-#4)
+  const netMod = await import('node:net')
+  const px = new RecordingProxyServer()
+  try {
+    const pst = await px.start({ port: 0 })
+    const c508 = await new Promise((resolve, reject) => {
+      const sock = netMod.connect(pst.port, '127.0.0.1', () => {
+        sock.write(`CONNECT [::ffff:7f00:1]:${pst.port} HTTP/1.1\r\nHost: [::ffff:7f00:1]:${pst.port}\r\n\r\n`)
+      })
+      let d = ''
+      sock.on('data', (c) => { d += c.toString('utf8') })
+      sock.on('end', () => resolve(d))
+      sock.on('error', reject)
+    })
+    assert.ok(c508.startsWith('HTTP/1.1 508'))
+  } finally {
+    await px.stop()
+  }
+
+  // 5. Envoy padded grpc-web-text (== boundary) + GET/HEAD empty-body SigV4 + hanging gRPC timeoutMs & HTTP/2 RST_STREAM (#89-#1,#7,#9, #90-#3,#5)
+  const http2Mod = await import('node:http2')
+  const frameLpm = (b) => {
+    const f = Buffer.allocUnsafe(5 + b.byteLength)
+    f.writeUInt8(0, 0)
+    f.writeUInt32BE(b.byteLength, 1)
+    b.copy(f, 5)
+    return f
+  }
+  const frameTrl = (txt) => {
+    const b = Buffer.from(txt, 'utf8')
+    const f = Buffer.allocUnsafe(5 + b.byteLength)
+    f.writeUInt8(0x80, 0)
+    f.writeUInt32BE(b.byteLength, 1)
+    b.copy(f, 5)
+    return f
+  }
+  const gSchema = protoParser.parseProtoSchema('syntax="proto3"; package e.v1; message M { string s = 1; } service S { rpc Call (M) returns (M); rpc Watch (M) returns (stream M); }')
+  const pad7B64 = frameLpm(Buffer.from([0x0a, 0x00])).toString('base64')
+  const trl7B64 = frameTrl('grpc-status: 7\r\ngrpc-message: Denied\r\n').toString('base64')
+  const envoyCombined = pad7B64 + trl7B64
+  const emptySha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
+
+  const srv = http.createServer((req, res) => {
+    const cs = []
+    req.on('data', (c) => cs.push(c))
+    req.on('end', () => {
+      if (req.url === '/e.v1.S/Call') {
+        res.writeHead(200, { 'Content-Type': 'application/grpc-web-text+proto' })
+        res.end(envoyCombined)
+        return
+      }
+      if (req.url?.startsWith('/sigv4-get')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ len: Buffer.concat(cs).byteLength, sha: req.headers['x-amz-content-sha256'] }))
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end('{"ok":true}')
+    })
+  })
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r))
+  const sPort = srv.address().port
+
+  const h2Sessions = new Set()
+  const h2 = http2Mod.createServer()
+  h2.on('session', (sess) => { h2Sessions.add(sess); sess.on('close', () => h2Sessions.delete(sess)) })
+  h2.on('stream', (stream, headers) => {
+    stream.on('error', () => {})
+    if (headers[':path'] === '/e.v1.S/Watch') {
+      stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true })
+      setTimeout(() => { try { stream.close(http2Mod.constants.NGHTTP2_CANCEL) } catch {} }, 20)
+    }
+    // /e.v1.S/Call hangs intentionally to trigger timeoutMs
+  })
+  await new Promise((r) => h2.listen(0, '127.0.0.1', r))
+  const h2Port = h2.address().port
+
+  const gEvs = []
+  const gMgr = new grpcClient.GrpcStreamManager((ev) => gEvs.push(ev))
+  try {
+    const uRes = await grpcClient.executeGrpcUnaryCall({
+      targetUrl: `http://127.0.0.1:${sPort}`,
+      protoSchema: gSchema,
+      serviceName: 'e.v1.S',
+      methodName: 'Call',
+      payloadJson: '{"s":"hi"}',
+      transport: 'grpc-web-text',
+      variables: {},
+      timeoutMs: 3000,
+      allowInsecureLocalhost: true
+    })
+    assert.equal(uRes.ok, false)
+    assert.equal(uRes.grpcStatus, 7)
+
+    const getSig = await httpRunner.executeHttpRequest(
+      {
+        id: 'ci-get-sig',
+        name: 'GET Draft',
+        method: 'GET',
+        url: `http://127.0.0.1:${sPort}/sigv4-get`,
+        headers: [],
+        body: '{"stale":1}',
+        auth: { type: 'aws-sigv4', accessKeyId: 'AK', secretAccessKey: 'SK', region: 'us-east-1', service: 's3' },
+        expects: [],
+        comments: []
+      },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true }
+    )
+    assert.deepEqual(JSON.parse(getSig.response.body), { len: 0, sha: emptySha })
+
+    const bSec = await httpRunner.runHttpBenchmark(
+      { id: 'ci-b', name: 'B', method: 'GET', url: `http://127.0.0.1:${sPort}/ping?api_key=CI_BENCH_SEC`, headers: [], body: '', auth: { type: 'none' }, expects: [], comments: [] },
+      { variables: {}, timeoutMs: 3000, followRedirects: true, allowInsecureLocalhost: true },
+      2,
+      1
+    )
+    assert.ok(!bSec.url.includes('CI_BENCH_SEC'))
+
+    const waitEv = async (pred) => {
+      const end = Date.now() + 2500
+      while (Date.now() < end) {
+        if (pred()) return
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      throw new Error('Timed out waiting for gRPC event')
+    }
+
+    const toStream = gMgr.openStream({
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoSchema: gSchema,
+      serviceName: 'e.v1.S',
+      methodName: 'Call',
+      initialPayloadJson: '{}',
+      transport: 'grpc',
+      variables: {},
+      timeoutMs: 160,
+      allowInsecureLocalhost: true
+    })
+    await waitEv(() => gEvs.some((e) => e.streamId === toStream.streamId && e.kind === 'close'))
+    assert.ok(gEvs.some((e) => e.streamId === toStream.streamId && e.kind === 'error' && e.grpcStatus === 4))
+
+    const rstStream = gMgr.openStream({
+      targetUrl: `http://127.0.0.1:${h2Port}`,
+      protoSchema: gSchema,
+      serviceName: 'e.v1.S',
+      methodName: 'Watch',
+      initialPayloadJson: '{}',
+      transport: 'grpc',
+      variables: {},
+      timeoutMs: 3000,
+      allowInsecureLocalhost: true
+    })
+    await waitEv(() => gEvs.some((e) => e.streamId === rstStream.streamId && e.kind === 'close'))
+    assert.ok(gEvs.some((e) => e.streamId === rstStream.streamId && e.kind === 'error' && e.grpcStatus !== 0))
+  } finally {
+    gMgr.closeAll()
+    srv.closeAllConnections?.()
+    await new Promise((r) => srv.close(() => r()))
+    for (const s of h2Sessions) s.destroy()
+    await new Promise((r) => h2.close(() => r()))
+  }
+
+  // 6. 10 sequential failing GraphQL subscriptions close WS & succeed past 8-slot cap (#89-#8)
+  const wsSocks = new Set()
+  let wsClosed = 0
+  const wsSrv = http.createServer((_req, res) => { res.writeHead(426); res.end() })
+  wsSrv.on('upgrade', (req, socket) => {
+    wsSocks.add(socket)
+    socket.on('close', () => { wsSocks.delete(socket); wsClosed += 1 })
+    socket.on('error', () => {})
+    const acc = crypto.createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${acc}\r\nSec-WebSocket-Protocol: graphql-transport-ws\r\n\r\n`)
+    const sendTxt = (t) => {
+      const p = Buffer.from(t, 'utf8')
+      socket.write(Buffer.concat([Buffer.from([0x81, p.length]), p]))
+    }
+    let buf = Buffer.alloc(0)
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      while (buf.length >= 2) {
+        const masked = (buf[1] & 0x80) !== 0
+        let len = buf[1] & 0x7f
+        let off = 2
+        if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4 }
+        const need = off + (masked ? 4 : 0) + len
+        if (buf.length < need) return
+        const opcode = buf[0] & 0x0f
+        const mask = masked ? buf.subarray(off, off + 4) : null
+        const pay = Buffer.from(buf.subarray(off + (masked ? 4 : 0), need))
+        if (mask) for (let i = 0; i < pay.length; i++) pay[i] ^= mask[i % 4]
+        buf = buf.subarray(need)
+        if (opcode === 0x8) { socket.end(); return }
+        if (opcode === 0x1) {
+          const m = JSON.parse(pay.toString('utf8'))
+          if (m.type === 'connection_init') sendTxt(JSON.stringify({ type: 'connection_ack' }))
+          else if (m.type === 'subscribe') sendTxt(JSON.stringify({ id: m.id || '1', type: 'error', payload: [{ message: 'fail' }] }))
+        }
+      }
+    })
+  })
+  await new Promise((r) => wsSrv.listen(0, '127.0.0.1', r))
+  const wsPort = wsSrv.address().port
+  const subEvs = []
+  const sm = new StreamManager(() => {}, () => {})
+  try {
+    for (let i = 0; i < 10; i++) {
+      const stSub = sm.startGraphqlSubscription(
+        { url: `ws://127.0.0.1:${wsPort}/gql`, query: 'subscription { x }' },
+        (ev) => subEvs.push(ev)
+      )
+      const end = Date.now() + 2500
+      while (!subEvs.some((e) => e.subscriptionId === stSub.subscriptionId && e.kind === 'error')) {
+        if (Date.now() > end) throw new Error(`Timed out on gql sub ${i}`)
+        await new Promise((r) => setTimeout(r, 15))
+      }
+    }
+    const endClose = Date.now() + 2500
+    while (wsClosed < 10 && Date.now() < endClose) await new Promise((r) => setTimeout(r, 15))
+    assert.equal(wsClosed, 10)
+  } finally {
+    sm.closeAll()
+    for (const s of wsSocks) s.destroy()
+    await new Promise((r) => wsSrv.close(() => r()))
+  }
+})
+
+addUnitCheck('round1-ui-pure-state', async () => {
+  // 1. $..total on >500-node tree (#87-#8, #11)
+  const big = { items: Array.from({ length: 250 }, (_, i) => ({ id: i, a: i, b: i })), meta: { total: 42 } }
+  assert.deepEqual(responsePreview.evaluateJsonPathExpression(big, '$..total'), { ok: true, matches: [42] })
+
+  // 2. buildSandboxedPreviewSrcdoc strips meta refresh, base, script (#87-#9)
+  const sd = responsePreview.buildSandboxedPreviewSrcdoc(
+    '<head><base href="https://e.test/"><meta http-equiv="refresh" content="0;url=https://e.test/"><script>x()</script></head><body>OK</body>',
+    false
+  )
+  assert.ok(sd.includes('Content-Security-Policy') && !/<base\b/i.test(sd) && !/<script\b/i.test(sd) && !/refresh/i.test(sd))
+
+  // 3. startGraphqlSubscription double-call guard + early applyGraphqlSubEvent (#87-#3, #11)
+  const origOrca = globalThis.orca
+  try {
+    let calls = 0
+    let resolveStart
+    globalThis.orca = {
+      plugin: {
+        request: (m) => {
+          if (m === 'graphql.subStart') {
+            calls += 1
+            return new Promise((r) => { resolveStart = r })
+          }
+          return Promise.resolve({ ok: true })
+        }
+      }
+    }
+    const st = gqlSubsView.createGraphqlSubscriptionState()
+    const p1 = gqlSubsView.startGraphqlSubscription({ state: st, url: 'ws://127.0.0.1/gql', query: 'subscription { a }', onUpdate: () => {} })
+    const p2 = gqlSubsView.startGraphqlSubscription({ state: st, url: 'ws://127.0.0.1/gql', query: 'subscription { a }', onUpdate: () => {} })
+    assert.equal(calls, 1)
+    gqlSubsView.applyGraphqlSubEvent(st, { subscriptionId: 'sub-ci', kind: 'connected', timestamp: 1 })
+    gqlSubsView.applyGraphqlSubEvent(st, { subscriptionId: 'sub-ci', kind: 'next', data: '{}', timestamp: 2 })
+    resolveStart({ subscriptionId: 'sub-ci', url: 'ws://127.0.0.1/gql' })
+    await Promise.all([p1, p2])
+    assert.equal(st.status, 'connected')
+    assert.equal(st.events.length, 2)
+  } finally {
+    globalThis.orca = origOrca
+  }
+
+  // 4. cancelPendingAuthFlows aborts starting Device Code state (#87-#2, #11)
+  const pkceMap = new Map()
+  const devMap = new Map()
+  const ac = new AbortController()
+  devMap.set('s1', { sessionId: '', userCode: '', verificationUri: '', expiresAt: 0, intervalSec: 5, polling: false, starting: true, abort: ac })
+  authPanel.cancelPendingAuthFlows('s1', pkceMap, devMap)
+  assert.equal(ac.signal.aborted, true)
+  assert.equal(devMap.has('s1'), false)
+
+  // 5. applyGrpcStreamEvent early buffering + MCP & History redaction (#88-#1,#2,#9)
+  const gs = grpcStudio.createGrpcStudioState()
+  gs.openingStream = true
+  grpcStudio.applyGrpcStreamEvent(gs, { streamId: 'g1', kind: 'message', payloadJson: { ok: 1 }, timestamp: 1 })
+  grpcStudio.applyGrpcStreamEvent(gs, { streamId: 'g1', kind: 'close', grpcStatus: 0, timestamp: 2 })
+  gs.openingStream = false
+  gs.activeStreamId = 'g1'
+  gs.lastStreamId = 'g1'
+  for (const ev of gs.pendingStreamEvents.splice(0)) grpcStudio.applyGrpcStreamEvent(gs, ev)
+  assert.equal(gs.streamFrames.length, 2)
+  assert.equal(gs.activeStreamId, null)
+
+  const mcp = mcpStudio.generateMcpSmokeHttp(
+    'https://u:CI_MCP_PW@mcp.test/?api_key=CI_MCP_QK',
+    'Authorization: Bearer CI_MCP_TK {{x}}\nX-Signature: CI_MCP_SIG\nX-Session-Token: {{KEEP}}',
+    []
+  )
+  for (const s of ['CI_MCP_PW', 'CI_MCP_QK', 'CI_MCP_TK', 'CI_MCP_SIG']) assert.ok(!mcp.includes(s))
+  assert.ok(mcp.includes('X-Session-Token: {{KEEP}}'))
+
+  const hName = historyView.buildHistoryEntryHttpText({
+    id: 'hn1',
+    name: 'GET https://a.test/x?api_key=CI_HN_KEY Bearer CI_HN_TOK',
+    method: 'GET',
+    url: 'https://a.test/x',
+    resolvedUrl: 'https://a.test/x',
+    requestHeaders: {},
+    requestBody: '',
+    envName: 'dev',
+    workspaceName: 'ws',
+    response: { ok: true, status: 200, statusText: 'OK', url: 'https://a.test/x', method: 'GET', headers: {}, body: '{}', bodyTruncated: false, contentType: 'application/json', sizeBytes: 2, timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 1, downloadMs: 0, totalMs: 1 }, redirects: [], assertions: [], timestamp: 1 }
+  })
+  assert.ok(!hName.includes('CI_HN_KEY') && !hName.includes('CI_HN_TOK'))
 })
 
 // Future Milestone A/B/C pure-Node unit & security sub-checks can be added above via addUnitCheck(name, fn)

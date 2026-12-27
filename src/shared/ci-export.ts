@@ -1,6 +1,11 @@
 import { endpointContractKey } from './contract-diff'
 import { resolveEffectiveAuth } from './http-parser'
-import { SENSITIVE_HEADER_RE, SENSITIVE_JSON_KEY_RE, SENSITIVE_PARAM_RE } from './redaction'
+import {
+  redactTextSecrets,
+  SENSITIVE_HEADER_RE,
+  SENSITIVE_JSON_KEY_RE,
+  SENSITIVE_PARAM_RE
+} from './redaction'
 import type { AuthConfig, EffectiveAuthConfig, GoldenSnapshot, HttpDocument } from './types'
 
 function toEnvPlaceholder(prefix: string, name: string): string {
@@ -50,7 +55,7 @@ function scrubAuthForCi(
     }
     return {
       type: 'oauth2',
-      tokenUrl: eff.tokenUrl,
+      tokenUrl: scrubUrlForCi(eff.tokenUrl),
       grantType: eff.grantType,
       clientId: eff.clientId,
       clientSecret: scrubIfLiteralSecret(eff.clientSecret, '{{OAUTH_CLIENT_SECRET}}'),
@@ -137,6 +142,100 @@ function scrubUrlForCi(rawUrl: string): string {
   return out
 }
 
+function scrubTextForCi(text: string): string {
+  if (!text) return text
+  const urlScrubbed = text.replace(/https?:\/\/[^\s`"')>]+/gi, (u) => scrubUrlForCi(u))
+  // Preserve {{...}} template expressions inside query/form key=val pairs while redacting literals
+  const tplSaved: string[] = []
+  const formSafe = urlScrubbed
+    .replace(
+      /(^|[?&\n\s])((?:client[_-]?secret|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|auth|signature|sig|device[_-]?code|oauth[_-]?signature|oauth[_-]?token|x-amz-signature|x-amz-security-token|x-amz-credential)=)([^&#\n\s]+)/gi,
+      (full, sep: string, keyEq: string, val: string) => {
+        if (val.includes('{{')) {
+          const idx = tplSaved.push(full) - 1
+          return `\u0000TPL${idx}\u0000`
+        }
+        return `${sep}${keyEq}[REDACTED]`
+      }
+    )
+    .replace(/\b(Bearer(?:\+|%20))([^\s&#"'`]+)/gi, (full, prefix: string, val: string) => {
+      if (val.includes('{{')) {
+        const idx = tplSaved.push(full) - 1
+        return `\u0000TPL${idx}\u0000`
+      }
+      return `${prefix}[REDACTED]`
+    })
+  const redacted = redactTextSecrets(formSafe)
+  if (tplSaved.length === 0) return redacted
+  return redacted.replace(/\u0000TPL(\d+)\u0000/g, (_m, idx: string) => tplSaved[Number(idx)] ?? _m)
+}
+
+function scrubGraphqlInlineSecretsForCi(text: string): string {
+  if (!text) return text
+  return text.replace(
+    /(\b(?:password|passwd|passphrase|secret|client_?secret|api_?key|access_?token|refresh_?token|id_?token|token|private_?key|credential)\s*:\s*)"([^"\r\n]*)"/gi,
+    (full, prefix: string, val: string) => {
+      if (!val.trim() || val.includes('{{')) return full
+      return `${prefix}"[REDACTED]"`
+    }
+  )
+}
+
+function scrubJsonValueForCi(
+  value: unknown,
+  seen = new WeakSet<object>()
+): { value: unknown; changed: boolean } {
+  if (value === null || value === undefined) return { value, changed: false }
+  if (typeof value === 'string') {
+    const next = scrubGraphqlInlineSecretsForCi(scrubTextForCi(value))
+    return { value: next, changed: next !== value }
+  }
+  if (typeof value !== 'object') return { value, changed: false }
+  if (seen.has(value)) return { value, changed: false }
+  seen.add(value)
+  if (Array.isArray(value)) {
+    let changed = false
+    const nextArr = value.map((item) => {
+      const r = scrubJsonValueForCi(item, seen)
+      if (r.changed) changed = true
+      return r.value
+    })
+    return { value: changed ? nextArr : value, changed }
+  }
+  let changed = false
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (SENSITIVE_JSON_KEY_RE.test(k)) {
+      if (typeof v === 'string') {
+        const scrubbed = scrubIfLiteralSecret(v, toEnvPlaceholder('BODY', k))
+        if (scrubbed !== v) changed = true
+        out[k] = scrubbed
+        continue
+      }
+      if (typeof v === 'number') {
+        changed = true
+        out[k] = toEnvPlaceholder('BODY', k)
+        continue
+      }
+    }
+    const r = scrubJsonValueForCi(v, seen)
+    if (r.changed) changed = true
+    out[k] = r.value
+  }
+  return { value: changed ? out : value, changed }
+}
+
+function scrubBodyForCi(rawBody: string): string {
+  if (!rawBody || !rawBody.trim()) return rawBody
+  try {
+    const parsed = JSON.parse(rawBody)
+    const { value, changed } = scrubJsonValueForCi(parsed)
+    return changed ? JSON.stringify(value, null, 2) : rawBody
+  } catch {
+    return scrubGraphqlInlineSecretsForCi(scrubTextForCi(rawBody))
+  }
+}
+
 /**
  * Generates a standalone, zero-dependency Node.js test suite (`node --test api-studio.test.mjs`)
  * from an API Studio .http document + optional pinned Golden Contract snapshots.
@@ -156,7 +255,7 @@ export function generateCiTestScript(
   const safeInitialVars: Record<string, string> = {}
   for (const [k, v] of Object.entries({ ...initialEnvVars, ...fileVars })) {
     if (SENSITIVE_JSON_KEY_RE.test(k) || SENSITIVE_HEADER_RE.test(k)) continue
-    safeInitialVars[k] = v
+    safeInitialVars[k] = scrubTextForCi(v)
   }
 
   const goldenMap: Record<string, { status: number; body: string }> = {}
@@ -166,26 +265,53 @@ export function generateCiTestScript(
 
   const requestsSpec = doc.requests.map((r) => {
     const key = endpointContractKey(r.method, r.url)
+    const safeUrl = scrubUrlForCi(r.url)
     const safeHeaders = r.headers
       .filter((h) => h.enabled && h.key.trim())
       .map((h) => {
-        if (!SENSITIVE_HEADER_RE.test(h.key.trim()) || h.value.includes('{{')) return h
-        if (h.key.trim().toLowerCase() === 'authorization' && /^Bearer\s+/i.test(h.value.trim())) {
-          return { ...h, value: 'Bearer {{API_TOKEN}}' }
+        const hk = h.key.trim()
+        if (SENSITIVE_HEADER_RE.test(hk)) {
+          if (h.value.includes('{{')) return h
+          if (hk.toLowerCase() === 'authorization' && /^Bearer\s+/i.test(h.value.trim())) {
+            return { ...h, value: 'Bearer {{API_TOKEN}}' }
+          }
+          return { ...h, value: toEnvPlaceholder('HEADER', hk) }
         }
-        return { ...h, value: toEnvPlaceholder('HEADER', h.key.trim()) }
+        const scrubbedVal = scrubTextForCi(h.value)
+        return scrubbedVal === h.value ? h : { ...h, value: scrubbedVal }
       })
+    const safePathParams = (r.pathParams || []).map((p) => {
+      const pk = p.key.trim()
+      if (pk && SENSITIVE_PARAM_RE.test(pk) && !p.value.includes('{{')) {
+        return { ...p, value: scrubIfLiteralSecret(p.value, toEnvPlaceholder('PARAM', pk)) }
+      }
+      const scrubbedVal = scrubTextForCi(p.value)
+      return scrubbedVal === p.value ? p : { ...p, value: scrubbedVal }
+    })
+    const safeFormFields = (r.formFields || []).map((f) => {
+      if (f.kind === 'file') return f
+      const fk = f.key.trim()
+      const fv = f.value || ''
+      if (fk && (SENSITIVE_PARAM_RE.test(fk) || SENSITIVE_JSON_KEY_RE.test(fk))) {
+        return { ...f, value: scrubIfLiteralSecret(fv, toEnvPlaceholder('FORM', fk)) }
+      }
+      const scrubbedVal = scrubTextForCi(fv)
+      return scrubbedVal === fv ? f : { ...f, value: scrubbedVal }
+    })
     return {
-      name: r.name || `${r.method} ${r.url}`,
+      name: r.name ? scrubTextForCi(r.name) : `${r.method} ${safeUrl}`,
       method: r.method,
-      url: scrubUrlForCi(r.url),
+      url: safeUrl,
       headers: safeHeaders,
-      ...(r.pathParams && r.pathParams.length > 0 ? { pathParams: r.pathParams } : {}),
+      ...(safePathParams.length > 0 ? { pathParams: safePathParams } : {}),
       auth: scrubAuthForCi(r.auth, doc.defaultAuth),
       bodyKind: r.bodyKind || 'raw',
       ...(r.binaryFilePath ? { binaryFilePath: r.binaryFilePath } : {}),
-      body: r.body,
-      formFields: r.formFields || [],
+      body:
+        r.bodyKind === 'multipart' || r.bodyKind === 'form' || r.bodyKind === 'binary'
+          ? ''
+          : scrubBodyForCi(r.body),
+      formFields: safeFormFields,
       expects: r.expects,
       captures: r.captures || [],
       ...(r.sleepMs ? { sleepMs: r.sleepMs } : {}),
@@ -398,6 +524,265 @@ async function fetchOAuth2AccessToken(auth) {
   return data.access_token
 }
 
+function rfc3986Encode(value) {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (ch) => '%' + ch.charCodeAt(0).toString(16).toUpperCase())
+}
+
+function safeDecodePercent(value) {
+  if (!value.includes('%')) return value
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value.replace(/(?:%[0-9A-Fa-f]{2})+/g, (seq) => {
+      try { return decodeURIComponent(seq) } catch { return seq }
+    })
+  }
+}
+
+function compareAscii(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function sha256Hex(input) {
+  const h = crypto.createHash('sha256')
+  if (typeof input === 'string') h.update(input, 'utf8')
+  else h.update(input)
+  return h.digest('hex')
+}
+
+function applyAwsSigV4(method, url, headers, body, auth) {
+  const accessKeyId = resolveTemplate(auth.accessKeyId || '').trim()
+  const secretAccessKey = resolveTemplate(auth.secretAccessKey || '')
+  const region = resolveTemplate(auth.region || '').trim()
+  const service = resolveTemplate(auth.service || '').trim()
+  const sessionToken = resolveTemplate(auth.sessionToken || '').trim()
+  assert.ok(accessKeyId, 'AWS SigV4 requires accessKeyId (set AWS_ACCESS_KEY_ID)')
+  assert.ok(secretAccessKey, 'AWS SigV4 requires secretAccessKey (set AWS_SECRET_ACCESS_KEY)')
+  assert.ok(region && service, 'AWS SigV4 requires region and service')
+
+  const parsedUrl = new URL(url)
+  const iso = new Date().toISOString()
+  const amzDate = iso.slice(0, 4) + iso.slice(5, 7) + iso.slice(8, 10) + 'T' + iso.slice(11, 13) + iso.slice(14, 16) + iso.slice(17, 19) + 'Z'
+  const dateStamp = amzDate.slice(0, 8)
+  const isFormData = typeof FormData !== 'undefined' && body instanceof FormData
+  const payloadHash = auth.unsignedPayload || isFormData ? 'UNSIGNED-PAYLOAD' : sha256Hex(body ?? '')
+
+  const stripSet = new Set(['authorization', 'x-amz-date', 'x-amz-content-sha256', 'x-amz-security-token'])
+  let explicitHost = undefined
+  for (const k of Object.keys(headers)) {
+    const low = k.trim().toLowerCase()
+    if (stripSet.has(low)) delete headers[k]
+    else if (low === 'host') explicitHost = headers[k]
+  }
+  headers['X-Amz-Date'] = amzDate
+  headers['X-Amz-Content-Sha256'] = payloadHash
+  if (sessionToken) headers['X-Amz-Security-Token'] = sessionToken
+
+  const signedMap = new Map()
+  const addSigned = (name, val) => {
+    const cleaned = String(val).trim().replace(/[ \\t]+/g, ' ')
+    const list = signedMap.get(name)
+    if (list) list.push(cleaned)
+    else signedMap.set(name, [cleaned])
+  }
+  addSigned('host', explicitHost !== undefined ? explicitHost : parsedUrl.host)
+  for (const [k, v] of Object.entries(headers)) {
+    const low = k.trim().toLowerCase()
+    if (low === 'content-type' || low.startsWith('x-amz-')) addSigned(low, v)
+  }
+  const sortedNames = Array.from(signedMap.keys()).sort(compareAscii)
+  const canonicalHeaders = sortedNames.map((n) => \`\${n}:\${signedMap.get(n).join(',')}\\n\`).join('')
+  const signedHeaders = sortedNames.join(';')
+
+  const isS3 = service.toLowerCase() === 's3'
+  let normPath = parsedUrl.pathname || '/'
+  if (!normPath.startsWith('/')) normPath = '/' + normPath
+  if (!isS3) normPath = normPath.replace(/\\/+/g, '/')
+  const canonicalUri = normPath.split('/').map((seg) => {
+    if (!seg) return ''
+    const single = rfc3986Encode(safeDecodePercent(seg))
+    return isS3 ? single : rfc3986Encode(single)
+  }).join('/') || '/'
+
+  const rawQuery = parsedUrl.search.startsWith('?') ? parsedUrl.search.slice(1) : parsedUrl.search
+  const qPairs = []
+  if (rawQuery) {
+    for (const part of rawQuery.split('&')) {
+      if (!part) continue
+      const eq = part.indexOf('=')
+      const rk = eq >= 0 ? part.slice(0, eq) : part
+      const rv = eq >= 0 ? part.slice(eq + 1) : ''
+      qPairs.push([rfc3986Encode(safeDecodePercent(rk)), rfc3986Encode(safeDecodePercent(rv))])
+    }
+    qPairs.sort((a, b) => compareAscii(a[0], b[0]) || compareAscii(a[1], b[1]))
+  }
+  const canonicalQuery = qPairs.map(([k, v]) => \`\${k}=\${v}\`).join('&')
+  const canonicalRequest = [method.toUpperCase(), canonicalUri, canonicalQuery, canonicalHeaders, signedHeaders, payloadHash].join('\\n')
+  const credentialScope = \`\${dateStamp}/\${region}/\${service}/aws4_request\`
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, credentialScope, sha256Hex(canonicalRequest)].join('\\n')
+  const hmacRaw = (key, data) => crypto.createHmac('sha256', key).update(data, 'utf8').digest()
+  const kSigning = hmacRaw(hmacRaw(hmacRaw(hmacRaw(\`AWS4\${secretAccessKey}\`, dateStamp), region), service), 'aws4_request')
+  const signature = crypto.createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex')
+  headers['Authorization'] = \`AWS4-HMAC-SHA256 Credential=\${accessKeyId}/\${credentialScope}, SignedHeaders=\${signedHeaders}, Signature=\${signature}\`
+}
+
+function parseFormEncodedPairs(raw) {
+  const pairs = []
+  for (const part of (raw || '').split('&')) {
+    if (!part) continue
+    const eq = part.indexOf('=')
+    const rk = eq >= 0 ? part.slice(0, eq) : part
+    const rv = eq >= 0 ? part.slice(eq + 1) : ''
+    pairs.push([safeDecodePercent(rk.replace(/\\+/g, ' ')), safeDecodePercent(rv.replace(/\\+/g, ' '))])
+  }
+  return pairs
+}
+
+function signOAuth1Header(method, url, headers, body, auth) {
+  const consumerKey = resolveTemplate(auth.consumerKey || '')
+  const consumerSecret = resolveTemplate(auth.consumerSecret || '')
+  const token = resolveTemplate(auth.token || '')
+  const tokenSecret = resolveTemplate(auth.tokenSecret || '')
+  const sigMethod = auth.signatureMethod === 'HMAC-SHA256' ? 'HMAC-SHA256' : 'HMAC-SHA1'
+  assert.ok(consumerKey && consumerSecret, 'OAuth 1.0a requires consumerKey and consumerSecret')
+  const parsedUrl = new URL(url)
+  const oauthParams = {
+    oauth_consumer_key: consumerKey,
+    oauth_nonce: crypto.randomBytes(16).toString('hex'),
+    oauth_signature_method: sigMethod,
+    oauth_timestamp: String(Math.floor(Date.now() / 1000)),
+    oauth_version: '1.0'
+  }
+  if (token) oauthParams.oauth_token = token
+  const rawParams = Object.entries(oauthParams)
+  const qStr = parsedUrl.search.startsWith('?') ? parsedUrl.search.slice(1) : parsedUrl.search
+  if (qStr) rawParams.push(...parseFormEncodedPairs(qStr))
+  const ctEntry = Object.entries(headers).find(([k]) => k.toLowerCase() === 'content-type')
+  const mediaType = (ctEntry?.[1] || '').split(';')[0].trim().toLowerCase()
+  if (mediaType === 'application/x-www-form-urlencoded' && (typeof body === 'string' || Buffer.isBuffer(body))) {
+    rawParams.push(...parseFormEncodedPairs(typeof body === 'string' ? body : body.toString('utf8')))
+  }
+  const encoded = rawParams.map(([k, v]) => [rfc3986Encode(k), rfc3986Encode(v)])
+  encoded.sort((a, b) => compareAscii(a[0], b[0]) || compareAscii(a[1], b[1]))
+  const normParams = encoded.map(([k, v]) => \`\${k}=\${v}\`).join('&')
+  const baseUri = \`\${parsedUrl.protocol.toLowerCase()}//\${parsedUrl.host.toLowerCase()}\${parsedUrl.pathname || '/'}\`
+  const baseString = \`\${method.toUpperCase()}&\${rfc3986Encode(baseUri)}&\${rfc3986Encode(normParams)}\`
+  const signingKey = \`\${rfc3986Encode(consumerSecret)}&\${rfc3986Encode(tokenSecret)}\`
+  const sig = crypto.createHmac(sigMethod === 'HMAC-SHA256' ? 'sha256' : 'sha1', signingKey).update(baseString, 'utf8').digest('base64')
+  const hdrParams = [...Object.entries(oauthParams), ['oauth_signature', sig]].sort((a, b) => compareAscii(a[0], b[0]))
+  return 'OAuth ' + hdrParams.map(([k, v]) => \`\${rfc3986Encode(k)}="\${rfc3986Encode(v)}"\`).join(', ')
+}
+
+function parseDigestChallenge(wwwAuth) {
+  if (!wwwAuth || typeof wwwAuth !== 'string') return null
+  const tokenRe = /^[A-Za-z0-9!#$%&'*+\\-.^_\`|~]$/
+  const isWs = (c) => c === ' ' || c === '\\t' || c === '\\r' || c === '\\n'
+  const challenges = []
+  let i = 0
+  let cur = null
+  const flush = () => {
+    if (!cur) return
+    if (cur.nonce) {
+      const qop = cur.qop ? cur.qop.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean) : undefined
+      challenges.push({
+        realm: cur.realm ?? '',
+        nonce: cur.nonce,
+        opaque: cur.opaque,
+        algorithm: cur.algorithm,
+        qop,
+        userhash: cur.userhash?.toLowerCase() === 'true'
+      })
+    }
+    cur = null
+  }
+  while (i < wwwAuth.length) {
+    while (i < wwwAuth.length && (isWs(wwwAuth[i]) || wwwAuth[i] === ',')) i += 1
+    if (i >= wwwAuth.length) break
+    const start = i
+    while (i < wwwAuth.length && tokenRe.test(wwwAuth[i])) i += 1
+    const tok = wwwAuth.slice(start, i)
+    if (!tok) { i += 1; continue }
+    while (i < wwwAuth.length && isWs(wwwAuth[i])) i += 1
+    if (wwwAuth[i] === '=') {
+      i += 1
+      while (i < wwwAuth.length && isWs(wwwAuth[i])) i += 1
+      let val = ''
+      if (wwwAuth[i] === '"') {
+        i += 1
+        while (i < wwwAuth.length) {
+          if (wwwAuth[i] === '\\\\' && i + 1 < wwwAuth.length) { val += wwwAuth[i + 1]; i += 2; continue }
+          if (wwwAuth[i] === '"') { i += 1; break }
+          val += wwwAuth[i++]
+        }
+      } else {
+        const vs = i
+        while (i < wwwAuth.length && wwwAuth[i] !== ',' && !isWs(wwwAuth[i])) i += 1
+        val = wwwAuth.slice(vs, i)
+      }
+      if (cur) cur[tok.toLowerCase()] = val
+      continue
+    }
+    if (tok.toLowerCase() === 'digest') { flush(); cur = Object.create(null); continue }
+    if (cur) flush()
+  }
+  flush()
+  if (challenges.length === 0) return null
+  const rank = (alg) => {
+    const n = (alg || 'MD5').trim().toUpperCase()
+    if (n === 'SHA-256') return 4
+    if (n === 'SHA-256-SESS') return 3
+    if (n === 'MD5') return 2
+    if (n === 'MD5-SESS') return 1
+    return 0
+  }
+  challenges.sort((a, b) => rank(b.algorithm) - rank(a.algorithm))
+  return challenges[0]
+}
+
+function buildDigestAuthHeader(method, url, body, auth, challenge) {
+  const username = resolveTemplate(auth.username || '')
+  const password = resolveTemplate(auth.password || '')
+  const algRaw = (challenge.algorithm || auth.algorithm || 'MD5').trim().toUpperCase()
+  const algMap = {
+    'MD5': { hashAlg: 'md5', sess: false, headerAlg: 'MD5' },
+    'MD5-SESS': { hashAlg: 'md5', sess: true, headerAlg: 'MD5-sess' },
+    'SHA-256': { hashAlg: 'sha256', sess: false, headerAlg: 'SHA-256' },
+    'SHA-256-SESS': { hashAlg: 'sha256', sess: true, headerAlg: 'SHA-256-sess' }
+  }
+  const spec = algMap[algRaw]
+  assert.ok(spec, \`Unsupported HTTP Digest algorithm: \${algRaw}\`)
+  const hash = (d) => {
+    const h = crypto.createHash(spec.hashAlg)
+    if (typeof d === 'string') h.update(d, 'utf8')
+    else h.update(d)
+    return h.digest('hex')
+  }
+  const qop = challenge.qop?.includes('auth') ? 'auth' : challenge.qop?.includes('auth-int') ? 'auth-int' : undefined
+  const parsedUrl = new URL(url)
+  const digestUri = (parsedUrl.pathname || '/') + parsedUrl.search
+  const nc = '00000001'
+  const cnonce = qop || spec.sess ? crypto.randomBytes(16).toString('hex') : ''
+  let ha1 = hash(\`\${username}:\${challenge.realm}:\${password}\`)
+  if (spec.sess) ha1 = hash(\`\${ha1}:\${challenge.nonce}:\${cnonce}\`)
+  const ha2 = qop === 'auth-int' ? hash(\`\${method.toUpperCase()}:\${digestUri}:\${hash(body ?? '')}\`) : hash(\`\${method.toUpperCase()}:\${digestUri}\`)
+  const resp = qop ? hash(\`\${ha1}:\${challenge.nonce}:\${nc}:\${cnonce}:\${qop}:\${ha2}\`) : hash(\`\${ha1}:\${challenge.nonce}:\${ha2}\`)
+  const escQ = (s) => String(s).replace(/[\\r\\n]/g, '').replace(/\\\\/g, '\\\\\\\\').replace(/"/g, '\\\\"')
+  const outUser = challenge.userhash ? hash(\`\${username}:\${challenge.realm}\`) : username
+  const parts = [
+    \`username="\${escQ(outUser)}"\`,
+    \`realm="\${escQ(challenge.realm)}"\`,
+    \`nonce="\${escQ(challenge.nonce)}"\`,
+    \`uri="\${escQ(digestUri)}"\`,
+    \`algorithm=\${spec.headerAlg}\`
+  ]
+  if (qop) { parts.push(\`qop=\${qop}\`, \`nc=\${nc}\`, \`cnonce="\${escQ(cnonce)}"\`) }
+  else if (spec.sess) { parts.push(\`cnonce="\${escQ(cnonce)}"\`) }
+  parts.push(\`response="\${resp}"\`)
+  if (challenge.opaque !== undefined) parts.push(\`opaque="\${escQ(challenge.opaque)}"\`)
+  if (challenge.userhash) parts.push('userhash=true')
+  return 'Digest ' + parts.join(', ')
+}
+
 function compareNum(actual, op, exp) {
   if (op === '==') return actual === exp
   if (op === '!=') return actual !== exp
@@ -443,25 +828,6 @@ test('API Studio .http suite', async (t) => {
       if (!/^https?:\\/\\//i.test(url)) url = \`http://\${url}\`
       const headers = {}
       for (const h of req.headers) headers[h.key] = resolveTemplate(h.value)
-
-      if (req.auth?.type === 'bearer' && req.auth.token) {
-        headers['Authorization'] = \`Bearer \${resolveTemplate(req.auth.token)}\`
-      } else if (req.auth?.type === 'basic') {
-        const pair = \`\${resolveTemplate(req.auth.username || '')}:\${resolveTemplate(req.auth.password || '')}\`
-        headers['Authorization'] = \`Basic \${Buffer.from(pair, 'utf8').toString('base64')}\`
-      } else if (req.auth?.type === 'apikey' && req.auth.key) {
-        const val = resolveTemplate(req.auth.value || '')
-        if (req.auth.in === 'query') {
-          const u = new URL(url)
-          u.searchParams.set(req.auth.key, val)
-          url = u.toString()
-        } else {
-          headers[req.auth.key] = val
-        }
-      } else if (req.auth?.type === 'oauth2') {
-        const accessToken = await fetchOAuth2AccessToken(req.auth)
-        headers['Authorization'] = \`Bearer \${accessToken}\`
-      }
 
       let body = undefined
       if (!['GET', 'HEAD'].includes(req.method)) {
@@ -516,8 +882,43 @@ test('API Studio .http suite', async (t) => {
         }
       }
 
+      if (req.auth?.type === 'bearer' && req.auth.token) {
+        headers['Authorization'] = \`Bearer \${resolveTemplate(req.auth.token)}\`
+      } else if (req.auth?.type === 'basic') {
+        const pair = \`\${resolveTemplate(req.auth.username || '')}:\${resolveTemplate(req.auth.password || '')}\`
+        headers['Authorization'] = \`Basic \${Buffer.from(pair, 'utf8').toString('base64')}\`
+      } else if (req.auth?.type === 'apikey' && req.auth.key) {
+        const val = resolveTemplate(req.auth.value || '')
+        if (req.auth.in === 'query') {
+          const u = new URL(url)
+          u.searchParams.set(req.auth.key, val)
+          url = u.toString()
+        } else {
+          headers[req.auth.key] = val
+        }
+      } else if (req.auth?.type === 'oauth2') {
+        const accessToken = await fetchOAuth2AccessToken(req.auth)
+        headers['Authorization'] = \`Bearer \${accessToken}\`
+      } else if (req.auth?.type === 'aws-sigv4') {
+        applyAwsSigV4(req.method, url, headers, body, req.auth)
+      } else if (req.auth?.type === 'oauth1') {
+        headers['Authorization'] = signOAuth1Header(req.method, url, headers, body, req.auth)
+      } else if (req.auth?.type === 'digest') {
+        // Digest auth negotiates via 401 WWW-Authenticate challenge below
+      } else if (req.auth?.type && req.auth.type !== 'none') {
+        throw new Error(\`Unsupported CI auth type: \${req.auth.type}\`)
+      }
+
       const t0 = performance.now()
-      const res = await fetch(url, { method: req.method, headers, body })
+      let res = await fetch(url, { method: req.method, headers, body })
+      if (req.auth?.type === 'digest' && res.status === 401) {
+        const challenge = parseDigestChallenge(res.headers.get('www-authenticate'))
+        if (challenge) {
+          await res.text()
+          headers['Authorization'] = buildDigestAuthHeader(req.method, url, body, req.auth, challenge)
+          res = await fetch(url, { method: req.method, headers, body })
+        }
+      }
       const raRaw = res.headers.get('retry-after') || ''
       if (/^\\d+$/.test(raRaw.trim())) retryAfterMs = Math.min(10_000, Number(raRaw.trim()) * 1000)
       const elapsedMs = Math.round((performance.now() - t0) * 10) / 10

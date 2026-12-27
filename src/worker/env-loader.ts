@@ -1,5 +1,6 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { listGraphqlOperations } from '../graphql-editor/sync'
 import { parseHttpDocument } from '../shared/http-parser'
 import type { EnvironmentProfile, WorkspaceHttpFile } from '../shared/types'
 
@@ -26,7 +27,7 @@ const IGNORED_DIRS = new Set([
 function isInsideRoot(realRoot: string, realTarget: string): boolean {
   const rel = path.relative(realRoot, realTarget)
   if (!rel) return true
-  return !rel.startsWith('..') && !path.isAbsolute(rel)
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
 }
 
 function unescapeDoubleQuoted(val: string): string {
@@ -384,167 +385,8 @@ export function scanWorkspaceProtoFiles(
   return results
 }
 
-function isGqlIdentStart(ch: string): boolean {
-  const code = ch.charCodeAt(0)
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
-}
-
-function isGqlIdentPart(ch: string): boolean {
-  const code = ch.charCodeAt(0)
-  return isGqlIdentStart(ch) || (code >= 48 && code <= 57)
-}
-
-function skipGqlWsAndComments(src: string, start: number): number {
-  let i = start
-  const len = src.length
-  while (i < len) {
-    const ch = src[i]
-    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === ',' || ch === '\uFEFF') {
-      i += 1
-      continue
-    }
-    if (ch === '#') {
-      while (i < len && src[i] !== '\n') i += 1
-      continue
-    }
-    break
-  }
-  return i
-}
-
-function readGqlIdent(src: string, start: number): { ident: string; end: number } | null {
-  if (start >= src.length || !isGqlIdentStart(src[start])) return null
-  let end = start + 1
-  while (end < src.length && isGqlIdentPart(src[end])) end += 1
-  return { ident: src.slice(start, end), end }
-}
-
-function skipGqlStringLiteral(src: string, start: number): number {
-  const len = src.length
-  if (src.startsWith('"""', start)) {
-    let i = start + 3
-    while (i < len) {
-      if (src[i] === '\\' && src.startsWith('"""', i + 1)) {
-        i += 4
-        continue
-      }
-      if (src.startsWith('"""', i)) {
-        return i + 3
-      }
-      i += 1
-    }
-    return len
-  }
-  let i = start + 1
-  while (i < len) {
-    const ch = src[i]
-    if (ch === '\\') {
-      i += 2
-      continue
-    }
-    if (ch === '"' || ch === '\n' || ch === '\r') {
-      return ch === '"' ? i + 1 : i
-    }
-    i += 1
-  }
-  return len
-}
-
-const GQL_SDL_PREV_TOKENS = new Set([
-  '@',
-  '$',
-  ':',
-  'on',
-  'type',
-  'interface',
-  'input',
-  'enum',
-  'union',
-  'scalar',
-  'fragment'
-])
-
 export function extractGraphqlOperations(content: string): WorkspaceGraphqlOperation[] {
-  const ops: WorkspaceGraphqlOperation[] = []
-  const seen = new Set<string>()
-  const len = content.length
-  let i = 0
-  let braceDepth = 0
-  let parenDepth = 0
-  let prevToken = ''
-
-  while (i < len) {
-    i = skipGqlWsAndComments(content, i)
-    if (i >= len) break
-    const ch = content[i]
-
-    if (ch === '"') {
-      i = skipGqlStringLiteral(content, i)
-      prevToken = '""'
-      continue
-    }
-    if (ch === '{') {
-      braceDepth += 1
-      prevToken = '{'
-      i += 1
-      continue
-    }
-    if (ch === '}') {
-      braceDepth = Math.max(0, braceDepth - 1)
-      prevToken = '}'
-      i += 1
-      continue
-    }
-    if (ch === '(') {
-      parenDepth += 1
-      prevToken = '('
-      i += 1
-      continue
-    }
-    if (ch === ')') {
-      parenDepth = Math.max(0, parenDepth - 1)
-      prevToken = ')'
-      i += 1
-      continue
-    }
-
-    if (isGqlIdentStart(ch)) {
-      const tok = readGqlIdent(content, i)
-      if (tok) {
-        i = tok.end
-        if (
-          braceDepth === 0 &&
-          parenDepth === 0 &&
-          !GQL_SDL_PREV_TOKENS.has(prevToken) &&
-          (tok.ident === 'query' || tok.ident === 'mutation' || tok.ident === 'subscription')
-        ) {
-          const namePos = skipGqlWsAndComments(content, i)
-          const nameTok = readGqlIdent(content, namePos)
-          if (nameTok) {
-            const afterName = skipGqlWsAndComments(content, nameTok.end)
-            const nextCh = content[afterName]
-            if (nextCh === '{' || nextCh === '(' || nextCh === '@') {
-              const key = `${tok.ident}:${nameTok.ident}`
-              if (!seen.has(key)) {
-                seen.add(key)
-                ops.push({ name: nameTok.ident, kind: tok.ident })
-              }
-              i = nameTok.end
-              prevToken = nameTok.ident
-              continue
-            }
-          }
-        }
-        prevToken = tok.ident
-        continue
-      }
-    }
-
-    prevToken = ch
-    i += 1
-  }
-
-  return ops
+  return listGraphqlOperations(content)
 }
 
 export function scanWorkspaceGraphqlFiles(
@@ -575,7 +417,7 @@ export function scanWorkspaceGraphqlFiles(
 
 function assertNoSymlinkSegments(realRoot: string, targetPath: string): void {
   const rel = path.relative(realRoot, targetPath)
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new Error('File path must stay inside the active workspace.')
   }
   const parts = rel.split(path.sep).filter(Boolean)

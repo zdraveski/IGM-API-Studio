@@ -335,6 +335,24 @@ function parseGrpcWebTrailers(buf: Buffer): Record<string, string> {
   return trailers
 }
 
+function decodeGrpcWebBase64Text(cleaned: string): Buffer {
+  if (!cleaned) return Buffer.alloc(0)
+  if (!cleaned.includes('=')) return Buffer.from(cleaned, 'base64')
+  const parts: Buffer[] = []
+  let segStart = 0
+  for (let i = 0; i + 4 <= cleaned.length; i += 4) {
+    if (cleaned[i + 2] === '=' || cleaned[i + 3] === '=') {
+      parts.push(Buffer.from(cleaned.slice(segStart, i + 4), 'base64'))
+      segStart = i + 4
+    }
+  }
+  if (segStart < cleaned.length) {
+    parts.push(Buffer.from(cleaned.slice(segStart), 'base64'))
+  }
+  if (parts.length === 0) return Buffer.alloc(0)
+  return parts.length === 1 ? parts[0] : Buffer.concat(parts)
+}
+
 class Base64StreamDecoder {
   private pending = ''
 
@@ -346,14 +364,14 @@ class Base64StreamDecoder {
     if (usable === 0) return Buffer.alloc(0)
     const slice = this.pending.slice(0, usable)
     this.pending = this.pending.slice(usable)
-    return Buffer.from(slice, 'base64')
+    return decodeGrpcWebBase64Text(slice)
   }
 
   flush(): Buffer {
     if (!this.pending) return Buffer.alloc(0)
     const rest = this.pending
     this.pending = ''
-    return Buffer.from(rest, 'base64')
+    return decodeGrpcWebBase64Text(rest)
   }
 }
 
@@ -464,7 +482,7 @@ async function executeGrpcWebUnaryCall(
           const resCt = (respHeaders['content-type'] || '').toLowerCase()
           const decodeAsText = resCt.includes('grpc-web-text') || (!resCt && isText)
           const binaryBuf = decodeAsText
-            ? Buffer.from(rawBuf.toString('ascii').replace(/\s+/g, ''), 'base64')
+            ? decodeGrpcWebBase64Text(rawBuf.toString('ascii').replace(/\s+/g, ''))
             : rawBuf
 
           let responseJson: unknown = undefined
@@ -1207,9 +1225,19 @@ export class GrpcStreamManager {
     const respTrailers: Record<string, string> = {}
     let buf: Buffer = Buffer.alloc(0)
     let msgCount = 0
+    let streamEnded = false
     let decodeChain: Promise<void> = Promise.resolve()
+    let headersTimer: ReturnType<typeof setTimeout> | null = null
+
+    const clearHeadersTimer = () => {
+      if (headersTimer) {
+        clearTimeout(headersTimer)
+        headersTimer = null
+      }
+    }
 
     const cleanup = () => {
+      clearHeadersTimer()
       try {
         req.close()
       } catch {
@@ -1287,7 +1315,23 @@ export class GrpcStreamManager {
       })
     }
 
+    if (
+      typeof options.timeoutMs === 'number' &&
+      Number.isFinite(options.timeoutMs) &&
+      options.timeoutMs > 0
+    ) {
+      const effectiveTimeoutMs = Math.max(200, options.timeoutMs)
+      headersTimer = setTimeout(() => {
+        headersTimer = null
+        failStream(
+          4,
+          `gRPC stream timed out waiting for response headers after ${effectiveTimeoutMs}ms`
+        )
+      }, effectiveTimeoutMs)
+    }
+
     req.on('response', (hdrs) => {
+      clearHeadersTimer()
       if (entry.closed) return
       for (const [k, v] of Object.entries(hdrs)) {
         if (v !== undefined) respHeaders[k] = Array.isArray(v) ? v.join(', ') : String(v)
@@ -1359,13 +1403,27 @@ export class GrpcStreamManager {
     })
 
     req.on('end', () => {
+      clearHeadersTimer()
+      streamEnded = true
       void decodeChain.finally(() => {
         if (entry.closed) return
+        const rst = req.rstCode ?? 0
+        if (rst !== 0) {
+          failStream(
+            rst === 8 ? 1 : 14,
+            `gRPC stream reset by peer (HTTP/2 RST_STREAM code ${rst}).`
+          )
+          return
+        }
+        if (respHeaders[':status'] === undefined) {
+          failStream(14, 'gRPC stream ended without HTTP/2 :status response header.')
+          return
+        }
         entry.closed = true
         entry.halfClosed = true
         this.streams.delete(streamId)
         const rawStatusStr = respTrailers['grpc-status'] ?? respHeaders['grpc-status']
-        const httpStatus = Number(respHeaders[':status'] || '200')
+        const httpStatus = Number(respHeaders[':status'])
         const grpcStatus =
           rawStatusStr !== undefined && /^\d+$/.test(rawStatusStr.trim())
             ? Number(rawStatusStr.trim())
@@ -1397,8 +1455,54 @@ export class GrpcStreamManager {
       })
     })
 
-    req.on('error', (err) => failStream(14, formatNetError(err)))
-    client.on('error', (err) => failStream(14, formatNetError(err)))
+    req.on('aborted', () => {
+      if (!entry.closed) {
+        const rst = req.rstCode ?? 0
+        failStream(
+          rst === 8 ? 1 : 14,
+          rst !== 0
+            ? `gRPC stream reset by peer (HTTP/2 RST_STREAM code ${rst}).`
+            : 'gRPC stream aborted by peer.'
+        )
+      }
+    })
+
+    req.on('close', () => {
+      if (!entry.closed && !streamEnded) {
+        const rst = req.rstCode ?? 0
+        if (rst !== 0) {
+          failStream(
+            rst === 8 ? 1 : 14,
+            `gRPC stream reset by peer (HTTP/2 RST_STREAM code ${rst}).`
+          )
+        } else if (respHeaders[':status'] === undefined) {
+          failStream(14, 'gRPC stream closed without response headers.')
+        } else {
+          failStream(14, 'gRPC stream closed before completing response.')
+        }
+      }
+    })
+
+    req.on('error', (err) => {
+      if (!entry.closed && !streamEnded) failStream(14, formatNetError(err))
+    })
+    client.on('error', (err) => {
+      if (!entry.closed && !streamEnded) failStream(14, formatNetError(err))
+    })
+    client.on('goaway', (errorCode, lastStreamID) => {
+      if (
+        !entry.closed &&
+        !streamEnded &&
+        (errorCode !== 0 || req.id === undefined || lastStreamID < req.id)
+      ) {
+        failStream(14, `HTTP/2 GOAWAY received (code ${errorCode}).`)
+      }
+    })
+    client.on('close', () => {
+      if (!entry.closed && !streamEnded) {
+        failStream(14, 'gRPC HTTP/2 session closed before completing response.')
+      }
+    })
 
     if (initialFrame) {
       req.write(initialFrame)
@@ -1436,7 +1540,16 @@ export class GrpcStreamManager {
     let buf: Buffer = Buffer.alloc(0)
     let decodeAsText = isText
     let msgCount = 0
+    let resEnded = false
     let decodeChain: Promise<void> = Promise.resolve()
+    let headersTimer: ReturnType<typeof setTimeout> | null = null
+
+    const clearHeadersTimer = () => {
+      if (headersTimer) {
+        clearTimeout(headersTimer)
+        headersTimer = null
+      }
+    }
 
     const req = transportMod.request({
       hostname: parsedUrl.hostname,
@@ -1470,6 +1583,7 @@ export class GrpcStreamManager {
       close: (emitCloseEvent: boolean) => {
         if (entry.closed) return
         entry.closed = true
+        clearHeadersTimer()
         this.streams.delete(streamId)
         try {
           req.destroy()
@@ -1494,6 +1608,7 @@ export class GrpcStreamManager {
     const failStream = (code: number, msg: string) => {
       if (entry.closed) return
       entry.closed = true
+      clearHeadersTimer()
       this.streams.delete(streamId)
       try {
         req.destroy()
@@ -1515,6 +1630,21 @@ export class GrpcStreamManager {
         grpcStatusName: grpcStatusName(code),
         timestamp: Date.now()
       })
+    }
+
+    if (
+      typeof options.timeoutMs === 'number' &&
+      Number.isFinite(options.timeoutMs) &&
+      options.timeoutMs > 0
+    ) {
+      const effectiveTimeoutMs = Math.max(200, options.timeoutMs)
+      headersTimer = setTimeout(() => {
+        headersTimer = null
+        failStream(
+          4,
+          `gRPC-Web stream timed out waiting for response headers after ${effectiveTimeoutMs}ms`
+        )
+      }, effectiveTimeoutMs)
     }
 
     const processBytes = (bytes: Buffer) => {
@@ -1573,6 +1703,7 @@ export class GrpcStreamManager {
     }
 
     req.on('response', (res) => {
+      clearHeadersTimer()
       if (entry.closed) {
         res.destroy()
         return
@@ -1595,7 +1726,13 @@ export class GrpcStreamManager {
         processBytes(bytes)
       })
       res.on('error', (err) => failStream(14, formatNetError(err)))
+      res.on('close', () => {
+        if (!resEnded && !entry.closed) {
+          failStream(14, 'gRPC-Web response stream closed before completing response.')
+        }
+      })
       res.on('end', () => {
+        resEnded = true
         if (decodeAsText) processBytes(b64Decoder.flush())
         void decodeChain.finally(() => {
           if (entry.closed) return

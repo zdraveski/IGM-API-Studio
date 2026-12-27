@@ -38,8 +38,10 @@ export interface DevicePendingState {
   expiresAt: number
   intervalSec: number
   polling: boolean
-  pollTimer?: number
+  pollTimer?: ReturnType<typeof globalThis.setTimeout>
   statusMessage?: string
+  starting?: boolean
+  abort?: AbortController
 }
 
 export interface AuthPanelOptions {
@@ -247,7 +249,8 @@ export function cancelPendingAuthFlows(
   }
   const dev = deviceMap.get(scopeId)
   if (dev) {
-    if (dev.pollTimer !== undefined) window.clearTimeout(dev.pollTimer)
+    dev.abort?.abort()
+    if (dev.pollTimer !== undefined) globalThis.clearTimeout(dev.pollTimer)
     deviceMap.delete(scopeId)
   }
 }
@@ -712,6 +715,7 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           ...(envName ? { envName } : {})
         })
         if (applyToBearer && !locked) {
+          if (!pw.input.isConnected) return
           pw.input.value = signed.token
           opts.onChange({ type: 'bearer', token: signed.token }, { rerender: false, coalesceMs: 0 })
           updateRawWarn(signed.token)
@@ -1073,7 +1077,7 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
               res.status === 'slow_down'
                 ? `Waiting for approval (backoff ${nextSec}s)…`
                 : `Waiting for browser approval (polling every ${nextSec}s)…`
-            state.pollTimer = window.setTimeout(() => void pollOnce(state, false), nextSec * 1000)
+            state.pollTimer = globalThis.setTimeout(() => void pollOnce(state, false), nextSec * 1000)
             rerender()
             return
           }
@@ -1090,11 +1094,17 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
 
       const startBtn = document.createElement('button')
       startBtn.type = 'button'
-      startBtn.className = pendingDev ? 'sm danger' : 'sm primary'
-      startBtn.textContent = pendingDev ? 'Cancel Device Flow' : 'Start Device Flow'
-      startBtn.disabled = locked
+      startBtn.className = pendingDev && !pendingDev.starting ? 'sm danger' : 'sm primary'
+      startBtn.textContent = pendingDev?.starting
+        ? 'Starting…'
+        : pendingDev
+          ? 'Cancel Device Flow'
+          : 'Start Device Flow'
+      startBtn.disabled = locked || Boolean(pendingDev?.starting)
       startBtn.addEventListener('click', async () => {
-        if (deviceMap.has(opts.scopeId)) {
+        const curDev = deviceMap.get(opts.scopeId)
+        if (curDev) {
+          if (curDev.starting) return
           cancelPendingAuthFlows(opts.scopeId, pkceMap, deviceMap)
           showToast('Device authorization cancelled.', 'info')
           rerender()
@@ -1104,19 +1114,39 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
           showToast('Enter both Device Authorization URL and Token URL first.', 'warn')
           return
         }
+        const abort = new AbortController()
+        const startingState: DevicePendingState = {
+          sessionId: '',
+          userCode: '',
+          verificationUri: '',
+          expiresAt: 0,
+          intervalSec: 5,
+          polling: false,
+          starting: true,
+          abort
+        }
+        deviceMap.set(opts.scopeId, startingState)
         startBtn.disabled = true
+        startBtn.textContent = 'Starting…'
         try {
           const envName = getEnv()
-          const started = await orca.plugin.request('auth.startOAuthDevice', {
-            deviceAuthUrl: liveOa.deviceAuthUrl,
-            tokenUrl: liveOa.tokenUrl,
-            clientId: liveOa.clientId,
-            ...(liveOa.clientSecret ? { clientSecret: liveOa.clientSecret } : {}),
-            ...(liveOa.scope ? { scope: liveOa.scope } : {}),
-            ...(liveOa.audience ? { audience: liveOa.audience } : {}),
-            fileVariables: getVars(),
-            ...(envName ? { envName } : {})
-          })
+          const started = await orca.plugin.request(
+            'auth.startOAuthDevice',
+            {
+              deviceAuthUrl: liveOa.deviceAuthUrl,
+              tokenUrl: liveOa.tokenUrl,
+              clientId: liveOa.clientId,
+              ...(liveOa.clientSecret ? { clientSecret: liveOa.clientSecret } : {}),
+              ...(liveOa.scope ? { scope: liveOa.scope } : {}),
+              ...(liveOa.audience ? { audience: liveOa.audience } : {}),
+              fileVariables: getVars(),
+              ...(envName ? { envName } : {})
+            },
+            { signal: abort.signal }
+          )
+          if (deviceMap.get(opts.scopeId) !== startingState || abort.signal.aborted) {
+            return
+          }
           const intervalSec = Math.max(2, started.intervalSec || 5)
           const devState: DevicePendingState = {
             sessionId: started.sessionId,
@@ -1131,20 +1161,27 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
             statusMessage: `Waiting for browser approval (polling every ${intervalSec}s)…`
           }
           deviceMap.set(opts.scopeId, devState)
-          devState.pollTimer = window.setTimeout(
+          devState.pollTimer = globalThis.setTimeout(
             () => void pollOnce(devState, false),
             intervalSec * 1000
           )
           rerender()
           showToast(`Enter code ${started.userCode} at ${started.verificationUri}`, 'info')
         } catch (err) {
+          if (deviceMap.get(opts.scopeId) === startingState) {
+            deviceMap.delete(opts.scopeId)
+          }
+          if (abort.signal.aborted) return
           showToast(err instanceof Error ? err.message : 'Could not start Device Flow', 'err')
-          if (startBtn.isConnected) startBtn.disabled = locked
+          if (startBtn.isConnected) {
+            startBtn.disabled = locked
+            startBtn.textContent = 'Start Device Flow'
+          }
         }
       })
       fetchRow.append(startBtn)
 
-      if (pendingDev) {
+      if (pendingDev && !pendingDev.starting) {
         const pollBtn = document.createElement('button')
         pollBtn.type = 'button'
         pollBtn.className = 'sm'
@@ -1152,7 +1189,7 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
         pollBtn.disabled = pendingDev.polling
         pollBtn.addEventListener('click', () => {
           if (pendingDev.pollTimer !== undefined) {
-            window.clearTimeout(pendingDev.pollTimer)
+            globalThis.clearTimeout(pendingDev.pollTimer)
             pendingDev.pollTimer = undefined
           }
           void pollOnce(pendingDev, true)
@@ -1162,7 +1199,7 @@ export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
 
       wrap.append(fetchRow)
 
-      if (pendingDev) {
+      if (pendingDev && !pendingDev.starting) {
         const devBox = document.createElement('div')
         devBox.className = 'inline-result'
         devBox.setAttribute('aria-live', 'polite')
@@ -1651,7 +1688,7 @@ export function renderFileDefaultAuthBar(
   opts?: FileDefaultAuthBarOptions
 ): HTMLDivElement {
   const locked = Boolean(opts?.locked)
-  const expanded = opts?.expanded ?? defaultRailAuthExpanded
+  let expanded = opts?.expanded ?? defaultRailAuthExpanded
   const panelId = nextUid('file-default-auth-panel')
 
   const bar = document.createElement('div')
@@ -1682,6 +1719,7 @@ export function renderFileDefaultAuthBar(
   toggleBtn.append(left, statusBadge)
   toggleBtn.addEventListener('click', () => {
     const next = !expanded
+    expanded = next
     defaultRailAuthExpanded = next
     if (opts?.onToggle) {
       opts.onToggle(next)

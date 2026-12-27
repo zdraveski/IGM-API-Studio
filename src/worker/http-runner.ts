@@ -14,7 +14,7 @@ import {
   resolveTemplate,
   type ResolveTemplateOptions
 } from '../shared/http-parser'
-import { redactScriptResult, redactSentWire } from '../shared/redaction'
+import { redactScriptResult, redactSentWire, redactUrl } from '../shared/redaction'
 import type {
   AssertionResult,
   BenchmarkHistogramBucket,
@@ -87,7 +87,7 @@ function nodeSignJwt(alg: string, secret: string, payloadJson: string): string {
   }).token
 }
 
-const NODE_TEMPLATE_OPTIONS: ResolveTemplateOptions = {
+export const NODE_TEMPLATE_OPTIONS: ResolveTemplateOptions = {
   hmac: nodeHmac,
   sha256: sha256Hex,
   jwt: nodeSignJwt
@@ -1499,6 +1499,13 @@ async function executeHttpRequestOnce(
       bodyBuffer = resolvedBody ? Buffer.from(resolvedBody, 'utf8') : null
     }
 
+    // GET and HEAD requests never transmit a body on the wire; clear any leftover draft
+    // bodyBuffer before request signing (AWS SigV4, OAuth 1.0a) and Digest auth-int hashing.
+    if (currentMethod.toUpperCase() === 'GET' || currentMethod.toUpperCase() === 'HEAD') {
+      bodyBuffer = null
+      bodySummaryForWire = undefined
+    }
+
     // Apply request-level cryptographic signing AFTER exact URL + bodyBuffer are finalized
     if (effectiveAuth.type === 'aws-sigv4') {
       const signed = signAwsSigV4({
@@ -2041,7 +2048,7 @@ export async function runHttpBenchmark(
   const sum = latencies.reduce((a, b) => a + b, 0)
 
   return {
-    url: resolvedUrl,
+    url: redactUrl(resolvedUrl),
     method: request.method,
     totalRequests: latencies.length,
     concurrency: workers,

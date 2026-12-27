@@ -6,11 +6,13 @@ import {
   renderHighlightedJson,
   syncTablistRoving
 } from '../../shared/json-highlight'
+import { redactUrl, SENSITIVE_HEADER_RE } from '../../shared/redaction'
 import { copyText, showToast } from '../../shared/styles'
 import {
   createCheckboxHitbox,
   debounce,
   nextUid,
+  parseHeaderLines,
   plural,
   renderTruncationNotice
 } from '../../shared/ui-components'
@@ -138,15 +140,7 @@ export function resetMcpStudioState(state: McpStudioState): void {
 }
 
 export function parseMcpRawHeaders(raw: string): Record<string, string> {
-  const headers: Record<string, string> = {}
-  for (const line of raw.split('\n')) {
-    const sep = line.indexOf(':')
-    if (sep > 0) {
-      const k = line.slice(0, sep).trim()
-      if (k) headers[k] = line.slice(sep + 1).trim()
-    }
-  }
-  return headers
+  return parseHeaderLines(raw)
 }
 
 function primarySchemaType(prop: JsonSchemaProperty | undefined): string {
@@ -240,30 +234,28 @@ function extractMcpTextPreview(result: unknown): string {
  * Generates a secret-scrubbed `.http` smoke suite for an MCP Streamable HTTP server
  * covering `initialize`, `tools/list`, and sample `tools/call` requests.
  */
+const PURE_TEMPLATE_VAL_RE =
+  /^(?:(?:Bearer|Basic|Token)\s+)?\{\{\s*[A-Za-z0-9_.$:-]+\s*\}\}$/i
+
 export function generateMcpSmokeHttp(
   url: string,
   headersRaw: string,
   tools: McpToolDef[],
   serverInfo?: string
 ): string {
-  const cleanUrl = url.trim() || 'http://localhost:3000/mcp'
-  const rawHdrs = parseMcpRawHeaders(headersRaw)
+  const cleanUrl = redactUrl(url.trim() || 'http://localhost:3000/mcp')
+  const rawHdrs = parseHeaderLines(headersRaw)
   const safeHeaderLines: string[] = []
   let needsTokenVar = false
 
   for (const [k, v] of Object.entries(rawHdrs)) {
     const low = k.toLowerCase()
     if (low === 'content-type' || low === 'accept' || low === 'mcp-session-id') continue
-    const isSensitive =
-      low === 'authorization' ||
-      low === 'cookie' ||
-      low === 'x-api-key' ||
-      /(token|secret|key|auth|pass)/i.test(low)
-    if (isSensitive) {
+    if (SENSITIVE_HEADER_RE.test(k)) {
       needsTokenVar = true
-      const alreadyTpl = v.includes('{{')
-      const safeVal = alreadyTpl
-        ? v
+      const isPureTpl = PURE_TEMPLATE_VAL_RE.test(v.trim())
+      const safeVal = isPureTpl
+        ? v.trim()
         : low === 'authorization' && /^bearer\s+/i.test(v)
           ? 'Bearer {{MCP_TOKEN}}'
           : '{{MCP_TOKEN}}'
@@ -439,9 +431,6 @@ export async function discoverMcpStudio(opts: McpStudioOptions): Promise<void> {
       state.tools = Array.isArray(rawTools) ? rawTools : []
       if (state.tools[0]) {
         state.selectedTool = state.tools[0].name
-        const sampleObj = buildMcpSampleArgsObject(state.tools[0].inputSchema)
-        state.formValuesByTool.set(state.tools[0].name, sampleObj)
-        state.argsJsonByTool.set(state.tools[0].name, JSON.stringify(sampleObj, null, 2))
       }
     }
     if (resRes.status === 'fulfilled' && resRes.value.ok) {
@@ -758,6 +747,8 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
               )
               return
             }
+          } else {
+            state.formValuesByTool.set(activeTool.name, {})
           }
           state.inputMode = 'form'
           opts.onRequestRerender()
@@ -837,6 +828,10 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
               }
 
               if (Array.isArray(propDef.enum) && propDef.enum.length > 0) {
+                if (isReq && values[propKey] === undefined) {
+                  values[propKey] = propDef.enum[0]
+                  syncJsonCache()
+                }
                 const sel = document.createElement('select')
                 sel.id = fieldId
                 if (hintId) sel.setAttribute('aria-describedby', hintId)
@@ -897,25 +892,42 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
                   values[propKey] !== undefined && values[propKey] !== null
                     ? String(values[propKey])
                     : ''
-                inp.addEventListener('input', () => {
+                const validateNumber = () => {
+                  if (inp.validity.badInput) {
+                    fieldErrors.set(propKey, `${propKey} must be a valid ${pType}`)
+                    return
+                  }
                   const raw = inp.value.trim()
                   if (!raw) {
                     delete values[propKey]
                     fieldErrors.delete(propKey)
-                  } else {
-                    const num = Number(raw)
-                    if (!Number.isFinite(num) || (pType === 'integer' && !Number.isInteger(num))) {
-                      fieldErrors.set(propKey, `${propKey} must be a valid ${pType}`)
-                    } else {
-                      values[propKey] = num
-                      fieldErrors.delete(propKey)
-                    }
+                    return
                   }
+                  const num = Number(raw)
+                  if (!Number.isFinite(num) || (pType === 'integer' && !Number.isInteger(num))) {
+                    fieldErrors.set(propKey, `${propKey} must be a valid ${pType}`)
+                  } else if (typeof propDef.minimum === 'number' && num < propDef.minimum) {
+                    values[propKey] = num
+                    fieldErrors.set(propKey, `${propKey} must be >= ${propDef.minimum}`)
+                  } else if (typeof propDef.maximum === 'number' && num > propDef.maximum) {
+                    values[propKey] = num
+                    fieldErrors.set(propKey, `${propKey} must be <= ${propDef.maximum}`)
+                  } else {
+                    values[propKey] = num
+                    fieldErrors.delete(propKey)
+                  }
+                }
+                inp.addEventListener('input', () => {
+                  validateNumber()
                   syncJsonCache()
                 })
                 controlByKey.set(propKey, inp)
                 grp.append(inp)
               } else if (pType === 'array' || pType === 'object') {
+                if (isReq && values[propKey] === undefined) {
+                  values[propKey] = pType === 'array' ? [] : {}
+                  syncJsonCache()
+                }
                 const ta = document.createElement('textarea')
                 ta.id = fieldId
                 ta.className = 'code'
@@ -966,6 +978,37 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
                 controlByKey.set(propKey, ta)
                 grp.append(ta, inlineErr)
               } else {
+                const validateStringVal = (strVal: string) => {
+                  if (!strVal && !isReq) {
+                    fieldErrors.delete(propKey)
+                    return
+                  }
+                  if (typeof propDef.minLength === 'number' && strVal.length < propDef.minLength) {
+                    fieldErrors.set(
+                      propKey,
+                      `${propKey} must be at least ${propDef.minLength} characters`
+                    )
+                    return
+                  }
+                  if (typeof propDef.maxLength === 'number' && strVal.length > propDef.maxLength) {
+                    fieldErrors.set(
+                      propKey,
+                      `${propKey} must be at most ${propDef.maxLength} characters`
+                    )
+                    return
+                  }
+                  if (propDef.pattern) {
+                    try {
+                      if (!new RegExp(propDef.pattern).test(strVal)) {
+                        fieldErrors.set(propKey, `${propKey} does not match pattern ${propDef.pattern}`)
+                        return
+                      }
+                    } catch {
+                      // ignore invalid schema regex
+                    }
+                  }
+                  fieldErrors.delete(propKey)
+                }
                 const isMultiline =
                   propDef.format === 'multiline' ||
                   (typeof values[propKey] === 'string' &&
@@ -978,9 +1021,13 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
                   ta.rows = 3
                   ta.value = typeof values[propKey] === 'string' ? (values[propKey] as string) : ''
                   if (isReq) ta.required = true
+                  if (typeof propDef.minLength === 'number') ta.minLength = propDef.minLength
+                  if (typeof propDef.maxLength === 'number') ta.maxLength = propDef.maxLength
                   if (hintId) ta.setAttribute('aria-describedby', hintId)
                   ta.addEventListener('input', () => {
-                    values[propKey] = ta.value
+                    if (!ta.value && !isReq) delete values[propKey]
+                    else values[propKey] = ta.value
+                    validateStringVal(ta.value)
                     syncJsonCache()
                   })
                   controlByKey.set(propKey, ta)
@@ -1003,6 +1050,7 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
                   inp.addEventListener('input', () => {
                     if (!inp.value && !isReq) delete values[propKey]
                     else values[propKey] = inp.value
+                    validateStringVal(inp.value)
                     syncJsonCache()
                   })
                   controlByKey.set(propKey, inp)
@@ -1042,6 +1090,53 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
         callBtn.addEventListener('click', () => {
           let payloadArgs: Record<string, unknown> = {}
           if (state.inputMode === 'form') {
+            const vals = getToolFormValues(state, activeTool)
+            for (const [propKey, propDef] of propEntries) {
+              const ctrl = controlByKey.get(propKey)
+              const pType = primarySchemaType(propDef)
+              if (ctrl instanceof HTMLInputElement && ctrl.validity.badInput) {
+                fieldErrors.set(propKey, `${propKey} must be a valid ${pType}`)
+                continue
+              }
+              if (
+                (ctrl instanceof HTMLInputElement ||
+                  ctrl instanceof HTMLTextAreaElement ||
+                  ctrl instanceof HTMLSelectElement) &&
+                !ctrl.checkValidity() &&
+                !fieldErrors.has(propKey)
+              ) {
+                fieldErrors.set(propKey, `${propKey}: ${ctrl.validationMessage || 'Invalid value'}`)
+                continue
+              }
+              const val = vals[propKey]
+              if (typeof val === 'number') {
+                if (typeof propDef.minimum === 'number' && val < propDef.minimum) {
+                  fieldErrors.set(propKey, `${propKey} must be >= ${propDef.minimum}`)
+                } else if (typeof propDef.maximum === 'number' && val > propDef.maximum) {
+                  fieldErrors.set(propKey, `${propKey} must be <= ${propDef.maximum}`)
+                }
+              } else if (typeof val === 'string' && val.length > 0) {
+                if (typeof propDef.minLength === 'number' && val.length < propDef.minLength) {
+                  fieldErrors.set(
+                    propKey,
+                    `${propKey} must be at least ${propDef.minLength} characters`
+                  )
+                } else if (typeof propDef.maxLength === 'number' && val.length > propDef.maxLength) {
+                  fieldErrors.set(
+                    propKey,
+                    `${propKey} must be at most ${propDef.maxLength} characters`
+                  )
+                } else if (propDef.pattern) {
+                  try {
+                    if (!new RegExp(propDef.pattern).test(val)) {
+                      fieldErrors.set(propKey, `${propKey} does not match pattern ${propDef.pattern}`)
+                    }
+                  } catch {
+                    // ignore invalid schema regex
+                  }
+                }
+              }
+            }
             if (fieldErrors.size > 0) {
               const [firstKey, firstMsg] = [...fieldErrors.entries()][0]
               validationErr.style.display = ''
@@ -1049,7 +1144,6 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
               controlByKey.get(firstKey)?.focus()
               return
             }
-            const vals = getToolFormValues(state, activeTool)
             for (const reqKey of requiredSet) {
               const v = vals[reqKey]
               const missing =

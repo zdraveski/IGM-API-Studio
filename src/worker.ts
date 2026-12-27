@@ -9,12 +9,11 @@ import {
   buildEffectiveHeaders,
   parseHttpDocument,
   resolveEffectiveAuth,
-  type ResolveTemplateOptions,
   serializeHttpDocument
 } from './shared/http-parser'
 import { importOpenApiSpec, importOpenApiToMockRoutes } from './shared/importers'
 import type { ProtoSchema } from './shared/proto-parser'
-import { buildAgentBrief, redactBody, redactHistoryEntry } from './shared/redaction'
+import { buildAgentBrief, redactBody, redactHistoryEntry, redactUrl } from './shared/redaction'
 import { parseSimpleYaml } from './shared/yaml-parser'
 import type {
   AuthConfig,
@@ -47,6 +46,7 @@ import { executeGrpcUnaryCall, GrpcStreamManager, reflectGrpcServer } from './wo
 import {
   executeHttpRequest,
   loadWorkspacePemFile,
+  NODE_TEMPLATE_OPTIONS,
   resolveTemplateNode,
   runHttpBenchmark
 } from './worker/http-runner'
@@ -69,27 +69,6 @@ const MAX_SCRIPT_CHARS = 32_768
 const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype'])
 const VALID_BODY_KINDS = new Set<BodyKind>(['raw', 'form', 'multipart', 'graphql', 'binary'])
 const VALID_JWT_ALGS = new Set<JwtAlgorithm>(['HS256', 'HS384', 'HS512', 'RS256', 'ES256'])
-
-const WORKER_TEMPLATE_OPTIONS: ResolveTemplateOptions = {
-  hmac: (alg, secret, data) =>
-    crypto.createHmac(alg, secret).update(data, 'utf8').digest('hex'),
-  sha256: (data) => crypto.createHash('sha256').update(data, 'utf8').digest('hex'),
-  jwt: (alg, secret, payloadJson) => {
-    const upperAlg = alg.trim().toUpperCase()
-    if (!VALID_JWT_ALGS.has(upperAlg as JwtAlgorithm)) {
-      throw new Error(`Unsupported JWT template algorithm: ${alg}`)
-    }
-    const parsed: unknown = JSON.parse(payloadJson)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('JWT template payload must be a JSON object.')
-    }
-    return signJwtToken({
-      algorithm: upperAlg as JwtAlgorithm,
-      payload: parsed as Record<string, unknown>,
-      secret
-    }).token
-  }
-}
 
 let activeStreams: StreamManager | null = null
 let activeWebhook: WebhookCatcherServer | null = null
@@ -979,7 +958,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const kept = new Set<HistoryEntry>([...pinned, ...unpinned])
       const next = combined.filter((e) => kept.has(e))
       await orca.storage.set(STORAGE_HISTORY, next)
-      orca.panels.post('history.updated', { latest: safeEntry, total: next.length })
+      if (kept.has(safeEntry)) {
+        orca.panels.post('history.updated', { latest: safeEntry, total: next.length })
+      }
     })
     return safeEntry
   }
@@ -1249,6 +1230,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       delete all[name]
       await orca.storage.set(STORAGE_CUSTOM_ENVS, all)
     })
+    const ws = await resolveActiveWorkspace()
+    const diskEnvs = loadWorkspaceEnvironments(ws.rootPath)
+    if (!diskEnvs.some((e) => e.name === name)) {
+      await withStorageLock(STORAGE_ENV_NETWORK, async () => {
+        const allOverrides = await getEnvNetworkOverrides()
+        if (Object.prototype.hasOwnProperty.call(allOverrides, name)) {
+          delete allOverrides[name]
+          await orca.storage.set(STORAGE_ENV_NETWORK, allOverrides)
+        }
+      })
+    }
     const curActive = await orca.storage.get(STORAGE_ACTIVE_ENV)
     if (curActive === name) {
       await orca.storage.set(STORAGE_ACTIVE_ENV, 'default')
@@ -1358,7 +1350,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       input.fileVariables
     )
     const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
-    const req = await resolveRequestOAuth(reqRaw, merged, ctx.signal, defaultAuth, resolvedEnvName)
+    const preScriptBlocked = !settings.allowScripts && Boolean(reqRaw.preScript?.trim())
+    const req = preScriptBlocked
+      ? reqRaw
+      : await resolveRequestOAuth(reqRaw, merged, ctx.signal, defaultAuth, resolvedEnvName)
 
     let cookiesChanged = false
     const exec = await executeHttpRequest(req, {
@@ -1462,13 +1457,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       fileVars
     )
     const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
-    const resolvedReq = await resolveRequestOAuth(
-      req,
-      merged,
-      ctx.signal,
-      doc.defaultAuth,
-      resolvedEnvName
-    )
+    const preScriptBlocked = !settings.allowScripts && Boolean(req.preScript?.trim())
+    const resolvedReq = preScriptBlocked
+      ? req
+      : await resolveRequestOAuth(
+          req,
+          merged,
+          ctx.signal,
+          doc.defaultAuth,
+          resolvedEnvName
+        )
 
     let cookiesChanged = false
     const exec = await executeHttpRequest(resolvedReq, {
@@ -1745,7 +1743,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
 
     return {
-      url: exec.resolvedUrl,
+      url: redactUrl(exec.resolvedUrl),
       title,
       version,
       specText,
@@ -2081,7 +2079,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }))
 
     const summary: GraphqlSchemaSummary = {
-      url: exec.resolvedUrl,
+      url: redactUrl(exec.resolvedUrl),
       queries: toFields(qName),
       mutations: toFields(mName),
       subscriptions: sName ? toFields(sName) : [],
@@ -2097,9 +2095,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (typeof input.query !== 'string' || !input.query.trim()) {
       throw new Error('GraphQL subscription query is required.')
     }
-    const settings = await readSettings()
     const { merged, resolvedEnvName } = await resolveVariables(input.envName)
-    await resolveNetworkSettings(settings, resolvedEnvName)
 
     const headerRows: KeyValueRow[] = []
     for (const [k, v] of Object.entries(input.headers || {})) {
@@ -2140,7 +2136,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         resolveTemplateNode(effectiveAuth.value, merged)
       )
     }
-    const resolvedHeaders = buildEffectiveHeaders(subReq, merged, WORKER_TEMPLATE_OPTIONS)
+    const resolvedHeaders = buildEffectiveHeaders(subReq, merged, NODE_TEMPLATE_OPTIONS)
 
     let resolvedConnParams: Record<string, unknown> | undefined
     if (

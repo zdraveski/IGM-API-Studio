@@ -3,7 +3,7 @@ import { tryFormatJson } from '../../shared/diff'
 import { serializeHttpDocument } from '../../shared/http-parser'
 import { createIcon } from '../../shared/icons'
 import { renderHighlightedJson } from '../../shared/json-highlight'
-import { redactBody, redactHeaders, redactUrl } from '../../shared/redaction'
+import { redactBody, redactHeaders, redactTextSecrets, redactUrl } from '../../shared/redaction'
 import { copyText, formatBytes, formatTimeAgo, showToast } from '../../shared/styles'
 import type { AgentHandoffGoal, HistoryEntry, HttpMethod } from '../../shared/types'
 import {
@@ -13,6 +13,7 @@ import {
   createPopupMenu,
   debounce,
   formatStatusBadge,
+  methodBadgeClass,
   plural,
   renderDiffView,
   renderTruncationNotice
@@ -133,6 +134,9 @@ export function buildHistoryEntryHttpText(entry: HistoryEntry): string {
   const rawMethod = entry.method.toUpperCase() as HttpMethod
   const method: HttpMethod = VALID_METHODS.has(rawMethod) ? rawMethod : 'GET'
   const safeUrl = redactUrl(entry.url || entry.resolvedUrl)
+  const safeName = entry.name
+    ? redactTextSecrets(redactUrl(entry.name)).replace(/[\r\n]+/g, ' ').trim()
+    : `${method} ${safeUrl}`
   const safeHdrs = redactHeaders(entry.requestHeaders || {})
   const headers = Object.entries(safeHdrs)
     .filter(([k]) => k.trim() && !HOP_BY_HOP.has(k.trim().toLowerCase()))
@@ -146,7 +150,7 @@ export function buildHistoryEntryHttpText(entry: HistoryEntry): string {
     requests: [
       {
         id: entry.id,
-        name: entry.name || `${method} ${safeUrl}`,
+        name: safeName || `${method} ${safeUrl}`,
         method,
         url: safeUrl,
         headers,
@@ -169,13 +173,20 @@ export function buildHistoryEntryHttpText(entry: HistoryEntry): string {
   })
 }
 
-function methodBadgeClass(method: string): string {
-  const m = method.toUpperCase()
-  return VALID_METHODS.has(m as HttpMethod) ? `m-${m}` : 'm-HEAD'
+let liveHistoryRef: { root: HTMLElement; refresh: (next: HistoryEntry[]) => void } | null = null
+
+export function refreshHistoryViewInPlace(nextEntries: HistoryEntry[]): boolean {
+  if (!liveHistoryRef || !liveHistoryRef.root.isConnected) {
+    liveHistoryRef = null
+    return false
+  }
+  liveHistoryRef.refresh(nextEntries)
+  return true
 }
 
 export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
-  const { state, entries } = opts
+  const { state } = opts
+  let entries = opts.entries
   const root = document.createElement('div')
   root.className = 'stack'
 
@@ -206,7 +217,13 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
         onSelect: async () => {
           try {
             await orca.plugin.request('history.clear', { keepPinned: true })
-            const kept = entries.filter((e) => e.pinned)
+            let kept: HistoryEntry[]
+            try {
+              const reloaded = await orca.plugin.request('history.list', {})
+              kept = reloaded.entries
+            } catch {
+              kept = entries.filter((e) => e.pinned)
+            }
             state.compareIds = state.compareIds.filter((id) => kept.some((k) => k.id === id))
             opts.onEntriesChanged(kept)
             showToast('Cleared unpinned history entries', 'info')
@@ -344,11 +361,13 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     if (state.busyId === entry.id) return
     state.busyId = entry.id
     renderContent()
+    let succeeded = false
     try {
       const res = await orca.plugin.request('history.togglePin', {
         id: entry.id,
         pinned: !entry.pinned
       })
+      succeeded = true
       opts.onEntriesChanged(res.entries)
       showToast(entry.pinned ? 'Unpinned history entry' : 'Pinned (protected from auto-prune)', 'ok')
       opts.onRequestRerender()
@@ -356,12 +375,14 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       showToast(err instanceof Error ? err.message : 'Failed to toggle pin', 'err')
     } finally {
       state.busyId = ''
+      if (!succeeded) renderContent()
     }
   }
 
   const handleSaveToHttp = async (entry: HistoryEntry) => {
     try {
-      const slug = (entry.name || entry.method || 'request')
+      const safeLabel = redactTextSecrets(redactUrl(entry.name || entry.method || 'request'))
+      const slug = safeLabel
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '')
@@ -691,6 +712,17 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
   }, 120)
   searchInp.addEventListener('input', debouncedSearch)
   renderContent()
+
+  liveHistoryRef = {
+    root,
+    refresh: (next) => {
+      entries = next
+      const nextPinned = entries.filter((e) => e.pinned).length
+      pfLbl.textContent = nextPinned > 0 ? `Pinned (${nextPinned})` : 'Pinned'
+      clearMenu.trigger.disabled = entries.length === 0
+      renderContent()
+    }
+  }
 
   return root
 }

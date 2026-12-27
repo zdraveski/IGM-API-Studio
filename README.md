@@ -27,12 +27,12 @@ Opens beside Orca's `Source` tab with lossless bidirectional sync, Undo/Redo (`C
 - Losslessly persists `# @endpoint`, `# @auth` (all schemes: `bearer`, `basic`, `apikey`, `oauth2`, `aws-sigv4`, `digest`, `oauth1`), `# @header`, `# @header-disabled`, and `# @variables` with 3-way conflict merge.
 - Live **`graphql-transport-ws` Subscriptions** (`connection_init`, `ping`/`pong`, `next`/`complete`, `connectionParams`, event log), upgraded **Schema Explorer** (`Queries`, `Mutations`, `Subscriptions`, `Types`), 14-language Codegen, Click-to-Copy JSONPath, Response Diff, and Golden Contract Diff.
 
-### 3. Orca-Native Sidebar Studio (`Files`, `History`, `Streams`, `Mock`, `Import & Env`)
+### 3. Orca-Native Sidebar Studio (`Files`, `History`, `Streams`, `Servers`, `Env`)
 - **Workspace Tree & `Mod+K` Command Palette**: Accessible WAI-ARIA tree across `.http`/`.rest` requests (with inline Send), `.graphql`/`.gql` named operations, and `.proto` schemas, plus `Ctrl/Cmd+K` quick jump.
-- **History Pro & Cookie Jar CRUD**: Search + Method/Status/Latency/Pinned filters, pinned-safe FIFO retention, `Clear Unpinned`, 2-run side-by-side Diff, secret-redacted **Save `.http`**, and full domain-grouped Cookie Jar Add/Edit/Delete/Clear-Domain CRUD.
+- **History Pro & Cookie Jar CRUD**: Search + Method/Status/Latency/Pinned filters, pinned-safe FIFO retention, `Clear Unpinned`, 2-run unified Diff, secret-redacted **Save `.http`**, and full domain-grouped Cookie Jar Add/Edit/Delete/Clear-Domain CRUD.
 - **gRPC Studio**: Zero-dependency `.proto` parser + binary wire codec with **Server Reflection (`v1`/`v1alpha`)**, all **4 streaming modes** (Unary, Server, Client, Bidi), **gRPC-Web** (`application/grpc-web` & `grpc-web-text`), multi-file workspace `.proto` imports + 7 built-in Google WKTs, and custom CA / mTLS TLS.
 - **MCP Studio, Local Recording Proxy & Streams**: Full Model Context Protocol inspector (`tools`, `resources`, `prompts`, 202 notifications, redacted smoke `.http` export), local HTTP/HTTPS `CONNECT` **Recording Proxy** (with `508` loop protection, secret scrubbing, and filtered `.http` export), **AI/LLM SSE Stream Reassembler** (OpenAI, Anthropic, Gemini), WebSocket subprotocol negotiation, and SSE `Last-Event-ID` resume.
-- **7-Format Importers & 1-Click OpenAPI Mock**: Import **cURL**, **Postman v2.1**, **OpenAPI 3.x / Swagger 2.0** (file, paste, or live **Fetch OpenAPI URL** → `.http` suite + 1-click Mock routes), **HAR 1.2**, **Insomnia v4**, **Bruno (`.bru` & JSON bundles)**, and **Hoppscotch**, alongside repo route auto-scanning and the built-in Webhook Catcher (`Mod+Shift+W`).
+- **7-Format Importers & 1-Click OpenAPI Mock**: Import **cURL**, **Postman v2.1**, **OpenAPI 3.x / Swagger 2.0** (paste or live **Fetch OpenAPI URL** → `.http` suite + 1-click Mock routes), **HAR 1.2**, **Insomnia v4**, **Bruno (`.bru` & JSON bundles)**, and **Hoppscotch**, alongside repo route auto-scanning and the built-in Webhook Catcher (`Mod+Shift+W`).
 
 ## `.http` & `.graphql` Directives Reference
 

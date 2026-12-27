@@ -1389,14 +1389,18 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
 
               let item: RunReportItem
               try {
-                const payload = await orca.plugin.request('http.sendFromFile', {
-                  relativePath: file.relativePath,
-                  requestIndex: reqIdx,
-                  envName: opts.envName,
-                  ...(Object.keys(runtimeVars).length > 0
-                    ? { runtimeVars: { ...runtimeVars } }
-                    : {})
-                })
+                const payload = await orca.plugin.request(
+                  'http.sendFromFile',
+                  {
+                    relativePath: file.relativePath,
+                    requestIndex: reqIdx,
+                    envName: opts.envName,
+                    ...(Object.keys(runtimeVars).length > 0
+                      ? { runtimeVars: { ...runtimeVars } }
+                      : {})
+                  },
+                  { signal }
+                )
                 if (signal.aborted || closed) break
                 const res = payload.response
                 if (res.capturedVars) {
@@ -1417,7 +1421,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
                   status: 0,
                   latencyMs: 0,
                   passed: false,
-                  error: msg,
+                  error: signal.aborted ? 'Cancelled' : msg,
                   assertions: []
                 }
               }

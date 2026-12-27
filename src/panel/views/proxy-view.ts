@@ -6,6 +6,7 @@ import { copyText, formatBytes, showToast } from '../../shared/styles'
 import type { ProxyRecordedEntry, RecordingProxyStatus } from '../../shared/types'
 import {
   debounce,
+  methodBadgeClass,
   nextUid,
   plural,
   renderTruncationNotice
@@ -38,14 +39,6 @@ function formatCaptureTime(ts: number): string {
   const mm = String(d.getMinutes()).padStart(2, '0')
   const ss = String(d.getSeconds()).padStart(2, '0')
   return `${hh}:${mm}:${ss}`
-}
-
-function methodBadgeClass(method: string): string {
-  const m = method.toUpperCase()
-  if (['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].includes(m)) {
-    return `m-${m}`
-  }
-  return 'm-HEAD'
 }
 
 function statusBadgeClass(status: number): string {
@@ -153,6 +146,17 @@ function renderBodyPreview(label: string, body: string): HTMLElement {
 
   wrap.append(head, pre)
   return wrap
+}
+
+let liveProxyRef: { root: HTMLElement; refresh: () => void } | null = null
+
+export function refreshProxyTrafficInPlace(): boolean {
+  if (!liveProxyRef || !liveProxyRef.root.isConnected) {
+    liveProxyRef = null
+    return false
+  }
+  liveProxyRef.refresh()
+  return true
 }
 
 export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
@@ -705,6 +709,11 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
   }, 150)
   searchInp.addEventListener('input', debouncedSearch)
   renderTrafficList()
+
+  liveProxyRef = {
+    root,
+    refresh: () => renderTrafficList()
+  }
 
   root.append(listWrap)
   return root

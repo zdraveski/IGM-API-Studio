@@ -697,6 +697,11 @@ export class StreamManager {
         clearAckTimer()
         finished = true
         this.gqlSubs.delete(subscriptionId)
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
         emitSub({
           subscriptionId,
           kind: 'error',
@@ -734,8 +739,14 @@ export class StreamManager {
         try {
           ws.send(JSON.stringify({ id: '1', type: 'subscribe', payload: subPayload }))
         } catch (err) {
+          clearAckTimer()
           finished = true
           this.gqlSubs.delete(subscriptionId)
+          try {
+            ws.close()
+          } catch {
+            // ignore
+          }
           emitSub({
             subscriptionId,
             kind: 'error',
@@ -777,6 +788,9 @@ export class StreamManager {
       }
 
       if (msg.type === 'error') {
+        clearAckTimer()
+        finished = true
+        this.gqlSubs.delete(subscriptionId)
         let errText = 'GraphQL subscription error'
         if (Array.isArray(msg.payload)) {
           const msgs = msg.payload
@@ -805,6 +819,12 @@ export class StreamManager {
           data: rawPayloadStr,
           timestamp: Date.now()
         })
+        try {
+          ws.close(1000, 'Error')
+        } catch {
+          // ignore
+        }
+        emitSub({ subscriptionId, kind: 'closed', timestamp: Date.now() })
         return
       }
 

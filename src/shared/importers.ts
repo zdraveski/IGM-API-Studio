@@ -2318,11 +2318,45 @@ function scrubAuthForExport(
   }
 }
 
+function scrubInlineUrlsForExport(text: string): string {
+  if (!text || !text.includes('://')) return text
+  return text.replace(/https?:\/\/[^\s`"')>]+/gi, (u) => scrubUrlForExport(u))
+}
+
+function scrubGraphqlQuerySecretsForExport(query: string): string {
+  if (!query) return query
+  return query.replace(
+    /(\b(?:password|passwd|passphrase|secret|client_?secret|api_?key|access_?token|refresh_?token|id_?token|token|private_?key|credential)\s*:\s*)"([^"\r\n]*)"/gi,
+    (full, prefix: string, val: string) => {
+      if (!val.trim() || val.includes('{{')) return full
+      return `${prefix}"[REDACTED]"`
+    }
+  )
+}
+
+function scrubFormFieldValForPostman(key: string, value: string): string {
+  const trimmedKey = key.trim()
+  const trimmedVal = value.trim()
+  if (!trimmedVal || isTemplateValue(trimmedVal)) return value
+  if (
+    trimmedKey &&
+    (SENSITIVE_PARAM_RE.test(trimmedKey) || SENSITIVE_JSON_KEY_RE.test(trimmedKey))
+  ) {
+    return toImportPlaceholder('FORM', trimmedKey)
+  }
+  return redactTextSecrets(scrubInlineUrlsForExport(value))
+}
+
 function scrubHeadersForExport(headers: KeyValueRow[]): KeyValueRow[] {
   return headers.map((h) => {
     const key = h.key.trim()
     const val = h.value.trim()
-    if (!key || !SENSITIVE_HEADER_RE.test(key)) return h
+    if (!key) return h
+    if (!SENSITIVE_HEADER_RE.test(key)) {
+      if (!val || isTemplateValue(val)) return h
+      const scrubbed = redactTextSecrets(scrubInlineUrlsForExport(h.value))
+      return scrubbed === h.value ? h : { ...h, value: scrubbed }
+    }
     if (!val || isTemplateValue(val)) return h
     if (key.toLowerCase() === 'authorization') {
       const m = val.match(/^(Bearer|Basic|Digest|OAuth|AWS4-HMAC-SHA256)\s+(.+)$/i)
@@ -2351,6 +2385,15 @@ function scrubUrlForExport(rawUrl: string): string {
   )
 }
 
+function scrubRequestNameForExport(rawName: string): string {
+  if (!rawName) return rawName
+  const withScrubbedUrls = scrubInlineUrlsForExport(rawName).replace(
+    /(\/[^\s?#]*\?[^\s#]+)/g,
+    (relUrl) => scrubHarQueryParams(relUrl)
+  )
+  return redactTextSecrets(withScrubbedUrls)
+}
+
 function scrubVarsForExport(vars: KeyValueRow[]): KeyValueRow[] {
   return vars.map((v) => {
     const k = v.key.trim()
@@ -2358,7 +2401,7 @@ function scrubVarsForExport(vars: KeyValueRow[]): KeyValueRow[] {
     if (SENSITIVE_JSON_KEY_RE.test(k) && v.value.trim() && !isTemplateValue(v.value)) {
       return { ...v, value: '' }
     }
-    return { ...v, value: redactTextSecrets(v.value) }
+    return { ...v, value: redactTextSecrets(scrubInlineUrlsForExport(v.value)) }
   })
 }
 
@@ -2392,10 +2435,14 @@ export function exportToOpenApi31(
 ): string {
   const safeVars = scrubVarsForExport(doc.variables || [])
   const baseUrlVar = safeVars.find((v) => v.enabled && v.key.trim().toLowerCase() === 'baseurl')?.value
-  let serverUrl = baseUrlVar && /^https?:\/\//i.test(baseUrlVar) ? baseUrlVar.replace(/\/$/, '') : ''
+  let serverUrl =
+    baseUrlVar && /^https?:\/\//i.test(baseUrlVar)
+      ? scrubUrlForExport(baseUrlVar).split(/[?#]/, 1)[0].replace(/\/$/, '')
+      : ''
   if (!serverUrl) {
     for (const r of doc.requests) {
-      const m = r.url.trim().match(/^(https?:\/\/[^/?#]+)/i)
+      const cleanReqUrl = scrubUrlForExport(r.url.trim())
+      const m = cleanReqUrl.match(/^(https?:\/\/[^/?#]+)/i)
       if (m) {
         serverUrl = m[1]
         break
@@ -2434,22 +2481,30 @@ export function exportToOpenApi31(
     const parameters: Record<string, unknown>[] = []
     for (const pn of pathParamNames) {
       const explicitVal = (req.pathParams || []).find((p) => p.enabled && p.key === pn)?.value
+      const safeExplicit =
+        explicitVal && !explicitVal.includes('{{') && !SENSITIVE_PARAM_RE.test(pn)
+          ? redactTextSecrets(scrubInlineUrlsForExport(explicitVal))
+          : ''
       parameters.push({
         name: pn,
         in: 'path',
         required: true,
         schema: { type: 'string' },
-        ...(explicitVal && !explicitVal.includes('{{') ? { example: explicitVal } : {})
+        ...(safeExplicit ? { example: safeExplicit } : {})
       })
     }
     for (const q of queryParams) {
       if (!q.enabled || !q.key.trim()) continue
+      const safeQVal =
+        q.value && !q.value.includes('{{') && !SENSITIVE_PARAM_RE.test(q.key.trim())
+          ? redactTextSecrets(scrubInlineUrlsForExport(q.value))
+          : ''
       parameters.push({
         name: q.key.trim(),
         in: 'query',
         required: false,
         schema: { type: 'string' },
-        ...(q.value && !q.value.includes('{{') ? { example: q.value } : {})
+        ...(safeQVal ? { example: safeQVal } : {})
       })
     }
 
@@ -2487,7 +2542,9 @@ export function exportToOpenApi31(
         type: 'oauth2',
         flows: {
           clientCredentials: {
-            tokenUrl: effAuth.tokenUrl || 'https://auth.example.com/oauth/token',
+            tokenUrl: effAuth.tokenUrl
+              ? scrubUrlForExport(effAuth.tokenUrl)
+              : 'https://auth.example.com/oauth/token',
             scopes: {}
           }
         }
@@ -2563,9 +2620,10 @@ export function exportToOpenApi31(
     )?.expected.trim()
     const statusCode = expectedStatus || '200'
 
-    const tagParts = req.name.split(' / ')
+    const safeName = scrubRequestNameForExport(req.name)
+    const tagParts = safeName.split(' / ')
     const tags = tagParts.length > 1 ? [tagParts[0].trim()] : undefined
-    const summary = tagParts.length > 1 ? tagParts.slice(1).join(' / ').trim() : req.name
+    const summary = tagParts.length > 1 ? tagParts.slice(1).join(' / ').trim() : safeName
 
     const op: Record<string, unknown> = {
       summary,
@@ -2703,9 +2761,7 @@ export function exportToPostmanV21(doc: HttpDocument, meta?: { name?: string }):
           mode: 'urlencoded',
           urlencoded: (req.formFields || []).map((f) => ({
             key: f.key,
-            value: SENSITIVE_PARAM_RE.test(f.key.trim()) && !isTemplateValue(f.value)
-              ? toImportPlaceholder('FORM', f.key.trim())
-              : f.value,
+            value: scrubFormFieldValForPostman(f.key, f.value),
             type: 'text',
             disabled: !f.enabled
           }))
@@ -2716,20 +2772,34 @@ export function exportToPostmanV21(doc: HttpDocument, meta?: { name?: string }):
           formdata: (req.formFields || []).map((f) =>
             f.kind === 'file'
               ? { key: f.key, src: f.value, type: 'file', disabled: !f.enabled }
-              : { key: f.key, value: f.value, type: 'text', disabled: !f.enabled }
+              : {
+                  key: f.key,
+                  value: scrubFormFieldValForPostman(f.key, f.value),
+                  type: 'text',
+                  disabled: !f.enabled
+                }
           )
         }
       } else if (req.bodyKind === 'graphql' && req.body.trim()) {
-        let query = req.body
+        const redactedRaw = redactBody(req.body, 128_000)
+        let query = scrubGraphqlQuerySecretsForExport(redactedRaw)
         let variablesStr = ''
         try {
           const parsedGql = JSON.parse(req.body) as { query?: string; variables?: unknown }
-          if (typeof parsedGql.query === 'string') query = parsedGql.query
+          if (typeof parsedGql.query === 'string') {
+            query = scrubGraphqlQuerySecretsForExport(
+              redactTextSecrets(scrubInlineUrlsForExport(parsedGql.query))
+            )
+          }
           if (parsedGql.variables !== undefined) {
-            variablesStr = JSON.stringify(parsedGql.variables, null, 2)
+            const rawVarsText =
+              typeof parsedGql.variables === 'string'
+                ? parsedGql.variables
+                : JSON.stringify(parsedGql.variables, null, 2)
+            variablesStr = redactBody(rawVarsText, 128_000)
           }
         } catch {
-          // keep raw query
+          // keep scrubbed raw query
         }
         pmBody = {
           mode: 'graphql',
@@ -2759,8 +2829,9 @@ export function exportToPostmanV21(doc: HttpDocument, meta?: { name?: string }):
       }
     }
 
-    const segments = req.name.split(' / ').map((s) => s.trim()).filter(Boolean)
-    const leafName = segments.length > 0 ? segments[segments.length - 1] : req.name
+    const safeName = scrubRequestNameForExport(req.name)
+    const segments = safeName.split(' / ').map((s) => s.trim()).filter(Boolean)
+    const leafName = segments.length > 0 ? segments[segments.length - 1] : safeName
     let targetList = rootItems
     for (let i = 0; i < segments.length - 1; i++) {
       targetList = ensureFolder(targetList, segments[i])
@@ -2854,12 +2925,54 @@ export function exportToHar12(
     const safeReqHeaders = redactHeaders(rawHdrObj)
     const { params: qParams } = parseQueryParams(finalUrl)
 
-    const reqBodyText = hist?.requestBody !== undefined
-      ? redactBody(hist.requestBody, 128_000)
-      : redactBody(req.body || '', 128_000)
     const reqMime =
       Object.entries(safeReqHeaders).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ||
-      'application/json'
+      (req.bodyKind === 'form'
+        ? 'application/x-www-form-urlencoded'
+        : req.bodyKind === 'multipart'
+          ? 'multipart/form-data'
+          : 'application/json')
+
+    let harPostData: Record<string, unknown> | undefined
+    let reqBodySize = 0
+    if (!['GET', 'HEAD'].includes(req.method)) {
+      if (hist?.requestBody !== undefined) {
+        const safeText = redactBody(hist.requestBody, 128_000)
+        if (safeText) {
+          harPostData = { mimeType: reqMime, text: safeText }
+          reqBodySize = safeText.length
+        }
+      } else if (
+        (req.bodyKind === 'form' || req.bodyKind === 'multipart') &&
+        (req.formFields || []).length > 0
+      ) {
+        const params = (req.formFields || [])
+          .filter((f) => f.enabled && f.key.trim())
+          .map((f) =>
+            f.kind === 'file'
+              ? { name: f.key, fileName: f.value }
+              : { name: f.key, value: scrubFormFieldValForPostman(f.key, f.value) }
+          )
+        const formText =
+          req.bodyKind === 'form'
+            ? params
+                .map((p) => `${encodeURIComponent(p.name)}=${encodeURIComponent('value' in p ? p.value || '' : '')}`)
+                .join('&')
+            : ''
+        harPostData = {
+          mimeType: reqMime,
+          params,
+          ...(formText ? { text: formText } : {})
+        }
+        reqBodySize = formText.length
+      } else if (req.bodyKind !== 'binary' && req.body) {
+        const safeText = redactBody(req.body, 128_000)
+        if (safeText) {
+          harPostData = { mimeType: reqMime, text: safeText }
+          reqBodySize = safeText.length
+        }
+      }
+    }
 
     const resp = hist?.response
     const safeRespHeaders = resp ? redactHeaders(resp.headers || {}) : {}
@@ -2876,10 +2989,8 @@ export function exportToHar12(
         headers: Object.entries(safeReqHeaders).map(([name, value]) => ({ name, value })),
         queryString: qParams.map((q) => ({ name: q.key, value: q.value })),
         headersSize: -1,
-        bodySize: reqBodyText ? reqBodyText.length : 0,
-        ...(reqBodyText && !['GET', 'HEAD'].includes(req.method)
-          ? { postData: { mimeType: reqMime, text: reqBodyText } }
-          : {})
+        bodySize: reqBodySize,
+        ...(harPostData ? { postData: harPostData } : {})
       },
       response: resp
         ? {

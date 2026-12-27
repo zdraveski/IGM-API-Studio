@@ -10,6 +10,9 @@ export type { GraphqlSubEvent }
 
 export interface GraphqlSubscriptionState {
   activeSubId: string | null
+  starting: boolean
+  cancelledStart?: boolean
+  pendingEvents: GraphqlSubEvent[]
   status: 'idle' | 'connecting' | 'connected' | 'complete' | 'error' | 'closed'
   endpointUrl: string
   events: GraphqlSubEvent[]
@@ -42,9 +45,16 @@ export interface GraphqlSubscriptionsViewOptions {
 
 const MAX_SUB_EVENTS = 250
 
+function notifyToast(message: string, kind: 'info' | 'ok' | 'warn' | 'err' = 'info'): void {
+  if (typeof document !== 'undefined') showToast(message, kind)
+}
+
 export function createGraphqlSubscriptionState(): GraphqlSubscriptionState {
   return {
     activeSubId: null,
+    starting: false,
+    cancelledStart: false,
+    pendingEvents: [],
     status: 'idle',
     endpointUrl: '',
     events: [],
@@ -76,7 +86,16 @@ export function applyGraphqlSubEvent(
   state: GraphqlSubscriptionState,
   event: GraphqlSubEvent
 ): boolean {
-  if (!state.activeSubId || event.subscriptionId !== state.activeSubId) return false
+  if (!state.activeSubId) {
+    if (state.starting) {
+      state.pendingEvents.push(event)
+      if (state.pendingEvents.length > MAX_SUB_EVENTS) {
+        state.pendingEvents.shift()
+      }
+    }
+    return false
+  }
+  if (event.subscriptionId !== state.activeSubId) return false
 
   if (event.kind === 'connecting') {
     state.status = 'connecting'
@@ -107,9 +126,10 @@ export function applyGraphqlSubEvent(
  */
 export async function startGraphqlSubscription(opts: GraphqlSubStartOptions): Promise<void> {
   const { state } = opts
+  if (state.starting) return
   const targetUrl = opts.url.trim()
   if (!targetUrl) {
-    showToast('Enter a GraphQL endpoint URL first.', 'warn')
+    notifyToast('Enter a GraphQL endpoint URL first.', 'warn')
     return
   }
 
@@ -123,7 +143,7 @@ export async function startGraphqlSubscription(opts: GraphqlSubStartOptions): Pr
       }
       parsedVars = p as Record<string, unknown>
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Variables must be valid JSON.', 'err')
+      notifyToast(err instanceof Error ? err.message : 'Variables must be valid JSON.', 'err')
       return
     }
   }
@@ -132,6 +152,9 @@ export async function startGraphqlSubscription(opts: GraphqlSubStartOptions): Pr
     await stopGraphqlSubscription(state, opts.onUpdate)
   }
 
+  state.starting = true
+  state.cancelledStart = false
+  state.pendingEvents = []
   state.status = 'connecting'
   state.lastError = ''
   state.endpointUrl = targetUrl
@@ -148,15 +171,33 @@ export async function startGraphqlSubscription(opts: GraphqlSubStartOptions): Pr
       ...(opts.connectionParams ? { connectionParams: opts.connectionParams } : {}),
       ...(opts.envName ? { envName: opts.envName } : {})
     })
+    state.starting = false
+    if (state.cancelledStart) {
+      state.cancelledStart = false
+      state.pendingEvents = []
+      state.activeSubId = null
+      state.status = 'closed'
+      void orca.plugin.request('graphql.subStop', { subscriptionId: started.subscriptionId }).catch(() => {})
+      return
+    }
     state.activeSubId = started.subscriptionId
     state.endpointUrl = started.url || targetUrl
-    state.status = 'connecting'
-    showToast(`Subscribing to ${state.endpointUrl}…`, 'info')
+    const buffered = state.pendingEvents
+    state.pendingEvents = []
+    for (const ev of buffered) {
+      if (ev.subscriptionId === started.subscriptionId) {
+        applyGraphqlSubEvent(state, ev)
+      }
+    }
+    notifyToast(`Subscribing to ${state.endpointUrl}…`, 'info')
   } catch (err) {
+    state.starting = false
+    state.cancelledStart = false
+    state.pendingEvents = []
     state.activeSubId = null
     state.status = 'error'
     state.lastError = err instanceof Error ? err.message : 'Could not start subscription'
-    showToast(state.lastError, 'err')
+    notifyToast(state.lastError, 'err')
   } finally {
     opts.onUpdate()
   }
@@ -169,6 +210,13 @@ export async function stopGraphqlSubscription(
   state: GraphqlSubscriptionState,
   onUpdate: () => void
 ): Promise<void> {
+  if (state.starting && !state.activeSubId) {
+    state.cancelledStart = true
+    state.pendingEvents = []
+    state.status = 'closed'
+    onUpdate()
+    return
+  }
   const subId = state.activeSubId
   if (!subId) return
   state.activeSubId = null
@@ -176,9 +224,9 @@ export async function stopGraphqlSubscription(
   onUpdate()
   try {
     await orca.plugin.request('graphql.subStop', { subscriptionId: subId })
-    showToast('GraphQL subscription stopped', 'info')
+    notifyToast('GraphQL subscription stopped', 'info')
   } catch (err) {
-    showToast(err instanceof Error ? err.message : 'Failed to stop subscription', 'err')
+    notifyToast(err instanceof Error ? err.message : 'Failed to stop subscription', 'err')
   } finally {
     onUpdate()
   }
@@ -212,6 +260,7 @@ export function renderGraphqlSubscriptionsView(
   const root = document.createElement('div')
   root.className = 'stack'
 
+  const isStarting = Boolean(state.starting)
   const isLive = Boolean(state.activeSubId && (state.status === 'connecting' || state.status === 'connected'))
 
   // Status & control header
@@ -265,8 +314,10 @@ export function renderGraphqlSubscriptionsView(
     const toggleBtn = document.createElement('button')
     toggleBtn.type = 'button'
     toggleBtn.className = isLive ? 'sm danger' : 'sm primary'
-    toggleBtn.textContent = isLive ? 'Unsubscribe' : 'Subscribe'
+    toggleBtn.textContent = isStarting ? 'Connecting…' : isLive ? 'Unsubscribe' : 'Subscribe'
+    toggleBtn.disabled = isStarting
     toggleBtn.addEventListener('click', () => {
+      if (isStarting) return
       if (isLive) opts.onStop?.()
       else opts.onStart?.()
     })

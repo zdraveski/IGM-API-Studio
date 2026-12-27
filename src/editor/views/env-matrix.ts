@@ -2,7 +2,13 @@ import '../../protocol'
 import { createIcon } from '../../shared/icons'
 import { showToast } from '../../shared/styles'
 import type { AuthConfig, HttpDocument, WorkspaceSnapshot } from '../../shared/types'
-import { debounce, nextUid, plural, wireDialogLightDismissFallback } from '../../shared/ui-components'
+import {
+  confirmActionDialog,
+  debounce,
+  nextUid,
+  plural,
+  wireDialogLightDismissFallback
+} from '../../shared/ui-components'
 
 export interface EnvMatrixDialogOptions {
   doc: HttpDocument
@@ -328,8 +334,30 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
   foot.append(footHint, cancelBtn, saveBtn)
   dlg.append(head, bodyEl, foot)
 
+  let switching = false
+
+  const mapsEqual = (a: Record<string, string>, b: Record<string, string>): boolean => {
+    const ka = Object.keys(a)
+    const kb = Object.keys(b)
+    if (ka.length !== kb.length) return false
+    for (const k of ka) {
+      if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false
+    }
+    return true
+  }
+
+  const setInteractiveDisabled = (disabled: boolean) => {
+    addVarBtn.disabled = disabled
+    confirmAddBtn.disabled = disabled
+    for (const el of Array.from(
+      tableSlot.querySelectorAll<HTMLInputElement | HTMLButtonElement>('input, button')
+    )) {
+      el.disabled = disabled
+    }
+  }
+
   const syncSaveBtn = () => {
-    saveBtn.disabled = saving || dirtyCustomEnvs.size === 0
+    saveBtn.disabled = saving || switching || dirtyCustomEnvs.size === 0
     saveBtn.textContent = saving
       ? 'Saving…'
       : dirtyCustomEnvs.size > 0
@@ -381,23 +409,34 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
   })
 
   saveBtn.addEventListener('click', async () => {
-    if (saving || dirtyCustomEnvs.size === 0) return
+    if (saving || switching || dirtyCustomEnvs.size === 0) return
     saving = true
     syncSaveBtn()
+    setInteractiveDisabled(true)
     try {
       const targets = [...dirtyCustomEnvs]
+      const snapshots = new Map<string, Record<string, string>>()
       for (const envName of targets) {
-        const vars = draftCustomVars.get(envName) || {}
-        await orca.plugin.request('env.saveCustom', { name: envName, variables: vars })
+        snapshots.set(envName, { ...(draftCustomVars.get(envName) || {}) })
       }
-      dirtyCustomEnvs.clear()
+      for (const envName of targets) {
+        const snap = snapshots.get(envName) || {}
+        await orca.plugin.request('env.saveCustom', { name: envName, variables: snap })
+        const current = draftCustomVars.get(envName) || {}
+        if (mapsEqual(current, snap)) {
+          dirtyCustomEnvs.delete(envName)
+        }
+      }
       showToast(`Saved ${plural(targets.length, 'custom environment')}`, 'ok')
       await opts.onWorkspaceUpdated?.()
-      dlg.close('saved')
+      if (dirtyCustomEnvs.size === 0) {
+        dlg.close('saved')
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to save custom environments', 'err')
     } finally {
       saving = false
+      setInteractiveDisabled(false)
       syncSaveBtn()
     }
   })
@@ -489,8 +528,22 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
         useBtn.className = 'sm ghost'
         useBtn.style.padding = '1px 5px'
         useBtn.textContent = 'Use'
+        useBtn.disabled = saving || switching
         useBtn.title = `Switch active environment to ${col.name}`
         useBtn.addEventListener('click', async () => {
+          if (saving || switching) return
+          if (dirtyCustomEnvs.size > 0) {
+            const ok = await confirmActionDialog({
+              title: 'Discard unsaved environment changes?',
+              message: `Switching active environment to "${col.name}" will close the Environment Matrix and discard unsaved edits in ${plural(dirtyCustomEnvs.size, 'custom environment')}.`,
+              confirmLabel: 'Discard & Switch',
+              danger: true
+            })
+            if (!ok) return
+          }
+          switching = true
+          setInteractiveDisabled(true)
+          syncSaveBtn()
           try {
             await orca.plugin.request('env.select', { name: col.name })
             showToast(`Switched active environment to ${col.name}`, 'ok')
@@ -498,6 +551,10 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
             dlg.close('switched')
           } catch (err) {
             showToast(err instanceof Error ? err.message : 'Failed to switch environment', 'err')
+          } finally {
+            switching = false
+            setInteractiveDisabled(false)
+            syncSaveBtn()
           }
         })
         colHead.append(useBtn)
@@ -570,6 +627,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
           const inp = document.createElement('input')
           inp.type = isSensitive ? 'password' : 'text'
           inp.value = val
+          inp.disabled = saving || switching
           inp.placeholder = isMissingHere ? 'Enter value…' : '(unset)'
           inp.setAttribute('aria-label', `${key} in environment ${col.name}`)
           inp.addEventListener('input', () => {

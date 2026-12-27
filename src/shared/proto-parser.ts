@@ -235,22 +235,6 @@ function findStatementSemicolon(src: string, startIdx: number): number {
   return -1
 }
 
-export function extractProtoImports(protoText: string): string[] {
-  const clean = stripProtoComments(protoText || '')
-  const imports: string[] = []
-  const seen = new Set<string>()
-  const re = /\bimport\s+(?:(?:public|weak)\s+)?["']([^"']+)["']\s*;/g
-  let m: RegExpExecArray | null
-  while ((m = re.exec(clean)) !== null) {
-    const target = m[1].trim()
-    if (target && !seen.has(target)) {
-      seen.add(target)
-      imports.push(target)
-    }
-  }
-  return imports
-}
-
 function qualifyName(prefix: string, name: string): string {
   return prefix ? `${prefix}.${name}` : name
 }
@@ -448,8 +432,13 @@ function lookupMessage(
   typeName: string,
   enclosingScope?: string
 ): ProtoMessage | undefined {
-  const clean = typeName.replace(/^\./, '')
-  if (schema.messages[clean]) return schema.messages[clean]
+  const isAbsolute = typeName.startsWith('.')
+  const clean = isAbsolute ? typeName.slice(1) : typeName
+  if (isAbsolute) {
+    if (schema.messages[clean]) return schema.messages[clean]
+    const shortName = clean.split('.').pop() || clean
+    return schema.messages[shortName]
+  }
   if (enclosingScope) {
     let scope = enclosingScope
     while (scope) {
@@ -462,6 +451,7 @@ function lookupMessage(
   if (schema.pkg && schema.messages[`${schema.pkg}.${clean}`]) {
     return schema.messages[`${schema.pkg}.${clean}`]
   }
+  if (schema.messages[clean]) return schema.messages[clean]
   const shortName = clean.split('.').pop() || clean
   return schema.messages[shortName]
 }
@@ -471,8 +461,13 @@ function lookupEnum(
   typeName: string,
   enclosingScope?: string
 ): ProtoEnum | undefined {
-  const clean = typeName.replace(/^\./, '')
-  if (schema.enums[clean]) return schema.enums[clean]
+  const isAbsolute = typeName.startsWith('.')
+  const clean = isAbsolute ? typeName.slice(1) : typeName
+  if (isAbsolute) {
+    if (schema.enums[clean]) return schema.enums[clean]
+    const shortName = clean.split('.').pop() || clean
+    return schema.enums[shortName]
+  }
   if (enclosingScope) {
     let scope = enclosingScope
     while (scope) {
@@ -485,6 +480,7 @@ function lookupEnum(
   if (schema.pkg && schema.enums[`${schema.pkg}.${clean}`]) {
     return schema.enums[`${schema.pkg}.${clean}`]
   }
+  if (schema.enums[clean]) return schema.enums[clean]
   const shortName = clean.split('.').pop() || clean
   return schema.enums[shortName]
 }
@@ -858,7 +854,12 @@ function readVarintBig(buf: Uint8Array, pos: number): { value: bigint; next: num
   throw new Error('Malformed Protobuf varint (>10 bytes).')
 }
 
-function decodeVarintScalar(schema: ProtoSchema, typeName: string, raw: bigint): unknown {
+function decodeVarintScalar(
+  schema: ProtoSchema,
+  typeName: string,
+  raw: bigint,
+  enclosingScope?: string
+): unknown {
   if (typeName === 'bool') return raw !== 0n
   if (typeName === 'sint32') return Number(zigzagDecode64(raw))
   if (typeName === 'sint64') {
@@ -875,7 +876,7 @@ function decodeVarintScalar(schema: ProtoSchema, typeName: string, raw: bigint):
     const v = BigInt.asUintN(64, raw)
     return v <= 9007199254740991n ? Number(v) : v.toString()
   }
-  const en = lookupEnum(schema, typeName)
+  const en = lookupEnum(schema, typeName, enclosingScope)
   if (en) {
     const n = Number(BigInt.asIntN(32, raw))
     return en.namesByValue[n] ?? n
@@ -883,7 +884,7 @@ function decodeVarintScalar(schema: ProtoSchema, typeName: string, raw: bigint):
   return Number(raw)
 }
 
-function isPackableType(schema: ProtoSchema, typeName: string): boolean {
+function isPackableType(schema: ProtoSchema, typeName: string, enclosingScope?: string): boolean {
   return (
     [
       'int32',
@@ -899,11 +900,11 @@ function isPackableType(schema: ProtoSchema, typeName: string): boolean {
       'fixed64',
       'sfixed64',
       'double'
-    ].includes(typeName) || Boolean(lookupEnum(schema, typeName))
+    ].includes(typeName) || Boolean(lookupEnum(schema, typeName, enclosingScope))
   )
 }
 
-function protoDefaultValue(schema: ProtoSchema, typeName: string): unknown {
+function protoDefaultValue(schema: ProtoSchema, typeName: string, enclosingScope?: string): unknown {
   if (typeName === 'string' || typeName === 'bytes') return ''
   if (typeName === 'bool') return false
   if (
@@ -924,7 +925,7 @@ function protoDefaultValue(schema: ProtoSchema, typeName: string): unknown {
   ) {
     return 0
   }
-  const en = lookupEnum(schema, typeName)
+  const en = lookupEnum(schema, typeName, enclosingScope)
   if (en) return en.namesByValue[0] ?? 0
   return {}
 }
@@ -977,7 +978,11 @@ export function decodeProtoMessage(
     if (wireType === 0) {
       const vRes = readVarintBig(buf, pos)
       pos = vRes.next
-      pushVal(field, fieldNumber, field ? decodeVarintScalar(schema, field.type, vRes.value) : Number(vRes.value))
+      pushVal(
+        field,
+        fieldNumber,
+        field ? decodeVarintScalar(schema, field.type, vRes.value, msg?.fullName) : Number(vRes.value)
+      )
     } else if (wireType === 1) {
       if (pos + 8 > buf.length) throw new Error('Truncated 64-bit Protobuf field.')
       const dv = new DataView(buf.buffer, buf.byteOffset + pos, 8)
@@ -996,13 +1001,14 @@ export function decodeProtoMessage(
       pos += len
 
       if (field?.type === 'map' && field.mapKeyType && field.mapValType) {
+        const mapEntryFullName = msg?.fullName ? `${msg.fullName}.__MapEntry__` : '__MapEntry__'
         const entrySchema: ProtoSchema = {
           ...schema,
           messages: {
             ...schema.messages,
-            __MapEntry__: {
+            [mapEntryFullName]: {
               name: '__MapEntry__',
-              fullName: '__MapEntry__',
+              fullName: mapEntryFullName,
               fields: [
                 { name: 'key', type: field.mapKeyType, number: 1, repeated: false },
                 { name: 'value', type: field.mapValType, number: 2, repeated: false }
@@ -1010,7 +1016,7 @@ export function decodeProtoMessage(
             }
           }
         }
-        const entry = decodeProtoMessage(entrySchema, '__MapEntry__', slice, depth + 1)
+        const entry = decodeProtoMessage(entrySchema, mapEntryFullName, slice, depth + 1)
         if (!out[field.name] || typeof out[field.name] !== 'object') {
           Object.defineProperty(out, field.name, {
             value: {},
@@ -1021,10 +1027,10 @@ export function decodeProtoMessage(
         }
         const rawKey = Object.prototype.hasOwnProperty.call(entry, 'key')
           ? entry.key
-          : protoDefaultValue(schema, field.mapKeyType)
+          : protoDefaultValue(schema, field.mapKeyType, msg?.fullName)
         const rawVal = Object.prototype.hasOwnProperty.call(entry, 'value')
           ? entry.value
-          : protoDefaultValue(schema, field.mapValType)
+          : protoDefaultValue(schema, field.mapValType, msg?.fullName)
         const mk = String(rawKey ?? '')
         Object.defineProperty(out[field.name] as Record<string, unknown>, mk, {
           value: rawVal,
@@ -1032,7 +1038,7 @@ export function decodeProtoMessage(
           writable: true,
           configurable: true
         })
-      } else if (field?.repeated && isPackableType(schema, field.type)) {
+      } else if (field?.repeated && isPackableType(schema, field.type, msg?.fullName)) {
         // Packed repeated numeric/bool/enum values
         let p = 0
         while (p < slice.length) {
@@ -1069,7 +1075,7 @@ export function decodeProtoMessage(
           } else {
             const vr = readVarintBig(slice, p)
             p = vr.next
-            pushVal(field, fieldNumber, decodeVarintScalar(schema, field.type, vr.value))
+            pushVal(field, fieldNumber, decodeVarintScalar(schema, field.type, vr.value, msg?.fullName))
           }
         }
       } else if (field?.type === 'string') {

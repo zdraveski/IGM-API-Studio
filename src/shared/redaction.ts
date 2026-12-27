@@ -17,6 +17,9 @@ export const SENSITIVE_JSON_KEY_RE =
 const FORM_SECRET_RE =
   /(^|[&\n])((?:client[_-]?secret|password|passwd|passphrase|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|token|secret|auth|signature|sig|device[_-]?code|oauth[_-]?signature|oauth[_-]?token|x-amz-signature|x-amz-security-token|x-amz-credential)=)([^&\n]+)/gi
 
+const GRAPHQL_ARG_SECRET_RE =
+  /(^|[^"'\w])((?:password|passwd|passphrase|secret|client_?secret|api_?key|access_?token|refresh_?token|id_?token|token|private_?key|credential)\s*:\s*)"([^"\r\n]*)"/gi
+
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g
 
 const REDACTED = '[REDACTED]'
@@ -31,6 +34,10 @@ export function redactTextSecrets(text: string): string {
     .replace(/\b(OAuth\s+)(?=[^\r\n]*oauth_)[^\r\n]+/gi, `$1${REDACTED}`)
     .replace(JWT_RE, REDACTED)
     .replace(FORM_SECRET_RE, `$1$2${REDACTED}`)
+    .replace(GRAPHQL_ARG_SECRET_RE, (full, lead: string, keyColon: string, val: string) => {
+      if (!val.trim() || val.includes('{{')) return full
+      return `${lead}${keyColon}"${REDACTED}"`
+    })
 }
 
 export function redactHeaders(headers: Record<string, string>): Record<string, string> {

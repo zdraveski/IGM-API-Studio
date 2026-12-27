@@ -23,7 +23,13 @@ import type {
   GrpcTransport,
   WorkspaceSnapshot
 } from '../../shared/types'
-import { debounce, nextUid, plural, renderTruncationNotice } from '../../shared/ui-components'
+import {
+  debounce,
+  nextUid,
+  parseHeaderLines,
+  plural,
+  renderTruncationNotice
+} from '../../shared/ui-components'
 
 export type GrpcSchemaSourceMode = 'workspace' | 'reflect' | 'paste'
 export type GrpcResponseTab = 'json' | 'hex' | 'headers' | 'trailers'
@@ -63,9 +69,9 @@ export interface GrpcStudioState {
   responseTab: GrpcResponseTab
   activeStreamId: string | null
   lastStreamId: string | null
-  activeStreamMode: GrpcStreamMode | null
-  activeStreamPath: string
-  streamStatus: 'idle' | 'open' | 'half-closed' | 'closed' | 'error'
+  openingStream: boolean
+  closingStream: boolean
+  pendingStreamEvents: GrpcStreamEvent[]
   halfClosed: boolean
   sendingFrame: boolean
   streamFrames: GrpcStreamFrameItem[]
@@ -117,24 +123,10 @@ function formatFrameTime(ts: number): string {
   return `${hh}:${mm}:${ss}.${ms}`
 }
 
-function parseMetadataLines(raw?: string): Record<string, string> {
-  const out: Record<string, string> = {}
-  if (!raw) return out
-  for (const line of raw.split(/\r?\n/)) {
-    const idx = line.indexOf(':')
-    if (idx > 0) {
-      const k = line.slice(0, idx).trim()
-      const v = line.slice(idx + 1).trim()
-      if (k) out[k] = v
-    }
-  }
-  return out
-}
-
 function mergedMetadata(opts: GrpcStudioOptions): Record<string, string> {
   return {
-    ...parseMetadataLines(opts.headersRaw),
-    ...parseMetadataLines(opts.state.metadataRaw)
+    ...parseHeaderLines(opts.headersRaw),
+    ...parseHeaderLines(opts.state.metadataRaw)
   }
 }
 
@@ -299,9 +291,9 @@ export function createGrpcStudioState(): GrpcStudioState {
     responseTab: 'json',
     activeStreamId: null,
     lastStreamId: null,
-    activeStreamMode: null,
-    activeStreamPath: '',
-    streamStatus: 'idle',
+    openingStream: false,
+    closingStream: false,
+    pendingStreamEvents: [],
     halfClosed: false,
     sendingFrame: false,
     streamFrames: [],
@@ -312,26 +304,48 @@ export function createGrpcStudioState(): GrpcStudioState {
   }
 }
 
+let liveGrpcFeedRef: { root: HTMLElement; refresh: () => void } | null = null
+
+export function refreshGrpcFeedInPlace(): boolean {
+  if (!liveGrpcFeedRef || !liveGrpcFeedRef.root.isConnected) {
+    liveGrpcFeedRef = null
+    return false
+  }
+  liveGrpcFeedRef.refresh()
+  return true
+}
+
 /**
  * Applies a live `grpc.event` worker notification to the gRPC Studio state.
  * Returns true if the event matched the active/recent stream and updated state.
  */
 export function applyGrpcStreamEvent(state: GrpcStudioState, ev: GrpcStreamEvent): boolean {
+  if (!state.activeStreamId && state.openingStream) {
+    state.pendingStreamEvents.push(ev)
+    if (state.pendingStreamEvents.length > MAX_STREAM_FRAMES) {
+      state.pendingStreamEvents.shift()
+    }
+    return false
+  }
+
   const matchesActive = Boolean(state.activeStreamId && ev.streamId === state.activeStreamId)
   const matchesRecent = Boolean(state.lastStreamId && ev.streamId === state.lastStreamId)
   if (!matchesActive && !matchesRecent) return false
 
+  // Ignore late open/error status events on an already-closed recent stream
+  if (!matchesActive && (ev.kind === 'open' || ev.kind === 'error')) {
+    return false
+  }
+
   if (ev.kind === 'open') {
-    state.streamStatus = 'open'
     state.lastStreamError = ''
   } else if (ev.kind === 'error') {
-    state.streamStatus = 'error'
     state.lastStreamError = ev.error || `gRPC stream error (${ev.grpcStatusName || 'UNKNOWN'})`
   } else if (ev.kind === 'close') {
-    state.streamStatus = 'closed'
     if (state.activeStreamId === ev.streamId) {
       state.activeStreamId = null
       state.halfClosed = false
+      state.closingStream = false
     }
   }
 
@@ -557,6 +571,10 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
     }
 
     state.busy = true
+    state.openingStream = true
+    state.closingStream = false
+    state.activeStreamId = null
+    state.pendingStreamEvents = []
     state.lastStreamError = ''
     opts.onRequestRerender()
     try {
@@ -575,15 +593,21 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         transport: state.transport,
         ...(env ? { envName: env } : {})
       })
+      state.openingStream = false
       state.activeStreamId = res.streamId
       state.lastStreamId = res.streamId
-      state.activeStreamMode = res.mode
-      state.activeStreamPath = res.fullPath
-      state.streamStatus = 'open'
       state.halfClosed = false
+      const buffered = state.pendingStreamEvents
+      state.pendingStreamEvents = []
+      for (const ev of buffered) {
+        if (ev.streamId === res.streamId) {
+          applyGrpcStreamEvent(state, ev)
+        }
+      }
       showToast(`Opened ${res.mode} stream ${res.fullPath}`, 'ok')
     } catch (err) {
-      state.streamStatus = 'error'
+      state.openingStream = false
+      state.pendingStreamEvents = []
       state.lastStreamError = err instanceof Error ? err.message : 'Failed to open gRPC stream'
       showToast(state.lastStreamError, 'err')
     } finally {
@@ -639,7 +663,6 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         streamId: state.activeStreamId
       })
       state.halfClosed = true
-      state.streamStatus = 'half-closed'
       showToast('Client write stream half-closed; waiting for server responses', 'info')
       opts.onRequestRerender()
     } catch (err) {
@@ -649,7 +672,9 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
 
   const handleCloseStream = async () => {
     const id = state.activeStreamId
-    if (!id) return
+    if (!id || state.closingStream) return
+    state.closingStream = true
+    opts.onRequestRerender()
     try {
       await orca.plugin.request('grpc.streamClose', { streamId: id })
     } catch (err) {
@@ -657,7 +682,7 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
     } finally {
       state.activeStreamId = null
       state.halfClosed = false
-      state.streamStatus = 'closed'
+      state.closingStream = false
       opts.onRequestRerender()
     }
   }
@@ -1186,9 +1211,10 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
       const closeBtn = document.createElement('button')
       closeBtn.type = 'button'
       closeBtn.className = 'sm danger'
-      closeBtn.append(createIcon('close', 13))
+      closeBtn.disabled = state.closingStream
+      closeBtn.append(createIcon(state.closingStream ? 'spinner' : 'close', 13))
       const cLbl = document.createElement('span')
-      cLbl.textContent = 'Close'
+      cLbl.textContent = state.closingStream ? 'Closing…' : 'Close'
       closeBtn.append(cLbl)
       closeBtn.addEventListener('click', () => void handleCloseStream())
       actionRow.append(closeBtn)
@@ -1521,6 +1547,17 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
 
     feedSection.append(feedList)
     root.append(feedSection)
+
+    liveGrpcFeedRef = {
+      root: feedSection,
+      refresh: () => {
+        title.textContent = `Stream Feed (${state.streamFrames.length})`
+        clearBtn.disabled = state.streamFrames.length === 0
+        renderFeedList()
+      }
+    }
+  } else {
+    liveGrpcFeedRef = null
   }
 
   return root

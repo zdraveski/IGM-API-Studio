@@ -26,6 +26,34 @@ export function truncateCodePoints(str: string, maxChars: number): string {
   return `${chars.slice(0, maxChars).join('')}…`
 }
 
+const KNOWN_HTTP_METHODS = new Set([
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS'
+])
+
+export function methodBadgeClass(method: string): string {
+  const m = method.toUpperCase()
+  return KNOWN_HTTP_METHODS.has(m) ? `m-${m}` : 'm-HEAD'
+}
+
+export function parseHeaderLines(raw?: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  if (!raw) return out
+  for (const line of raw.split(/\r?\n/)) {
+    const sep = line.indexOf(':')
+    if (sep > 0) {
+      const k = line.slice(0, sep).trim()
+      if (k) out[k] = line.slice(sep + 1).trim()
+    }
+  }
+  return out
+}
+
 export function debounce<T extends (...args: never[]) => void>(fn: T, waitMs: number): T {
   let timer: number | null = null
   return ((...args: Parameters<T>) => {

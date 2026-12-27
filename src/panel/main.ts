@@ -41,18 +41,28 @@ import {
   humanizeGoal,
   nextUid,
   openAgentHandoffDialog,
+  parseHeaderLines,
   plural,
   renderBootErrorCard,
   renderTruncationNotice,
   truncateCodePoints
 } from '../shared/ui-components'
-import { createCookiesViewState, renderCookiesView } from './views/cookies-view'
+import {
+  createCookiesViewState,
+  refreshCookiesViewInPlace,
+  renderCookiesView
+} from './views/cookies-view'
 import {
   applyGrpcStreamEvent,
   createGrpcStudioState,
+  refreshGrpcFeedInPlace,
   renderGrpcStudio
 } from './views/grpc-studio'
-import { createHistoryViewState, renderHistoryView } from './views/history-view'
+import {
+  createHistoryViewState,
+  refreshHistoryViewInPlace,
+  renderHistoryView
+} from './views/history-view'
 import {
   createMcpStudioState,
   discoverMcpStudio,
@@ -62,6 +72,7 @@ import {
   applyProxyHit,
   applyProxyStatus,
   createProxyViewState,
+  refreshProxyTrafficInPlace,
   renderProxyView
 } from './views/proxy-view'
 import { createWorkspaceTreeState, renderWorkspaceTree } from './views/tree-view'
@@ -99,9 +110,14 @@ let streamUrl = 'ws://localhost:3000'
 let streamHeadersRaw = ''
 let streamConnections: StreamStatus[] = []
 let activeStreamId = ''
+let streamConnecting = false
+let pendingStreamMsgs: StreamMessage[] = []
 let streamMessages: StreamMessage[] = []
 let streamNewestFirst = true
 let streamDraft = '{"type":"ping"}'
+let wsSendBtnEl: HTMLButtonElement | null = null
+let streamConnBtnEl: HTMLButtonElement | null = null
+let pendingBodyRerender = false
 
 // WebSocket polish state: Subprotocols, Saved Message Presets, Auto-Reconnect
 interface WsMessagePreset {
@@ -306,8 +322,15 @@ mainEl.append(body)
 shell.append(head, tabBar, mainEl)
 
 async function openProtoInGrpcStudio(relativePath: string): Promise<void> {
+  cancelWsReconnect()
   activeTab = 'streams'
   streamKind = 'grpc'
+  if (grpcState.activeStreamId || grpcState.openingStream) {
+    renderTabs()
+    renderBody()
+    showToast('Close the active gRPC stream before loading a different .proto schema.', 'warn')
+    return
+  }
   grpcState.schemaSource = 'workspace'
   grpcState.selectedWorkspaceProto = relativePath
   grpcState.loadingSchema = true
@@ -610,11 +633,17 @@ async function refreshWorkspace(force = false, showFeedback = false): Promise<vo
 
 async function refreshHistory(): Promise<void> {
   try {
-    const res = await orca.plugin.request('history.list', { limit: 50 })
+    const res = await orca.plugin.request('history.list', {})
     history = res.entries
     if (!historyState.selectedId && history[0]) historyState.selectedId = history[0].id
     renderTabs()
-    if (activeTab === 'history') renderBody()
+    if (activeTab === 'history') {
+      if (isEditingPanelInput()) {
+        if (!refreshHistoryViewInPlace(history)) pendingBodyRerender = true
+      } else {
+        renderBody()
+      }
+    }
   } catch {
     // ignore
   }
@@ -895,14 +924,18 @@ async function runQuickRequest(
     }
 
     const effectiveEnv = opts?.envName || workspace?.activeEnv
+    const cleanPathLabel =
+      url
+        .trim()
+        .replace(/^https?:\/\/[^/]+/i, '')
+        .split(/[?#]/)[0]
+        .slice(0, 36) || '/'
     const res = await orca.plugin.request(
       'http.send',
       {
         request: {
           id: `quick-${Date.now().toString(36)}`,
-          name:
-            opts?.name ||
-            `${method} ${url.replace(/^https?:\/\/[^/]+/i, '').slice(0, 36) || '/'}`,
+          name: opts?.name || `${method} ${cleanPathLabel}`,
           method,
           url: url.trim(),
           headers: hdrRows,
@@ -1394,16 +1427,79 @@ function scheduleLlmInspectorUpdate(): void {
   })
 }
 
-function parseRawHeaders(raw: string): Record<string, string> {
-  const headers: Record<string, string> = {}
-  for (const line of raw.split('\n')) {
-    const sep = line.indexOf(':')
-    if (sep > 0) {
-      const k = line.slice(0, sep).trim()
-      if (k) headers[k] = line.slice(sep + 1).trim()
+function syncLiveStreamControls(): void {
+  const liveConn = getActiveStreamConn()
+  const isWsOpenNow = Boolean(liveConn && liveConn.kind === 'ws' && liveConn.state === 'open')
+  if (wsSendBtnEl && wsSendBtnEl.isConnected) {
+    wsSendBtnEl.disabled = !isWsOpenNow
+    wsSendBtnEl.className = isWsOpenNow ? 'sm primary' : 'sm'
+  }
+  if (streamConnBtnEl && streamConnBtnEl.isConnected) {
+    streamConnBtnEl.disabled = false
+    streamConnBtnEl.className = liveConn ? 'sm danger' : 'sm primary'
+    streamConnBtnEl.textContent = liveConn ? 'Disconnect' : 'Connect'
+  }
+  updateStreamStatusText()
+}
+
+function handleIncomingStreamMessage(msg: StreamMessage): void {
+  if (!activeStreamId && streamConnecting) {
+    pendingStreamMsgs.push(msg)
+    if (pendingStreamMsgs.length > 100) pendingStreamMsgs.shift()
+    return
+  }
+  if (activeStreamId && msg.connectionId !== activeStreamId) return
+  streamMessages = [msg, ...streamMessages].slice(0, 200)
+  if (msg.eventId) {
+    sseLastEventId = msg.eventId
+    if (sseLastEventIdInputEl) sseLastEventIdInputEl.value = sseLastEventId
+  }
+  if (streamClearBtnEl) streamClearBtnEl.disabled = false
+  if (msg.direction === 'in') {
+    const delta = extractLlmDelta(msg.data)
+    if (delta) {
+      if (!llmProvider) llmProvider = delta.provider
+      if (delta.text) {
+        const now = Date.now()
+        if (!llmFirstTokenMs) llmFirstTokenMs = now
+        llmLastTokenMs = now
+        llmChunkCount += 1
+        if (llmAssembled.length < MAX_LLM_ASSEMBLED_CHARS) {
+          const rem = MAX_LLM_ASSEMBLED_CHARS - llmAssembled.length
+          if (delta.text.length <= rem) {
+            llmAssembled += delta.text
+          } else {
+            llmAssembled += delta.text.slice(0, rem)
+            llmTruncated = true
+          }
+        } else {
+          llmTruncated = true
+        }
+      }
+      if (activeTab === 'streams') scheduleLlmInspectorUpdate()
     }
   }
-  return headers
+  if (activeTab === 'streams' && streamKind === 'sse') {
+    renderSseEventPills()
+  }
+  if (activeTab === 'streams' && streamLogBoxEl && matchesSseEventFilter(msg)) {
+    const empty = streamLogBoxEl.querySelector('.empty-state')
+    if (empty) empty.remove()
+    const node = buildStreamMessageNode(msg, streamLogBoxEl.children.length >= 40)
+    if (streamNewestFirst) {
+      streamLogBoxEl.prepend(node)
+      while (streamLogBoxEl.children.length > 150) {
+        streamLogBoxEl.lastElementChild?.remove()
+      }
+    } else {
+      streamLogBoxEl.append(node)
+      while (streamLogBoxEl.children.length > 150) {
+        streamLogBoxEl.firstElementChild?.remove()
+      }
+      streamLogBoxEl.scrollTop = streamLogBoxEl.scrollHeight
+    }
+    updateStreamStatusText()
+  }
 }
 
 async function connectActiveStream(isReconnect = false): Promise<void> {
@@ -1417,7 +1513,7 @@ async function connectActiveStream(isReconnect = false): Promise<void> {
     wsManualDisconnect = false
     cancelWsReconnect()
   }
-  const headers = parseRawHeaders(streamHeadersRaw)
+  const headers = parseHeaderLines(streamHeadersRaw)
   const protocols =
     streamKind === 'ws'
       ? wsProtocolsRaw
@@ -1426,21 +1522,46 @@ async function connectActiveStream(isReconnect = false): Promise<void> {
           .filter(Boolean)
       : []
   const lastEventId = streamKind === 'sse' ? sseLastEventId.trim() : ''
-  const status = await orca.plugin.request('stream.connect', {
-    kind: streamKind === 'sse' ? 'sse' : 'ws',
-    url: targetUrl,
-    headers,
-    ...(protocols.length > 0 ? { protocols } : {}),
-    ...(lastEventId ? { lastEventId } : {}),
-    ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
-  })
+
+  activeStreamId = ''
+  streamConnecting = true
+  pendingStreamMsgs = []
   resetLlmMetrics(true)
-  activeStreamId = status.connectionId
-  streamConnections = [
-    status,
-    ...streamConnections.filter((c) => c.connectionId !== status.connectionId)
-  ]
-  if (activeTab === 'streams') renderBody()
+  try {
+    const status = await orca.plugin.request('stream.connect', {
+      kind: streamKind === 'sse' ? 'sse' : 'ws',
+      url: targetUrl,
+      headers,
+      ...(protocols.length > 0 ? { protocols } : {}),
+      ...(lastEventId ? { lastEventId } : {}),
+      ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+    })
+    streamConnecting = false
+    activeStreamId = status.connectionId
+    // Only insert initial 'connecting' status if no newer stream.status event already arrived for this connectionId
+    if (!streamConnections.some((c) => c.connectionId === status.connectionId)) {
+      streamConnections = [status, ...streamConnections]
+    }
+    const buffered = pendingStreamMsgs
+    pendingStreamMsgs = []
+    for (const m of buffered) {
+      if (m.connectionId === status.connectionId) {
+        handleIncomingStreamMessage(m)
+      }
+    }
+    if (activeTab === 'streams') {
+      if (isEditingPanelInput()) {
+        syncLiveStreamControls()
+        pendingBodyRerender = true
+      } else {
+        renderBody()
+      }
+    }
+  } catch (err) {
+    streamConnecting = false
+    pendingStreamMsgs = []
+    throw err
+  }
 }
 
 function scheduleWsReconnect(): void {
@@ -1469,8 +1590,17 @@ function scheduleWsReconnect(): void {
     }
     try {
       await connectActiveStream(true)
+      if (!wsAutoReconnect || wsManualDisconnect || streamKind !== 'ws') {
+        const orphanId = activeStreamId
+        if (orphanId) {
+          activeStreamId = ''
+          void orca.plugin.request('stream.disconnect', { connectionId: orphanId }).catch(() => {})
+        }
+      }
     } catch {
-      scheduleWsReconnect()
+      if (wsAutoReconnect && !wsManualDisconnect && streamKind === 'ws') {
+        scheduleWsReconnect()
+      }
     }
   }, delayMs)
 }
@@ -1478,14 +1608,22 @@ function scheduleWsReconnect(): void {
 function renderSseEventPills(): void {
   const host = sseEventPillsEl
   if (!host) return
-  host.textContent = ''
-  if (streamKind !== 'sse') return
+  if (streamKind !== 'sse') {
+    host.textContent = ''
+    delete host.dataset.pillsKey
+    return
+  }
 
   const types = new Set<string>()
   for (const m of streamMessages) {
     if (m.direction === 'in') types.add(m.eventType || 'message')
   }
-  if (types.size === 0) return
+  const visibleTypes = [...types].slice(0, 8)
+  const nextKey = `${sseEventFilter.trim().toLowerCase()}|${visibleTypes.join(',')}`
+  if (host.dataset.pillsKey === nextKey) return
+  host.dataset.pillsKey = nextKey
+  host.textContent = ''
+  if (visibleTypes.length === 0) return
 
   const makePill = (label: string, value: string) => {
     const b = document.createElement('button')
@@ -1694,23 +1832,24 @@ function renderStreamsTab(): void {
   }
 
   const triggerConnect = async () => {
+    const liveConn = getActiveStreamConn()
     connBtn.disabled = true
     try {
-      if (activeConn) {
+      if (liveConn) {
         wsManualDisconnect = true
         cancelWsReconnect()
-        await orca.plugin.request('stream.disconnect', { connectionId: activeConn.connectionId })
+        await orca.plugin.request('stream.disconnect', { connectionId: liveConn.connectionId })
         return
       }
       await connectActiveStream(false)
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Connection failed', 'err')
-      connBtn.disabled = false
+      if (connBtn.isConnected) connBtn.disabled = false
     }
   }
 
   urlInp.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !activeConn) {
+    if (e.key === 'Enter' && !getActiveStreamConn()) {
       e.preventDefault()
       void triggerConnect()
     }
@@ -1721,6 +1860,7 @@ function renderStreamsTab(): void {
   connBtn.className = activeConn ? 'sm danger' : 'sm primary'
   connBtn.textContent = activeConn ? 'Disconnect' : 'Connect'
   connBtn.addEventListener('click', () => void triggerConnect())
+  streamConnBtnEl = connBtn
 
   row1.append(kindSel, urlInp, connBtn)
   form.append(row1)
@@ -1795,21 +1935,26 @@ function renderStreamsTab(): void {
 
     const isWsOpen = Boolean(activeConn && activeConn.kind === 'ws' && activeConn.state === 'open')
     const doSendFrame = async () => {
-      if (!activeConn || activeConn.kind !== 'ws' || activeConn.state !== 'open') return
+      const liveConn = getActiveStreamConn()
+      if (!liveConn || liveConn.kind !== 'ws' || liveConn.state !== 'open') return
       sendBtn.disabled = true
       try {
         await orca.plugin.request('stream.send', {
-          connectionId: activeConn.connectionId,
+          connectionId: liveConn.connectionId,
           data: streamDraft
         })
       } catch (err) {
         showToast(err instanceof Error ? err.message : 'Send failed', 'err')
       } finally {
-        if (sendBtn.isConnected) sendBtn.disabled = false
+        const afterConn = getActiveStreamConn()
+        if (sendBtn.isConnected) {
+          sendBtn.disabled = !(afterConn && afterConn.kind === 'ws' && afterConn.state === 'open')
+        }
       }
     }
     draftInp.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && isWsOpen) {
+      const liveConn = getActiveStreamConn()
+      if (e.key === 'Enter' && liveConn && liveConn.kind === 'ws' && liveConn.state === 'open') {
         e.preventDefault()
         void doSendFrame()
       }
@@ -1821,6 +1966,7 @@ function renderStreamsTab(): void {
     sendBtn.disabled = !isWsOpen
     sendBtn.textContent = 'Send Frame'
     sendBtn.addEventListener('click', () => void doSendFrame())
+    wsSendBtnEl = sendBtn
 
     const savePresetBtn = document.createElement('button')
     savePresetBtn.type = 'button'
@@ -1877,7 +2023,10 @@ function renderStreamsTab(): void {
           streamDraft = preset.payload
           draftInp.value = preset.payload
           draftInp.focus()
-          if (e.shiftKey && isWsOpen) void doSendFrame()
+          const liveConn = getActiveStreamConn()
+          if (e.shiftKey && liveConn && liveConn.kind === 'ws' && liveConn.state === 'open') {
+            void doSendFrame()
+          }
         })
 
         const delBtn = createIconButton({
@@ -3496,9 +3645,12 @@ function openOpenApiMockDialog(): void {
 }
 
 function renderBody(): void {
+  pendingBodyRerender = false
   streamLogBoxEl = null
   streamStatusLabelEl = null
   streamClearBtnEl = null
+  wsSendBtnEl = null
+  streamConnBtnEl = null
   sseLastEventIdInputEl = null
   sseEventPillsEl = null
   llmBoxEl = null
@@ -3521,6 +3673,15 @@ function isEditingPanelInput(): boolean {
   return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
 }
 
+body.addEventListener('focusout', () => {
+  window.setTimeout(() => {
+    if (pendingBodyRerender && !isEditingPanelInput()) {
+      pendingBodyRerender = false
+      renderBody()
+    }
+  }, 0)
+})
+
 async function boot(): Promise<void> {
   try {
     renderHeader()
@@ -3529,15 +3690,23 @@ async function boot(): Promise<void> {
 
     orca.plugin.on('cookies.updated', ({ cookies: next }) => {
       cookies = next
-      if (activeTab === 'import' && !isEditingPanelInput()) renderBody()
+      if (activeTab === 'import') {
+        if (isEditingPanelInput()) {
+          if (!cookiesState.editing) refreshCookiesViewInPlace(cookies)
+          pendingBodyRerender = true
+        } else {
+          renderBody()
+        }
+      }
     })
 
     orca.plugin.on('workspace.updated', (snap) => {
       workspace = snap
       renderHeader()
       renderTabs()
-      if ((activeTab === 'files' || activeTab === 'import') && !isEditingPanelInput()) {
-        renderBody()
+      if (activeTab === 'files' || activeTab === 'import') {
+        if (isEditingPanelInput()) pendingBodyRerender = true
+        else renderBody()
       }
     })
 
@@ -3545,7 +3714,13 @@ async function boot(): Promise<void> {
       history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 200)
       if (!historyState.selectedId) historyState.selectedId = latest.id
       renderTabs()
-      if (activeTab === 'history' && !isEditingPanelInput()) renderBody()
+      if (activeTab === 'history') {
+        if (isEditingPanelInput()) {
+          if (!refreshHistoryViewInPlace(history)) pendingBodyRerender = true
+        } else {
+          renderBody()
+        }
+      }
     })
 
     orca.plugin.on('history.cleared', () => {
@@ -3557,6 +3732,13 @@ async function boot(): Promise<void> {
     })
 
     orca.plugin.on('stream.status', (status) => {
+      const prev = streamConnections.find((c) => c.connectionId === status.connectionId)
+      const stateOrProtoChanged =
+        !prev ||
+        prev.state !== status.state ||
+        prev.protocol !== status.protocol ||
+        prev.error !== status.error
+
       streamConnections = [
         status,
         ...streamConnections.filter((c) => c.connectionId !== status.connectionId)
@@ -3581,69 +3763,33 @@ async function boot(): Promise<void> {
           scheduleWsReconnect()
         }
       }
-      if (activeTab === 'streams' && !isEditingPanelInput()) renderBody()
-      else updateStreamStatusText()
+      if (activeTab === 'streams') {
+        if (stateOrProtoChanged) {
+          if (isEditingPanelInput()) {
+            syncLiveStreamControls()
+            pendingBodyRerender = true
+          } else {
+            renderBody()
+          }
+        } else {
+          syncLiveStreamControls()
+        }
+      }
     })
 
     orca.plugin.on('stream.message', (msg) => {
-      if (activeStreamId && msg.connectionId !== activeStreamId) return
-      streamMessages = [msg, ...streamMessages].slice(0, 200)
-      if (msg.eventId) {
-        sseLastEventId = msg.eventId
-        if (sseLastEventIdInputEl) sseLastEventIdInputEl.value = sseLastEventId
-      }
-      if (streamClearBtnEl) streamClearBtnEl.disabled = false
-      if (msg.direction === 'in') {
-        const delta = extractLlmDelta(msg.data)
-        if (delta) {
-          if (!llmProvider) llmProvider = delta.provider
-          if (delta.text) {
-            const now = Date.now()
-            if (!llmFirstTokenMs) llmFirstTokenMs = now
-            llmLastTokenMs = now
-            llmChunkCount += 1
-            if (llmAssembled.length < MAX_LLM_ASSEMBLED_CHARS) {
-              const rem = MAX_LLM_ASSEMBLED_CHARS - llmAssembled.length
-              if (delta.text.length <= rem) {
-                llmAssembled += delta.text
-              } else {
-                llmAssembled += delta.text.slice(0, rem)
-                llmTruncated = true
-              }
-            } else {
-              llmTruncated = true
-            }
-          }
-          if (activeTab === 'streams') scheduleLlmInspectorUpdate()
-        }
-      }
-      if (activeTab === 'streams' && streamKind === 'sse') {
-        renderSseEventPills()
-      }
-      if (activeTab === 'streams' && streamLogBoxEl && matchesSseEventFilter(msg)) {
-        const empty = streamLogBoxEl.querySelector('.empty-state')
-        if (empty) empty.remove()
-        const node = buildStreamMessageNode(msg, streamLogBoxEl.children.length >= 40)
-        if (streamNewestFirst) {
-          streamLogBoxEl.prepend(node)
-          while (streamLogBoxEl.children.length > 150) {
-            streamLogBoxEl.lastElementChild?.remove()
-          }
-        } else {
-          streamLogBoxEl.append(node)
-          while (streamLogBoxEl.children.length > 150) {
-            streamLogBoxEl.firstElementChild?.remove()
-          }
-          streamLogBoxEl.scrollTop = streamLogBoxEl.scrollHeight
-        }
-        updateStreamStatusText()
-      }
+      handleIncomingStreamMessage(msg)
     })
 
     orca.plugin.on('grpc.event', (ev) => {
       if (applyGrpcStreamEvent(grpcState, ev)) {
-        if (activeTab === 'streams' && streamKind === 'grpc' && !isEditingPanelInput()) {
-          renderBody()
+        if (activeTab === 'streams' && streamKind === 'grpc') {
+          if (isEditingPanelInput()) {
+            refreshGrpcFeedInPlace()
+            pendingBodyRerender = true
+          } else {
+            renderBody()
+          }
         }
       }
     })
@@ -3652,8 +3798,13 @@ async function boot(): Promise<void> {
       applyProxyStatus(proxyState, status)
       renderHeader()
       renderTabs()
-      if (activeTab === 'webhooks' && serverSubTab === 'proxy' && !isEditingPanelInput()) {
-        renderBody()
+      if (activeTab === 'webhooks' && serverSubTab === 'proxy') {
+        if (isEditingPanelInput()) {
+          refreshProxyTrafficInPlace()
+          pendingBodyRerender = true
+        } else {
+          renderBody()
+        }
       }
     })
 
@@ -3661,8 +3812,13 @@ async function boot(): Promise<void> {
       applyProxyHit(proxyState, entry)
       renderHeader()
       renderTabs()
-      if (activeTab === 'webhooks' && serverSubTab === 'proxy' && !isEditingPanelInput()) {
-        renderBody()
+      if (activeTab === 'webhooks' && serverSubTab === 'proxy') {
+        if (isEditingPanelInput()) {
+          refreshProxyTrafficInPlace()
+          pendingBodyRerender = true
+        } else {
+          renderBody()
+        }
       }
     })
 
@@ -3685,6 +3841,8 @@ async function boot(): Promise<void> {
         renderBody()
       } else if (activeTab === 'webhooks' && serverSubTab === 'webhooks') {
         renderWebhookHitsSection()
+      } else if ((activeTab === 'webhooks' && serverSubTab !== 'proxy') || activeTab === 'files') {
+        pendingBodyRerender = true
       }
     })
 
@@ -3701,7 +3859,7 @@ async function boot(): Promise<void> {
 
     const [snapRes, histRes, whRes, stRes, ckRes, pxRes] = await Promise.allSettled([
       orca.plugin.request('workspace.snapshot', {}),
-      orca.plugin.request('history.list', { limit: 50 }),
+      orca.plugin.request('history.list', {}),
       orca.plugin.request('webhook.status', undefined),
       orca.plugin.request('stream.status', undefined),
       orca.plugin.request('cookies.list', undefined),

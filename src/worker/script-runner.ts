@@ -1,4 +1,5 @@
 import * as crypto from 'node:crypto'
+import * as util from 'node:util'
 import * as vm from 'node:vm'
 import { redactTextSecrets, redactUrl } from '../shared/redaction'
 import type { AssertionResult, TimingBreakdown } from '../shared/types'
@@ -96,17 +97,48 @@ const REGEX_PREV_KEYWORDS = new Set<string>([
   'yield',
   'await',
   'do',
-  'else'
+  'else',
+  'export',
+  'default',
+  'break',
+  'continue',
+  'debugger'
+])
+
+const EXPR_PREFIX_KEYWORDS = new Set<string>([
+  'throw',
+  'case',
+  'delete',
+  'void',
+  'typeof',
+  'in',
+  'instanceof',
+  'new',
+  'of',
+  'yield',
+  'await'
+])
+
+const STMT_PREFIX_KEYWORDS = new Set<string>([
+  'else',
+  'do',
+  'export',
+  'default',
+  'try',
+  'finally',
+  'catch'
 ])
 
 const REGEX_PREV_PUNCT = new Set<string>([
   '(',
   '[',
   '{',
+  '${',
   ',',
   ';',
   ':',
   '?',
+  '??',
   '=',
   '!',
   '&',
@@ -120,13 +152,39 @@ const REGEX_PREV_PUNCT = new Set<string>([
   '%',
   '<',
   '>',
-  '=>'
+  '=>',
+  '...'
 ])
+
+type LexParenKind =
+  | 'paren-expr'
+  | 'paren-stmt-regex'
+  | 'paren-block-header'
+  | 'paren-fn-decl'
+  | 'paren-fn-expr'
+
+type LexBraceKind = 'brace-block' | 'brace-expr' | 'brace-template'
+
+interface LexScope {
+  open: '(' | '[' | '{'
+  kind: LexParenKind | 'bracket' | LexBraceKind
+  ternaryDepth: number
+  pendingClassKind: 'brace-block' | 'brace-expr' | null
+  pendingFnKind: 'paren-fn-decl' | 'paren-fn-expr' | null
+}
 
 interface SimpleJsToken {
   kind: 'ident' | 'punct' | 'literal'
   value: string
   lineBefore: boolean
+  allowsRegexAfter?: boolean
+  isLabelOrCaseColon?: boolean
+  closedParenKind?: LexParenKind
+}
+
+interface AsyncLexResult {
+  tokens: SimpleJsToken[]
+  unterminated: boolean
 }
 
 function isIdentStart(ch: string): boolean {
@@ -147,21 +205,75 @@ function isIdentPart(ch: string): boolean {
 }
 
 /**
- * Lightweight JS lexer used purely to reject `async` functions/arrows/methods and
- * `for await` loops before compilation. Skips comments, strings, regexes, and scans
- * inside template literal `${ ... }` expressions so `async` cannot be hidden there.
+ * Lightweight JS lexer used to reject `async` functions/arrows/methods, `for await`,
+ * dynamic `import(...)`, and unterminated literals/comments before compilation.
+ * Tracks expression vs statement contexts for `(` / `{` so `/` after `if`/`while`/`for`/`with` `)`
+ * and statement-block `}` is lexed as a RegExp literal while object/function/class expression `}`
+ * is lexed as division, and scans inside template `${ ... }` expressions.
  */
-function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
+function tokenizeJsForAsyncCheck(src: string): AsyncLexResult {
   const tokens: SimpleJsToken[] = []
-  const templateBraceStack: number[] = []
+  const scopeStack: LexScope[] = [
+    {
+      open: '{',
+      kind: 'brace-block',
+      ternaryDepth: 0,
+      pendingClassKind: null,
+      pendingFnKind: null
+    }
+  ]
   let i = 0
   let sawNewline = false
+  let unterminated = false
+
+  const topScope = (): LexScope => scopeStack[scopeStack.length - 1]
+
+  const isMemberAccessAt = (idx: number): boolean => {
+    if (idx < 0 || idx >= tokens.length) return false
+    const tok = tokens[idx]
+    return tok.kind === 'punct' && (tok.value === '.' || tok.value === '?.')
+  }
+
+  const isStatementPosition = (lineBefore: boolean): boolean => {
+    if (tokens.length === 0) return true
+    const prev = tokens[tokens.length - 1]
+    const curScope = topScope()
+
+    if (prev.kind === 'punct') {
+      if (prev.value === ';') return true
+      if (prev.value === '{') return curScope.kind === 'brace-block'
+      if (prev.value === '}') return Boolean(prev.allowsRegexAfter) || (lineBefore && curScope.kind === 'brace-block')
+      if (prev.value === ':') return Boolean(prev.isLabelOrCaseColon)
+      if (prev.value === ')') return Boolean(prev.allowsRegexAfter) || (lineBefore && curScope.kind === 'brace-block')
+      if (prev.value === ']' || prev.value === '++' || prev.value === '--') {
+        return lineBefore && curScope.kind === 'brace-block'
+      }
+      return false
+    }
+
+    if (prev.kind === 'ident') {
+      if (isMemberAccessAt(tokens.length - 2)) {
+        return lineBefore && curScope.kind === 'brace-block'
+      }
+      if (STMT_PREFIX_KEYWORDS.has(prev.value)) return true
+      if (prev.value === 'return') return lineBefore && curScope.kind === 'brace-block'
+      if (EXPR_PREFIX_KEYWORDS.has(prev.value)) return false
+      return lineBefore && curScope.kind === 'brace-block'
+    }
+
+    // Literal
+    return lineBefore && curScope.kind === 'brace-block'
+  }
 
   const canStartRegex = (): boolean => {
     if (tokens.length === 0) return true
     const prev = tokens[tokens.length - 1]
+    if (prev.allowsRegexAfter) return true
     if (prev.kind === 'punct') return REGEX_PREV_PUNCT.has(prev.value)
-    if (prev.kind === 'ident') return REGEX_PREV_KEYWORDS.has(prev.value)
+    if (prev.kind === 'ident') {
+      if (isMemberAccessAt(tokens.length - 2)) return false
+      return REGEX_PREV_KEYWORDS.has(prev.value)
+    }
     return false
   }
 
@@ -169,7 +281,8 @@ function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
     while (i < src.length) {
       const ch = src[i]
       if (ch === '\\') {
-        i += 2
+        if (src[i + 1] === '\r' && src[i + 2] === '\n') i += 3
+        else i += 2
         continue
       }
       if (ch === '`') {
@@ -182,11 +295,18 @@ function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
         i += 2
         tokens.push({ kind: 'punct', value: '${', lineBefore: sawNewline })
         sawNewline = false
-        templateBraceStack.push(0)
+        scopeStack.push({
+          open: '{',
+          kind: 'brace-template',
+          ternaryDepth: 0,
+          pendingClassKind: null,
+          pendingFnKind: null
+        })
         return
       }
       i += 1
     }
+    unterminated = true
     tokens.push({ kind: 'literal', value: '`', lineBefore: sawNewline })
     sawNewline = false
   }
@@ -215,11 +335,17 @@ function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
     // Block comment
     if (ch === '/' && src[i + 1] === '*') {
       i += 2
-      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+      let closed = false
+      while (i < src.length) {
+        if (src[i] === '*' && src[i + 1] === '/') {
+          i += 2
+          closed = true
+          break
+        }
         if (src[i] === '\n' || src[i] === '\r') sawNewline = true
         i += 1
       }
-      i += 2
+      if (!closed) unterminated = true
       continue
     }
 
@@ -227,17 +353,24 @@ function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
     if (ch === "'" || ch === '"') {
       const quote = ch
       i += 1
+      let closed = false
       while (i < src.length) {
         if (src[i] === '\\') {
-          i += 2
+          if (src[i + 1] === '\r' && src[i + 2] === '\n') i += 3
+          else i += 2
           continue
         }
-        if (src[i] === quote || src[i] === '\n' || src[i] === '\r') {
-          if (src[i] === quote) i += 1
+        if (src[i] === quote) {
+          i += 1
+          closed = true
+          break
+        }
+        if (src[i] === '\n' || src[i] === '\r') {
           break
         }
         i += 1
       }
+      if (!closed) unterminated = true
       tokens.push({ kind: 'literal', value: quote, lineBefore: sawNewline })
       sawNewline = false
       continue
@@ -250,38 +383,15 @@ function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
       continue
     }
 
-    // Track braces inside template `${ ... }` interpolation
-    if (ch === '{' && templateBraceStack.length > 0) {
-      templateBraceStack[templateBraceStack.length - 1] += 1
-      tokens.push({ kind: 'punct', value: '{', lineBefore: sawNewline })
-      sawNewline = false
-      i += 1
-      continue
-    }
-    if (ch === '}' && templateBraceStack.length > 0) {
-      const depth = templateBraceStack[templateBraceStack.length - 1]
-      if (depth === 0) {
-        templateBraceStack.pop()
-        tokens.push({ kind: 'punct', value: '}', lineBefore: sawNewline })
-        sawNewline = false
-        i += 1
-        scanTemplateTail()
-        continue
-      }
-      templateBraceStack[templateBraceStack.length - 1] = depth - 1
-      tokens.push({ kind: 'punct', value: '}', lineBefore: sawNewline })
-      sawNewline = false
-      i += 1
-      continue
-    }
-
     // Regex literal
     if (ch === '/' && canStartRegex()) {
       i += 1
       let inClass = false
+      let closed = false
       while (i < src.length) {
         const c = src[i]
         if (c === '\\') {
+          if (i + 1 >= src.length || src[i + 1] === '\n' || src[i + 1] === '\r') break
           i += 2
           continue
         }
@@ -291,10 +401,12 @@ function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
         else if (c === '/' && !inClass) {
           i += 1
           while (i < src.length && /[a-z]/i.test(src[i])) i += 1
+          closed = true
           break
         }
         i += 1
       }
+      if (!closed) unterminated = true
       tokens.push({ kind: 'literal', value: '/re/', lineBefore: sawNewline })
       sawNewline = false
       continue
@@ -305,28 +417,254 @@ function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
       const start = i
       i += 1
       while (i < src.length && isIdentPart(src[i])) i += 1
-      tokens.push({ kind: 'ident', value: src.slice(start, i), lineBefore: sawNewline })
+      const ident = src.slice(start, i)
+      const isMember = isMemberAccessAt(tokens.length - 1)
+      if (!isMember) {
+        if (ident === 'class') {
+          topScope().pendingClassKind = isStatementPosition(sawNewline)
+            ? 'brace-block'
+            : 'brace-expr'
+        } else if (ident === 'function') {
+          topScope().pendingFnKind = isStatementPosition(sawNewline)
+            ? 'paren-fn-decl'
+            : 'paren-fn-expr'
+        }
+      }
+      tokens.push({ kind: 'ident', value: ident, lineBefore: sawNewline })
       sawNewline = false
       continue
     }
 
-    // Numeric literal
-    if (ch >= '0' && ch <= '9') {
+    // Numeric literal (including leading-dot decimals like `.5` and exponents like `1e+2`)
+    if (
+      (ch >= '0' && ch <= '9') ||
+      (ch === '.' && i + 1 < src.length && src[i + 1] >= '0' && src[i + 1] <= '9')
+    ) {
       const start = i
-      i += 1
-      while (i < src.length && /[0-9a-fA-FxXoObBn._]/.test(src[i])) i += 1
+      const isRadix =
+        ch === '0' &&
+        i + 1 < src.length &&
+        (src[i + 1] === 'x' ||
+          src[i + 1] === 'X' ||
+          src[i + 1] === 'b' ||
+          src[i + 1] === 'B' ||
+          src[i + 1] === 'o' ||
+          src[i + 1] === 'O')
+      i += isRadix ? 2 : 1
+      while (i < src.length) {
+        const c = src[i]
+        if (!isRadix && (c === 'e' || c === 'E') && (src[i + 1] === '+' || src[i + 1] === '-')) {
+          i += 2
+          continue
+        }
+        if (isRadix ? /[0-9a-fA-Fn_]/.test(c) : /[0-9a-fA-FxXoObBn._]/.test(c)) {
+          i += 1
+          continue
+        }
+        break
+      }
       tokens.push({ kind: 'literal', value: src.slice(start, i), lineBefore: sawNewline })
       sawNewline = false
       continue
     }
 
-    // Multi-char punctuators relevant to async / regex detection
+    // Multi-char punctuators relevant to async / regex / ternary detection
+    if (src.startsWith('...', i)) {
+      tokens.push({ kind: 'punct', value: '...', lineBefore: sawNewline })
+      sawNewline = false
+      i += 3
+      continue
+    }
     const two = src.slice(i, i + 2)
-    if (two === '=>' || two === '++' || two === '--' || two === '?.') {
+    if (two === '=>' || two === '++' || two === '--' || two === '?.' || two === '??') {
       tokens.push({ kind: 'punct', value: two, lineBefore: sawNewline })
       sawNewline = false
       i += 2
       continue
+    }
+
+    // Delimiters and context-sensitive punctuators
+    if (ch === '(') {
+      const cur = topScope()
+      const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null
+      const prev2 = tokens.length >= 2 ? tokens[tokens.length - 2] : null
+      let parenKind: LexParenKind = 'paren-expr'
+      if (cur.pendingFnKind) {
+        parenKind = cur.pendingFnKind
+        cur.pendingFnKind = null
+      } else if (
+        prev?.kind === 'ident' &&
+        !isMemberAccessAt(tokens.length - 2) &&
+        (prev.value === 'if' ||
+          prev.value === 'while' ||
+          prev.value === 'for' ||
+          prev.value === 'with')
+      ) {
+        parenKind = 'paren-stmt-regex'
+      } else if (
+        prev?.kind === 'ident' &&
+        prev.value === 'await' &&
+        prev2?.kind === 'ident' &&
+        prev2.value === 'for' &&
+        !isMemberAccessAt(tokens.length - 3)
+      ) {
+        parenKind = 'paren-stmt-regex'
+      } else if (
+        prev?.kind === 'ident' &&
+        !isMemberAccessAt(tokens.length - 2) &&
+        (prev.value === 'switch' || prev.value === 'catch')
+      ) {
+        parenKind = 'paren-block-header'
+      }
+      scopeStack.push({
+        open: '(',
+        kind: parenKind,
+        ternaryDepth: 0,
+        pendingClassKind: null,
+        pendingFnKind: null
+      })
+      tokens.push({ kind: 'punct', value: '(', lineBefore: sawNewline })
+      sawNewline = false
+      i += 1
+      continue
+    }
+
+    if (ch === ')') {
+      let closedParenKind: LexParenKind | undefined
+      if (scopeStack.length > 1 && topScope().open === '(') {
+        const frame = scopeStack.pop()!
+        closedParenKind = frame.kind as LexParenKind
+      }
+      tokens.push({
+        kind: 'punct',
+        value: ')',
+        lineBefore: sawNewline,
+        ...(closedParenKind === 'paren-stmt-regex' ? { allowsRegexAfter: true } : {}),
+        ...(closedParenKind ? { closedParenKind } : {})
+      })
+      sawNewline = false
+      i += 1
+      continue
+    }
+
+    if (ch === '[') {
+      scopeStack.push({
+        open: '[',
+        kind: 'bracket',
+        ternaryDepth: 0,
+        pendingClassKind: null,
+        pendingFnKind: null
+      })
+      tokens.push({ kind: 'punct', value: '[', lineBefore: sawNewline })
+      sawNewline = false
+      i += 1
+      continue
+    }
+
+    if (ch === ']') {
+      if (scopeStack.length > 1 && topScope().open === '[') {
+        scopeStack.pop()
+      }
+      tokens.push({ kind: 'punct', value: ']', lineBefore: sawNewline })
+      sawNewline = false
+      i += 1
+      continue
+    }
+
+    if (ch === '{') {
+      const cur = topScope()
+      const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null
+      let braceKind: 'brace-block' | 'brace-expr'
+      if (cur.pendingClassKind) {
+        braceKind = cur.pendingClassKind
+        cur.pendingClassKind = null
+      } else if (prev?.kind === 'punct' && prev.value === '=>') {
+        braceKind = 'brace-block'
+      } else if (prev?.kind === 'punct' && prev.value === ')') {
+        braceKind = prev.closedParenKind === 'paren-fn-expr' ? 'brace-expr' : 'brace-block'
+      } else if (
+        prev?.kind === 'ident' &&
+        !isMemberAccessAt(tokens.length - 2) &&
+        (prev.value === 'else' ||
+          prev.value === 'do' ||
+          prev.value === 'try' ||
+          prev.value === 'finally' ||
+          prev.value === 'catch' ||
+          prev.value === 'static')
+      ) {
+        braceKind = 'brace-block'
+      } else {
+        braceKind = isStatementPosition(sawNewline) ? 'brace-block' : 'brace-expr'
+      }
+      scopeStack.push({
+        open: '{',
+        kind: braceKind,
+        ternaryDepth: 0,
+        pendingClassKind: null,
+        pendingFnKind: null
+      })
+      tokens.push({ kind: 'punct', value: '{', lineBefore: sawNewline })
+      sawNewline = false
+      i += 1
+      continue
+    }
+
+    if (ch === '}') {
+      if (scopeStack.length > 1 && topScope().open === '{') {
+        const frame = scopeStack.pop()!
+        if (frame.kind === 'brace-template') {
+          tokens.push({ kind: 'punct', value: '}', lineBefore: sawNewline })
+          sawNewline = false
+          i += 1
+          scanTemplateTail()
+          continue
+        }
+        tokens.push({
+          kind: 'punct',
+          value: '}',
+          lineBefore: sawNewline,
+          ...(frame.kind === 'brace-block' ? { allowsRegexAfter: true } : {})
+        })
+        sawNewline = false
+        i += 1
+        continue
+      }
+      tokens.push({ kind: 'punct', value: '}', lineBefore: sawNewline })
+      sawNewline = false
+      i += 1
+      continue
+    }
+
+    if (ch === '?') {
+      topScope().ternaryDepth += 1
+      tokens.push({ kind: 'punct', value: '?', lineBefore: sawNewline })
+      sawNewline = false
+      i += 1
+      continue
+    }
+
+    if (ch === ':') {
+      const cur = topScope()
+      let isLabelOrCaseColon = false
+      if (cur.ternaryDepth > 0) {
+        cur.ternaryDepth -= 1
+      } else if (cur.kind === 'brace-block') {
+        isLabelOrCaseColon = true
+      }
+      tokens.push({
+        kind: 'punct',
+        value: ':',
+        lineBefore: sawNewline,
+        ...(isLabelOrCaseColon ? { isLabelOrCaseColon: true } : {})
+      })
+      sawNewline = false
+      i += 1
+      continue
+    }
+
+    if (ch === ';') {
+      topScope().pendingClassKind = null
+      topScope().pendingFnKind = null
     }
 
     tokens.push({ kind: 'punct', value: ch, lineBefore: sawNewline })
@@ -334,11 +672,15 @@ function tokenizeJsForAsyncCheck(src: string): SimpleJsToken[] {
     i += 1
   }
 
-  return tokens
+  if (scopeStack.some((s) => s.kind === 'brace-template')) {
+    unterminated = true
+  }
+
+  return { tokens, unterminated }
 }
 
-function containsDisallowedAsyncSyntax(src: string): boolean {
-  const tokens = tokenizeJsForAsyncCheck(src)
+function checkDisallowedScriptSyntax(src: string): string | null {
+  const { tokens, unterminated } = tokenizeJsForAsyncCheck(src)
   for (let i = 0; i < tokens.length; i++) {
     const cur = tokens[i]
     const prev = i > 0 ? tokens[i - 1] : null
@@ -347,19 +689,32 @@ function containsDisallowedAsyncSyntax(src: string): boolean {
 
     // Reject `for await (...)`
     if (cur.kind === 'ident' && cur.value === 'for' && next?.kind === 'ident' && next.value === 'await') {
-      return true
+      return ASYNC_DISABLED_MSG
     }
 
-    // Reject `async` function / arrow / method / generator (not member access `obj.async`)
+    // Reject dynamic `import(...)` (allowing only member access `obj.import(...)`)
+    if (
+      cur.kind === 'ident' &&
+      cur.value === 'import' &&
+      !(prev && prev.kind === 'punct' && (prev.value === '.' || prev.value === '?.')) &&
+      next?.kind === 'punct' &&
+      next.value === '('
+    ) {
+      return ASYNC_DISABLED_MSG
+    }
+
+    // Reject `async` function / arrow / method / private method / generator (not member access `obj.async`)
     if (cur.kind === 'ident' && cur.value === 'async') {
       if (prev && prev.kind === 'punct' && (prev.value === '.' || prev.value === '?.')) {
         continue
       }
       if (!next) continue
       // `async function ...`
-      if (next.kind === 'ident' && next.value === 'function') return true
+      if (next.kind === 'ident' && next.value === 'function') return ASYNC_DISABLED_MSG
       // `async *gen() {}`
-      if (next.kind === 'punct' && next.value === '*') return true
+      if (next.kind === 'punct' && next.value === '*') return ASYNC_DISABLED_MSG
+      // `class C { async #m() {} }`
+      if (next.kind === 'punct' && next.value === '#') return ASYNC_DISABLED_MSG
       // `async () =>` or `async (a) =>` (scan matching `)` to confirm arrow or reject `async (...) =>`)
       if (next.kind === 'punct' && next.value === '(' && !next.lineBefore) {
         let parenDepth = 1
@@ -370,13 +725,13 @@ function containsDisallowedAsyncSyntax(src: string): boolean {
           j += 1
         }
         if (j < tokens.length && tokens[j].kind === 'punct' && tokens[j].value === '=>') {
-          return true
+          return ASYNC_DISABLED_MSG
         }
       }
-      // `async x => ...`, `{ async foo() {} }`, `{ async "foo"() {} }`, `class C { async foo() {} }`
+      // `async x => ...`, `{ async foo() {} }`, `{ async "foo"() {} }`, `{ async 1e+2() {} }`, `class C { async foo() {} }`
       if ((next.kind === 'ident' || next.kind === 'literal') && !next.lineBefore) {
         if (next2?.kind === 'punct' && (next2.value === '=>' || next2.value === '(')) {
-          return true
+          return ASYNC_DISABLED_MSG
         }
       }
       // `{ async [expr]() {} }` or `class C { async [expr]() {} }`
@@ -389,12 +744,15 @@ function containsDisallowedAsyncSyntax(src: string): boolean {
           j += 1
         }
         if (j < tokens.length && tokens[j].kind === 'punct' && tokens[j].value === '(') {
-          return true
+          return ASYNC_DISABLED_MSG
         }
       }
     }
   }
-  return false
+  if (unterminated) {
+    return 'SyntaxError: Unterminated string, template, regex, or comment literal.'
+  }
+  return null
 }
 
 function roundMs(ms: number): number {
@@ -470,13 +828,23 @@ function clonePlainRes(res: ScriptResponseData): ScriptResponseData {
   }
 }
 
+const SAFE_HOST_ERROR_PROTOS = new Set<object>([
+  Error.prototype,
+  SyntaxError.prototype,
+  TypeError.prototype,
+  RangeError.prototype,
+  ReferenceError.prototype,
+  URIError.prototype,
+  EvalError.prototype
+])
+
 function extractSafeHostErrorMessage(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message || err.name
-  }
-  if (err && typeof err === 'object') {
-    // Only read own primitive string descriptors (never invokes getters or Proxy traps
-    // because only V8 SyntaxError / ERR_SCRIPT_EXECUTION_TIMEOUT can escape VM try/catch).
+  try {
+    if (typeof err === 'string') return err
+    if (!err || typeof err !== 'object') return 'Script execution failed'
+    // Never touch Proxy objects or walk untrusted prototype chains outside the VM timeout.
+    if (util.types.isProxy(err)) return 'Script execution failed'
+
     const msgDesc = Object.getOwnPropertyDescriptor(err, 'message')
     if (msgDesc && 'value' in msgDesc && typeof msgDesc.value === 'string' && msgDesc.value) {
       return msgDesc.value
@@ -485,9 +853,22 @@ function extractSafeHostErrorMessage(err: unknown): string {
     if (nameDesc && 'value' in nameDesc && typeof nameDesc.value === 'string' && nameDesc.value) {
       return nameDesc.value
     }
+    const proto: unknown = Object.getPrototypeOf(err)
+    if (proto && typeof proto === 'object' && SAFE_HOST_ERROR_PROTOS.has(proto)) {
+      const protoNameDesc = Object.getOwnPropertyDescriptor(proto, 'name')
+      if (
+        protoNameDesc &&
+        'value' in protoNameDesc &&
+        typeof protoNameDesc.value === 'string' &&
+        protoNameDesc.value
+      ) {
+        return protoNameDesc.value
+      }
+    }
+    return 'Script execution failed'
+  } catch {
+    return 'Script execution failed'
   }
-  if (typeof err === 'string') return err
-  return 'Script execution failed'
 }
 
 /**
@@ -543,13 +924,6 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
   function denyAsyncApi() {
     throw new VmTypeError(ASYNC_DISABLED_ERROR);
   }
-  if (typeof Promise === 'function' && Promise.prototype) {
-    const proto = Promise.prototype;
-    VmDefineProperty(proto, 'then', { value: denyAsyncApi, writable: false, enumerable: false, configurable: false });
-    VmDefineProperty(proto, 'catch', { value: denyAsyncApi, writable: false, enumerable: false, configurable: false });
-    VmDefineProperty(proto, 'finally', { value: denyAsyncApi, writable: false, enumerable: false, configurable: false });
-    VmFreeze(proto);
-  }
   const DisabledPromise = function Promise() {
     throw new VmTypeError(ASYNC_DISABLED_ERROR);
   };
@@ -561,6 +935,15 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
       enumerable: false,
       configurable: false
     });
+  }
+  if (typeof Promise === 'function' && Promise.prototype) {
+    const proto = Promise.prototype;
+    VmDefineProperty(proto, 'constructor', { value: DisabledPromise, writable: false, enumerable: false, configurable: false });
+    VmDefineProperty(proto, 'then', { value: denyAsyncApi, writable: false, enumerable: false, configurable: false });
+    VmDefineProperty(proto, 'catch', { value: denyAsyncApi, writable: false, enumerable: false, configurable: false });
+    VmDefineProperty(proto, 'finally', { value: denyAsyncApi, writable: false, enumerable: false, configurable: false });
+    VmFreeze(proto);
+    VmDefineProperty(DisabledPromise, 'prototype', { value: proto, writable: false, enumerable: false, configurable: false });
   }
   VmFreeze(DisabledPromise);
   VmDefineProperty(globalThis, 'Promise', {
@@ -611,10 +994,14 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
     if (typeof val === 'number' || typeof val === 'boolean' || typeof val === 'bigint' || typeof val === 'symbol') {
       return VmString(val);
     }
-    if (val instanceof VmError) {
-      const name = typeof val.name === 'string' ? val.name : 'Error';
-      const msg = typeof val.message === 'string' ? val.message : '';
-      return msg ? (name + ': ' + msg) : name;
+    try {
+      if (val instanceof VmError) {
+        const name = typeof val.name === 'string' ? val.name : 'Error';
+        const msg = typeof val.message === 'string' ? val.message : '';
+        return msg ? (name + ': ' + msg) : name;
+      }
+    } catch {
+      return '[Unserializable]';
     }
     try {
       const seen = new VmWeakSet();
@@ -638,12 +1025,16 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
   }
 
   function formatThrownError(val) {
-    if (val instanceof VmError) {
-      const name = typeof val.name === 'string' ? val.name : 'Error';
-      const msg = typeof val.message === 'string' ? val.message : '';
-      return name === 'Error' && msg ? msg : (msg ? (name + ': ' + msg) : name);
+    try {
+      if (val instanceof VmError) {
+        const name = typeof val.name === 'string' ? val.name : 'Error';
+        const msg = typeof val.message === 'string' ? val.message : '';
+        return name === 'Error' && msg ? msg : (msg ? (name + ': ' + msg) : name);
+      }
+      return formatShortValue(val);
+    } catch {
+      return '[Unserializable]';
     }
-    return formatShortValue(val);
   }
 
   function formatLogArgs(args) {
@@ -834,7 +1225,20 @@ const VM_BOOTSTRAP_SOURCE = `'use strict';
           commitPreReq();
         }
       } catch (thrown) {
-        callHost('__errMsg', formatThrownError(thrown));
+        let msg = 'Script execution failed';
+        try {
+          const formatted = formatThrownError(thrown);
+          if (typeof formatted === 'string' && formatted) {
+            msg = formatted;
+          }
+        } catch {
+          msg = '[Unserializable]';
+        }
+        try {
+          callHost('__errMsg', msg);
+        } catch {
+          // ignore secondary error reporting failures inside VM
+        }
       }
     },
     writable: false,
@@ -877,13 +1281,14 @@ function executeSandboxedScript(
     }
   }
 
-  if (containsDisallowedAsyncSyntax(scriptText)) {
+  const syntaxRejection = checkDisallowedScriptSyntax(scriptText)
+  if (syntaxRejection) {
     return {
       ok: false,
       mutatedVars: {},
       assertions: [],
       logs: [],
-      error: ASYNC_DISABLED_MSG,
+      error: syntaxRejection,
       durationMs: roundMs(performance.now() - startedAt)
     }
   }
@@ -974,9 +1379,9 @@ function executeSandboxedScript(
             return `EAssertion limit (${MAX_ASSERTIONS}) exceeded.`
           }
           assertions.push({
-            rule: scrubMessage(s0.slice(0, 500), secrets),
+            rule: scrubMessage(s0, secrets).slice(0, 500),
             passed: s1 === '1',
-            actual: scrubMessage(s2.slice(0, 500), secrets)
+            actual: scrubMessage(s2, secrets).slice(0, 500)
           })
           return 'U'
         }
@@ -1109,7 +1514,7 @@ function executeSandboxedScript(
           return 'U'
         }
         case '__errMsg': {
-          capturedVmErrorMsg = s0.slice(0, 2000)
+          capturedVmErrorMsg = scrubMessage(s0, secrets).slice(0, 2000)
           return 'U'
         }
         default:
@@ -1199,7 +1604,7 @@ function executeSandboxedScript(
         ...(unsetVars.size > 0 ? { unsetVars: Array.from(unsetVars) } : {}),
         assertions,
         logs,
-        error: scrubMessage(capturedVmErrorMsg, secrets),
+        error: capturedVmErrorMsg,
         durationMs: roundMs(performance.now() - startedAt)
       }
     }
@@ -1221,7 +1626,7 @@ function executeSandboxedScript(
       ...(unsetVars.size > 0 ? { unsetVars: Array.from(unsetVars) } : {}),
       assertions,
       logs,
-      error: scrubMessage(rawMsg, secrets),
+      error: scrubMessage(rawMsg, secrets).slice(0, 2000),
       durationMs: roundMs(performance.now() - startedAt)
     }
   } finally {

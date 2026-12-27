@@ -596,11 +596,17 @@ function updateTopBarControls(): void {
   }
   if (sendBtnEl) {
     const subActive = Boolean(subState.activeSubId)
+    const subStarting = Boolean(subState.starting)
     const isSubOp = isActiveOperationSubscription()
+    sendBtnEl.disabled = subStarting
     if (sending) {
       sendBtnEl.className = 'danger'
       sendBtnEl.textContent = 'Cancel'
       sendBtnEl.title = 'Cancel in-flight operation'
+    } else if (subStarting) {
+      sendBtnEl.className = 'primary'
+      sendBtnEl.textContent = 'Subscribing…'
+      sendBtnEl.title = 'Starting GraphQL subscription…'
     } else if (subActive) {
       sendBtnEl.className = 'danger'
       sendBtnEl.textContent = 'Stop'
@@ -620,6 +626,7 @@ function updateTopBarControls(): void {
 }
 
 async function runSubscribe(): Promise<void> {
+  if (subState.starting) return
   if (subState.activeSubId) {
     await stopGraphqlSubscription(subState, () => {
       updateTopBarControls()
@@ -654,6 +661,7 @@ async function executePrimaryAction(): Promise<void> {
     await sendQuery()
     return
   }
+  if (subState.starting) return
   if (subState.activeSubId || isActiveOperationSubscription()) {
     await runSubscribe()
     return
@@ -1802,5 +1810,19 @@ async function boot(): Promise<void> {
   updateTopBarControls()
   renderRightPane()
 }
+
+window.addEventListener('pagehide', () => {
+  cancelPendingAuthFlows('graphql-doc')
+  sendAbort?.abort()
+  introspectAbort?.abort()
+  if (subState.starting) {
+    subState.cancelledStart = true
+  }
+  if (subState.activeSubId) {
+    const subId = subState.activeSubId
+    subState.activeSubId = null
+    void orca.plugin.request('graphql.subStop', { subscriptionId: subId }).catch(() => {})
+  }
+})
 
 void boot()
