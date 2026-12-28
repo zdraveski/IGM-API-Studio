@@ -843,22 +843,24 @@ export function renderGrpcStudio(opts: GrpcStudioOptions): HTMLElement {
         line.append(okBadge, pathEl)
         summary.append(line)
 
-        if (info.importedFiles.length > 0) {
+        const importedFiles = Array.isArray(info.importedFiles) ? info.importedFiles : []
+        const missingImports = Array.isArray(info.missingImports) ? info.missingImports : []
+        if (importedFiles.length > 0) {
           const impEl = document.createElement('div')
           impEl.className = 'muted mono'
           impEl.style.fontSize = '0.75rem'
-          impEl.textContent = `Resolved imports (${info.importedFiles.length}): ${info.importedFiles.join(', ')}`
+          impEl.textContent = `Resolved imports (${importedFiles.length}): ${importedFiles.join(', ')}`
           summary.append(impEl)
         }
         schemaSection.append(summary)
 
-        if (info.missingImports.length > 0) {
+        if (missingImports.length > 0) {
           const warn = document.createElement('div')
           warn.className = 'field-warn'
           warn.setAttribute('role', 'alert')
           warn.append(createIcon('alertTriangle', 14))
           const msg = document.createElement('span')
-          msg.textContent = `Missing imports (${info.missingImports.length}): ${info.missingImports.join(', ')}`
+          msg.textContent = `Missing imports (${missingImports.length}): ${missingImports.join(', ')}`
           warn.append(msg)
           schemaSection.append(warn)
         }

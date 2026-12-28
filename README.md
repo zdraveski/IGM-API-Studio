@@ -7,7 +7,7 @@
 **Git-native, zero-dependency API workbench built directly inside Orca.**<br />
 Visual `.http` & `.graphql` editors, gRPC & MCP studios, local Recording Proxy, OpenAPI 2-way sync, CI test export, and secret-redacted AI Agent handoff — with zero cloud lock-in.
 
-[![Version 2.0.1](https://img.shields.io/badge/version-2.0.1-0ea5e9?style=flat-square)](./CHANGELOG.md)
+[![Version 2.0.2](https://img.shields.io/badge/version-2.0.2-0ea5e9?style=flat-square)](./CHANGELOG.md)
 [![Zero Runtime Dependencies](https://img.shields.io/badge/runtime%20deps-0%20npm%20packages-10b981?style=flat-square)](#why-api-studio)
 [![Strict TypeScript](https://img.shields.io/badge/TypeScript-strict%20(0%20errors)-3178c6?style=flat-square)](#development--testing)
 [![CI 3-OS](https://github.com/zdraveski/IGM-API-Studio/actions/workflows/ci.yml/badge.svg)](https://github.com/zdraveski/IGM-API-Studio/actions/workflows/ci.yml)
@@ -53,7 +53,7 @@ Visual `.http` & `.graphql` editors, gRPC & MCP studios, local Recording Proxy, 
 
 ---
 
-## Complete v2.0.1 Feature Matrix
+## Complete Feature Matrix
 
 ### 1. Visual `.http` & `.rest` Editor & UI Craft
 - **Unified Request Capsule & `PROD` Safety Guard:** Streamlined method picker, `HTTPS` lock badge, URL bar, and **Send Split-Button** (`Send`, `Benchmark 10×`, `Run All`, `Copy as cURL`), paired with semantic environment tone dots (`dev` / `staging` / `prod`), **Live Variable Inspector Chips** (click any chip to jump straight to that variable in the Environment Matrix), and a live-mutation `PROD` safety guard.
@@ -236,7 +236,7 @@ node scripts/ci-check.mjs
 orca plugin validate .
 orca plugin check .
 
-# 3. Full Orca plugin test suite (79/79 tests across 3 test files)
+# 3. Full Orca plugin test suite (88/88 tests across 3 test files)
 orca plugin test .
 
 # 4. Live hot-reload development inside Orca

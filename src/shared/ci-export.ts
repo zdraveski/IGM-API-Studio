@@ -1170,9 +1170,9 @@ test('API Studio .http suite', async (t) => {
 
       // Assertions (# @expect)
       for (const exp of req.expects) {
-        const expVal = /^\\{\\{[^{}\\s]+\\}\\}$/.test((exp.expected || '').trim())
-          ? resolveTemplate(exp.expected)
-          : exp.expected
+        const expVal = exp.redactedExpected
+          ? (exp.expected || '')
+          : resolveTemplate(exp.expected || '')
         if (exp.kind === 'status') {
           assert.ok(compareNum(res.status, exp.operator || '==', Number(expVal)), \`Expected \${exp.raw}, got \${res.status}\`)
         } else if (exp.kind === 'time') {

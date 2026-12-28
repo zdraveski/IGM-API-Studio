@@ -1,7 +1,13 @@
 import type { EnvTone } from './graphics'
 import { createIcon, formatShortcut, type IconName } from './icons'
 import { showToast } from './styles'
-import { debounce, nextUid, plural, wireDialogLightDismissFallback } from './ui-components'
+import {
+  debounce,
+  nextUid,
+  plural,
+  wireDeclarativeDialogClose,
+  wireDialogLightDismissFallback
+} from './ui-components'
 
 export interface CommandPaletteItem {
   id: string
@@ -128,7 +134,7 @@ export function createCommandPalette(
   escBtn.className = 'sm ghost'
   escBtn.setAttribute('aria-label', 'Close command palette')
   escBtn.textContent = 'Esc'
-  escBtn.addEventListener('click', () => close())
+  wireDeclarativeDialogClose(escBtn, dlg)
   head.append(searchIcon, input, escBtn)
 
   const liveRegion = document.createElement('div')
@@ -369,11 +375,13 @@ export function createCommandPalette(
         setActiveIndex(filteredItems.length - 1, true)
       }
     } else if (e.key === 'Enter') {
+      if (e.isComposing || e.keyCode === 229) return
       if (activeIndex >= 0 && filteredItems[activeIndex]) {
         e.preventDefault()
         runItem(filteredItems[activeIndex])
       }
     } else if (e.key === 'Escape') {
+      if (e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       close()
     }

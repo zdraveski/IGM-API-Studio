@@ -130,7 +130,7 @@ export function refreshCookiesViewInPlace(nextCookies: CookieEntry[]): boolean {
 
 export function renderCookiesView(opts: CookiesViewOptions): HTMLElement {
   const { state } = opts
-  let cookies = opts.cookies
+  let cookies = Array.isArray(opts.cookies) ? opts.cookies : []
   const root = document.createElement('div')
   root.className = 'stack-sm'
 

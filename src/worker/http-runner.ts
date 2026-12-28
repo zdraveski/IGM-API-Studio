@@ -69,6 +69,10 @@ export interface ExecuteOptions {
   allowScripts?: boolean
   secretValues?: string[]
   maxBodyBytes?: number
+  resolveOAuth?: (
+    req: HttpRequestBlock,
+    vars: Record<string, string>
+  ) => Promise<HttpRequestBlock>
 }
 
 const MAX_PEM_FILE_BYTES = 1024 * 1024
@@ -127,7 +131,8 @@ async function openProxyConnectTunnel(
   targetHost: string,
   targetPort: number,
   timeoutMs: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  proxyTls?: { ca?: string | Buffer; allowInsecureLocalhost?: boolean }
 ): Promise<{ socket: net.Socket; detachEarlyError: () => void }> {
   if (signal?.aborted) {
     throw new Error('Request cancelled')
@@ -144,15 +149,26 @@ async function openProxyConnectTunnel(
       ).toString('base64')
       headers['Proxy-Authorization'] = `Basic ${cred}`
     }
-    const proxyTransport = proxyParsed.protocol === 'https:' ? https : http
-    const proxyReq = proxyTransport.request({
+    const isProxyHttps = proxyParsed.protocol === 'https:'
+    const proxyTransport = isProxyHttps ? https : http
+    const proxyReqOpts: https.RequestOptions = {
       host: proxyParsed.hostname,
-      port: proxyParsed.port ? Number(proxyParsed.port) : proxyParsed.protocol === 'https:' ? 443 : 80,
+      port: proxyParsed.port ? Number(proxyParsed.port) : isProxyHttps ? 443 : 80,
       method: 'CONNECT',
       path: `${targetHost}:${targetPort}`,
       headers,
       timeout: timeoutMs
-    })
+    }
+    if (isProxyHttps) {
+      const rawProxyHost = proxyParsed.hostname.replace(/^\[|\]$/g, '')
+      proxyReqOpts.servername = net.isIP(rawProxyHost) ? '' : rawProxyHost
+      proxyReqOpts.agent = false
+      if (proxyTls?.ca) proxyReqOpts.ca = proxyTls.ca
+      if (proxyTls?.allowInsecureLocalhost && isLocalHostname(proxyParsed.hostname)) {
+        proxyReqOpts.rejectUnauthorized = false
+      }
+    }
+    const proxyReq = proxyTransport.request(proxyReqOpts)
     const cleanup = () => {
       signal?.removeEventListener('abort', onAbort)
       proxyReq.removeAllListeners('connect')
@@ -975,7 +991,8 @@ async function performSingleRequest(params: {
       parsedUrl.hostname,
       targetPort,
       params.timeoutMs,
-      params.signal
+      params.signal,
+      { ca: params.ca, allowInsecureLocalhost: params.allowInsecureLocalhost }
     )
     if (params.signal?.aborted) {
       tunnel.socket.destroy()
@@ -1012,9 +1029,15 @@ async function performSingleRequest(params: {
     let tFirstByte = t0
     let capturedTlsInfo: TlsCertInfo | undefined
 
+    const hasAcceptEncoding = Object.keys(params.headers).some(
+      (k) => k.toLowerCase() === 'accept-encoding'
+    )
+    const hasUserAgent = Object.keys(params.headers).some(
+      (k) => k.toLowerCase() === 'user-agent'
+    )
     const reqHeaders: Record<string, string> = {
-      'Accept-Encoding': 'gzip, deflate, br',
-      'User-Agent': 'Orca-API-Studio/2.0.0',
+      ...(hasAcceptEncoding ? {} : { 'Accept-Encoding': 'gzip, deflate, br' }),
+      ...(hasUserAgent ? {} : { 'User-Agent': 'Orca-API-Studio/2.0.0' }),
       ...params.headers
     }
 
@@ -1095,6 +1118,14 @@ async function performSingleRequest(params: {
       if (params.cert) reqOptions.cert = params.cert
       if (params.key) reqOptions.key = params.key
       if (params.allowInsecureLocalhost && isLocalHostname(parsedUrl.hostname)) {
+        reqOptions.rejectUnauthorized = false
+      }
+    } else if (proxyParsed && proxyParsed.protocol === 'https:') {
+      const rawProxyHost = proxyParsed.hostname.replace(/^\[|\]$/g, '')
+      reqOptions.servername = net.isIP(rawProxyHost) ? '' : rawProxyHost
+      reqOptions.agent = false
+      if (params.ca) reqOptions.ca = params.ca
+      if (params.allowInsecureLocalhost && isLocalHostname(proxyParsed.hostname)) {
         reqOptions.rejectUnauthorized = false
       }
     }
@@ -1730,6 +1761,10 @@ async function executeHttpRequestOnce(
         }))
       }
     }
+  }
+
+  if (options.resolveOAuth) {
+    effectiveRequest = await options.resolveOAuth(effectiveRequest, vars)
   }
 
   const tpl = (s: string) => (options.skipTemplate ? s : resolveTemplateNode(s, vars))

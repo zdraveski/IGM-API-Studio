@@ -49,7 +49,7 @@ const SCALAR_TYPES = new Set([
 ])
 
 function unwrapTypeName(typeStr: string): string {
-  return typeStr.replace(/[[\]!]/g, '').trim()
+  return String(typeStr ?? '').replace(/[[\]!]/g, '').trim()
 }
 
 function parseTypeFieldLine(line: string): { name: string; returnType: string } | null {
@@ -262,8 +262,11 @@ export function renderSchemaExplorer(opts: SchemaExplorerOptions): HTMLDivElemen
     return root
   }
 
-  const subscriptions = schema.subscriptions || []
-  const typeMap = new Map(schema.types.map((t) => [t.name, t]))
+  const queries = Array.isArray(schema.queries) ? schema.queries : []
+  const mutations = Array.isArray(schema.mutations) ? schema.mutations : []
+  const subscriptions = Array.isArray(schema.subscriptions) ? schema.subscriptions : []
+  const types = Array.isArray(schema.types) ? schema.types : []
+  const typeMap = new Map(types.map((t) => [t.name, t]))
   let activeSection: SchemaExplorerSection = opts.activeSection || 'all'
   let currentFilter = opts.filterText
   let highlightedTypeName: string | null = null
@@ -282,12 +285,12 @@ export function renderSchemaExplorer(opts: SchemaExplorerOptions): HTMLDivElemen
   secSeg.className = 'segmented'
   const sections: [SchemaExplorerSection, string][] = [
     ['all', 'All'],
-    ['queries', `Q (${schema.queries.length})`],
-    ['mutations', `M (${schema.mutations.length})`],
+    ['queries', `Q (${queries.length})`],
+    ['mutations', `M (${mutations.length})`],
     ...(subscriptions.length > 0
       ? ([['subscriptions', `S (${subscriptions.length})`]] as [SchemaExplorerSection, string][])
       : []),
-    ['types', `Types (${schema.types.length})`]
+    ['types', `Types (${types.length})`]
   ]
 
   const secButtons: { id: SchemaExplorerSection; btn: HTMLButtonElement }[] = []
@@ -435,7 +438,9 @@ export function renderSchemaExplorer(opts: SchemaExplorerOptions): HTMLDivElemen
 
         const badge = createKindBadge(badgeCode, badgeClass, badgeIcon, kind)
 
-        const argsStr = f.args.map((a) => `${a.name}: ${a.type}`).join(', ')
+        const argsStr = (Array.isArray(f.args) ? f.args : [])
+          .map((a) => `${a.name}: ${a.type}`)
+          .join(', ')
         const nameSpan = document.createElement('span')
         nameSpan.className = 'mono truncate grow'
         nameSpan.textContent = argsStr ? `${f.name}(${argsStr})` : f.name
@@ -489,19 +494,21 @@ export function renderSchemaExplorer(opts: SchemaExplorerOptions): HTMLDivElemen
       }
     }
 
-    addOpSection('query', 'queries', 'Queries', 'Q', 'm-GET', 'search', schema.queries)
-    addOpSection('mutation', 'mutations', 'Mutations', 'M', 'm-POST', 'edit', schema.mutations)
+    addOpSection('query', 'queries', 'Queries', 'Q', 'm-GET', 'search', queries)
+    addOpSection('mutation', 'mutations', 'Mutations', 'M', 'm-POST', 'edit', mutations)
     addOpSection('subscription', 'subscriptions', 'Subscriptions', 'S', 'm-PATCH', 'zap', subscriptions)
 
     if (activeSection === 'all' || activeSection === 'types') {
-      const matchingTypes = schema.types
-        .filter(
-          (t) =>
+      const matchingTypes = types
+        .filter((t) => {
+          const tFields = Array.isArray(t?.fields) ? t.fields : []
+          return (
             !q ||
-            t.name.toLowerCase().includes(q) ||
-            t.kind.toLowerCase().includes(q) ||
-            t.fields.some((f) => f.toLowerCase().includes(q))
-        )
+            String(t?.name ?? '').toLowerCase().includes(q) ||
+            String(t?.kind ?? '').toLowerCase().includes(q) ||
+            tFields.some((f) => String(f ?? '').toLowerCase().includes(q))
+          )
+        })
         .sort((a, b) => {
           if (highlightedTypeName) {
             if (a.name === highlightedTypeName && b.name !== highlightedTypeName) return -1
@@ -547,21 +554,22 @@ export function renderSchemaExplorer(opts: SchemaExplorerOptions): HTMLDivElemen
           cpType.setAttribute('aria-label', `Copy type ${t.name}`)
           cpType.title = `Copy ${t.name} definition`
           cpType.append(createIcon('copy', 12))
+          const typeFields = Array.isArray(t.fields) ? t.fields : []
           cpType.addEventListener('click', () => {
             void copyWithFeedback(
               cpType,
-              `${t.kind} ${t.name} {\n  ${t.fields.join('\n  ')}\n}`,
+              `${t.kind} ${t.name} {\n  ${typeFields.join('\n  ')}\n}`,
               `Copied type ${t.name}`
             )
           })
           title.append(kBadge, nEl, cpType)
           card.append(title)
 
-          if (t.fields.length > 0) {
+          if (typeFields.length > 0) {
             const fieldsList = document.createElement('div')
             fieldsList.className = 'row wrap'
             fieldsList.style.gap = '4px 8px'
-            for (const rawField of t.fields) {
+            for (const rawField of typeFields) {
               const parsed = parseTypeFieldLine(rawField)
               if (parsed) {
                 const fieldItem = document.createElement('span')

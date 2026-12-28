@@ -8,7 +8,12 @@ import {
 } from './icons'
 import { enableTablistKeyboard, syncTablistRoving } from './json-highlight'
 import { showToast } from './styles'
-import { copyWithFeedback, nextUid, wireDialogLightDismissFallback } from './ui-components'
+import {
+  copyWithFeedback,
+  nextUid,
+  wireDeclarativeDialogClose,
+  wireDialogLightDismissFallback
+} from './ui-components'
 
 export type StudioGuideTab =
   | 'quickstart'
@@ -264,7 +269,7 @@ export function openStudioGuideModal(opts?: StudioGuideOptions): void {
   }
 
   const context = opts?.context || 'panel'
-  const version = opts?.version || 'v2.0.1'
+  const version = opts?.version || 'v2.0.2'
   const initialTab: StudioGuideTab = opts?.initialTab || 'quickstart'
   const previouslyFocused =
     document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -304,7 +309,7 @@ export function openStudioGuideModal(opts?: StudioGuideOptions): void {
   closeBtn.title = 'Close (Esc)'
   closeBtn.autofocus = true
   closeBtn.append(createIcon('close', 15))
-  closeBtn.addEventListener('click', closeModal)
+  wireDeclarativeDialogClose(closeBtn, dlg)
 
   head.append(titleEl, verPill, headSpacer, closeBtn)
 
@@ -879,7 +884,7 @@ export function openStudioGuideModal(opts?: StudioGuideOptions): void {
       {
         icon: 'shieldCheck',
         title: 'PROD Safety Guard',
-        detail: 'Semantic environment dots and production safeguards prevent accidental mutations against live endpoints.',
+        detail: 'Semantic environment dots and enforced confirmation modals prevent accidental destructive runs against live endpoints.',
         tag: 'Safety'
       },
       {
@@ -993,7 +998,7 @@ export function openStudioGuideModal(opts?: StudioGuideOptions): void {
   doneBtn.type = 'button'
   doneBtn.className = 'primary'
   doneBtn.textContent = 'Done'
-  doneBtn.addEventListener('click', closeModal)
+  wireDeclarativeDialogClose(doneBtn, dlg)
   foot.append(ctxHint, doneBtn)
 
   dlg.append(head, tablist, body, foot)

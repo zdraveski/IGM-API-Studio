@@ -119,6 +119,7 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
  * Never verifies signatures in the browser; returns null for non-JWT or template tokens.
  */
 export function decodeJwtPayloadSafe(token: string): DecodedJwtInfo | null {
+  if (typeof token !== 'string') return null
   const raw = token.trim().replace(/^Bearer\s+/i, '').trim()
   if (!raw || raw.includes('{{')) return null
   const parts = raw.split('.')
@@ -342,7 +343,12 @@ function createLabeledInput(opts: {
  * Supports all Milestone A AuthConfig variants, # @auth-default inheritance,
  * JWT inspector + signer RPC, OAuth 2.0 PKCE & Device Code flow, AWS SigV4, Digest, and OAuth 1.0a.
  */
-export function renderAuthPanel(opts: AuthPanelOptions): HTMLDivElement {
+export function renderAuthPanel(rawOpts: AuthPanelOptions): HTMLDivElement {
+  const safeAuth =
+    rawOpts.auth && typeof rawOpts.auth === 'object'
+      ? rawOpts.auth
+      : ({ type: 'none' } as AuthConfig)
+  const opts: AuthPanelOptions = safeAuth === rawOpts.auth ? rawOpts : { ...rawOpts, auth: safeAuth }
   const wrap = document.createElement('div')
   wrap.className = 'stack'
 

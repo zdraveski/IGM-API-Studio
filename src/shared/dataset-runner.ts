@@ -191,7 +191,7 @@ function parseJsonDataset(trimmed: string, limit: number): ParsedDataset {
     parsed = JSON.parse(trimmed)
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err)
-    throw new Error(`Invalid JSON dataset: ${msg}`)
+    throw new Error(`Invalid JSON dataset: ${msg}`, { cause: err })
   }
 
   let rawRows: unknown[]
@@ -332,8 +332,12 @@ function stripJsComments(source: string): string {
   return out
 }
 
-function extractTemplateVarsFromString(text: string | undefined, target: Set<string>): void {
-  if (!text || !text.includes('{{')) return
+function extractTemplateVarsFromString(
+  text: string | undefined,
+  target: Set<string>,
+  depth = 0
+): void {
+  if (!text || depth > 8 || !text.includes('{{')) return
   let i = 0
   while (i < text.length) {
     const open = text.indexOf('{{', i)
@@ -364,11 +368,11 @@ function extractTemplateVarsFromString(text: string | undefined, target: Set<str
         if (parts.length >= 3 && VALID_VAR_NAME_RE.test(parts[2]) && isSafeKey(parts[2])) {
           target.add(parts[2])
         }
-        extractTemplateVarsFromString(inner, target)
+        extractTemplateVarsFromString(inner, target, depth + 1)
       } else if (inner.startsWith('$')) {
         // Recurse into nested {{var}} inside helpers like {{$base64 {{token}}}}
         if (inner.includes('{{')) {
-          extractTemplateVarsFromString(inner, target)
+          extractTemplateVarsFromString(inner, target, depth + 1)
         }
       } else if (VALID_VAR_NAME_RE.test(inner) && isSafeKey(inner)) {
         target.add(inner)

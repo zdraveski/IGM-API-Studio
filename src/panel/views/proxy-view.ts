@@ -78,7 +78,12 @@ export function createProxyViewState(): ProxyViewState {
 /**
  * Replaces local proxy status snapshot with the latest worker state.
  */
-export function applyProxyStatus(state: ProxyViewState, status: RecordingProxyStatus): void {
+export function applyProxyStatus(state: ProxyViewState, status: RecordingProxyStatus | null | undefined): void {
+  if (!status || typeof status !== 'object') {
+    state.status = { running: false, port: null, url: null, totalCaptured: 0, entries: [] }
+    state.expandedIds.clear()
+    return
+  }
   const entries = Array.isArray(status.entries) ? status.entries.slice(0, MAX_DISPLAY_ENTRIES) : []
   state.status = {
     running: Boolean(status.running),
@@ -329,6 +334,7 @@ export function renderProxyView(opts: ProxyViewOptions): HTMLElement {
   })
   portInp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !st.running && state.busyAction === '') {
+      if (e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       void handleStart()
     }

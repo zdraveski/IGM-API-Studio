@@ -136,6 +136,8 @@ let introspecting = false
 let introspectAbort: AbortController | null = null
 let introspectGen = 0
 let sending = false
+let confirmingProd = false
+let pendingRightPaneRerender = false
 let activeAbort: AbortController | null = null
 let lastEntry: HistoryEntry | null = null
 let lastResponse: HttpResponseRecord | null = null
@@ -250,7 +252,7 @@ function isActiveOperationMutation(): boolean {
 function openGraphqlGuide(initialTab: 'protocols' | 'shortcuts' = 'protocols'): void {
   openStudioGuideModal({
     context: 'graphql-editor',
-    version: '2.0.1',
+    version: '2.0.2',
     initialTab
   })
 }
@@ -372,7 +374,7 @@ function openGqlCodegenDialog(): void {
   out.className = 'code-view'
   out.style.maxBlockSize = '320px'
 
-  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const envProfile = (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === workspace?.activeEnv)
   const vars = envProfile?.variables || {}
   const reqBlock = buildGraphqlRequestBlock()
   const update = () => {
@@ -664,7 +666,7 @@ function updateUrlPreview(): void {
     urlPreviewEl.classList.remove('has-unresolved')
     return
   }
-  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const envProfile = (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === workspace?.activeEnv)
   const resolved = resolveTemplate(gqlDoc.endpoint, envProfile?.variables || {})
   const secretSet = new Set(workspace?.secretKeys || [])
   const remaining = [...resolved.matchAll(/\{\{\s*([^}]+?)\s*\}\}/g)].map((m) => m[1].trim())
@@ -719,7 +721,9 @@ function updateTopBarControls(): void {
     envDotSlotEl.append(createEnvDot(activeEnv))
   }
   if (envSelEl) {
-    const envNames = workspace?.environments.map((e) => e.name) || ['default']
+    const envList = Array.isArray(workspace?.environments) ? workspace.environments : []
+    const envNames = envList.map((e) => e.name)
+    if (envNames.length === 0) envNames.push('default')
     if (!envNames.includes(activeEnv)) envNames.unshift(activeEnv)
     envSelEl.textContent = ''
     for (const name of envNames) {
@@ -847,10 +851,13 @@ async function runIntrospect(): Promise<void> {
     if (myGen !== introspectGen) return
     schema = res
     leftTab = 'schema'
-    const subCount = schema.subscriptions?.length || 0
+    const qCount = Array.isArray(schema?.queries) ? schema.queries.length : 0
+    const mCount = Array.isArray(schema?.mutations) ? schema.mutations.length : 0
+    const subCount = Array.isArray(schema?.subscriptions) ? schema.subscriptions.length : 0
+    const tCount = Array.isArray(schema?.types) ? schema.types.length : 0
     const subSuffix = subCount > 0 ? `, ${plural(subCount, 'subscription')}` : ''
     showToast(
-      `Schema loaded: ${plural(schema.queries.length, 'query', 'queries')}, ${plural(schema.mutations.length, 'mutation')}${subSuffix}, ${plural(schema.types.length, 'type')}`,
+      `Schema loaded: ${plural(qCount, 'query', 'queries')}, ${plural(mCount, 'mutation')}${subSuffix}, ${plural(tCount, 'type')}`,
       'ok'
     )
   } catch (err) {
@@ -871,6 +878,7 @@ async function sendQuery(): Promise<void> {
     activeAbort?.abort()
     return
   }
+  if (confirmingProd) return
   if (!gqlDoc.endpoint.trim()) {
     showToast('Enter a GraphQL endpoint URL first.', 'warn')
     epInpEl?.focus()
@@ -886,6 +894,33 @@ async function sendQuery(): Promise<void> {
     }
   }
 
+  const snapRequest = buildGraphqlRequestBlock()
+  const activeEnvName = workspace?.activeEnv || 'default'
+  let targetEnvName = workspace?.activeEnv
+  const opSig = `${gqlDoc.endpoint}\0${gqlDoc.query}\0${gqlDoc.variables}\0${selectedOperationName}`
+  if (classifyEnvTone(activeEnvName) === 'prod' && isActiveOperationMutation()) {
+    const opLabel = resolveSelectedOperationName() || extractOperationName(gqlDoc.query) || 'anonymous'
+    confirmingProd = true
+    let confirmed = false
+    try {
+      confirmed = await confirmActionDialog({
+        title: 'Run GraphQL mutation in PROD?',
+        message: `Mutation "${opLabel}" will execute against live environment "${activeEnvName}".`,
+        confirmLabel: 'Run Mutation in PROD',
+        danger: true
+      })
+    } finally {
+      confirmingProd = false
+    }
+    if (!confirmed || sending) return
+    const nextOpSig = `${gqlDoc.endpoint}\0${gqlDoc.query}\0${gqlDoc.variables}\0${selectedOperationName}`
+    if ((workspace?.activeEnv || 'default') !== activeEnvName || nextOpSig !== opSig) {
+      showToast('Operation or environment changed while confirming — cancelled.', 'warn')
+      return
+    }
+    targetEnvName = workspace?.activeEnv
+  }
+
   pickedGqlLeaf = null
   jwtInspectResponseTs = null
   sending = true
@@ -898,8 +933,8 @@ async function sendQuery(): Promise<void> {
     const res = await orca.plugin.request(
       'http.send',
       {
-        request: buildGraphqlRequestBlock(),
-        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+        request: snapRequest,
+        ...(targetEnvName ? { envName: targetEnvName } : {})
       },
       { signal: activeAbort.signal, timeoutMs: 120_000 }
     )
@@ -996,6 +1031,7 @@ function renderTopBar(): void {
   })
   epInp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       void executePrimaryAction()
     }
@@ -1227,7 +1263,9 @@ function renderLeftPane(): void {
 
   const authCfg: AuthConfig = gqlDoc.auth || { type: 'none' }
   const schemaOpCount = schema
-    ? schema.queries.length + schema.mutations.length + (schema.subscriptions?.length || 0)
+    ? (Array.isArray(schema.queries) ? schema.queries.length : 0) +
+      (Array.isArray(schema.mutations) ? schema.mutations.length : 0) +
+      (Array.isArray(schema.subscriptions) ? schema.subscriptions.length : 0)
     : 0
   const tabs: { id: typeof leftTab; icon: IconName; label: string; count?: string | number }[] = [
     { id: 'query', icon: 'graphql', label: 'Query & Variables' },
@@ -1470,6 +1508,7 @@ function populateSubscriptionsTabButton(btn: HTMLButtonElement): void {
 }
 
 function renderRightPane(): void {
+  pendingRightPaneRerender = false
   rightPane.textContent = ''
   resSearchInputEl = null
 
@@ -1631,7 +1670,7 @@ function renderRightPane(): void {
     statusIcon?: 'check' | 'alert'
   }[] = [
     { id: 'body', icon: 'code', label: 'Body' },
-    { id: 'headers', icon: 'list', label: 'Headers', count: Object.keys(r.headers).length },
+    { id: 'headers', icon: 'list', label: 'Headers', count: Object.keys(r.headers || {}).length },
     { id: 'timing', icon: 'clock', label: 'Timing' },
     { id: 'diff', icon: 'gitCompare', label: 'Diff' },
     {
@@ -1723,7 +1762,7 @@ function renderRightPane(): void {
       bodyWrap.append(trunc)
     }
 
-    const detectedJwt = detectJwtInResponse(r.body, r.headers)
+    const detectedJwt = detectJwtInResponse(r.body || '', r.headers || {})
     if (detectedJwt) {
       const jwtBanner = document.createElement('div')
       jwtBanner.className = 'inline-result'
@@ -1942,13 +1981,14 @@ function renderRightPane(): void {
       bodyWrap.append(pre)
     }
   } else if (rightTab === 'headers') {
-    if (r.redirects.length > 0) {
+    const redirects = Array.isArray(r.redirects) ? r.redirects : []
+    if (redirects.length > 0) {
       const redBox = document.createElement('div')
       redBox.className = 'card stack-sm'
       const rTitle = document.createElement('strong')
-      rTitle.textContent = `Redirects (${r.redirects.length})`
+      rTitle.textContent = `Redirects (${redirects.length})`
       redBox.append(rTitle)
-      for (const hop of r.redirects) {
+      for (const hop of redirects) {
         const p = document.createElement('div')
         p.className = 'mono muted'
         p.textContent = `${hop.status}: ${hop.from} → ${hop.to}`
@@ -1959,7 +1999,7 @@ function renderRightPane(): void {
     const pre = document.createElement('pre')
     pre.className = 'code-view'
     pre.textContent =
-      Object.entries(r.headers)
+      Object.entries(r.headers || {})
         .map(([k, v]) => `${k}: ${v}`)
         .join('\n') || '(no headers)'
     bodyWrap.append(pre)
@@ -2071,6 +2111,7 @@ function renderRightPane(): void {
 window.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey
   if (mod && e.key.toLowerCase() === 'k') {
+    if (!gqlCommandPalette.isOpen() && document.querySelector('dialog[open]')) return
     e.preventDefault()
     if (gqlCommandPalette.isOpen()) gqlCommandPalette.close()
     else gqlCommandPalette.open()
@@ -2150,6 +2191,41 @@ async function boot(): Promise<void> {
   renderLeftPane()
   renderRightPane()
 
+  let pointerDownActive = false
+  const isEditingRightPane = (): boolean => {
+    const el = document.activeElement
+    if (!el || !rightPane.contains(el)) return false
+    return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
+  }
+  const flushDeferredRightPane = (): void => {
+    if (pointerDownActive || document.querySelector('dialog[open]')) return
+    if (pendingRightPaneRerender && !isEditingRightPane()) {
+      pendingRightPaneRerender = false
+      if (rightTab === 'diff') renderRightPane()
+    }
+  }
+  const scheduleDeferredFlush = (): void => {
+    window.setTimeout(flushDeferredRightPane, 0)
+  }
+  window.addEventListener(
+    'pointerdown',
+    () => {
+      pointerDownActive = true
+    },
+    true
+  )
+  const releasePointer = (): void => {
+    if (!pointerDownActive) return
+    window.setTimeout(() => {
+      pointerDownActive = false
+      flushDeferredRightPane()
+    }, 0)
+  }
+  window.addEventListener('pointerup', releasePointer, true)
+  window.addEventListener('pointercancel', releasePointer, true)
+  window.addEventListener('focusin', scheduleDeferredFlush, true)
+  rightPane.addEventListener('focusout', scheduleDeferredFlush)
+
   orca.plugin.on('workspace.updated', (snap) => {
     workspace = snap
     updateTopBarControls()
@@ -2161,12 +2237,20 @@ async function boot(): Promise<void> {
       history = history.filter((h) => h.id !== payload.removedId)
     } else if (payload.latest) {
       const latest = payload.latest
-      history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 50)
+      const existsIdx = history.findIndex((h) => h.id === latest.id)
+      if (existsIdx >= 0) {
+        history = history.map((h) => (h.id === latest.id ? latest : h))
+      } else {
+        history = [latest, ...history].slice(0, 50)
+      }
     }
     if (diffCompareId && !history.some((h) => h.id === diffCompareId)) {
       diffCompareId = ''
     }
-    if (rightTab === 'diff') renderRightPane()
+    if (rightTab === 'diff') {
+      if (isEditingRightPane()) pendingRightPaneRerender = true
+      else renderRightPane()
+    }
   })
   orca.plugin.on('history.cleared', () => {
     history = []

@@ -42,7 +42,7 @@ export function createWorkspaceTreeState(): WorkspaceTreeState {
 }
 
 function splitPathParts(relPath: string): { dir: string; base: string } {
-  const norm = relPath.replace(/\\/g, '/')
+  const norm = String(relPath ?? '').replace(/\\/g, '/')
   const idx = norm.lastIndexOf('/')
   if (idx < 0) return { dir: '', base: norm }
   return { dir: norm.slice(0, idx + 1), base: norm.slice(idx + 1) }
@@ -242,16 +242,18 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
     const q = state.filterText.trim().toLowerCase()
 
     const matchingHttp = httpFiles
+      .filter((f): f is WorkspaceHttpFile => Boolean(f))
       .map((f) => {
-        const fileHit = !q || f.relativePath.toLowerCase().includes(q)
-        const matchingReqs = f.requests
+        const relPath = String(f.relativePath ?? '')
+        const fileHit = !q || relPath.toLowerCase().includes(q)
+        const matchingReqs = (Array.isArray(f.requests) ? f.requests : [])
           .map((req, idx) => ({ req, idx }))
           .filter(
             ({ req }) =>
               fileHit ||
-              req.name.toLowerCase().includes(q) ||
-              req.method.toLowerCase().includes(q) ||
-              req.url.toLowerCase().includes(q)
+              String(req?.name ?? '').toLowerCase().includes(q) ||
+              String(req?.method ?? '').toLowerCase().includes(q) ||
+              String(req?.url ?? '').toLowerCase().includes(q)
           )
         if (!fileHit && matchingReqs.length === 0) return null
         return { file: f, reqs: matchingReqs }
@@ -259,10 +261,15 @@ export function renderWorkspaceTree(opts: WorkspaceTreeOptions): HTMLElement {
       .filter((x): x is { file: WorkspaceHttpFile; reqs: { req: WorkspaceHttpFile['requests'][number]; idx: number }[] } => Boolean(x))
 
     const matchingGql = gqlFiles
+      .filter((f): f is WorkspaceGraphqlFile => Boolean(f))
       .map((f) => {
-        const fileHit = !q || f.relativePath.toLowerCase().includes(q)
-        const ops = (f.operations || []).filter(
-          (op) => fileHit || op.name.toLowerCase().includes(q) || op.kind.toLowerCase().includes(q)
+        const relPath = String(f.relativePath ?? '')
+        const fileHit = !q || relPath.toLowerCase().includes(q)
+        const ops = (Array.isArray(f.operations) ? f.operations : []).filter(
+          (op) =>
+            fileHit ||
+            String(op?.name ?? '').toLowerCase().includes(q) ||
+            String(op?.kind ?? '').toLowerCase().includes(q)
         )
         if (!fileHit && ops.length === 0) return null
         return { file: f, ops }

@@ -287,10 +287,40 @@ function redactTextSecretsWithVariants(text: string, variants: string[]): string
   }
   const hasEq = out.includes('=')
   if (hasEq) {
-    out = out
-      .replace(/\b(AWS4-HMAC-SHA256\s+)(?=[^\r\n]*Credential=)[^\r\n]+/gi, `$1${REDACTED}`)
-      .replace(/\b(Digest\s+)(?=[^\r\n]*(?:username|realm|nonce|response)=)[^\r\n]+/gi, `$1${REDACTED}`)
-      .replace(/\b(OAuth\s+)(?=[^\r\n]*oauth_)[^\r\n]+/gi, `$1${REDACTED}`)
+    // Linear-time per-line redaction avoids O(n^2) lookahead rescanning on repeated keywords
+    const lowerOut = out.toLowerCase()
+    const checkAws4 = lowerOut.includes('credential=') && lowerOut.includes('aws4-hmac-sha256')
+    const checkDigest =
+      lowerOut.includes('digest') &&
+      (lowerOut.includes('username=') ||
+        lowerOut.includes('realm=') ||
+        lowerOut.includes('nonce=') ||
+        lowerOut.includes('response='))
+    const checkOAuth = lowerOut.includes('oauth_') && lowerOut.includes('oauth')
+    if (checkAws4 || checkDigest || checkOAuth) {
+      out = out.replace(/[^\r\n]+/g, (line) => {
+        let cur = line
+        if (checkAws4 && /credential=/i.test(cur)) {
+          const m = /\bAWS4-HMAC-SHA256\s+/i.exec(cur)
+          if (m && /credential=/i.test(cur.slice(m.index + m[0].length))) {
+            cur = `${cur.slice(0, m.index + m[0].length)}${REDACTED}`
+          }
+        }
+        if (checkDigest && /(?:username|realm|nonce|response)=/i.test(cur)) {
+          const m = /\bDigest\s+/i.exec(cur)
+          if (m && /(?:username|realm|nonce|response)=/i.test(cur.slice(m.index + m[0].length))) {
+            cur = `${cur.slice(0, m.index + m[0].length)}${REDACTED}`
+          }
+        }
+        if (checkOAuth && /oauth_/i.test(cur)) {
+          const m = /\bOAuth\s+/i.exec(cur)
+          if (m && /oauth_/i.test(cur.slice(m.index + m[0].length))) {
+            cur = `${cur.slice(0, m.index + m[0].length)}${REDACTED}`
+          }
+        }
+        return cur
+      })
+    }
   }
   if (out.includes('eyJ')) {
     out = out.replace(JWT_RE, REDACTED)

@@ -11561,3 +11561,633 @@ test('v2.0.1 Round 1 worker regressions: JSON Tree expect builders pass evaluate
   assert.equal(postReal.ok, true)
   assert.equal(postReal.mutatedVars.capturedId, '42')
 })
+
+test('Stage 2 bug-hunt regressions: Orca post 256 KiB / 200-per-10s limits, env.deleteCustom .env fallback, settings.onDidChange, pre-script OAuth2 order, proxy hop-by-hop strip, gRPC h2 basePath, and 8 untested RPCs', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-s2-'))
+  fs.writeFileSync(path.join(tmpDir, '.env'), 'BASE_URL=http://127.0.0.1:1\nAPI_TOKEN=env_tok_123\n', 'utf8')
+  fs.writeFileSync(path.join(tmpDir, 'routes.ts'), 'app.get("/api/ping", () => "pong")\n', 'utf8')
+  const protoSrc = fs.readFileSync(path.join(process.cwd(), 'examples', 'orders.proto'), 'utf8')
+  fs.mkdirSync(path.join(tmpDir, 'examples'), { recursive: true })
+  fs.writeFileSync(path.join(tmpDir, 'examples', 'orders.proto'), protoSrc, 'utf8')
+
+  let oauthHits = 0
+  let seenLowerUa = ''
+  let seenLowerAe = ''
+  let h2SeenPath = ''
+
+  const apiSrv = http.createServer((req, res) => {
+    if (req.url === '/oauth/token') {
+      oauthHits += 1
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ access_token: 'dyn_tok_ok', token_type: 'Bearer', expires_in: 300 }))
+      return
+    }
+    if (req.url === '/hop') {
+      res.writeHead(200, {
+        'Content-Type': 'text/plain',
+        Connection: 'keep-alive, X-Upstream-Hop',
+        'X-Upstream-Hop': 'strip-me',
+        'X-End-To-End': 'keep-me'
+      })
+      res.end('ok')
+      return
+    }
+    if (req.url === '/huge-escaped') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end('\u0001'.repeat(32_000))
+      return
+    }
+    seenLowerUa = String(req.headers['user-agent'] || '')
+    seenLowerAe = String(req.headers['accept-encoding'] || '')
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, auth: req.headers.authorization || '' }))
+  })
+  await new Promise<void>((r) => apiSrv.listen(0, '127.0.0.1', () => r()))
+  const apiPort = (apiSrv.address() as net.AddressInfo).port
+
+  const h2Srv = http2.createServer()
+  h2Srv.on('stream', (stream: http2.ServerHttp2Stream, headers) => {
+    h2SeenPath = String(headers[':path'] || '')
+    const msg = encodeProtoMessage(parseProtoSchema(protoSrc), 'Order', { id: 'ord-1', status: 'PAID' })
+    const frame = Buffer.alloc(5 + msg.byteLength)
+    frame[0] = 0
+    frame.writeUInt32BE(msg.byteLength, 1)
+    Buffer.from(msg).copy(frame, 5)
+    stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true })
+    stream.on('wantTrailers', () => {
+      stream.sendTrailers({ 'grpc-status': '0' })
+    })
+    stream.end(frame)
+  })
+  await new Promise<void>((r) => h2Srv.listen(0, '127.0.0.1', () => r()))
+  const h2Port = (h2Srv.address() as net.AddressInfo).port
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': { workspaceId: 'ws-s2', branch: 'main', displayName: 's2', terminals: [] },
+      'workspace.list': {
+        workspaces: [{ id: 'ws-s2', kind: 'folder', name: 's2', path: tmpDir, branch: 'main', hostId: 'local' }],
+        truncated: false
+      },
+      'secrets.protection': { status: 'os-keyring' },
+      'statusBar.update': { ok: true },
+      'editor.open': { ok: true }
+    },
+    settings: {
+      defaultTimeoutMs: 5000,
+      followRedirects: true,
+      allowInsecureLocalhost: true,
+      useCookieJar: true,
+      allowScripts: true,
+      maxHistory: 20
+    }
+  })
+  const worker = await mountWorker(workerModule, { host })
+  try {
+    // 1. All 8 previously untested RPCs end-to-end
+    const created = await worker.request('workspace.createHttpFile', {
+      fileName: 's2-created.http',
+      content: 'GET http://127.0.0.1/ok\n',
+      open: false,
+      overwrite: true
+    })
+    assert.equal(created.relativePath, 's2-created.http')
+
+    const scanned = await worker.request('routes.scan', undefined)
+    const expRoutes = await worker.request('routes.exportHttp', {
+      routes:
+        scanned.routes.length > 0
+          ? scanned.routes
+          : [
+              {
+                method: 'GET',
+                path: '/api/ping',
+                sourceFile: 'routes.ts',
+                name: 'GET /api/ping',
+                framework: 'Express/Hono'
+              }
+            ],
+      fileName: 's2-routes.http',
+      overwrite: true
+    })
+    assert.equal(expRoutes.relativePath, 's2-routes.http')
+
+    await worker.request('secret.set', { key: 'S2_DEL_KEY', value: 'super-secret-123456' })
+    const delSec = await worker.request('secret.delete', { key: 'S2_DEL_KEY' })
+    assert.equal(delSec.secretKeys.includes('S2_DEL_KEY'), false)
+
+    await worker.request('cookies.set', {
+      cookie: { domain: 's2.test', path: '/', name: 'sid', value: 'v'.repeat(20_000), secure: false, httpOnly: false, hostOnly: true }
+    })
+    const afterDelCk = await worker.request('cookies.delete', { domain: 's2.test', name: 'sid', path: '/' })
+    assert.equal(afterDelCk.cookies.some((c) => c.domain === 's2.test'), false)
+
+    const savedG = await worker.request('golden.save', {
+      snapshot: {
+        key: 'GET https://s2.test/a',
+        name: 'Golden S2',
+        method: 'GET',
+        url: 'https://s2.test/a',
+        status: 200,
+        body: '{"ok":true}',
+        savedAt: Date.now()
+      }
+    })
+    assert.ok(savedG.snapshots.some((g) => g.key === 'GET https://s2.test/a'))
+    const delG = await worker.request('golden.delete', { key: 'GET https://s2.test/a' })
+    assert.equal(delG.snapshots.some((g) => g.key === 'GET https://s2.test/a'), false)
+
+    await worker.request('webhook.start', { port: 0 })
+    const updWh = await worker.request('webhook.updateReply', {
+      replyStatus: 201,
+      replyContentType: 'application/json',
+      replyBody: 'x'.repeat(300_000)
+    })
+    assert.equal(updWh.replyStatus, 201)
+    assert.ok(Buffer.byteLength(JSON.stringify(updWh), 'utf8') < 256 * 1024)
+    const clearedWh = await worker.request('webhook.clearHits', undefined)
+    assert.equal(clearedWh.hits.length, 0)
+    await worker.request('webhook.stop', undefined)
+
+    // 2. T5-001: Deleting active custom env falls back to 'default (.env)', NOT phantom 'default'
+    await worker.request('env.saveCustom', { name: 'qa-ephemeral', variables: { X: '1' } })
+    await worker.request('env.select', { name: 'qa-ephemeral' })
+    await worker.request('env.deleteCustom', { name: 'qa-ephemeral' })
+    const snapAfterDel = await worker.request('workspace.snapshot', { refresh: false })
+    assert.equal(snapAfterDel.activeEnv, 'default (.env)')
+
+    // 3. T1-01 & T1-12: Single escaped huge entry + togglePin + delete stay < 256 KiB; lowercase headers don't duplicate
+    const hugeRes = await worker.request('http.send', {
+      request: {
+        id: 'h-big',
+        name: 'Huge Escaped',
+        method: 'POST',
+        url: `http://127.0.0.1:${apiPort}/huge-escaped`,
+        headers: [
+          { key: 'user-agent', value: 'CustomUA/2', enabled: true },
+          { key: 'accept-encoding', value: 'identity', enabled: true }
+        ],
+        body: '\u0001'.repeat(16_000),
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    await worker.request('history.togglePin', { id: hugeRes.entry.id, pinned: true })
+    await worker.request('history.delete', { id: hugeRes.entry.id })
+
+    const lowHdrRes = await worker.request('http.send', {
+      request: {
+        id: 'h-low',
+        name: 'Lowercase Hdrs',
+        method: 'GET',
+        url: `http://127.0.0.1:${apiPort}/check`,
+        headers: [
+          { key: 'user-agent', value: 'LowerUA/1', enabled: true },
+          { key: 'accept-encoding', value: 'identity', enabled: true }
+        ],
+        body: '',
+        auth: { type: 'none' },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(seenLowerUa, 'LowerUA/1')
+    assert.equal(seenLowerAe, 'identity')
+    const uaKeys = Object.keys(lowHdrRes.response.sentWire?.headers || {}).filter((k) => k.toLowerCase() === 'user-agent')
+    assert.equal(uaKeys.length, 1, 'sentWire must not duplicate default User-Agent when lowercase user-agent is set')
+
+    // 4. T1-09: # @pre-script env.set() feeds OAuth2 tokenUrl dynamically
+    const preOauth = await worker.request('http.send', {
+      request: {
+        id: 'pre-oa',
+        name: 'PreScript OAuth',
+        method: 'GET',
+        url: `http://127.0.0.1:${apiPort}/check`,
+        headers: [],
+        body: '',
+        preScript: `env.set('DYN_TOK_URL', 'http://127.0.0.1:${apiPort}/oauth/token')`,
+        auth: {
+          type: 'oauth2',
+          grantType: 'client_credentials',
+          tokenUrl: '{{DYN_TOK_URL}}',
+          clientId: 'cid',
+          clientSecret: 'csec'
+        },
+        expects: [],
+        comments: []
+      }
+    })
+    assert.equal(oauthHits, 1)
+    assert.equal(JSON.parse(preOauth.response.body).auth, 'Bearer dyn_tok_ok')
+
+    // 5. T1-10: RecordingProxyServer strips upstream Connection-nominated hop-by-hop response headers
+    const px = await worker.request('proxy.start', { port: 0 })
+    assert.ok(px.port)
+    const pxRespHeaders = await new Promise<http.IncomingHttpHeaders>((resolve, reject) => {
+      const r = http.request(
+        { host: '127.0.0.1', port: px.port!, method: 'GET', path: `http://127.0.0.1:${apiPort}/hop` },
+        (res) => {
+          res.resume()
+          res.on('end', () => resolve(res.headers))
+        }
+      )
+      r.on('error', reject)
+      r.end()
+    })
+    assert.equal(pxRespHeaders['x-upstream-hop'], undefined)
+    assert.equal(pxRespHeaders['x-end-to-end'], 'keep-me')
+    await worker.request('proxy.stop', undefined)
+
+    // 6. T1-11: Native HTTP/2 gRPC preserves targetUrl base path prefix
+    const grpcRes = await worker.request('grpc.call', {
+      targetUrl: `http://127.0.0.1:${h2Port}/api/v1`,
+      protoFilePath: 'examples/orders.proto',
+      serviceName: 'acme.orders.v1.OrderService',
+      methodName: 'GetOrder',
+      payloadJson: '{"id":"ord-1"}'
+    })
+    assert.equal(grpcRes.ok, true)
+    assert.equal(h2SeenPath, '/api/v1/acme.orders.v1.OrderService/GetOrder')
+
+    // 7. Every panel.post emitted stayed strictly < 256 KiB
+    for (const p of worker.posts) {
+      const sz = Buffer.byteLength(JSON.stringify(p.payload), 'utf8')
+      assert.ok(sz < 262_144, `orca.panels.post('${p.event}') exceeded 256 KiB: ${sz} bytes`)
+    }
+  } finally {
+    await worker.deactivate()
+    apiSrv.closeAllConnections?.()
+    await new Promise<void>((r) => apiSrv.close(() => r()))
+    h2Srv.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Round 2 pony regressions: 200-per-10s pacer + history.cleared stale purge, mock.setRoutes full persistence + 2k route cap, HTTPS proxy TLS options, half-open WS 200ms close destroy, and settings.onDidChange lifecycle', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'api-studio-r2-'))
+  const { certPem, keyPem } = generateLocalhostSelfSignedPem()
+  fs.writeFileSync(path.join(tmpDir, 'ca.pem'), certPem, 'utf8')
+
+  // 1. HTTPS forward + CONNECT proxy TLS verification: reject untrusted self-signed cert by default, accept with allowInsecureLocalhost or customCaPath
+  let connectProxySeenSni: string | false | undefined = undefined
+  const connectSockets = new Set<{ destroy: () => void }>()
+  const httpsProxySrv = https.createServer({ cert: certPem, key: keyPem }, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ proxied: true, url: req.url }))
+  })
+  httpsProxySrv.on('connect', (req, clientSocket, head) => {
+    connectSockets.add(clientSocket)
+    clientSocket.on('close', () => connectSockets.delete(clientSocket))
+    connectProxySeenSni = (clientSocket as unknown as { servername?: string | false }).servername
+    const [host, portStr] = String(req.url || '').split(':')
+    const upstream = net.connect(Number(portStr), host === 'target.local.test' ? '127.0.0.1' : host, () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if (head && head.byteLength > 0) upstream.write(head)
+      upstream.pipe(clientSocket)
+      clientSocket.pipe(upstream)
+    })
+    connectSockets.add(upstream)
+    upstream.on('close', () => connectSockets.delete(upstream))
+    upstream.on('error', () => clientSocket.destroy())
+    clientSocket.on('error', () => upstream.destroy())
+  })
+  await new Promise<void>((r) => httpsProxySrv.listen(0, '127.0.0.1', () => r()))
+  const httpsProxyPort = (httpsProxySrv.address() as net.AddressInfo).port
+  const httpsTargetSrv = https.createServer({ cert: certPem, key: keyPem }, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ tunneled: true }))
+  })
+  await new Promise<void>((r) => httpsTargetSrv.listen(0, '127.0.0.1', () => r()))
+  const httpsTargetPort = (httpsTargetSrv.address() as net.AddressInfo).port
+
+  // 2. Raw TCP WebSocket server: (a) half-open peer that ignores Close frames, (b) unsolicited Sec-WebSocket-Protocol
+  const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+  let halfOpenServerClosedAt = 0
+  let unsolicitedMode = false
+  const rawWsSockets = new Set<net.Socket>()
+  const rawWsSrv = net.createServer((socket) => {
+    rawWsSockets.add(socket)
+    socket.on('close', () => {
+      rawWsSockets.delete(socket)
+      if (!unsolicitedMode && halfOpenServerClosedAt === 0) {
+        halfOpenServerClosedAt = performance.now()
+      }
+    })
+    let buf = ''
+    socket.once('data', (chunk) => {
+      buf += chunk.toString('latin1')
+      const keyMatch = buf.match(/Sec-WebSocket-Key:\s*([^\r\n]+)/i)
+      const accept = crypto
+        .createHash('sha1')
+        .update(`${(keyMatch?.[1] || '').trim()}${WS_GUID}`)
+        .digest('base64')
+      const extra = unsolicitedMode ? 'Sec-WebSocket-Protocol: evil-proto\r\n' : ''
+      socket.write(
+        `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${extra}\r\n`
+      )
+      // Deliberately ignore all client Close frames to simulate a wedged peer
+    })
+  })
+  await new Promise<void>((r) => rawWsSrv.listen(0, '127.0.0.1', () => r()))
+  const rawWsPort = (rawWsSrv.address() as net.AddressInfo).port
+
+  try {
+    const proxyReq = {
+      id: 'px-tls',
+      name: 'HTTPS Proxy TLS',
+      method: 'GET' as const,
+      url: 'http://example.invalid/ping',
+      headers: [],
+      body: '',
+      auth: { type: 'none' as const },
+      expects: [],
+      comments: []
+    }
+    const deniedProxy = await executeHttpRequest(proxyReq, {
+      variables: {},
+      timeoutMs: 3000,
+      followRedirects: false,
+      allowInsecureLocalhost: false,
+      proxyUrl: `https://127.0.0.1:${httpsProxyPort}`
+    })
+    assert.equal(deniedProxy.response.status, 0, 'Untrusted https:// proxy must fail when allowInsecureLocalhost=false and no customCaPath')
+
+    const insecureProxy = await executeHttpRequest(proxyReq, {
+      variables: {},
+      timeoutMs: 3000,
+      followRedirects: false,
+      allowInsecureLocalhost: true,
+      proxyUrl: `https://127.0.0.1:${httpsProxyPort}`
+    })
+    assert.equal(insecureProxy.response.status, 200)
+    assert.equal(JSON.parse(insecureProxy.response.body).proxied, true)
+
+    const customCaProxy = await executeHttpRequest(proxyReq, {
+      variables: {},
+      timeoutMs: 3000,
+      followRedirects: false,
+      allowInsecureLocalhost: false,
+      customCaPath: 'ca.pem',
+      workspaceRoot: tmpDir,
+      proxyUrl: `https://127.0.0.1:${httpsProxyPort}`
+    })
+    assert.equal(customCaProxy.response.status, 200)
+    assert.equal(JSON.parse(customCaProxy.response.body).proxied, true)
+
+    // 1b. HTTPS target through HTTPS CONNECT proxy must NOT send target host as proxy TLS SNI and must verify proxy cert via customCaPath
+    const connectProxyRes = await executeHttpRequest(
+      { ...proxyReq, id: 'px-connect', url: `https://127.0.0.1:${httpsTargetPort}/secure` },
+      {
+        variables: {},
+        timeoutMs: 3000,
+        followRedirects: false,
+        allowInsecureLocalhost: false,
+        customCaPath: 'ca.pem',
+        workspaceRoot: tmpDir,
+        proxyUrl: `https://127.0.0.1:${httpsProxyPort}`
+      }
+    )
+    assert.equal(connectProxyRes.response.status, 200)
+    assert.equal(JSON.parse(connectProxyRes.response.body).tunneled, true)
+    assert.notEqual(connectProxySeenSni, `127.0.0.1:${httpsTargetPort}`)
+
+    // 2a. Half-open WebSocket close() must force-destroy socket within ~200-600ms (forceDestroyTimer not cancelled by emitCloseOnce)
+    const wsStatuses: { state: string; error?: string }[] = []
+    const sm = new StreamManager(
+      (st) => wsStatuses.push({ state: st.state, error: st.error }),
+      () => undefined
+    )
+    const conn = sm.connect({ kind: 'ws', url: `ws://127.0.0.1:${rawWsPort}/halfopen` })
+    const deadlineOpen = Date.now() + 2000
+    while (Date.now() < deadlineOpen && !wsStatuses.some((s) => s.state === 'open')) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.ok(wsStatuses.some((s) => s.state === 'open'), 'WS must open against raw server')
+    const closeAt = performance.now()
+    sm.disconnect(conn.connectionId)
+    const deadlineDestroy = Date.now() + 1200
+    while (Date.now() < deadlineDestroy && halfOpenServerClosedAt === 0) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    assert.ok(halfOpenServerClosedAt > 0, 'Half-open server socket must observe TCP close after 200ms timer')
+    assert.ok(
+      halfOpenServerClosedAt - closeAt < 900,
+      `Half-open socket destroy took too long: ${Math.round(halfOpenServerClosedAt - closeAt)}ms`
+    )
+
+    // 2b. Unsolicited Sec-WebSocket-Protocol must be rejected with error (1002)
+    unsolicitedMode = true
+    const errStatuses: { state: string; error?: string }[] = []
+    const sm2 = new StreamManager(
+      (st) => errStatuses.push({ state: st.state, error: st.error }),
+      () => undefined
+    )
+    sm2.connect({ kind: 'ws', url: `ws://127.0.0.1:${rawWsPort}/badproto` })
+    const deadlineErr = Date.now() + 2000
+    while (Date.now() < deadlineErr && !errStatuses.some((s) => s.state === 'error')) {
+      await new Promise((r) => setTimeout(r, 15))
+    }
+    assert.ok(
+      errStatuses.some((s) => s.state === 'error' && /Sec-WebSocket-Protocol/i.test(s.error || '')),
+      'Unsolicited Sec-WebSocket-Protocol must fail handshake'
+    )
+    sm.closeAll()
+    sm2.closeAll()
+
+    // 3. Worker 200-per-10s pacer + interactive history.cleared priority + mock.setRoutes raw persistence & 2,000-route cap
+    const host = mockHost({
+      results: {
+        'workspace.readContext': { workspaceId: 'ws-r2', branch: 'main', displayName: 'r2', terminals: [] },
+        'workspace.list': {
+          workspaces: [{ id: 'ws-r2', kind: 'folder', name: 'r2', path: tmpDir, branch: 'main', hostId: 'local' }],
+          truncated: false
+        },
+        'secrets.protection': { status: 'os-keyring' },
+        'statusBar.update': { ok: true },
+        'editor.open': { ok: true }
+      },
+      settings: {
+        defaultTimeoutMs: 5000,
+        followRedirects: true,
+        allowInsecureLocalhost: true,
+        useCookieJar: true,
+        allowScripts: false,
+        maxHistory: 20
+      }
+    })
+    const worker = await mountWorker(workerModule, { host })
+    try {
+      // 3a. mock.setRoutes preserves full >64 KiB body in storage while capping emitted webhook.status < 256 KiB
+      const bigBody = 'M'.repeat(90_000)
+      const stBig = await worker.request('mock.setRoutes', {
+        routes: [
+          {
+            id: 'r-big',
+            enabled: true,
+            method: 'GET',
+            pathPattern: '/big-mock',
+            status: 200,
+            delayMs: 0,
+            contentType: 'text/plain',
+            body: bigBody
+          }
+        ]
+      })
+      assert.ok(Buffer.byteLength(JSON.stringify(stBig), 'utf8') < 256 * 1024)
+      const storedRoutes = host.data().storage['mockRoutes.v1'] as { body: string }[]
+      assert.equal(storedRoutes?.[0]?.body.length, 90_000, 'Persisted mock route body must NOT be truncated')
+
+      // 3b. 2,000 mock routes stay strictly < 256 KiB in both RPC output and panel.post
+      const manyRoutes = Array.from({ length: 2000 }, (_, i) => ({
+        id: `m-${i}`,
+        enabled: true,
+        method: 'GET' as const,
+        pathPattern: `/items/long/path/segment/${i}`,
+        status: 200,
+        delayMs: 0,
+        contentType: 'application/json',
+        body: `{"index":${i},"label":"route-${i}"}`
+      }))
+      const stMany = await worker.request('mock.setRoutes', { routes: manyRoutes })
+      assert.equal(stMany.mockRoutes.length, 2000, 'RPC reply preserves all 2,000 routes without data loss')
+      assert.equal(stMany.mockRoutesTruncated, false)
+      const whStatusRpc = await worker.request('webhook.status', undefined)
+      assert.equal(whStatusRpc.mockRoutes.length, 2000, 'webhook.status RPC must return full untruncated routes for panel reload')
+      assert.equal(whStatusRpc.mockRoutesTruncated, false)
+      const latestWhPost = [...worker.posts].reverse().find((p) => p.event === 'webhook.status')
+      assert.ok(latestWhPost, 'mock.setRoutes must emit webhook.status post')
+      assert.ok(Buffer.byteLength(JSON.stringify(latestWhPost!.payload), 'utf8') < 256 * 1024)
+      assert.equal(
+        (latestWhPost!.payload as { mockRoutesTruncated?: boolean }).mockRoutesTruncated,
+        true,
+        'Truncated webhook.status panel.post broadcast must flag mockRoutesTruncated: true'
+      )
+
+      // 3c. Burst >210 webhook hits stays strictly <= 195 panel posts within 10s, and interactive history.clear emits immediately
+      const whSt = await worker.request('webhook.start', { port: 0 })
+      const postsBeforeBurst = worker.posts.length
+      const burstPromises: Promise<unknown>[] = []
+      for (let i = 0; i < 215; i++) {
+        burstPromises.push(
+          fetch(`${whSt.url}/burst-${i}`, { method: 'POST', body: `{"i":${i}}` }).then((r) => r.text())
+        )
+      }
+      await Promise.all(burstPromises)
+      await worker.request('history.clear', undefined)
+      await new Promise((r) => setTimeout(r, 80))
+      const burstPosts = worker.posts.slice(postsBeforeBurst)
+      assert.ok(
+        worker.posts.length <= 195,
+        `Sliding-window pacer must cap total posts <= 195 in 10s window, got ${worker.posts.length}`
+      )
+      assert.ok(
+        burstPosts.some((p) => p.event === 'history.cleared'),
+        'Interactive history.cleared must not be starved behind queued telemetry bursts'
+      )
+      for (const p of worker.posts) {
+        const sz = Buffer.byteLength(JSON.stringify(p.payload), 'utf8')
+        assert.ok(sz < 262_144, `Post ${p.event} exceeded 256 KiB: ${sz}`)
+      }
+      await worker.request('webhook.stop', undefined)
+    } finally {
+      await worker.deactivate()
+    }
+
+    // 4. settings.onDidChange emits workspace.updated with updated allowScripts and disposes on deactivate()
+    let settingsListener: (() => void) | null = null
+    let settingsDisposed = false
+    let currentAllowScripts = false
+    const customPosts: { event: string; payload?: unknown }[] = []
+    const customOrca = {
+      log: () => undefined,
+      storage: {
+        get: async () => undefined,
+        set: async () => undefined,
+        delete: async () => undefined
+      },
+      secrets: {
+        get: async () => undefined,
+        set: async () => undefined,
+        delete: async () => undefined,
+        protection: async () => ({ status: 'os-keyring' as const })
+      },
+      settings: {
+        get: async () => ({ allowScripts: currentAllowScripts }),
+        onDidChange: (cb: () => void) => {
+          settingsListener = cb
+          return {
+            dispose: () => {
+              settingsDisposed = true
+            }
+          }
+        }
+      },
+      host: {
+        call: async (method: string) => {
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'ws-s', branch: 'main', displayName: 'ws-s', terminals: [] }
+          }
+          if (method === 'workspace.list') {
+            return {
+              workspaces: [
+                { id: 'ws-s', kind: 'folder' as const, name: 'ws-s', path: tmpDir, branch: 'main', hostId: 'local' }
+              ],
+              truncated: false
+            }
+          }
+          return { ok: true }
+        }
+      },
+      panels: {
+        handle: () => ({ dispose: () => undefined }),
+        post: (event: string, payload?: unknown) => {
+          customPosts.push({ event, payload })
+        }
+      },
+      commands: {
+        register: () => ({ dispose: () => undefined })
+      },
+      events: {
+        on: () => ({ dispose: () => undefined })
+      }
+    }
+    await workerModule.default(customOrca as unknown as Parameters<typeof workerModule.default>[0])
+    try {
+      assert.ok(settingsListener, 'Worker must register orca.settings.onDidChange')
+      currentAllowScripts = true
+      ;(settingsListener as () => void)()
+      const waitSnap = Date.now() + 1500
+      while (
+        Date.now() < waitSnap &&
+        !customPosts.some(
+          (p) =>
+            p.event === 'workspace.updated' &&
+            (p.payload as { allowScripts?: boolean } | undefined)?.allowScripts === true
+        )
+      ) {
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      assert.ok(
+        customPosts.some(
+          (p) =>
+            p.event === 'workspace.updated' &&
+            (p.payload as { allowScripts?: boolean } | undefined)?.allowScripts === true
+        ),
+        'settings.onDidChange must broadcast workspace.updated with updated allowScripts'
+      )
+    } finally {
+      await workerModule.deactivate()
+    }
+    assert.equal(settingsDisposed, true, 'deactivate() must dispose orca.settings.onDidChange subscription')
+  } finally {
+    for (const s of connectSockets) s.destroy()
+    for (const s of rawWsSockets) s.destroy()
+    rawWsSrv.close()
+    httpsTargetSrv.closeAllConnections?.()
+    await new Promise<void>((r) => httpsTargetSrv.close(() => r()))
+    httpsProxySrv.closeAllConnections?.()
+    await new Promise<void>((r) => httpsProxySrv.close(() => r()))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

@@ -40,6 +40,8 @@ function escSingle(s: string): string {
     .replace(/'/g, "\\'")
     .replace(/\r/g, '\\r')
     .replace(/\n/g, '\\n')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
 }
 
 function escDouble(s: string): string {
@@ -49,6 +51,8 @@ function escDouble(s: string): string {
     .replace(/\r/g, '\\r')
     .replace(/\n/g, '\\n')
     .replace(/\t/g, '\\t')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029')
 }
 
 function escShellSingle(s: string): string {
@@ -56,11 +60,11 @@ function escShellSingle(s: string): string {
 }
 
 function sanitizeLineComment(s: string): string {
-  return s.replace(/[\r\n]+/g, ' ')
+  return s.replace(/[\r\n\u2028\u2029]+/g, ' ')
 }
 
 function phpStringLiteral(s: string): string {
-  if (/[\r\n\t]/.test(s)) {
+  if (/[\r\n\t\u2028\u2029]/.test(s)) {
     const escaped = s
       .replace(/\\/g, '\\\\')
       .replace(/"/g, '\\"')
@@ -68,9 +72,11 @@ function phpStringLiteral(s: string): string {
       .replace(/\r/g, '\\r')
       .replace(/\n/g, '\\n')
       .replace(/\t/g, '\\t')
+      .replace(/\u2028/g, '\\u{2028}')
+      .replace(/\u2029/g, '\\u{2029}')
     return `"${escaped}"`
   }
-  return `'${escSingle(s)}'`
+  return `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
 }
 
 function rubyDoubleQuoted(s: string): string {
@@ -165,7 +171,7 @@ export function generateCodeSnippet(
     applyPathParams(request.url.trim(), request.pathParams, variables),
     variables
   )
-  if (!/^https?:\/\//i.test(url)) url = `http://${url}`
+  if (!/^https?:\/\//i.test(url) && !/^\{\{/.test(url)) url = `http://${url}`
   if (effectiveAuth.type === 'apikey' && effectiveAuth.in === 'query' && effectiveAuth.key.trim()) {
     url = appendQueryParamSafe(
       url,

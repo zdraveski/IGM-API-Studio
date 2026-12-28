@@ -2,6 +2,7 @@ export type ToastVariant = 'info' | 'ok' | 'warn' | 'err'
 
 let toastRegionEl: HTMLDivElement | null = null
 let toastTimer: number | null = null
+const adoptedStudioSheets = new WeakMap<Document, CSSStyleSheet>()
 
 export function mountStudioStyles(title: string): void {
   document.title = title
@@ -13,8 +14,7 @@ export function mountStudioStyles(title: string): void {
     document.head.append(meta)
   }
 
-  const style = document.createElement('style')
-  style.textContent = `
+  const cssText = `
 @property --fade-start {
   syntax: "<length>";
   inherits: false;
@@ -38,7 +38,7 @@ export function mountStudioStyles(title: string): void {
   --as-border: var(--orca-border, light-dark(#cbd5e1, #2e3340));
   --as-input: var(--orca-input, light-dark(#64748b, #6b7489));
   --as-primary: var(--orca-primary, light-dark(#2563eb, #2563eb));
-  --as-primary-hover: color-mix(in srgb, var(--as-primary) 86%, black);
+  --as-primary-hover: color-mix(in oklab, var(--as-primary) 86%, black);
   --as-primary-fg: var(--orca-primary-foreground, #ffffff);
   --as-secondary: var(--orca-secondary, light-dark(#f1f5f9, #222630));
   --as-secondary-fg: var(--orca-secondary-foreground, light-dark(#0f172a, #e5e7eb));
@@ -67,14 +67,42 @@ export function mountStudioStyles(title: string): void {
   --as-tok-num: light-dark(#92400e, #fcd34d);
   --as-tok-bool: light-dark(#5b21b6, #d8b4fe);
 
-  --as-selection-bg: color-mix(in srgb, var(--as-primary) 22%, transparent);
+  --as-selection-bg: color-mix(in oklab, var(--as-primary) 22%, transparent);
   --as-preview-canvas: light-dark(#ffffff, #f8fafc);
   --as-shadow-md: light-dark(0 8px 24px rgba(15, 23, 42, 0.14), 0 10px 28px rgba(0, 0, 0, 0.45));
   --as-shadow-lg: light-dark(0 18px 48px rgba(15, 23, 42, 0.2), 0 20px 52px rgba(0, 0, 0, 0.58));
   --as-backdrop: light-dark(rgba(15, 23, 42, 0.32), rgba(0, 0, 0, 0.58));
   --as-scrollbar: light-dark(#64748b, #6b7280);
+  --as-scrollbar-track: transparent;
 
-  scrollbar-color: var(--as-scrollbar) transparent;
+  scrollbar-color: var(--as-scrollbar) var(--as-scrollbar-track);
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --as-scrollbar: light-dark(#0f172a, #f8fafc);
+    --as-scrollbar-track: var(--as-bg);
+  }
+}
+
+@supports not (scrollbar-color: auto) {
+  .scroll::-webkit-scrollbar,
+  .table-wrapper::-webkit-scrollbar,
+  .cmd-palette-list::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  .scroll::-webkit-scrollbar-thumb,
+  .table-wrapper::-webkit-scrollbar-thumb,
+  .cmd-palette-list::-webkit-scrollbar-thumb {
+    background: var(--as-scrollbar);
+    border-radius: 999px;
+  }
+  .scroll::-webkit-scrollbar-track,
+  .table-wrapper::-webkit-scrollbar-track,
+  .cmd-palette-list::-webkit-scrollbar-track {
+    background: var(--as-scrollbar-track);
+  }
 }
 
 html.light {
@@ -225,20 +253,6 @@ button:hover:not(:disabled) {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  button,
-  .popover-menu,
-  .timing-popover,
-  dialog,
-  .cmd-palette,
-  .env-matrix-dialog,
-  .wide-dialog,
-  .tree-row,
-  .splitter::after {
-    transition: none;
-  }
-}
-
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
@@ -289,8 +303,14 @@ button.danger-solid {
 }
 
 button.danger-solid:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--as-danger) 85%, black);
+  background: color-mix(in oklab, var(--as-danger) 85%, black);
   color: var(--as-danger-fg);
+}
+
+button[aria-haspopup="menu"][aria-expanded="true"]:not(.primary) {
+  background: var(--as-accent);
+  color: var(--as-accent-fg);
+  border-color: var(--as-primary);
 }
 
 button.ghost {
@@ -743,16 +763,34 @@ select.method-sel.m-OPTIONS { color: var(--as-fg); background: var(--as-bg); }
   }
 }
 
+.popover-menu[popover] {
+  opacity: 0;
+  transition: opacity 130ms ease-out, display 130ms, overlay 130ms;
+  transition-behavior: allow-discrete;
+}
+
+.popover-menu[popover]:popover-open {
+  opacity: 1;
+  transition-duration: 100ms;
+  @starting-style {
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .popover-menu[popover] {
-    opacity: 0;
-    transition: opacity 110ms ease-out, display 110ms, overlay 110ms;
+    transition: opacity 130ms ease-out, translate 130ms ease-out, display 130ms, overlay 130ms;
     transition-behavior: allow-discrete;
   }
-  .popover-menu[popover]:popover-open {
-    opacity: 1;
-    @starting-style {
-      opacity: 0;
+  @supports selector(:popover-open) {
+    .popover-menu[popover] {
+      translate: 0 -0.25rem;
+    }
+    .popover-menu[popover]:popover-open {
+      translate: 0 0;
+      @starting-style {
+        translate: 0 -0.25rem;
+      }
     }
   }
 }
@@ -1014,9 +1052,18 @@ dialog:modal {
 }
 
 dialog::backdrop {
-  background: var(--as-backdrop);
+  background: transparent;
   overflow: hidden;
   overscroll-behavior: contain;
+  transition: background-color 140ms ease-out, display 140ms, overlay 140ms;
+  transition-behavior: allow-discrete;
+}
+
+dialog[open]::backdrop {
+  background: var(--as-backdrop);
+  @starting-style {
+    background: transparent;
+  }
 }
 
 .dialog-body {
@@ -1378,22 +1425,40 @@ dialog.wide-dialog[open] {
   max-block-size: min(84dvh, 720px);
 }
 
+dialog.cmd-palette,
+dialog.env-matrix-dialog,
+dialog.wide-dialog,
+dialog.guide-dialog {
+  opacity: 0;
+  transition: opacity 130ms ease-out, display 130ms, overlay 130ms;
+  transition-behavior: allow-discrete;
+}
+
+dialog.cmd-palette[open],
+dialog.env-matrix-dialog[open],
+dialog.wide-dialog[open],
+dialog.guide-dialog[open] {
+  opacity: 1;
+  @starting-style {
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   dialog.cmd-palette,
   dialog.env-matrix-dialog,
-  dialog.wide-dialog {
-    opacity: 0;
+  dialog.wide-dialog,
+  dialog.guide-dialog {
     translate: 0 -6px;
     transition: opacity 130ms ease-out, translate 130ms ease-out, display 130ms, overlay 130ms;
     transition-behavior: allow-discrete;
   }
   dialog.cmd-palette[open],
   dialog.env-matrix-dialog[open],
-  dialog.wide-dialog[open] {
-    opacity: 1;
+  dialog.wide-dialog[open],
+  dialog.guide-dialog[open] {
     translate: 0 0;
     @starting-style {
-      opacity: 0;
       translate: 0 -6px;
     }
   }
@@ -1553,17 +1618,16 @@ dialog.wide-dialog[open] {
   }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .timing-popover[popover] {
+.timing-popover[popover] {
+  opacity: 0;
+  transition: opacity 110ms ease-out, display 110ms, overlay 110ms;
+  transition-behavior: allow-discrete;
+}
+
+.timing-popover[popover]:popover-open {
+  opacity: 1;
+  @starting-style {
     opacity: 0;
-    transition: opacity 110ms ease-out, display 110ms, overlay 110ms;
-    transition-behavior: allow-discrete;
-  }
-  .timing-popover[popover]:popover-open {
-    opacity: 1;
-    @starting-style {
-      opacity: 0;
-    }
   }
 }
 
@@ -1714,6 +1778,14 @@ table[role="grid"] thead th {
   border-block-end: 1px solid var(--as-border);
   border-inline-end: 1px solid var(--as-border);
   white-space: nowrap;
+}
+
+table.data-table thead th:has(> button) {
+  padding: 0;
+}
+
+table.data-table thead th > button {
+  padding: 6px 8px;
 }
 
 table.data-table thead th:first-child,
@@ -2321,19 +2393,19 @@ iframe.preview-frame {
 .var-chip-secret {
   color: var(--as-violet);
   background: var(--as-violet-bg);
-  border-color: color-mix(in srgb, var(--as-violet) 42%, var(--as-border));
+  border-color: color-mix(in oklab, var(--as-violet) 42%, var(--as-border));
 }
 
 .var-chip-env {
   color: var(--as-ok);
   background: var(--as-ok-bg);
-  border-color: color-mix(in srgb, var(--as-ok) 42%, var(--as-border));
+  border-color: color-mix(in oklab, var(--as-ok) 42%, var(--as-border));
 }
 
 .var-chip-file {
   color: var(--as-info);
   background: var(--as-info-bg);
-  border-color: color-mix(in srgb, var(--as-info) 42%, var(--as-border));
+  border-color: color-mix(in oklab, var(--as-info) 42%, var(--as-border));
 }
 
 .var-chip-dyn {
@@ -2904,17 +2976,16 @@ button.status-badge-btn:hover:not(:disabled) {
   }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .status-explainer-pop[popover] {
+.status-explainer-pop[popover] {
+  opacity: 0;
+  transition: opacity 110ms ease-out, display 110ms, overlay 110ms;
+  transition-behavior: allow-discrete;
+}
+
+.status-explainer-pop[popover]:popover-open {
+  opacity: 1;
+  @starting-style {
     opacity: 0;
-    transition: opacity 110ms ease-out, display 110ms, overlay 110ms;
-    transition-behavior: allow-discrete;
-  }
-  .status-explainer-pop[popover]:popover-open {
-    opacity: 1;
-    @starting-style {
-      opacity: 0;
-    }
   }
 }
 
@@ -2976,23 +3047,89 @@ button.is-copied {
   outline-offset: -1.5px;
 }
 
+@media (forced-colors: active) {
+  .req-capsule:focus-within {
+    border-color: Highlight;
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  .req-capsule > select:focus-visible,
+  .req-capsule > input:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .segmented button,
+  .url-preview-btn {
+    border: 1px solid ButtonBorder;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-pulse-dot {
     animation: none;
   }
+  button,
+  .tree-row,
+  .splitter::after,
   .req-capsule,
   .jt-actions,
-  .tls-bar-fill,
-  .status-explainer-pop,
-  dialog.guide-dialog {
+  .tls-bar-fill {
     transition: none;
+  }
+  .popover-menu[popover],
+  .popover-menu[popover]:popover-open,
+  .timing-popover[popover],
+  .timing-popover[popover]:popover-open,
+  .status-explainer-pop[popover],
+  .status-explainer-pop[popover]:popover-open,
+  dialog,
+  dialog.cmd-palette,
+  dialog.cmd-palette[open],
+  dialog.env-matrix-dialog,
+  dialog.env-matrix-dialog[open],
+  dialog.wide-dialog,
+  dialog.wide-dialog[open],
+  dialog.guide-dialog,
+  dialog.guide-dialog[open],
+  dialog::backdrop {
+    transition-duration: 80ms;
+    translate: none;
   }
 }
 `
-  document.head.append(style)
+  const appendFallbackStyle = () => {
+    if (document.querySelector('style[data-as-styles="1"]')) return
+    const style = document.createElement('style')
+    style.setAttribute('data-as-styles', '1')
+    style.textContent = cssText
+    document.head.append(style)
+  }
+
+  const canAdopt =
+    typeof CSSStyleSheet === 'function' &&
+    typeof CSSStyleSheet.prototype?.replaceSync === 'function' &&
+    Array.isArray((document as Document & { adoptedStyleSheets?: CSSStyleSheet[] }).adoptedStyleSheets)
+  if (canAdopt) {
+    try {
+      let sheet = adoptedStudioSheets.get(document)
+      if (!sheet) {
+        sheet = new CSSStyleSheet()
+        sheet.replaceSync(cssText)
+        adoptedStudioSheets.set(document, sheet)
+      }
+      const docWithSheets = document as Document & { adoptedStyleSheets: CSSStyleSheet[] }
+      if (!docWithSheets.adoptedStyleSheets.includes(sheet)) {
+        docWithSheets.adoptedStyleSheets = [...docWithSheets.adoptedStyleSheets, sheet]
+      }
+    } catch {
+      appendFallbackStyle()
+    }
+  } else {
+    appendFallbackStyle()
+  }
 
   // Mount one persistent live region for screen-reader-reliable toasts
-  if (!toastRegionEl || !toastRegionEl.isConnected) {
+  if (!toastRegionEl || !toastRegionEl.isConnected || toastRegionEl.parentNode !== document.body) {
     const region = document.createElement('div')
     region.id = 'as-toast-region'
     region.className = 'toast-region'
@@ -3033,8 +3170,10 @@ export function formatTimeAgo(ts: number): string {
   return new Date(ts).toLocaleDateString()
 }
 
+let lastToastAnnouncement = ''
+
 export function showToast(message: string, variant: ToastVariant = 'info'): void {
-  if (!toastRegionEl || !toastRegionEl.isConnected) {
+  if (!toastRegionEl || !toastRegionEl.isConnected || toastRegionEl.parentNode !== document.body) {
     const region = document.createElement('div')
     region.id = 'as-toast-region'
     region.className = 'toast-region'
@@ -3049,6 +3188,10 @@ export function showToast(message: string, variant: ToastVariant = 'info'): void
     toastTimer = null
   }
 
+  // Toggle trailing NBSP on identical repeated announcements so VoiceOver re-announces them
+  const announced = message === lastToastAnnouncement ? `${message}\u00A0` : message
+  lastToastAnnouncement = announced
+
   toastRegionEl.textContent = ''
   const toast = document.createElement('div')
   toast.className = `toast toast-${variant}`
@@ -3058,7 +3201,7 @@ export function showToast(message: string, variant: ToastVariant = 'info'): void
 
   const msg = document.createElement('span')
   msg.className = 'grow'
-  msg.textContent = message
+  msg.textContent = announced
   toast.append(msg)
 
   if (variant === 'err' || variant === 'warn') {
@@ -3092,14 +3235,25 @@ export async function copyText(text: string): Promise<boolean> {
     await navigator.clipboard.writeText(text)
     return true
   } catch {
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
     const ta = document.createElement('textarea')
     ta.value = text
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
+    ta.setAttribute('readonly', '')
+    ta.style.cssText = 'position:fixed;inset-block-start:0;opacity:0'
     document.body.append(ta)
     ta.select()
-    const ok = document.execCommand('copy')
-    ta.remove()
-    return ok
+    try {
+      return document.execCommand('copy')
+    } finally {
+      ta.remove()
+      if (previousFocus && previousFocus.isConnected) {
+        try {
+          previousFocus.focus({ preventScroll: true })
+        } catch {
+          // ignore unfocusable element
+        }
+      }
+    }
   }
 }

@@ -2,6 +2,7 @@ import './protocol'
 import * as crypto from 'node:crypto'
 import * as fs from 'node:fs'
 import * as http from 'node:http'
+import type { PluginPanelEvents } from 'orca/host'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import {
   appendQueryParamSafe,
@@ -17,6 +18,7 @@ import { parseSimpleYaml } from './shared/yaml-parser'
 import type {
   AuthConfig,
   BodyKind,
+  CookieEntry,
   EffectiveAuthConfig,
   EnvironmentProfile,
   EnvNetworkOverride,
@@ -30,6 +32,7 @@ import type {
   KeyValueRow,
   MockRouteRule,
   RequestFocusTarget,
+  WebhookServerStatus,
   WorkspaceSnapshot
 } from './shared/types'
 import { signJwtToken } from './worker/auth-signer'
@@ -54,7 +57,7 @@ import {
 import { loadWorkspaceProto } from './worker/proto-loader'
 import { RecordingProxyServer } from './worker/recording-proxy'
 import { discoveredRoutesToHttpText, scanWorkspaceRoutes } from './worker/route-scanner'
-import { StreamManager } from './worker/stream-manager'
+import { clipStringForJsonBytes, StreamManager } from './worker/stream-manager'
 import { WebhookCatcherServer } from './worker/webhook-server'
 
 const STORAGE_HISTORY = 'history.v1'
@@ -384,6 +387,326 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return next
   }
 
+  // Centralized panel-post byte-budget (<= 220 KiB, strictly < Orca 256 KiB limit)
+  // and monotonic sliding-window rate pacer (<= 195 posts / 10.25s, strictly < Orca 200 / 10s limit).
+  const PANEL_POST_MAX_BYTES = 220 * 1024
+  const PANEL_POST_HISTORY_BYTES = 180 * 1024
+  const PANEL_POST_WINDOW_MS = 10_250
+  const PANEL_POST_STREAM_LIMIT = 155
+  const PANEL_POST_HARD_LIMIT = 195
+  const PANEL_POST_MAX_QUEUE = 250
+  const PROTECTED_POST_KEYS = new Set([
+    'id',
+    'connectionId',
+    'streamId',
+    'subscriptionId',
+    'relativePath',
+    'rootPath',
+    'workspaceId',
+    'activeEnv',
+    'kind',
+    'method',
+    'state',
+    'removedId'
+  ])
+
+  function compactHistoryEntryForPost(entry: HistoryEntry, maxBytes: number): HistoryEntry {
+    if (Buffer.byteLength(JSON.stringify(entry), 'utf8') <= maxBytes) return entry
+    const resp = entry.response
+    const bodyBudget = Math.max(1024, Math.floor(maxBytes * 0.4))
+    const reqBudget = Math.max(512, Math.floor(maxBytes * 0.2))
+    const wireBudget = Math.max(512, Math.floor(maxBytes * 0.15))
+    const compactResp = resp
+      ? {
+          ...resp,
+          body: clipStringForJsonBytes(resp.body || '', bodyBudget),
+          bodyTruncated:
+            resp.bodyTruncated ||
+            Buffer.byteLength(JSON.stringify(resp.body || ''), 'utf8') > bodyBudget,
+          ...(resp.bodyBase64
+            ? { bodyBase64: clipStringForJsonBytes(resp.bodyBase64, Math.min(4096, bodyBudget)) }
+            : {}),
+          ...(resp.sentWire
+            ? {
+                sentWire: {
+                  ...resp.sentWire,
+                  bodyPreview: clipStringForJsonBytes(resp.sentWire.bodyPreview || '', wireBudget)
+                }
+              }
+            : {})
+        }
+      : resp
+    const compact: HistoryEntry = {
+      ...entry,
+      requestBody: clipStringForJsonBytes(entry.requestBody || '', reqBudget),
+      response: compactResp
+    }
+    if (Buffer.byteLength(JSON.stringify(compact), 'utf8') <= maxBytes) return compact
+    return {
+      ...compact,
+      requestBody: clipStringForJsonBytes(compact.requestBody || '', 256),
+      response: compactResp
+        ? {
+            ...compactResp,
+            body: clipStringForJsonBytes(compactResp.body || '', 512),
+            bodyTruncated: true,
+            bodyBase64: undefined,
+            sentWire: undefined,
+            headers: Object.fromEntries(Object.entries(compactResp.headers || {}).slice(0, 40)),
+            assertions: (compactResp.assertions || []).slice(0, 40),
+            redirects: (compactResp.redirects || []).slice(0, 10)
+          }
+        : compactResp
+    }
+  }
+
+  function compactHistoryListForPost(entries: HistoryEntry[], maxBytes: number): HistoryEntry[] {
+    if (Buffer.byteLength(JSON.stringify(entries), 'utf8') <= maxBytes) return entries
+    const perEntry = Math.max(512, Math.floor(maxBytes / Math.max(1, entries.length)) - 64)
+    const out: HistoryEntry[] = []
+    let used = 2
+    for (const entry of entries) {
+      const c = compactHistoryEntryForPost(entry, perEntry)
+      const sz = Buffer.byteLength(JSON.stringify(c), 'utf8') + 1
+      if (used + sz > maxBytes && out.length > 0) break
+      used += sz
+      out.push(c)
+    }
+    return out
+  }
+
+  function trimOversizedPayload(
+    val: unknown,
+    strCap: number,
+    maxArrLen: number,
+    maxObjKeys: number,
+    parentKey?: string
+  ): unknown {
+    if (typeof val === 'string') {
+      if (parentKey && PROTECTED_POST_KEYS.has(parentKey)) return val
+      return clipStringForJsonBytes(val, strCap)
+    }
+    if (Array.isArray(val)) {
+      const sliced = val.length > maxArrLen ? val.slice(0, maxArrLen) : val
+      return sliced.map((item) => trimOversizedPayload(item, strCap, maxArrLen, maxObjKeys))
+    }
+    if (val && typeof val === 'object') {
+      const entries = Object.entries(val as Record<string, unknown>)
+      const kept = entries.length > maxObjKeys ? entries.slice(0, maxObjKeys) : entries
+      const out: Record<string, unknown> = {}
+      for (const [k, v] of kept) {
+        out[k] = trimOversizedPayload(v, strCap, maxArrLen, maxObjKeys, k)
+      }
+      return out
+    }
+    return val
+  }
+
+  function enforcePanelPostByteBudget<T>(payload: T): T {
+    let serialized = ''
+    try {
+      serialized = JSON.stringify(payload)
+    } catch {
+      return payload
+    }
+    if (!serialized || Buffer.byteLength(serialized, 'utf8') <= PANEL_POST_MAX_BYTES) {
+      return payload
+    }
+    const passes: [number, number, number][] = [
+      [32 * 1024, 200, 120],
+      [8 * 1024, 100, 80],
+      [2048, 50, 50],
+      [512, 25, 32],
+      [128, 12, 20],
+      [64, 4, 12]
+    ]
+    let current: unknown = payload
+    for (const [strCap, arrCap, keyCap] of passes) {
+      current = trimOversizedPayload(payload, strCap, arrCap, keyCap)
+      if (Buffer.byteLength(JSON.stringify(current), 'utf8') <= PANEL_POST_MAX_BYTES) {
+        return current as T
+      }
+    }
+    return trimOversizedPayload(payload, 32, 2, 8) as T
+  }
+
+  const postTimestamps: number[] = []
+  const coalescedPosts = new Map<string, { event: string; payload: unknown }>()
+  const queuedPosts: Array<{ event: string; payload: unknown; critical: boolean }> = []
+  let flushPostsTimer: ReturnType<typeof setTimeout> | null = null
+  let postsDisposed = false
+
+  function prunePostWindow(now: number): void {
+    while (postTimestamps.length > 0 && now - postTimestamps[0] >= PANEL_POST_WINDOW_MS) {
+      postTimestamps.shift()
+    }
+  }
+
+  function coalescingKeyForPost(event: string, payload: unknown): string | null {
+    if (
+      event === 'workspace.updated' ||
+      event === 'webhook.status' ||
+      event === 'proxy.status' ||
+      event === 'cookies.updated'
+    ) {
+      return event
+    }
+    if (event === 'stream.status' && payload && typeof payload === 'object') {
+      const cid = (payload as { connectionId?: unknown }).connectionId
+      return `stream.status:${typeof cid === 'string' ? cid : ''}`
+    }
+    return null
+  }
+
+  function isInteractiveControlPost(event: string): boolean {
+    return (
+      event === 'workspace.updated' ||
+      event === 'editor.focusRequest' ||
+      event === 'history.cleared' ||
+      event === 'history.updated' ||
+      event === 'cookies.updated'
+    )
+  }
+
+  function isCriticalPost(event: string, payload: unknown): boolean {
+    if (isInteractiveControlPost(event)) {
+      return true
+    }
+    if (
+      (event === 'grpc.event' || event === 'graphql.subEvent') &&
+      payload &&
+      typeof payload === 'object'
+    ) {
+      const kind = (payload as { kind?: unknown }).kind
+      return kind === 'close' || kind === 'closed' || kind === 'error' || kind === 'complete'
+    }
+    return false
+  }
+
+  function hasEligiblePendingWork(): { anyWork: boolean; hasPriority: boolean } {
+    let hasPriority = false
+    for (const item of coalescedPosts.values()) {
+      if (isInteractiveControlPost(item.event)) {
+        hasPriority = true
+        break
+      }
+    }
+    if (!hasPriority && queuedPosts.some((q) => q.critical)) {
+      hasPriority = true
+    }
+    return {
+      anyWork: coalescedPosts.size > 0 || queuedPosts.length > 0,
+      hasPriority
+    }
+  }
+
+  function schedulePostFlush(): void {
+    if (postsDisposed || flushPostsTimer) return
+    const { anyWork, hasPriority } = hasEligiblePendingWork()
+    if (!anyWork) return
+    const now = performance.now()
+    prunePostWindow(now)
+    const effectiveLimit = hasPriority ? PANEL_POST_HARD_LIMIT : PANEL_POST_STREAM_LIMIT
+    const delayMs =
+      postTimestamps.length >= effectiveLimit && postTimestamps.length > 0
+        ? Math.max(25, Math.ceil(PANEL_POST_WINDOW_MS - (now - postTimestamps[0]) + 15))
+        : 40
+    flushPostsTimer = setTimeout(() => {
+      flushPostsTimer = null
+      flushPendingPosts()
+    }, delayMs)
+    flushPostsTimer.unref?.()
+  }
+
+  function flushPendingPosts(): void {
+    if (postsDisposed) return
+    const now = performance.now()
+    prunePostWindow(now)
+    while (postTimestamps.length < PANEL_POST_HARD_LIMIT) {
+      const allowNonPriority = postTimestamps.length < PANEL_POST_STREAM_LIMIT
+      let next: { event: string; payload: unknown } | undefined
+      if (coalescedPosts.size > 0) {
+        for (const [k, cand] of coalescedPosts.entries()) {
+          if (allowNonPriority || isInteractiveControlPost(cand.event)) {
+            next = cand
+            coalescedPosts.delete(k)
+            break
+          }
+        }
+      }
+      if (!next && queuedPosts.length > 0) {
+        const idx = allowNonPriority
+          ? 0
+          : queuedPosts.findIndex((item) => item.critical)
+        if (idx >= 0) {
+          next = queuedPosts.splice(idx, 1)[0]
+        }
+      }
+      if (!next) break
+      postTimestamps.push(performance.now())
+      orca.panels.post(next.event as never, enforcePanelPostByteBudget(next.payload) as never)
+    }
+    if (coalescedPosts.size > 0 || queuedPosts.length > 0) {
+      schedulePostFlush()
+    }
+  }
+
+  function postPanelEvent<K extends keyof PluginPanelEvents>(
+    event: K,
+    payload: PluginPanelEvents[K]
+  ): void
+  function postPanelEvent(event: string, payload: unknown): void {
+    if (postsDisposed) return
+    const now = performance.now()
+    prunePostWindow(now)
+    const cKey = coalescingKeyForPost(event, payload)
+    if (event === 'history.cleared') {
+      for (let i = queuedPosts.length - 1; i >= 0; i--) {
+        if (queuedPosts[i].event === 'history.updated') queuedPosts.splice(i, 1)
+      }
+    }
+    const interactive = isInteractiveControlPost(event)
+    if (interactive && postTimestamps.length < PANEL_POST_HARD_LIMIT) {
+      if (cKey) coalescedPosts.delete(cKey)
+      postTimestamps.push(now)
+      orca.panels.post(event as never, enforcePanelPostByteBudget(payload) as never)
+      return
+    }
+    if (
+      !interactive &&
+      postTimestamps.length < PANEL_POST_STREAM_LIMIT &&
+      coalescedPosts.size === 0 &&
+      queuedPosts.length === 0
+    ) {
+      postTimestamps.push(now)
+      orca.panels.post(event as never, enforcePanelPostByteBudget(payload) as never)
+      return
+    }
+    if (cKey) {
+      coalescedPosts.set(cKey, { event, payload })
+    } else {
+      const critical = isCriticalPost(event, payload)
+      if (queuedPosts.length >= PANEL_POST_MAX_QUEUE) {
+        const dropIdx = queuedPosts.findIndex((item) => !item.critical)
+        if (dropIdx >= 0) queuedPosts.splice(dropIdx, 1)
+        else if (!critical) return
+        else queuedPosts.shift()
+      }
+      queuedPosts.push({ event, payload, critical })
+    }
+    schedulePostFlush()
+  }
+
+  activeTransientCleanup.add(() => {
+    postsDisposed = true
+    if (flushPostsTimer) {
+      clearTimeout(flushPostsTimer)
+      flushPostsTimer = null
+    }
+    coalescedPosts.clear()
+    queuedPosts.length = 0
+  })
+
   const cookieJar = new CookieJar()
   cookieJar.load(await orca.storage.get(STORAGE_COOKIES))
 
@@ -391,7 +714,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await withStorageLock(STORAGE_COOKIES, async () => {
       const list = cookieJar.toJSON()
       await orca.storage.set(STORAGE_COOKIES, list as unknown as JsonValue)
-      orca.panels.post('cookies.updated', { cookies: list })
+      const budgetedCookies: CookieEntry[] = []
+      let used = 32
+      for (const c of list) {
+        const sz = Buffer.byteLength(JSON.stringify(c), 'utf8') + 1
+        if (used + sz > PANEL_POST_HISTORY_BYTES && budgetedCookies.length > 0) break
+        used += sz
+        budgetedCookies.push(c)
+      }
+      postPanelEvent('cookies.updated', { cookies: budgetedCookies })
     })
   }
 
@@ -984,12 +1315,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const storedActive = await orca.storage.get(STORAGE_ACTIVE_ENV)
     let activeEnv = typeof storedActive === 'string' ? storedActive.trim() : ''
     if (activeEnv === 'default') {
-      activeEnv = 'default'
+      if (environments.some((e) => e.name === 'default')) {
+        activeEnv = 'default'
+      } else {
+        activeEnv = diskEnvs[0]?.name || 'default'
+      }
     } else if (activeEnv && environments.some((e) => e.name === activeEnv)) {
       // keep explicitly selected environment
     } else if (!activeEnv && cachedSnapshot?.activeEnv === 'default') {
-      // preserve 'default' when creating first custom environment without env.select
-      activeEnv = 'default'
+      // preserve 'default' when creating first custom environment without env.select (and no disk .env)
+      activeEnv = diskEnvs[0]?.name || 'default'
     } else {
       activeEnv = diskEnvs[0]?.name || 'default'
     }
@@ -1154,7 +1489,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const next = combined.filter((e) => kept.has(e))
       await orca.storage.set(STORAGE_HISTORY, next as unknown as JsonValue)
       if (kept.has(safeEntry)) {
-        orca.panels.post('history.updated', { latest: safeEntry, total: next.length })
+        postPanelEvent('history.updated', {
+          latest: compactHistoryEntryForPost(safeEntry, PANEL_POST_HISTORY_BYTES),
+          total: next.length
+        })
       }
     })
     return safeEntry
@@ -1162,21 +1500,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // Initialize stream, gRPC streaming, webhook/mock & recording proxy managers
   activeStreams = new StreamManager(
-    (status) => orca.panels.post('stream.status', status),
-    (msg) => orca.panels.post('stream.message', msg)
+    (status) => postPanelEvent('stream.status', status),
+    (msg) => postPanelEvent('stream.message', msg)
   )
 
   activeGrpcStreams = new GrpcStreamManager((ev) => {
-    orca.panels.post('grpc.event', ev)
+    postPanelEvent('grpc.event', ev)
   })
 
   activeWebhook = new WebhookCatcherServer(
     (status) => {
-      orca.panels.post('webhook.status', status)
+      postPanelEvent('webhook.status', status)
       scheduleStatusBarUpdate(cachedSnapshot)
     },
     (hit) => {
-      orca.panels.post('webhook.hit', hit)
+      postPanelEvent('webhook.hit', hit)
       scheduleStatusBarUpdate(cachedSnapshot)
     }
   )
@@ -1187,11 +1525,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   activeRecordingProxy = new RecordingProxyServer(
     (status) => {
-      orca.panels.post('proxy.status', status)
+      postPanelEvent('proxy.status', status)
       scheduleStatusBarUpdate(cachedSnapshot)
     },
     (hit) => {
-      orca.panels.post('proxy.hit', hit)
+      postPanelEvent('proxy.hit', hit)
     }
   )
 
@@ -1297,7 +1635,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return { opened: false }
     }
 
-    orca.panels.post('editor.focusRequest', focusTarget)
+    postPanelEvent('editor.focusRequest', focusTarget)
     return { opened: true }
   })
 
@@ -1353,7 +1691,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       Boolean(input.overwrite)
     )
     const updated = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', updated)
+    postPanelEvent('workspace.updated', updated)
     let opened = false
     if (input.open !== false && snap.workspaceId) {
       try {
@@ -1388,7 +1726,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       Boolean(input.overwrite)
     )
     const updated = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', updated)
+    postPanelEvent('workspace.updated', updated)
     let opened = false
     if (snap.workspaceId) {
       try {
@@ -1407,7 +1745,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const name = (typeof input?.name === 'string' ? input.name : 'default').trim() || 'default'
     await orca.storage.set(STORAGE_ACTIVE_ENV, name)
     const snap = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', snap)
+    postPanelEvent('workspace.updated', snap)
     return { activeEnv: snap.activeEnv }
   })
 
@@ -1429,7 +1767,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       await orca.storage.set(STORAGE_CUSTOM_ENVS, all)
     })
     const snap = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', snap)
+    postPanelEvent('workspace.updated', snap)
     return { ok: true as const }
   })
 
@@ -1454,10 +1792,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
     const curActive = await orca.storage.get(STORAGE_ACTIVE_ENV)
     if (curActive === name) {
-      await orca.storage.set(STORAGE_ACTIVE_ENV, 'default')
+      await orca.storage.set(STORAGE_ACTIVE_ENV, diskEnvs[0]?.name || 'default')
     }
     const snap = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', snap)
+    postPanelEvent('workspace.updated', snap)
     return { ok: true as const }
   })
 
@@ -1477,7 +1815,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       await orca.storage.set(STORAGE_ENV_NETWORK, all as unknown as JsonValue)
     })
     const snap = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', snap)
+    postPanelEvent('workspace.updated', snap)
     return { ok: true as const }
   })
 
@@ -1499,7 +1837,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return current
     })
     const snap = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', snap)
+    postPanelEvent('workspace.updated', snap)
     return { ok: true as const, secretKeys: keys }
   })
 
@@ -1516,7 +1854,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return filtered
     })
     const snap = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', snap)
+    postPanelEvent('workspace.updated', snap)
     return { ok: true as const, secretKeys: keys }
   })
 
@@ -1565,10 +1903,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       input.fileVariables
     )
     const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
-    const preScriptBlocked = !settings.allowScripts && Boolean(reqRaw.preScript?.trim())
-    const req = preScriptBlocked
-      ? reqRaw
-      : await resolveRequestOAuth(reqRaw, merged, ctx.signal, defaultAuth, resolvedEnvName)
+    const req = reqRaw
 
     let cookiesChanged = false
     const exec = await executeHttpRequest(req, {
@@ -1584,6 +1919,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       customCaPath: netCfg.customCaPath,
       clientCertPath: netCfg.clientCertPath,
       clientKeyPath: netCfg.clientKeyPath,
+      resolveOAuth: async (liveReq, liveVars) =>
+        await resolveRequestOAuth(liveReq, liveVars, ctx.signal, defaultAuth, resolvedEnvName),
       getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
       storeSetCookies: settings.useCookieJar
         ? (u, setCookies) => {
@@ -1663,19 +2000,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       fileVars
     )
     const netCfg = await resolveNetworkSettings(settings, resolvedEnvName)
-    const preScriptBlocked = !settings.allowScripts && Boolean(req.preScript?.trim())
-    const resolvedReq = preScriptBlocked
-      ? req
-      : await resolveRequestOAuth(
-          req,
-          merged,
-          ctx.signal,
-          doc.defaultAuth,
-          resolvedEnvName
-        )
 
     let cookiesChanged = false
-    const exec = await executeHttpRequest(resolvedReq, {
+    const exec = await executeHttpRequest(req, {
       variables: merged,
       ...(doc.defaultAuth ? { defaultAuth: doc.defaultAuth } : {}),
       allowScripts: settings.allowScripts,
@@ -1688,6 +2015,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       customCaPath: netCfg.customCaPath,
       clientCertPath: netCfg.clientCertPath,
       clientKeyPath: netCfg.clientKeyPath,
+      resolveOAuth: async (liveReq, liveVars) =>
+        await resolveRequestOAuth(liveReq, liveVars, ctx.signal, doc.defaultAuth, resolvedEnvName),
       getCookieHeader: settings.useCookieJar ? (u) => cookieJar.getCookieHeader(u) : undefined,
       storeSetCookies: settings.useCookieJar
         ? (u, setCookies) => {
@@ -1790,10 +2119,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
     })
     if (retained.length === 0) {
-      orca.panels.post('history.cleared', { ok: true })
+      postPanelEvent('history.cleared', { ok: true })
     } else {
-      orca.panels.post('history.updated', {
-        entries: retained,
+      postPanelEvent('history.updated', {
+        entries: compactHistoryListForPost(retained, PANEL_POST_HISTORY_BYTES),
         total: retained.length
       })
     }
@@ -1808,9 +2137,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       next = list.filter((e) => e.id !== id)
       await orca.storage.set(STORAGE_HISTORY, next as unknown as JsonValue)
     })
-    orca.panels.post('history.updated', {
+    postPanelEvent('history.updated', {
       removedId: id,
-      entries: next,
       total: next.length
     })
     return { ok: true as const }
@@ -1838,8 +2166,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       })
       if (updatedEntry) {
         await orca.storage.set(STORAGE_HISTORY, updatedList as unknown as JsonValue)
-        orca.panels.post('history.updated', {
-          entries: updatedList,
+        postPanelEvent('history.updated', {
+          latest: compactHistoryEntryForPost(updatedEntry, PANEL_POST_HISTORY_BYTES),
           total: updatedList.length
         })
       }
@@ -2058,43 +2386,60 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // --- Local Webhook Catcher & Multi-Route Mock Server Handlers ---
 
-  orca.panels.handle('webhook.status', async () => activeWebhook!.getStatus())
+  const withFullMockRoutes = (status: WebhookServerStatus): WebhookServerStatus => {
+    const rawRoutes = activeWebhook!.getRawMockRoutes()
+    return {
+      ...status,
+      mockRoutes: rawRoutes,
+      mockRoutesTruncated: false,
+      totalMockRoutes: rawRoutes.length
+    }
+  }
+
+  orca.panels.handle('webhook.status', async () => withFullMockRoutes(activeWebhook!.getStatus()))
 
   orca.panels.handle('webhook.start', async (input) => {
     const settings = await readSettings()
-    return await activeWebhook!.start({
-      port: input?.port ?? settings.webhookPort,
-      replyStatus: input?.replyStatus,
-      replyContentType: input?.replyContentType,
-      replyBody: input?.replyBody
-    })
+    return withFullMockRoutes(
+      await activeWebhook!.start({
+        port: input?.port ?? settings.webhookPort,
+        replyStatus: input?.replyStatus,
+        replyContentType: input?.replyContentType,
+        replyBody: input?.replyBody
+      })
+    )
   })
 
-  orca.panels.handle('webhook.stop', async () => await activeWebhook!.stop())
+  orca.panels.handle('webhook.stop', async () => withFullMockRoutes(await activeWebhook!.stop()))
 
   orca.panels.handle('webhook.updateReply', async (input) => {
     if (!input || typeof input !== 'object') {
       throw new Error('Reply configuration is required.')
     }
-    return activeWebhook!.updateReply(
-      input.replyStatus,
-      input.replyContentType,
-      input.replyBody
+    return withFullMockRoutes(
+      activeWebhook!.updateReply(
+        input.replyStatus,
+        input.replyContentType,
+        input.replyBody
+      )
     )
   })
 
-  orca.panels.handle('webhook.clearHits', async () => activeWebhook!.clearHits())
+  orca.panels.handle('webhook.clearHits', async () => withFullMockRoutes(activeWebhook!.clearHits()))
 
   orca.panels.handle('mock.setRoutes', async (input) => {
     const routes = Array.isArray(input?.routes) ? input.routes : []
     const status = activeWebhook!.setMockRoutes(routes)
+    const rawRoutes = activeWebhook!.getRawMockRoutes()
     await withStorageLock(STORAGE_MOCK_ROUTES, async () => {
-      await orca.storage.set(
-        STORAGE_MOCK_ROUTES,
-        activeWebhook!.getStatus().mockRoutes as unknown as JsonValue
-      )
+      await orca.storage.set(STORAGE_MOCK_ROUTES, rawRoutes as unknown as JsonValue)
     })
-    return status
+    return {
+      ...status,
+      mockRoutes: rawRoutes,
+      mockRoutesTruncated: false,
+      totalMockRoutes: rawRoutes.length
+    }
   })
 
   // --- Local Recording Proxy Handlers ---
@@ -2136,7 +2481,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       Boolean(input?.overwrite)
     )
     const updated = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', updated)
+    postPanelEvent('workspace.updated', updated)
     let opened = false
     if (snap.workspaceId) {
       try {
@@ -2397,7 +2742,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         ...(resolvedConnParams ? { connectionParams: resolvedConnParams } : {}),
         allowInsecureLocalhost: netCfg.allowInsecureLocalhost
       },
-      (ev) => orca.panels.post('graphql.subEvent', ev)
+      (ev) => postPanelEvent('graphql.subEvent', ev)
     )
   })
 
@@ -3454,16 +3799,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         return
       }
       const snap = await buildWorkspaceSnapshot()
-      orca.panels.post('workspace.updated', snap)
+      postPanelEvent('workspace.updated', snap)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       console.warn(`[api-studio] workspace.changed handler failed: ${msg}`)
     }
   })
 
+  if (typeof orca.settings?.onDidChange === 'function') {
+    const settingsDisp = orca.settings.onDidChange(() => {
+      void (async () => {
+        try {
+          const snap = await buildWorkspaceSnapshot()
+          postPanelEvent('workspace.updated', snap)
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          console.warn(`[api-studio] settings.onDidChange handler failed: ${msg}`)
+        }
+      })()
+    })
+    if (settingsDisp && typeof settingsDisp.dispose === 'function') {
+      activeTransientCleanup.add(() => settingsDisp.dispose())
+    }
+  }
+
   orca.commands.register('api-studio.refreshWorkspace', async () => {
     const snap = await buildWorkspaceSnapshot()
-    orca.panels.post('workspace.updated', snap)
+    postPanelEvent('workspace.updated', snap)
     return `API Studio refreshed: ${snap.files.length} .http files, ${snap.environments.length} environments (${snap.activeEnv}).`
   })
 
@@ -3490,7 +3852,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await withStorageLock(STORAGE_HISTORY, async () => {
       await orca.storage.set(STORAGE_HISTORY, [])
     })
-    orca.panels.post('history.cleared', { ok: true })
+    postPanelEvent('history.cleared', { ok: true })
     return 'API Studio history cleared.'
   })
 

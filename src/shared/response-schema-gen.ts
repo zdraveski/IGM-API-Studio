@@ -87,7 +87,8 @@ function parseJsonOrThrow(jsonText: string): unknown {
     return JSON.parse(trimmed)
   } catch (err) {
     throw new Error(
-      `Invalid JSON payload: ${err instanceof Error ? err.message : String(err)}`
+      `Invalid JSON payload: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
     )
   }
 }

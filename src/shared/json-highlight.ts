@@ -316,7 +316,11 @@ export function enableTablistKeyboard(tablist: HTMLElement): void {
         const active = tablist.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')
         if (active) {
           active.focus()
-          active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+          active.scrollIntoView({
+            block: 'nearest',
+            inline: 'nearest',
+            container: 'nearest'
+          } as ScrollIntoViewOptions)
         }
       } else {
         const liveBtn = nextTabId ? document.getElementById(nextTabId) : null
@@ -330,7 +334,11 @@ export function enableTablistKeyboard(tablist: HTMLElement): void {
           null
         if (targetFocus) {
           targetFocus.focus()
-          targetFocus.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+          targetFocus.scrollIntoView({
+            block: 'nearest',
+            inline: 'nearest',
+            container: 'nearest'
+          } as ScrollIntoViewOptions)
         }
       }
     }

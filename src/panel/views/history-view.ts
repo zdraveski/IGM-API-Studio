@@ -96,25 +96,28 @@ export function filterHistoryEntries(
   const q = state.searchText.trim().toLowerCase()
   const method = state.methodFilter.toUpperCase()
 
-  const filtered = entries.filter((e) => {
+  const filtered = (Array.isArray(entries) ? entries : []).filter((e) => {
+    if (!e || typeof e !== 'object') return false
     if (state.pinnedOnly && !e.pinned) return false
-    if (method !== 'ALL' && e.method.toUpperCase() !== method) return false
+    const eMethod = String(e.method || 'GET').toUpperCase()
+    if (method !== 'ALL' && eMethod !== method) return false
 
-    const st = e.response.status
+    const resp = e.response
+    const st = typeof resp?.status === 'number' ? resp.status : 0
     if (state.statusFilter === '2xx' && !(st >= 200 && st < 300)) return false
     if (state.statusFilter === '3xx' && !(st >= 300 && st < 400)) return false
     if (state.statusFilter === '4xx' && !(st >= 400 && st < 500)) return false
     if (state.statusFilter === '5xx' && !(st >= 500)) return false
-    if (state.statusFilter === 'errors' && !(st === 0 || st >= 400 || Boolean(e.response.error))) {
+    if (state.statusFilter === 'errors' && !(st === 0 || st >= 400 || Boolean(resp?.error))) {
       return false
     }
 
-    const ms = e.response.timing?.totalMs ?? 0
+    const ms = resp?.timing?.totalMs ?? 0
     if (state.latencyFilter === 'slow200' && ms <= 200) return false
     if (state.latencyFilter === 'slow1000' && ms <= 1000) return false
 
     if (q) {
-      const hay = `${e.method} ${e.name} ${e.url} ${e.resolvedUrl} ${st} ${e.envName}`.toLowerCase()
+      const hay = `${eMethod} ${e.name || ''} ${e.url || ''} ${e.resolvedUrl || ''} ${st} ${e.envName || ''}`.toLowerCase()
       if (!hay.includes(q)) return false
     }
     return true
@@ -125,7 +128,7 @@ export function filterHistoryEntries(
     const ap = a.pinned ? 1 : 0
     const bp = b.pinned ? 1 : 0
     if (ap !== bp) return bp - ap
-    return (b.response.timestamp || 0) - (a.response.timestamp || 0)
+    return (b.response?.timestamp || 0) - (a.response?.timestamp || 0)
   })
 }
 
@@ -370,14 +373,15 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     let c5xx = 0
     let cErr = 0
     for (const item of list) {
-      const st = item.response.status
+      const resp = item?.response
+      const st = typeof resp?.status === 'number' ? resp.status : 0
       if (st === 0) cErr += 1
       else if (st >= 100 && st < 200) c1xx += 1
       else if (st >= 200 && st < 300) c2xx += 1
       else if (st >= 300 && st < 400) c3xx += 1
       else if (st >= 400 && st < 500) c4xx += 1
       else if (st >= 500) c5xx += 1
-      else if (item.response.error) cErr += 1
+      else if (resp?.error) cErr += 1
       else cErr += 1
     }
     statusStrip.append(createIcon('activity', 12))
@@ -557,12 +561,12 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
           const cap = document.createElement('div')
           cap.className = 'mono muted'
           cap.style.fontSize = '0.75rem'
-          cap.textContent = `A: ${leftEntry.method} ${leftEntry.name} (${leftEntry.response.status || 'ERR'})  vs  B: ${rightEntry.method} ${rightEntry.name} (${rightEntry.response.status || 'ERR'})`
+          cap.textContent = `A: ${leftEntry.method || 'GET'} ${leftEntry.name || ''} (${leftEntry.response?.status || 'ERR'})  vs  B: ${rightEntry.method || 'GET'} ${rightEntry.name || ''} (${rightEntry.response?.status || 'ERR'})`
           cmpCardHost.append(
             cap,
             renderDiffView({
-              leftBody: leftEntry.response.body,
-              rightBody: rightEntry.response.body,
+              leftBody: leftEntry.response?.body || '',
+              rightBody: rightEntry.response?.body || '',
               maxLines: 500,
               maxBlockSize: '260px'
             })
@@ -591,7 +595,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
     const shown = filtered.slice(0, 120)
     const maxLatencyMs = Math.max(
       1,
-      ...shown.map((e) => e.response.timing?.totalMs ?? 0)
+      ...shown.map((e) => e.response?.timing?.totalMs ?? 0)
     )
     const compareCheckboxes: HTMLInputElement[] = []
     shown.forEach((h, idx) => {
@@ -627,20 +631,37 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       if (isSelected) itemBtn.setAttribute('aria-current', 'true')
 
       const mBadge = document.createElement('span')
-      mBadge.className = `badge m-fixed ${methodBadgeClass(h.method)}`
-      mBadge.textContent = h.method
+      const safeMethod = h.method || 'GET'
+      mBadge.className = `badge m-fixed ${methodBadgeClass(safeMethod)}`
+      mBadge.textContent = safeMethod
 
-      const stInfo = formatStatusBadge(h.response)
+      const safeResp = h.response || {
+        ok: false,
+        status: 0,
+        statusText: 'Unknown',
+        url: h.url || '',
+        method: safeMethod,
+        headers: {},
+        body: '',
+        bodyTruncated: false,
+        contentType: '',
+        sizeBytes: 0,
+        timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 0, downloadMs: 0, totalMs: 0 },
+        redirects: [],
+        assertions: [],
+        timestamp: 0
+      }
+      const stInfo = formatStatusBadge(safeResp)
       const stB = document.createElement('span')
       stB.className = `badge ${stInfo.className}`
-      stB.textContent = h.response.status > 0 ? String(h.response.status) : 'ERR'
+      stB.textContent = safeResp.status > 0 ? String(safeResp.status) : 'ERR'
 
       const nameEl = document.createElement('span')
       nameEl.className = 'truncate grow'
-      nameEl.textContent = h.name || h.url
-      nameEl.title = `${h.method} ${h.resolvedUrl || h.url}`
+      nameEl.textContent = h.name || h.url || '(unnamed)'
+      nameEl.title = `${safeMethod} ${h.resolvedUrl || h.url || ''}`
 
-      const totalMs = h.response.timing?.totalMs ?? 0
+      const totalMs = safeResp.timing?.totalMs ?? 0
       const sparkBar = createLatencySparkBar(totalMs, maxLatencyMs)
 
       const latEl = document.createElement('span')
@@ -681,7 +702,23 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
 
       const dHead = document.createElement('div')
       dHead.className = 'row wrap'
-      const stInfo = formatStatusBadge(cur.response)
+      const curResp = cur.response || {
+        ok: false,
+        status: 0,
+        statusText: 'Unknown',
+        url: cur.url || '',
+        method: cur.method || 'GET',
+        headers: {},
+        body: '',
+        bodyTruncated: false,
+        contentType: '',
+        sizeBytes: 0,
+        timing: { dnsMs: 0, tcpMs: 0, tlsMs: 0, ttfbMs: 0, downloadMs: 0, totalMs: 0 },
+        redirects: [],
+        assertions: [],
+        timestamp: 0
+      }
+      const stInfo = formatStatusBadge(curResp)
       const stB = document.createElement('span')
       stB.className = `badge ${stInfo.className}`
       stB.textContent = stInfo.label
@@ -689,7 +726,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       const meta = document.createElement('span')
       meta.className = 'mono muted grow'
       meta.style.fontSize = '0.75rem'
-      meta.textContent = `${cur.response.timing.totalMs} ms · ${formatBytes(cur.response.sizeBytes)} · ${formatTimeAgo(cur.response.timestamp)}`
+      meta.textContent = `${curResp.timing?.totalMs ?? 0} ms · ${formatBytes(curResp.sizeBytes || 0)} · ${formatTimeAgo(curResp.timestamp || 0)}`
 
       if (cur.pinned) {
         const pBadge = document.createElement('span')
@@ -739,13 +776,13 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       cpTxt.textContent = 'Copy Body'
       cpBtn.append(cpTxt)
       cpBtn.addEventListener('click', () => {
-        void copyWithFeedback(cpBtn, cur.response.body, 'Response body copied')
+        void copyWithFeedback(cpBtn, curResp.body || '', 'Response body copied')
       })
 
       actRow.append(saveBtn, cpBtn)
 
       if (opts.onAgentHandoff) {
-        const isErr = cur.response.status === 0 || cur.response.status >= 400
+        const isErr = curResp.status === 0 || curResp.status >= 400
         const agentMenu = createPopupMenu({
           triggerIcon: 'sparkle',
           triggerLabel: isErr ? 'Debug' : 'Agent',
@@ -773,7 +810,7 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       const pre = document.createElement('pre')
       pre.className = 'code-view'
       pre.style.maxBlockSize = '220px'
-      renderHighlightedJson(pre, tryFormatJson(cur.response.body).formatted)
+      renderHighlightedJson(pre, tryFormatJson(curResp.body || '').formatted)
 
       detail.append(dHead, urlLine, actRow, pre)
       contentHost.append(detail)

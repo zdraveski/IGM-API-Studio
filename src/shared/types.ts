@@ -403,6 +403,8 @@ export interface WebhookServerStatus {
   replyContentType: string
   replyBody: string
   mockRoutes: MockRouteRule[]
+  mockRoutesTruncated?: boolean
+  totalMockRoutes?: number
   hits: WebhookHit[]
 }
 

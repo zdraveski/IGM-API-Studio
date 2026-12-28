@@ -1,5 +1,6 @@
 import * as http from 'node:http'
 import type { MockRouteRule, WebhookHit, WebhookServerStatus } from '../shared/types'
+import { clipStringForJsonBytes } from './stream-manager'
 
 const MAX_HITS = 50
 const MAX_BODY_BYTES = 256 * 1024
@@ -106,24 +107,65 @@ export class WebhookCatcherServer {
     this.onHit = onHit
   }
 
+  getRawMockRoutes(): MockRouteRule[] {
+    return this.mockRoutes.map((r) => ({ ...r }))
+  }
+
   getStatus(): WebhookServerStatus {
-    // Keep serialized status payload well below Orca's 256 KiB panel.post limit
-    let budget = 140 * 1024
-    const boundedHits: WebhookHit[] = []
-    for (const h of this.hits) {
-      const approx = h.body.length + 512
-      if (budget - approx < 0 && boundedHits.length > 0) break
-      budget -= approx
-      boundedHits.push(h)
+    // Keep serialized status payload strictly below Orca's 256 KiB panel.post limit (<= 180 KiB)
+    const MAX_STATUS_BYTES = 180 * 1024
+
+    const boundedReplyBody = clipStringForJsonBytes(this.replyBody, 48 * 1024)
+    let routesBudget = 64 * 1024
+    let mockRoutesTruncated = false
+    const boundedRoutes: MockRouteRule[] = []
+    for (const r of this.mockRoutes) {
+      const fullBytes = Buffer.byteLength(JSON.stringify(r), 'utf8') + 1
+      if (fullBytes <= routesBudget) {
+        routesBudget -= fullBytes
+        boundedRoutes.push(r)
+        continue
+      }
+      mockRoutesTruncated = true
+      if (routesBudget < 256 && boundedRoutes.length > 0) break
+      const allowedBody = Math.max(0, Math.min(4096, routesBudget - 512))
+      const trimmed: MockRouteRule = { ...r, body: clipStringForJsonBytes(r.body, allowedBody) }
+      const trimBytes = Buffer.byteLength(JSON.stringify(trimmed), 'utf8') + 1
+      if (trimBytes > routesBudget && boundedRoutes.length > 0) break
+      routesBudget = Math.max(0, routesBudget - trimBytes)
+      boundedRoutes.push(trimmed)
     }
-    return {
+
+    const baseStatus: WebhookServerStatus = {
       running: this.server !== null && this.port !== null,
       port: this.port,
       url: this.port !== null ? `http://127.0.0.1:${this.port}` : null,
       replyStatus: this.replyStatus,
       replyContentType: this.replyContentType,
-      replyBody: this.replyBody,
-      mockRoutes: this.mockRoutes,
+      replyBody: boundedReplyBody,
+      mockRoutes: boundedRoutes,
+      ...(mockRoutesTruncated
+        ? { mockRoutesTruncated: true, totalMockRoutes: this.mockRoutes.length }
+        : {}),
+      hits: []
+    }
+    let remaining = MAX_STATUS_BYTES - Buffer.byteLength(JSON.stringify(baseStatus), 'utf8')
+    const boundedHits: WebhookHit[] = []
+    for (const h of this.hits) {
+      let candidate = h
+      let hBytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8') + 2
+      if (hBytes > remaining) {
+        if (boundedHits.length > 0) break
+        const bodyBudget = Math.max(0, remaining - 2048)
+        candidate = { ...h, body: clipStringForJsonBytes(h.body, bodyBudget) }
+        hBytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8') + 2
+        if (hBytes > remaining) break
+      }
+      remaining -= hBytes
+      boundedHits.push(candidate)
+    }
+    return {
+      ...baseStatus,
       hits: boundedHits
     }
   }

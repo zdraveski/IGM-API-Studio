@@ -11,7 +11,8 @@ import {
   copyWithFeedback,
   nextUid,
   plural,
-  renderTimingWaterfall
+  renderTimingWaterfall,
+  supportsInvokerCommands
 } from '../../shared/ui-components'
 
 function tlsSeverity(tls: TlsCertInfo): {
@@ -40,16 +41,29 @@ function tlsSeverity(tls: TlsCertInfo): {
   }
 }
 
+function safeTiming(res: HttpResponseRecord): HttpResponseRecord['timing'] {
+  const t = res?.timing
+  return {
+    dnsMs: typeof t?.dnsMs === 'number' && Number.isFinite(t.dnsMs) ? t.dnsMs : 0,
+    tcpMs: typeof t?.tcpMs === 'number' && Number.isFinite(t.tcpMs) ? t.tcpMs : 0,
+    tlsMs: typeof t?.tlsMs === 'number' && Number.isFinite(t.tlsMs) ? t.tlsMs : 0,
+    ttfbMs: typeof t?.ttfbMs === 'number' && Number.isFinite(t.ttfbMs) ? t.ttfbMs : 0,
+    downloadMs: typeof t?.downloadMs === 'number' && Number.isFinite(t.downloadMs) ? t.downloadMs : 0,
+    totalMs: typeof t?.totalMs === 'number' && Number.isFinite(t.totalMs) ? t.totalMs : 0
+  }
+}
+
 function renderCompactWaterfallGrid(res: HttpResponseRecord): HTMLDivElement {
   const wf = document.createElement('div')
   wf.className = 'waterfall'
-  const total = Math.max(1, res.timing.totalMs)
+  const timing = safeTiming(res)
+  const total = Math.max(1, timing.totalMs)
   const phases: [string, number, string][] = [
-    ['DNS', res.timing.dnsMs, 'var(--as-info)'],
-    ['TCP', res.timing.tcpMs, 'var(--as-primary)'],
-    ['TLS', res.timing.tlsMs, 'var(--as-violet)'],
-    ['TTFB', res.timing.ttfbMs, 'var(--as-ok)'],
-    ['Download', res.timing.downloadMs, 'var(--as-warn)']
+    ['DNS', timing.dnsMs, 'var(--as-info)'],
+    ['TCP', timing.tcpMs, 'var(--as-primary)'],
+    ['TLS', timing.tlsMs, 'var(--as-violet)'],
+    ['TTFB', timing.ttfbMs, 'var(--as-ok)'],
+    ['Download', timing.downloadMs, 'var(--as-warn)']
   ]
   let offset = 0
   for (const [label, ms, color] of phases) {
@@ -83,6 +97,9 @@ export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanEle
   wrap.style.display = 'inline-flex'
   wrap.style.alignItems = 'center'
 
+  const timing = safeTiming(res)
+  const redirects = Array.isArray(res.redirects) ? res.redirects : []
+
   const popId = nextUid('timing-pop')
   const trigger = document.createElement('button')
   trigger.type = 'button'
@@ -90,7 +107,7 @@ export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanEle
   trigger.setAttribute('aria-expanded', 'false')
   trigger.setAttribute(
     'aria-label',
-    `Timing breakdown: ${res.timing.totalMs} ms${res.tlsInfo ? `, ${res.tlsInfo.protocol}` : ''}`
+    `Timing breakdown: ${timing.totalMs} ms${res.tlsInfo ? `, ${res.tlsInfo.protocol}` : ''}`
   )
   trigger.title = 'Inspect timing waterfall and TLS summary'
 
@@ -98,9 +115,9 @@ export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanEle
     const tlsWarn = res.tlsInfo.daysRemaining < 30 || res.tlsInfo.authorized === false
     trigger.append(createIcon(tlsWarn ? 'alertTriangle' : 'lock', 12))
   }
-  trigger.append(createTimingMiniBar(res.timing))
+  trigger.append(createTimingMiniBar(timing))
   const msSpan = document.createElement('span')
-  msSpan.textContent = `${res.timing.totalMs} ms`
+  msSpan.textContent = `${timing.totalMs} ms`
   trigger.append(msSpan)
 
   const popover = document.createElement('div')
@@ -121,18 +138,18 @@ export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanEle
   title.textContent = 'Timing Breakdown'
   const totalBadge = document.createElement('span')
   totalBadge.className = 'badge m-HEAD'
-  totalBadge.textContent = `${res.timing.totalMs} ms`
+  totalBadge.textContent = `${timing.totalMs} ms`
   head.append(title, totalBadge)
   popover.append(head, renderCompactWaterfallGrid(res))
 
-  if (res.redirects.length > 0) {
-    const redSum = res.redirects.reduce((acc, h) => acc + (h.latencyMs ?? 0), 0)
+  if (redirects.length > 0) {
+    const redSum = redirects.reduce((acc, h) => acc + (h.latencyMs ?? 0), 0)
     const redRow = document.createElement('div')
     redRow.className = 'card-divider row wrap'
     const redLbl = document.createElement('span')
     redLbl.className = 'muted grow'
     redLbl.style.fontSize = '0.75rem'
-    redLbl.textContent = plural(res.redirects.length, 'redirect hop')
+    redLbl.textContent = plural(redirects.length, 'redirect hop')
     const redMs = document.createElement('span')
     redMs.className = 'mono muted'
     redMs.textContent = redSum > 0 ? `${redSum} ms` : 'recorded'
@@ -153,6 +170,12 @@ export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanEle
     popover.append(tlsBox)
   }
 
+  const useNativeInvoker = supportsPopover && supportsInvokerCommands()
+  if (useNativeInvoker) {
+    trigger.setAttribute('commandfor', popId)
+    trigger.setAttribute('command', 'toggle-popover')
+  }
+
   if (supportsPopover) {
     popover.addEventListener('toggle', (ev) => {
       const open = (ev as ToggleEvent).newState === 'open'
@@ -171,28 +194,30 @@ export function renderTimingPopoverTrigger(res: HttpResponseRecord): HTMLSpanEle
     return !popover.hidden
   }
 
-  trigger.addEventListener('click', () => {
-    if (supportsPopover) {
-      if (isOpen()) {
-        try {
-          ;(popover as HTMLElement & { hidePopover: () => void }).hidePopover()
-        } catch {
-          // ignore
+  if (!useNativeInvoker) {
+    trigger.addEventListener('click', () => {
+      if (supportsPopover) {
+        if (isOpen()) {
+          try {
+            ;(popover as HTMLElement & { hidePopover: () => void }).hidePopover()
+          } catch {
+            // ignore
+          }
+        } else {
+          try {
+            ;(popover as HTMLElement & { showPopover: (o?: { source?: Element }) => void }).showPopover({
+              source: trigger
+            })
+          } catch {
+            ;(popover as HTMLElement & { showPopover: () => void }).showPopover()
+          }
         }
       } else {
-        try {
-          ;(popover as HTMLElement & { showPopover: (o?: { source?: Element }) => void }).showPopover({
-            source: trigger
-          })
-        } catch {
-          ;(popover as HTMLElement & { showPopover: () => void }).showPopover()
-        }
+        popover.hidden = !popover.hidden
+        trigger.setAttribute('aria-expanded', String(!popover.hidden))
       }
-    } else {
-      popover.hidden = !popover.hidden
-      trigger.setAttribute('aria-expanded', String(!popover.hidden))
-    }
-  })
+    })
+  }
 
   wrap.append(trigger, popover)
   return wrap
@@ -205,15 +230,18 @@ export function renderTimingTab(res: HttpResponseRecord): HTMLDivElement {
   const root = document.createElement('div')
   root.className = 'stack'
 
+  const timing = safeTiming(res)
+  const redirects = Array.isArray(res.redirects) ? res.redirects : []
+
   // Summary strip
   const sumRow = document.createElement('div')
   sumRow.className = 'row wrap'
   const totalChip = document.createElement('span')
   totalChip.className = 'badge m-HEAD'
-  totalChip.textContent = `Total ${res.timing.totalMs} ms`
+  totalChip.textContent = `Total ${timing.totalMs} ms`
   const sizeChip = document.createElement('span')
   sizeChip.className = 'mono muted'
-  sizeChip.textContent = formatBytes(res.sizeBytes)
+  sizeChip.textContent = formatBytes(res.sizeBytes || 0)
   sumRow.append(totalChip, sizeChip)
   if (res.attempts && res.attempts > 1) {
     const att = document.createElement('span')
@@ -221,10 +249,10 @@ export function renderTimingTab(res: HttpResponseRecord): HTMLDivElement {
     att.textContent = `${res.attempts} attempts`
     sumRow.append(att)
   }
-  root.append(sumRow, renderTimingWaterfall(res.timing))
+  root.append(sumRow, renderTimingWaterfall(timing))
 
   // Per-hop Redirect Timeline
-  if (res.redirects.length > 0) {
+  if (redirects.length > 0) {
     const redCard = document.createElement('div')
     redCard.className = 'card stack-sm'
     const redHead = document.createElement('div')
@@ -232,8 +260,8 @@ export function renderTimingTab(res: HttpResponseRecord): HTMLDivElement {
     const rTitle = document.createElement('strong')
     rTitle.className = 'grow'
     rTitle.style.fontSize = '0.78rem'
-    rTitle.textContent = `Redirect Timeline (${res.redirects.length})`
-    const totalHopMs = res.redirects.reduce((sum, h) => sum + (h.latencyMs ?? 0), 0)
+    rTitle.textContent = `Redirect Timeline (${redirects.length})`
+    const totalHopMs = redirects.reduce((sum, h) => sum + (h.latencyMs ?? 0), 0)
     redHead.append(rTitle)
     if (totalHopMs > 0) {
       const hopSumBadge = document.createElement('span')
@@ -245,7 +273,7 @@ export function renderTimingTab(res: HttpResponseRecord): HTMLDivElement {
 
     const list = document.createElement('div')
     list.className = 'redirect-timeline'
-    res.redirects.forEach((hop, idx) => {
+    redirects.forEach((hop, idx) => {
       const row = document.createElement('div')
       row.className = `redirect-hop${idx >= 40 ? ' cv-row' : ''}`
 
@@ -328,20 +356,21 @@ export function renderTimingTab(res: HttpResponseRecord): HTMLDivElement {
     }
     tlsCard.append(dl)
 
-    if (tls.sans.length > 0) {
+    const sans = Array.isArray(tls.sans) ? tls.sans : []
+    if (sans.length > 0) {
       const sanDetails = document.createElement('details')
       const sanSum = document.createElement('summary')
       sanSum.className = 'muted'
       sanSum.style.cursor = 'pointer'
       sanSum.style.fontSize = '0.75rem'
-      sanSum.textContent = `Subject Alternative Names (${tls.sans.length})`
+      sanSum.textContent = `Subject Alternative Names (${sans.length})`
       const sanList = document.createElement('div')
       sanList.className = 'inline-result mono'
       sanList.style.marginBlockStart = '6px'
       sanList.style.maxBlockSize = '140px'
       sanList.style.overflow = 'auto'
       const frag = document.createDocumentFragment()
-      tls.sans.forEach((san, idx) => {
+      sans.forEach((san, idx) => {
         const line = document.createElement('div')
         line.className = idx >= 40 ? 'cv-row' : ''
         line.textContent = san
@@ -436,7 +465,7 @@ export function renderSentWireSection(
     if (summary.firstElementChild) summary.replaceChild(nextIcon, summary.firstElementChild)
   })
 
-  const headerEntries = Object.entries(wire.headers)
+  const headerEntries = Object.entries(wire.headers || {})
   const headerLines = headerEntries.map(([k, v]) => `${k}: ${v}`).join('\n')
   const wireText = [
     `${wire.method} ${wire.url}`,

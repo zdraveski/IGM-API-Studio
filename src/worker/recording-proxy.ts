@@ -770,10 +770,12 @@ export class RecordingProxyServer {
     upstreamReq.on('response', (upstreamRes) => {
       const statusCode = upstreamRes.statusCode || 502
       const respHeadersRaw = normalizeHeadersRecord(upstreamRes.headers)
+      const respConnTokens = parseConnectionHeaderTokens(upstreamRes.headers)
       const respHeadersToClient: http.OutgoingHttpHeaders = {}
       for (const [k, v] of Object.entries(upstreamRes.headers)) {
         if (v === undefined) continue
-        if (k.toLowerCase() === 'proxy-connection') continue
+        const lower = k.toLowerCase()
+        if (FORWARD_STRIP_HEADERS.has(lower) || respConnTokens.has(lower)) continue
         respHeadersToClient[k] = v
       }
 

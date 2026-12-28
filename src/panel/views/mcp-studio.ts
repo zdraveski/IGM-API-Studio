@@ -846,7 +846,9 @@ export function renderMcpStudio(opts: McpStudioOptions): HTMLDivElement {
             formCard.append(noArgs)
           } else {
             const values = getToolFormValues(state, activeTool)
-            for (const [propKey, propDef] of propEntries) {
+            for (const [propKey, rawPropDef] of propEntries) {
+              const propDef =
+                rawPropDef && typeof rawPropDef === 'object' ? rawPropDef : {}
               const isReq = requiredSet.has(propKey)
               const pType = primarySchemaType(propDef)
               const fieldId = nextUid(`mcp-f-${propKey}`)

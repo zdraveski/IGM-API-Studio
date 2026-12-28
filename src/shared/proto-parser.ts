@@ -250,30 +250,33 @@ export function parseProtoSchema(protoText: string): ProtoSchema {
   const syntax = syntaxMatch ? syntaxMatch[1] : 'proto3'
   const pkg = pkgMatch ? pkgMatch[1] : ''
 
-  const messages: Record<string, ProtoMessage> = {}
-  const enums: Record<string, ProtoEnum> = {}
+  const messages: Record<string, ProtoMessage> = Object.create(null)
+  const enums: Record<string, ProtoEnum> = Object.create(null)
   const services: ProtoService[] = []
 
   const parseEnumBody = (name: string, scope: string, body: string) => {
+    if (FORBIDDEN_KEYS.has(name)) return
     const fullName = qualifyName(scope, name)
-    const valuesByName: Record<string, number> = {}
+    if (FORBIDDEN_KEYS.has(fullName)) return
+    const valuesByName: Record<string, number> = Object.create(null)
     const namesByValue: Record<number, string> = {}
     for (const stmt of body.split(';')) {
       const m = stmt.trim().match(/^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(-?\d+)/)
-      if (m) {
+      if (m && !FORBIDDEN_KEYS.has(m[1])) {
         const val = Number(m[2])
         valuesByName[m[1]] = val
-        if (!(val in namesByValue)) namesByValue[val] = m[1]
+        if (!Object.prototype.hasOwnProperty.call(namesByValue, val)) namesByValue[val] = m[1]
       }
     }
     const en: ProtoEnum = { name, fullName, valuesByName, namesByValue }
     enums[fullName] = en
-    if (!enums[name]) enums[name] = en
+    if (!Object.prototype.hasOwnProperty.call(enums, name)) enums[name] = en
   }
 
   const parseMessageBody = (name: string, scope: string, body: string, depth = 0) => {
-    if (depth > 12) return
+    if (depth > 12 || FORBIDDEN_KEYS.has(name)) return
     const fullName = qualifyName(scope, name)
+    if (FORBIDDEN_KEYS.has(fullName)) return
     const fields: ProtoField[] = []
     let cursor = 0
     while (cursor < body.length) {
@@ -311,10 +314,14 @@ export function parseProtoSchema(protoText: string): ProtoSchema {
         const closeIdx = findMatchingBrace(body, openIdx)
         if (closeIdx === -1) break
         const inner = body.slice(openIdx + 1, closeIdx)
-        for (const stmt of inner.split(';')) {
-          const fm = stmt
-            .trim()
-            .match(/^([.A-Za-z_][.A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)/)
+        let oCur = 0
+        while (oCur < inner.length) {
+          const semiIdx = findStatementSemicolon(inner, oCur)
+          if (semiIdx === -1) break
+          const stmt = inner.slice(oCur, semiIdx).trim()
+          oCur = semiIdx + 1
+          if (!stmt || /^(option|reserved|extensions|extend)\b/.test(stmt)) continue
+          const fm = stmt.match(/^([.A-Za-z_][.A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(\d+)/)
           if (fm && !FORBIDDEN_KEYS.has(fm[2])) {
             fields.push({
               name: fm[2],
@@ -367,7 +374,7 @@ export function parseProtoSchema(protoText: string): ProtoSchema {
 
     const msg: ProtoMessage = { name, fullName, fields }
     messages[fullName] = msg
-    if (!messages[name]) messages[name] = msg
+    if (!Object.prototype.hasOwnProperty.call(messages, name)) messages[name] = msg
   }
 
   const parseServiceBody = (name: string, body: string) => {
@@ -440,6 +447,11 @@ export function parseProtoSchema(protoText: string): ProtoSchema {
   return { syntax, pkg, services, messages, enums }
 }
 
+function ownRecordGet<T>(map: Record<string, T> | undefined, key: string): T | undefined {
+  if (!map || !key || FORBIDDEN_KEYS.has(key)) return undefined
+  return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined
+}
+
 function lookupMessage(
   schema: ProtoSchema,
   typeName: string,
@@ -448,25 +460,29 @@ function lookupMessage(
   const isAbsolute = typeName.startsWith('.')
   const clean = isAbsolute ? typeName.slice(1) : typeName
   if (isAbsolute) {
-    if (schema.messages[clean]) return schema.messages[clean]
+    const exact = ownRecordGet(schema.messages, clean)
+    if (exact) return exact
     const shortName = clean.split('.').pop() || clean
-    return schema.messages[shortName]
+    return ownRecordGet(schema.messages, shortName)
   }
   if (enclosingScope) {
     let scope = enclosingScope
     while (scope) {
       const candidate = `${scope}.${clean}`
-      if (schema.messages[candidate]) return schema.messages[candidate]
+      const found = ownRecordGet(schema.messages, candidate)
+      if (found) return found
       const dot = scope.lastIndexOf('.')
       scope = dot >= 0 ? scope.slice(0, dot) : ''
     }
   }
-  if (schema.pkg && schema.messages[`${schema.pkg}.${clean}`]) {
-    return schema.messages[`${schema.pkg}.${clean}`]
+  if (schema.pkg) {
+    const pkgFound = ownRecordGet(schema.messages, `${schema.pkg}.${clean}`)
+    if (pkgFound) return pkgFound
   }
-  if (schema.messages[clean]) return schema.messages[clean]
+  const direct = ownRecordGet(schema.messages, clean)
+  if (direct) return direct
   const shortName = clean.split('.').pop() || clean
-  return schema.messages[shortName]
+  return ownRecordGet(schema.messages, shortName)
 }
 
 function lookupEnum(
@@ -477,34 +493,44 @@ function lookupEnum(
   const isAbsolute = typeName.startsWith('.')
   const clean = isAbsolute ? typeName.slice(1) : typeName
   if (isAbsolute) {
-    if (schema.enums[clean]) return schema.enums[clean]
+    const exact = ownRecordGet(schema.enums, clean)
+    if (exact) return exact
     const shortName = clean.split('.').pop() || clean
-    return schema.enums[shortName]
+    return ownRecordGet(schema.enums, shortName)
   }
   if (enclosingScope) {
     let scope = enclosingScope
     while (scope) {
       const candidate = `${scope}.${clean}`
-      if (schema.enums[candidate]) return schema.enums[candidate]
+      const found = ownRecordGet(schema.enums, candidate)
+      if (found) return found
       const dot = scope.lastIndexOf('.')
       scope = dot >= 0 ? scope.slice(0, dot) : ''
     }
   }
-  if (schema.pkg && schema.enums[`${schema.pkg}.${clean}`]) {
-    return schema.enums[`${schema.pkg}.${clean}`]
+  if (schema.pkg) {
+    const pkgFound = ownRecordGet(schema.enums, `${schema.pkg}.${clean}`)
+    if (pkgFound) return pkgFound
   }
-  if (schema.enums[clean]) return schema.enums[clean]
+  const direct = ownRecordGet(schema.enums, clean)
+  if (direct) return direct
   const shortName = clean.split('.').pop() || clean
-  return schema.enums[shortName]
+  return ownRecordGet(schema.enums, shortName)
 }
 
 export function mergeProtoSchemas(schemas: ProtoSchema[]): ProtoSchema {
   if (!schemas || schemas.length === 0) {
-    return { syntax: 'proto3', pkg: '', services: [], messages: {}, enums: {} }
+    return {
+      syntax: 'proto3',
+      pkg: '',
+      services: [],
+      messages: Object.create(null),
+      enums: Object.create(null)
+    }
   }
   const primary = schemas[0]
-  const messages: Record<string, ProtoMessage> = {}
-  const enums: Record<string, ProtoEnum> = {}
+  const messages: Record<string, ProtoMessage> = Object.create(null)
+  const enums: Record<string, ProtoEnum> = Object.create(null)
   const services: ProtoService[] = []
   const seenServices = new Set<string>()
   const uniqueMessages: ProtoMessage[] = []
@@ -520,12 +546,14 @@ export function mergeProtoSchemas(schemas: ProtoSchema[]): ProtoSchema {
       }
     }
     for (const msg of Object.values(s.messages || {})) {
+      if (!msg || FORBIDDEN_KEYS.has(msg.name) || FORBIDDEN_KEYS.has(msg.fullName)) continue
       if (!seenMsgFull.has(msg.fullName)) {
         seenMsgFull.add(msg.fullName)
         uniqueMessages.push(msg)
       }
     }
     for (const en of Object.values(s.enums || {})) {
+      if (!en || FORBIDDEN_KEYS.has(en.name) || FORBIDDEN_KEYS.has(en.fullName)) continue
       if (!seenEnumFull.has(en.fullName)) {
         seenEnumFull.add(en.fullName)
         uniqueEnums.push(en)
@@ -536,11 +564,11 @@ export function mergeProtoSchemas(schemas: ProtoSchema[]): ProtoSchema {
   // Register fullNames first so short aliases never overwrite qualified types
   for (const msg of uniqueMessages) messages[msg.fullName] = msg
   for (const msg of uniqueMessages) {
-    if (!messages[msg.name]) messages[msg.name] = msg
+    if (!Object.prototype.hasOwnProperty.call(messages, msg.name)) messages[msg.name] = msg
   }
   for (const en of uniqueEnums) enums[en.fullName] = en
   for (const en of uniqueEnums) {
-    if (!enums[en.name]) enums[en.name] = en
+    if (!Object.prototype.hasOwnProperty.call(enums, en.name)) enums[en.name] = en
   }
 
   return {
@@ -1371,7 +1399,7 @@ function decodeEnumDescriptorProto(
   depth: number
 ): void {
   let name = ''
-  const valuesByName: Record<string, number> = {}
+  const valuesByName: Record<string, number> = Object.create(null)
   const namesByValue: Record<number, string> = {}
 
   walkRawWire(
@@ -1390,20 +1418,21 @@ function decodeEnumDescriptorProto(
           },
           depth + 1
         )
-        if (vName) {
+        if (vName && !FORBIDDEN_KEYS.has(vName)) {
           valuesByName[vName] = vNum
-          if (!(vNum in namesByValue)) namesByValue[vNum] = vName
+          if (!Object.prototype.hasOwnProperty.call(namesByValue, vNum)) namesByValue[vNum] = vName
         }
       }
     },
     depth
   )
 
-  if (!name) return
+  if (!name || FORBIDDEN_KEYS.has(name)) return
   const fullName = qualifyName(scope, name)
+  if (FORBIDDEN_KEYS.has(fullName)) return
   const en: ProtoEnum = { name, fullName, valuesByName, namesByValue }
   enums[fullName] = en
-  if (!enums[name]) enums[name] = en
+  if (!Object.prototype.hasOwnProperty.call(enums, name)) enums[name] = en
 }
 
 interface RawDescriptorField {
@@ -1490,8 +1519,9 @@ function decodeDescriptorProto(
     depth
   )
 
-  if (!name) return null
+  if (!name || FORBIDDEN_KEYS.has(name)) return null
   const fullName = qualifyName(scope, name)
+  if (FORBIDDEN_KEYS.has(fullName)) return null
 
   // Decode nested enums and messages first so map_entry synthetic messages can be resolved
   for (const eb of nestedEnumBuffers) {
@@ -1554,7 +1584,7 @@ function decodeDescriptorProto(
 
   const msg: ProtoMessage = { name, fullName, fields }
   messages[fullName] = msg
-  if (!messages[name]) messages[name] = msg
+  if (!Object.prototype.hasOwnProperty.call(messages, name)) messages[name] = msg
   return null
 }
 
@@ -1639,8 +1669,8 @@ export function decodeFileDescriptorProtoWithDeps(bytes: Uint8Array): {
     0
   )
 
-  const messages: Record<string, ProtoMessage> = {}
-  const enums: Record<string, ProtoEnum> = {}
+  const messages: Record<string, ProtoMessage> = Object.create(null)
+  const enums: Record<string, ProtoEnum> = Object.create(null)
   const services: ProtoService[] = []
 
   for (const eb of enumBuffers) decodeEnumDescriptorProto(eb, pkg, enums, 1)

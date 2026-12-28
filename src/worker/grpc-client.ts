@@ -225,7 +225,9 @@ function parsePayloadObject(payloadJson: string | undefined): Record<string, unk
   try {
     parsed = JSON.parse(trimmed)
   } catch (err) {
-    throw new Error(`Invalid request JSON: ${err instanceof Error ? err.message : String(err)}`)
+    throw new Error(`Invalid request JSON: ${err instanceof Error ? err.message : String(err)}`, {
+      cause: err
+    })
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('gRPC request payload must be a JSON object.')
@@ -609,9 +611,10 @@ export async function executeGrpcUnaryCall(options: GrpcCallOptions): Promise<Gr
   }
 
   const connectOpts: http2.SecureClientSessionOptions = loadTlsMaterial(parsedUrl, options)
+  const basePath = parsedUrl.pathname === '/' ? '' : parsedUrl.pathname.replace(/\/+$/, '')
   const reqHeaders: http2.OutgoingHttpHeaders = {
     ':method': 'POST',
-    ':path': method.fullPath,
+    ':path': `${basePath}${method.fullPath}`,
     'content-type': 'application/grpc',
     te: 'trailers',
     'grpc-accept-encoding': 'identity, gzip',
@@ -847,9 +850,10 @@ async function reflectViaVersion(
       : '/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo'
 
   const connectOpts: http2.SecureClientSessionOptions = loadTlsMaterial(parsedUrl, options)
+  const basePath = parsedUrl.pathname === '/' ? '' : parsedUrl.pathname.replace(/\/+$/, '')
   const reqHeaders: http2.OutgoingHttpHeaders = {
     ':method': 'POST',
-    ':path': rpcPath,
+    ':path': `${basePath}${rpcPath}`,
     'content-type': 'application/grpc',
     te: 'trailers',
     'grpc-accept-encoding': 'identity, gzip',
@@ -1232,9 +1236,10 @@ export class GrpcStreamManager {
     options: GrpcStreamOpenOptions
   ): { streamId: string; mode: GrpcStreamMode; fullPath: string } {
     const connectOpts: http2.SecureClientSessionOptions = loadTlsMaterial(parsedUrl, options)
+    const basePath = parsedUrl.pathname === '/' ? '' : parsedUrl.pathname.replace(/\/+$/, '')
     const reqHeaders: http2.OutgoingHttpHeaders = {
       ':method': 'POST',
-      ':path': method.fullPath,
+      ':path': `${basePath}${method.fullPath}`,
       'content-type': 'application/grpc',
       te: 'trailers',
       'grpc-accept-encoding': 'identity, gzip',
@@ -1415,11 +1420,21 @@ export class GrpcStreamManager {
               const payloadBuf = compressed
                 ? await gunzipBounded(f.payload, MAX_GRPC_STREAM_FRAME_BYTES)
                 : f.payload
-              const payloadJson = decodeProtoMessage(
+              const rawPayloadJson = decodeProtoMessage(
                 schema,
                 method.outputType,
                 new Uint8Array(payloadBuf)
               )
+              const serializedPayload = JSON.stringify(rawPayloadJson)
+              const serializedBytes = Buffer.byteLength(serializedPayload, 'utf8')
+              const payloadJson =
+                serializedBytes > 160 * 1024
+                  ? {
+                      _truncated: true,
+                      originalBytes: serializedBytes,
+                      preview: serializedPayload.slice(0, 8192)
+                    }
+                  : rawPayloadJson
               this.emit({
                 streamId,
                 kind: 'message',
@@ -1719,11 +1734,21 @@ export class GrpcStreamManager {
                   timestamp: Date.now()
                 })
               } else {
-                const payloadJson = decodeProtoMessage(
+                const rawPayloadJson = decodeProtoMessage(
                   schema,
                   method.outputType,
                   new Uint8Array(payloadBuf)
                 )
+                const serializedPayload = JSON.stringify(rawPayloadJson)
+                const serializedBytes = Buffer.byteLength(serializedPayload, 'utf8')
+                const payloadJson =
+                  serializedBytes > 160 * 1024
+                    ? {
+                        _truncated: true,
+                        originalBytes: serializedBytes,
+                        preview: serializedPayload.slice(0, 8192)
+                      }
+                    : rawPayloadJson
                 this.emit({
                   streamId,
                   kind: 'message',

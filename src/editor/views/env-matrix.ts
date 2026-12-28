@@ -8,7 +8,7 @@ import {
   debounce,
   nextUid,
   plural,
-  wireDialogLightDismissFallback
+  wireDeclarativeDialogClose
 } from '../../shared/ui-components'
 
 export interface EnvMatrixDialogOptions {
@@ -241,7 +241,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
 
   const dlg = document.createElement('dialog')
   dlg.className = 'env-matrix-dialog'
-  dlg.setAttribute('closedby', 'any')
+  dlg.setAttribute('closedby', 'closerequest')
   const titleId = nextUid('env-matrix-title')
   dlg.setAttribute('aria-labelledby', titleId)
 
@@ -274,7 +274,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
   closeTopBtn.className = 'sm ghost icon-btn'
   closeTopBtn.setAttribute('aria-label', 'Close Environment Matrix')
   closeTopBtn.append(createIcon('close', 14))
-  closeTopBtn.addEventListener('click', () => dlg.close('cancel'))
+  wireDeclarativeDialogClose(closeTopBtn, dlg)
 
   head.append(titleEl, filterInp, addVarBtn, closeTopBtn)
 
@@ -325,7 +325,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
   const cancelBtn = document.createElement('button')
   cancelBtn.type = 'button'
   cancelBtn.textContent = 'Close'
-  cancelBtn.addEventListener('click', () => dlg.close('cancel'))
+  wireDeclarativeDialogClose(cancelBtn, dlg)
 
   const saveBtn = document.createElement('button')
   saveBtn.type = 'button'
@@ -405,6 +405,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
   confirmAddBtn.addEventListener('click', commitAddNewVar)
   newValInp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
+      if (e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       commitAddNewVar()
     }
@@ -654,6 +655,7 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
             syncSaveBtn()
           })
           inp.addEventListener('keydown', (e) => {
+            if (e.isComposing || e.keyCode === 229) return
             if (e.key === 'Escape') {
               e.preventDefault()
               e.stopPropagation()
@@ -870,7 +872,6 @@ export function openEnvMatrixDialog(opts: EnvMatrixDialogOptions): void {
   }, 120)
   filterInp.addEventListener('input', debouncedFilter)
 
-  wireDialogLightDismissFallback(dlg)
   dlg.addEventListener('cancel', (e) => {
     const active = document.activeElement
     if (active instanceof HTMLInputElement && tableSlot.contains(active)) {

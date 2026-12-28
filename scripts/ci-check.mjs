@@ -1853,6 +1853,268 @@ addUnitCheck('round1-ui-pure-state', async () => {
   assert.ok(!hName.includes('CI_HN_KEY') && !hName.includes('CI_HN_TOK'))
 })
 
+addUnitCheck('bughunt-stage2-hardening', async () => {
+  // T3-01: checkPatternSafety blocks overlapping char classes & chained bounded quantifiers, allows disjoint
+  assert.ok(openapiValidator.checkPatternSafety('^[a-z]+[a-z0-9]+[a-z_]+[a-zA-Z]+$') !== null)
+  assert.ok(openapiValidator.checkPatternSafety('^a{0,1000}a{0,1000}a{0,1000}$') !== null)
+  assert.equal(openapiValidator.checkPatternSafety('^[a-z]+[0-9]+$'), null)
+
+  // T3-02: parseExpectRule O(n) safety on newline + exact operator parsing
+  const tExp0 = performance.now()
+  httpParser.parseExpectRule('json ' + 'a'.repeat(40) + ' x\ny')
+  assert.ok(performance.now() - tExp0 < 50, 'parseExpectRule must stay linear on non-matching input')
+  assert.equal(httpParser.parseExpectRule('json $.n <= 5').operator, '<=')
+  assert.equal(httpParser.parseExpectRule('json $.s == "ok"').expected, 'ok')
+
+  // T3-03: encodePreservingTemplates / parseQueryParams O(n) on unclosed '{{'
+  const tTpl0 = performance.now()
+  httpParser.encodePreservingTemplates('{{'.repeat(20000))
+  httpParser.parseQueryParams('http://a.test/?k=' + '{{'.repeat(20000))
+  assert.ok(performance.now() - tTpl0 < 150, 'template encoding/decoding must stay linear')
+
+  // T3-04: redactTextSecrets O(n) on repeated auth keywords without lookahead backtracking
+  const tRed0 = performance.now()
+  redaction.redactTextSecrets('Digest '.repeat(10000) + '=')
+  redaction.redactTextSecrets('OAuth '.repeat(10000) + '=')
+  redaction.redactTextSecrets('AWS4-HMAC-SHA256 '.repeat(8000) + '=')
+  assert.ok(performance.now() - tRed0 < 150, 'redactTextSecrets must stay linear')
+  assert.ok(redaction.redactTextSecrets('Digest username="ada", response="abc"').includes('[REDACTED]'))
+
+  // T3-05: dataset-runner extractTemplateVars recursion depth cap
+  const nestedTpl = '{{$a '.repeat(2000) + 'x' + '}}'.repeat(2000)
+  const dag = datasetRunner.buildRequestDependencyGraph({
+    preamble: [],
+    variables: [],
+    requests: [{ id: 'r1', name: 'N', method: 'GET', url: nestedTpl, headers: [], body: '', auth: { type: 'none' }, expects: [], comments: [] }]
+  })
+  assert.equal(dag.length, 1)
+
+  // T3-06 & T3-16: proto-parser null-prototype maps + oneof option skip
+  const protoSec = protoParser.parseProtoSchema(
+    'syntax = "proto3"; message __proto__ { string x = 1; } message A { oneof u { option foo = 99; string ok = 1; } toString bad = 2; }'
+  )
+  assert.equal(Object.getPrototypeOf(protoSec.messages), null)
+  assert.deepEqual(protoParser.buildSampleProtoPayload(protoSec, 'toString'), {})
+  assert.throws(() => protoParser.encodeProtoMessage(protoSec, 'constructor', {}), /Unknown Protobuf message/)
+  assert.equal(protoSec.messages.A.fields.some((f) => f.type === 'option'), false)
+
+  // T3-07 & T3-14: codegen U+2028/U+2029 escaping & unresolved {{baseUrl}} URL preservation
+  const jsSnip = codegen.generateCodeSnippet('fetch', {
+    id: 'c1',
+    name: 'U',
+    method: 'PUT',
+    url: '{{baseUrl}}/v1/orders',
+    headers: [],
+    body: '',
+    bodyKind: 'binary',
+    binaryFilePath: './f.bin\u2028BAD()',
+    auth: { type: 'none' },
+    expects: [],
+    comments: []
+  })
+  assert.ok(!jsSnip.includes('\u2028') && !jsSnip.includes('http://{{baseUrl}}'))
+
+  // T3-08: linear multi-placeholder route/OpenAPI matching
+  const tSeg0 = performance.now()
+  openapiValidator.matchRouteSourceForRequest(
+    [{ method: 'GET', path: '/{a}x{b}x{c}x{d}x{e}x{f}x{g}y', file: 'r.ts', line: 1, framework: 'express' }],
+    'GET',
+    'http://a.test/' + 'ax'.repeat(60)
+  )
+  assert.ok(performance.now() - tSeg0 < 50)
+
+  // T3-09: malformed JSON field types in Postman / OpenAPI / HAR importers
+  assert.doesNotThrow(() =>
+    importers.importPostmanCollection(
+      JSON.stringify({
+        variable: { notAnArray: true },
+        item: [{ name: 'X', request: { method: 'POST', url: { raw: 123 }, header: [{ key: 42, value: 9 }], body: { mode: 'urlencoded', urlencoded: [{ key: 7, value: 8 }] } } }]
+      })
+    )
+  )
+  assert.doesNotThrow(() =>
+    importers.importOpenApiSpec(JSON.stringify({ openapi: '3.0.0', servers: [{ url: 123 }], paths: { '/a': { get: { responses: { '200': { description: 'ok' } } } } } }))
+  )
+  assert.doesNotThrow(() =>
+    importers.importHarArchive(JSON.stringify({ log: { entries: [{ _resourceType: 123, request: { method: 456, url: 'https://a.test/x', headers: [] }, response: { content: { mimeType: 789 } } }] } }))
+  )
+
+  // T3-10 & T3-11: multipart collision-free boundary & apikey query upsert
+  const mpDoc = {
+    preamble: [],
+    variables: [],
+    requests: [{
+      id: 'm1', name: 'MP', method: 'POST', url: 'http://a.test/up?api_key=old',
+      headers: [{ key: 'Content-Type', value: 'multipart/form-data; boundary=MyCustomBound', enabled: true }],
+      body: '', bodyKind: 'multipart',
+      formFields: [{ key: 'note', value: 'before\n------ApiStudioFormBoundary\nafter', kind: 'text', enabled: true }],
+      auth: { type: 'apikey', in: 'query', key: 'api_key', value: 'fresh_key' },
+      expects: [], comments: []
+    }]
+  }
+  const mpReparsed = httpParser.parseHttpDocument(httpParser.serializeHttpDocument(mpDoc))
+  assert.equal(mpReparsed.requests[0].formFields[0].value, 'before\n------ApiStudioFormBoundary\nafter')
+  assert.equal(mpReparsed.requests[0].auth.type, 'apikey')
+  assert.equal(mpReparsed.requests[0].auth.value, 'fresh_key')
+
+  // T3-12 & T3-13 & T3-18: 3-way mergeHttpDocuments, mergeGraphqlDocuments & empty GraphQL auth round-trip
+  const hBase = httpParser.parseHttpDocument('# Base\n@env = prod\n# @var-disabled env = staging\n\n### First\nGET https://a.test/1\n\n### Second\nGET https://a.test/2\n')
+  const hOut = httpParser.parseHttpDocument('# Out\n@env = prod\n# @var-disabled env = staging\n@added = 1\n\n### First\nGET https://a.test/1\n\n### Second\nGET https://a.test/2\n')
+  const hMine = httpParser.parseHttpDocument('# Mine\n@env = prod-v2\n# @var-disabled env = staging\n\n### Second\nGET https://a.test/2\n\n### First\nGET https://a.test/1\n')
+  const hMerged = httpParser.mergeHttpDocuments(hBase, hOut, hMine)
+  assert.equal(hMerged.preamble[0], '# Mine')
+  assert.equal(hMerged.variables.find((v) => v.enabled && v.key === 'env')?.value, 'prod-v2')
+  assert.equal(hMerged.requests[0].name, 'Second')
+
+  const gBase = gqlSync.parseGraphqlDocument('# @endpoint https://g.test\n# @header X-A: 1\n\nquery Q { a }\n')
+  const gOut = gqlSync.parseGraphqlDocument('# @endpoint https://g.test\n# @header X-New: out\n\nquery Q { a }\n')
+  const gMine = gqlSync.parseGraphqlDocument('# @endpoint https://g.test\n# @header X-A: mine-edit\n# @header X-New: mine\n\nquery Q { a }\n')
+  const gMerged = gqlSync.mergeGraphqlDocuments(gBase, gOut, gMine)
+  assert.equal(gMerged.headers.find((h) => h.key === 'X-A')?.value, 'mine-edit')
+  assert.equal(gMerged.headers.find((h) => h.key === 'X-New')?.value, 'mine')
+  const gEmptyAuth = gqlSync.parseGraphqlDocument(
+    gqlSync.serializeGraphqlDocument({ endpoint: 'https://g.test', headers: [], auth: { type: 'bearer', token: '' }, variables: '{}', query: 'query { a }' })
+  )
+  assert.equal(gEmptyAuth.auth?.type, 'bearer')
+
+  // T3-15: yaml-parser indented '---' inside block scalar & lone quote scalars
+  const yamlMod = await import('../src/shared/yaml-parser.ts')
+  const yRes = yamlMod.parseSimpleYaml('desc: |\n  line 1\n  ---\n  line 2\na: "\nb: \'\n')
+  assert.ok(String(yRes.desc).includes('line 2'))
+  assert.equal(yRes.a, '"')
+  assert.equal(yRes.b, "'")
+
+  // T3-17: ci-export resolves embedded {{var}} templates in # @expect
+  const ciPartial = ciExport.generateCiTestScript(
+    httpParser.parseHttpDocument('### Check\n# @expect contains "id":"{{capturedId}}"\nGET https://a.test/x\n'),
+    [],
+    {}
+  )
+  assert.ok(ciPartial.includes("resolveTemplate(exp.expected || '')"))
+
+  // T1-05 & T1-06: Webhook status < 256 KiB and CookieJar value size cap
+  const whSize = new WebhookCatcherServer(() => undefined, () => undefined)
+  whSize.updateReply(200, 'application/json', 'x'.repeat(300_000))
+  whSize.setMockRoutes([{ id: 'm1', enabled: true, method: 'GET', pathPattern: '/big', status: 200, delayMs: 0, contentType: 'text/plain', body: 'y'.repeat(300_000) }])
+  assert.ok(Buffer.byteLength(JSON.stringify(whSize.getStatus()), 'utf8') < 256 * 1024)
+  assert.equal(whSize.getRawMockRoutes()[0].body.length, 300_000)
+  const jarCap = new CookieJar()
+  jarCap.setCookie({ domain: 'api.test', path: '/', name: 'big', value: 'z'.repeat(20_000), secure: false, httpOnly: false, hostOnly: true })
+  assert.ok(Buffer.byteLength(jarCap.list()[0].value, 'utf8') <= 8192)
+})
+
+addUnitCheck('pony-round2-hardening', () => {
+  // G1-5: mapOutsideTemplates preserves {{var}} after an unclosed {{ JSON prefix
+  const encodedAfterUnclosed = httpParser.encodePreservingTemplates('{{"a":1},"u":"{{user}}"}')
+  assert.ok(encodedAfterUnclosed.includes('{{user}}'), `Expected {{user}} preserved, got ${encodedAfterUnclosed}`)
+
+  // G1-6: pickMultipartBoundary rejects whitespace/;/, boundaries and uses collision-safe _1 suffix
+  const badBoundDoc = {
+    preamble: [],
+    variables: [],
+    requests: [{
+      id: 'mb1', name: 'BadBound', method: 'POST', url: 'https://a.test/up',
+      headers: [{ key: 'Content-Type', value: 'multipart/form-data; boundary="has space;evil"', enabled: true }],
+      body: '', bodyKind: 'multipart',
+      formFields: [{ key: 'a', value: '------ApiStudioFormBoundary', kind: 'text', enabled: true }],
+      auth: { type: 'none' }, expects: [], comments: []
+    }]
+  }
+  const serializedMb = httpParser.serializeHttpDocument(badBoundDoc)
+  const ctLine = serializedMb.split('\n').find((l) => /^Content-Type:/i.test(l)) || ''
+  assert.ok(!ctLine.includes('has space'), `Invalid multipart boundary must be replaced: ${ctLine}`)
+  assert.ok(ctLine.includes('boundary=----ApiStudioFormBoundary_1'), `Expected collision suffix _1 in ${ctLine}`)
+  const reparsedMb = httpParser.parseHttpDocument(serializedMb)
+  assert.equal(reparsedMb.requests[0].formFields[0].value, '------ApiStudioFormBoundary')
+
+  // G1-7: mergeHttpDocuments does NOT resurrect an externally deleted request when local inserts at top
+  const delBase = httpParser.parseHttpDocument('### A\nGET https://a.test/a\n\n### B\nGET https://a.test/b\n')
+  const delOut = httpParser.parseHttpDocument('### B\nGET https://a.test/b\n')
+  const delMine = httpParser.parseHttpDocument('### Z\nGET https://a.test/z\n\n### A\nGET https://a.test/a\n\n### B\nGET https://a.test/b\n')
+  const delMerged = httpParser.mergeHttpDocuments(delBase, delOut, delMine)
+  assert.deepEqual(delMerged.requests.map((r) => r.name), ['B', 'Z'])
+
+  // G1-8: checkPatternSafety escape control masks, hex/unicode/property escapes, variable {m,n} counting, and quantified-group routing
+  assert.ok(openapiValidator.checkPatternSafety('^\\s+\\t+\\s+\\t+x$') !== null)
+  assert.equal(openapiValidator.checkPatternSafety('^t+\\t+$'), null)
+  assert.ok(openapiValidator.checkPatternSafety('^(a){0,1000}(a){0,1000}$') !== null)
+  assert.ok(openapiValidator.checkPatternSafety('^(a)+(?:a)+$') !== null)
+  assert.ok(openapiValidator.checkPatternSafety('^' + 'a{1,2}'.repeat(30) + '$') !== null)
+  assert.ok(openapiValidator.checkPatternSafety('^\\x61+a+\\x61+a+b$') !== null)
+  assert.ok(openapiValidator.checkPatternSafety('^\\u0061+a+\\u0061+a+b$') !== null)
+  assert.ok(openapiValidator.checkPatternSafety('^\\u{61}+a+\\u{61}+a+b$') !== null)
+
+  // G1-9: Postman importer falls back to structured URL when url.raw === ""
+  const pmEmptyRaw = importers.importPostmanCollection(
+    JSON.stringify({
+      item: [{
+        name: 'StructUrl',
+        request: {
+          method: 'GET',
+          url: { raw: '', protocol: 'https', host: ['api', 'example', 'com'], path: ['v1', 'orders'] }
+        }
+      }]
+    })
+  )
+  assert.equal(pmEmptyRaw.requests[0].url, 'https://api.example.com/v1/orders')
+
+  // G1-10: decodeFileDescriptorProtoWithDeps uses null-prototype valuesByName and ignores __proto__ enum names
+  const encV = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) { out.push(Number((v & 0x7fn) | 0x80n)); v >>= 7n }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const fldB = (fn, b) => Buffer.concat([encV((fn << 3) | 2), encV(b.length), b])
+  const fldS = (fn, s) => fldB(fn, Buffer.from(s, 'utf8'))
+  const fldI = (fn, val) => Buffer.concat([encV((fn << 3) | 0), encV(val)])
+  const evilEnum = Buffer.concat([
+    fldS(1, 'DangerEnum'),
+    fldB(2, Buffer.concat([fldS(1, '__proto__'), fldI(2, 0)])),
+    fldB(2, Buffer.concat([fldS(1, 'SAFE_VAL'), fldI(2, 1)]))
+  ])
+  const fdpEvil = Buffer.concat([fldS(1, 'e.proto'), fldS(2, 'sec'), fldB(5, evilEnum)])
+  const decodedEvil = protoParser.decodeFileDescriptorProtoWithDeps(new Uint8Array(fdpEvil))
+  const en = decodedEvil.schema.enums['sec.DangerEnum']
+  assert.equal(Object.getPrototypeOf(en.valuesByName), null)
+  assert.equal(en.valuesByName['__proto__'], undefined)
+  assert.equal(en.valuesByName.SAFE_VAL, 1)
+
+  // G1-12: CookieJar UTF-8 boundary-safe 8192-byte cap (no U+FFFD split, enforced in load() & setCookie())
+  const jarUtf8 = new CookieJar()
+  const boundaryVal = 'a'.repeat(8191) + '€'
+  jarUtf8.setCookie({ domain: 'u.test', path: '/', name: 'c', value: boundaryVal, secure: false, httpOnly: false, hostOnly: true })
+  const savedUtf8 = jarUtf8.list()[0].value
+  assert.ok(Buffer.byteLength(savedUtf8, 'utf8') <= 8192)
+  assert.ok(!savedUtf8.includes('\uFFFD'))
+  assert.equal(savedUtf8.length, 8191)
+  jarUtf8.load([{ domain: 'u.test', path: '/', name: 'loaded', value: 'b'.repeat(8191) + '€', secure: false, httpOnly: false, hostOnly: true }])
+  const loadedUtf8 = jarUtf8.list()[0].value
+  assert.ok(Buffer.byteLength(loadedUtf8, 'utf8') <= 8192)
+  assert.ok(!loadedUtf8.includes('\uFFFD'))
+
+  // G1-15: phpStringLiteral escapes U+2028 / U+2029 without raw line terminators or unescaped \u in single quotes
+  const phpSnip = codegen.generateCodeSnippet('php', {
+    id: 'p1', name: 'PHP', method: 'POST', url: 'https://api.test/x',
+    headers: [{ key: 'X-Note', value: 'a\u2028b\u2029c', enabled: true }],
+    body: '{"k":"v\u2028w"}', bodyKind: 'raw', auth: { type: 'none' }, expects: [], comments: []
+  })
+  assert.ok(!phpSnip.includes('\u2028') && !phpSnip.includes('\u2029'))
+  assert.ok(phpSnip.includes('\\u{2028}') && phpSnip.includes('\\u{2029}'))
+
+  // G1-16: matchInlineParamSegment requires >= 2 chars for consecutive /{a}{b} parameters
+  const oaSpec = JSON.stringify({
+    openapi: '3.0.3',
+    info: { title: 'P', version: '1.0' },
+    paths: { '/{a}{b}': { get: { responses: { '200': { description: 'ok' } } } } }
+  })
+  const oneChar = openapiValidator.validateResponseAgainstOpenApi(oaSpec, 'GET', 'https://api.test/x', 200, '{}')
+  const twoChars = openapiValidator.validateResponseAgainstOpenApi(oaSpec, 'GET', 'https://api.test/xy', 200, '{}')
+  assert.equal(oneChar.matched, false)
+  assert.equal(twoChars.matched, true)
+})
+
 // Future Milestone A/B/C pure-Node unit & security sub-checks can be added above via addUnitCheck(name, fn)
 const passedUnits = await runRegisteredUnitChecks()
 console.log(`PASS 4/5 CORE_UNITS (${passedUnits.length} checks: ${passedUnits.join(', ')})`)

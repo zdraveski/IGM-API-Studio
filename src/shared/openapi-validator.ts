@@ -543,24 +543,67 @@ function escapeRegExpLiteral(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
+function matchInlineParamSegment(
+  tplSeg: string,
+  actualSeg: string,
+  paramSplitter: RegExp,
+  isParamPart: (part: string) => boolean
+): boolean {
+  if (!actualSeg || actualSeg.includes('/')) return false
+  const rawParts = tplSeg.split(paramSplitter).filter((p) => p.length > 0)
+  // Collapse consecutive params into one param slot while tracking minimum required characters
+  const parts: { isParam: boolean; text: string; minChars: number }[] = []
+  for (const part of rawParts) {
+    const isParam = isParamPart(part)
+    if (isParam && parts.length > 0 && parts[parts.length - 1].isParam) {
+      parts[parts.length - 1].minChars += 1
+      continue
+    }
+    parts.push({ isParam, text: part, minChars: isParam ? 1 : part.length })
+  }
+  if (parts.length === 0) return actualSeg === ''
+  if (parts.length === 1) {
+    return parts[0].isParam ? actualSeg.length >= parts[0].minChars : actualSeg === parts[0].text
+  }
+
+  let cursor = 0
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i]
+    if (!p.isParam) {
+      if (i === 0) {
+        if (!actualSeg.startsWith(p.text)) return false
+        cursor = p.text.length
+      } else if (i === parts.length - 1) {
+        if (!actualSeg.endsWith(p.text)) return false
+        // Preceding param(s) must match at least their minimum characters
+        return actualSeg.length - p.text.length >= cursor
+      } else {
+        const found = actualSeg.indexOf(p.text, cursor)
+        if (found === -1) return false
+        cursor = found + p.text.length
+      }
+    } else {
+      // Each collapsed parameter slot must consume at least 1 character per original parameter
+      cursor += p.minChars
+      if (cursor > actualSeg.length) return false
+    }
+  }
+  return cursor <= actualSeg.length
+}
+
 function matchOpenApiSegment(tplSeg: string, actualSeg: string): number {
   if (tplSeg === actualSeg) return 10
   if (/^\{[^}]+\}$/.test(tplSeg)) {
     return actualSeg.length > 0 ? 1 : -1
   }
   if (tplSeg.includes('{') && tplSeg.includes('}')) {
-    const parts = tplSeg.split(/(\{[^}]+\})/g)
-    let reStr = '^'
-    for (const part of parts) {
-      if (!part) continue
-      if (/^\{[^}]+\}$/.test(part)) {
-        reStr += '[^/]+'
-      } else {
-        reStr += escapeRegExpLiteral(part)
-      }
+    if (
+      matchInlineParamSegment(tplSeg, actualSeg, /(\{[^}]+\})/g, (part) =>
+        /^\{[^}]+\}$/.test(part)
+      )
+    ) {
+      return 5
     }
-    reStr += '$'
-    if (new RegExp(reStr).test(actualSeg)) return 5
   }
   return -1
 }
@@ -685,6 +728,7 @@ function validateStringFormat(format: string, value: string): boolean {
 interface QuantifierToken {
   endIndex: number
   isRepeatable: boolean
+  isVariableRepeat: boolean
   isOptional: boolean
   isUnbounded: boolean
   tooLarge: boolean
@@ -697,6 +741,7 @@ function readQuantifierAt(pattern: string, start: number): QuantifierToken | nul
     return {
       endIndex: start + 1 + lazy,
       isRepeatable: true,
+      isVariableRepeat: true,
       isOptional: ch === '*',
       isUnbounded: true,
       tooLarge: false
@@ -707,6 +752,7 @@ function readQuantifierAt(pattern: string, start: number): QuantifierToken | nul
     return {
       endIndex: start + 1 + lazy,
       isRepeatable: false,
+      isVariableRepeat: false,
       isOptional: true,
       isUnbounded: false,
       tooLarge: false
@@ -720,9 +766,11 @@ function readQuantifierAt(pattern: string, start: number): QuantifierToken | nul
     const max = hasComma ? (m[2] === '' ? Infinity : Number(m[2])) : min
     const tooLarge = min > MAX_QUANTIFIER_BOUND || (Number.isFinite(max) && max > MAX_QUANTIFIER_BOUND)
     const isRepeatable = max > 1
+    const isVariableRepeat = max === Infinity || (Number.isFinite(max) && max > min)
     return {
       endIndex: start + m[0].length,
       isRepeatable,
+      isVariableRepeat,
       isOptional: !isRepeatable && min < max,
       isUnbounded: max === Infinity,
       tooLarge
@@ -767,6 +815,196 @@ function isWildcardAtom(token: string): boolean {
   )
 }
 
+function atomAsciiCharMask(token: string): Uint8Array | null {
+  const mask = new Uint8Array(128)
+  const markWord = (val: number) => {
+    for (let c = 48; c <= 57; c++) mask[c] = val
+    for (let c = 65; c <= 90; c++) mask[c] = val
+    for (let c = 97; c <= 122; c++) mask[c] = val
+    mask[95] = val
+  }
+  const markDigit = (val: number) => {
+    for (let c = 48; c <= 57; c++) mask[c] = val
+  }
+  const markSpace = (val: number) => {
+    mask[9] = val
+    mask[10] = val
+    mask[11] = val
+    mask[12] = val
+    mask[13] = val
+    mask[32] = val
+  }
+  if (token === '.') {
+    mask.fill(1)
+    mask[10] = 0
+    mask[13] = 0
+    return mask
+  }
+  if (token.startsWith('\\') && token.length === 2) {
+    const esc = token[1]
+    if (esc === 'd') {
+      markDigit(1)
+      return mask
+    }
+    if (esc === 'D') {
+      mask.fill(1)
+      markDigit(0)
+      return mask
+    }
+    if (esc === 'w') {
+      markWord(1)
+      return mask
+    }
+    if (esc === 'W') {
+      mask.fill(1)
+      markWord(0)
+      return mask
+    }
+    if (esc === 's') {
+      markSpace(1)
+      return mask
+    }
+    if (esc === 'S') {
+      mask.fill(1)
+      markSpace(0)
+      return mask
+    }
+    if (
+      esc === 'p' ||
+      esc === 'P' ||
+      esc === 'x' ||
+      esc === 'u' ||
+      esc === 'c' ||
+      esc === 'b' ||
+      esc === 'B' ||
+      esc === 'k'
+    ) {
+      return null
+    }
+    const code =
+      esc === 't'
+        ? 9
+        : esc === 'n'
+          ? 10
+          : esc === 'v'
+            ? 11
+            : esc === 'f'
+              ? 12
+              : esc === 'r'
+                ? 13
+                : esc === '0'
+                  ? 0
+                  : esc.charCodeAt(0)
+    if (code < 128) {
+      mask[code] = 1
+      return mask
+    }
+    return null
+  }
+  if (token.startsWith('[') && token.endsWith(']')) {
+    const inner = token.slice(1, -1)
+    const negated = inner.startsWith('^')
+    let idx = negated ? 1 : 0
+    let prevCode: number | null = null
+    while (idx < inner.length) {
+      const ch = inner[idx]
+      if (ch === '\\' && idx + 1 < inner.length) {
+        const nxt = inner[idx + 1]
+        idx += 2
+        if (nxt === 'd') {
+          markDigit(1)
+          prevCode = null
+          continue
+        }
+        if (
+          nxt === 'D' ||
+          nxt === 'W' ||
+          nxt === 'S' ||
+          nxt === 'p' ||
+          nxt === 'P' ||
+          nxt === 'x' ||
+          nxt === 'u' ||
+          nxt === 'c' ||
+          nxt === 'b' ||
+          nxt === 'B' ||
+          nxt === 'k'
+        ) {
+          return null
+        }
+        if (nxt === 'w') {
+          markWord(1)
+          prevCode = null
+          continue
+        }
+        if (nxt === 's') {
+          markSpace(1)
+          prevCode = null
+          continue
+        }
+        const c =
+          nxt === 't'
+            ? 9
+            : nxt === 'n'
+              ? 10
+              : nxt === 'v'
+                ? 11
+                : nxt === 'f'
+                  ? 12
+                  : nxt === 'r'
+                    ? 13
+                    : nxt === '0'
+                      ? 0
+                      : nxt.charCodeAt(0)
+        if (c < 128) {
+          mask[c] = 1
+          prevCode = c
+        } else {
+          return null
+        }
+        continue
+      }
+      if (ch === '-' && prevCode !== null && idx + 1 < inner.length) {
+        const endChar = inner[idx + 1]
+        if (endChar === '\\') return null
+        const endCode = endChar.charCodeAt(0)
+        if (endCode >= 128 || endCode < prevCode) return null
+        for (let c = prevCode; c <= endCode; c++) mask[c] = 1
+        prevCode = null
+        idx += 2
+        continue
+      }
+      const code = ch.charCodeAt(0)
+      if (code >= 128) return null
+      mask[code] = 1
+      prevCode = code
+      idx += 1
+    }
+    if (negated) {
+      for (let c = 0; c < 128; c++) mask[c] = mask[c] ? 0 : 1
+    }
+    return mask
+  }
+  if (token.length === 1) {
+    const code = token.charCodeAt(0)
+    if (code < 128) {
+      mask[code] = 1
+      return mask
+    }
+  }
+  return null
+}
+
+function atomsMayOverlap(a: string, b: string): boolean {
+  if (a === b) return true
+  const ma = atomAsciiCharMask(a)
+  const mb = atomAsciiCharMask(b)
+  if (!ma || !mb) return true
+  for (let c = 0; c < 128; c++) {
+    if (ma[c] && mb[c]) return true
+  }
+  return false
+}
+
 /**
  * Static ReDoS safety analyzer for JSON Schema / OpenAPI `pattern` regexes.
  * Rejects patterns longer than 200 chars, backreferences, nested quantifiers
@@ -790,6 +1028,7 @@ export function checkPatternSafety(pattern: string): string | null {
     hasNestedGroup: boolean
     branches: string[]
     currentBranchStart: number
+    prevUnboundedBeforeGroup: string | null
   }
 
   const stack: GroupFrame[] = []
@@ -806,19 +1045,19 @@ export function checkPatternSafety(pattern: string): string | null {
     } else if (q.isOptional) {
       for (const frame of stack) frame.optionalCount += 1
     }
-    if (q.isUnbounded) {
+    if (q.isVariableRepeat) {
       totalUnboundedCount += 1
       if (totalUnboundedCount > MAX_UNBOUNDED_QUANTIFIERS) {
-        return `Pattern exceeds safe limit of ${MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers (ReDoS risk).`
+        return `Pattern exceeds safe limit of ${MAX_UNBOUNDED_QUANTIFIERS} variable-length quantifiers (ReDoS risk).`
       }
       if (isWildcardAtom(atomToken)) {
         totalUnboundedWildcards += 1
         if (totalUnboundedWildcards > 1) {
-          return 'Multiple unbounded wildcard quantifiers (ReDoS risk) are rejected.'
+          return 'Multiple variable-length wildcard quantifiers (ReDoS risk) are rejected.'
         }
       }
-      if (prevUnboundedToken !== null && prevUnboundedToken === atomToken) {
-        return 'Adjacent identical unbounded quantifiers are rejected for ReDoS safety.'
+      if (prevUnboundedToken !== null && atomsMayOverlap(prevUnboundedToken, atomToken)) {
+        return 'Adjacent overlapping variable-length quantifiers are rejected for ReDoS safety.'
       }
       prevUnboundedToken = atomToken
     } else {
@@ -838,6 +1077,23 @@ export function checkPatternSafety(pattern: string): string | null {
       }
       const token = `\\${next}`
       i += 1
+      if (!inCharClass) {
+        if (next === 'x' && /^[0-9a-fA-F]{2}/.test(pattern.slice(i + 1, i + 3))) {
+          i += 2
+        } else if (next === 'u') {
+          const braceMatch = pattern.slice(i + 1).match(/^\{[0-9a-fA-F]+\}/)
+          if (braceMatch) {
+            i += braceMatch[0].length
+          } else if (/^[0-9a-fA-F]{4}/.test(pattern.slice(i + 1, i + 5))) {
+            i += 4
+          }
+        } else if (next === 'p' || next === 'P') {
+          const propMatch = pattern.slice(i + 1).match(/^\{[^}]+\}/)
+          if (propMatch) i += propMatch[0].length
+        } else if (next === 'c' && /^[A-Za-z]/.test(pattern[i + 1] || '')) {
+          i += 1
+        }
+      }
       const q = !inCharClass ? readQuantifierAt(pattern, i + 1) : null
       if (q) {
         const err = applyQuantifier(q, token)
@@ -872,6 +1128,7 @@ export function checkPatternSafety(pattern: string): string | null {
     }
 
     if (ch === '(') {
+      const prevBeforeGroup = prevUnboundedToken
       prevUnboundedToken = null
       for (const ancestor of stack) ancestor.hasNestedGroup = true
       let bodyStart = i + 1
@@ -908,7 +1165,8 @@ export function checkPatternSafety(pattern: string): string | null {
         hasAlternation: false,
         hasNestedGroup: false,
         branches: [],
-        currentBranchStart: bodyStart
+        currentBranchStart: bodyStart,
+        prevUnboundedBeforeGroup: prevBeforeGroup
       })
       i = nextCursor
       continue
@@ -956,23 +1214,11 @@ export function checkPatternSafety(pattern: string): string | null {
               }
             }
           }
-          for (const ancestor of stack) ancestor.hasQuantifier = true
-        } else if (q.isOptional) {
-          for (const ancestor of stack) ancestor.optionalCount += 1
         }
         const token = frame ? pattern.slice(frame.startIdx, i + 1) : '()'
-        if (q.isUnbounded) {
-          totalUnboundedCount += 1
-          if (totalUnboundedCount > MAX_UNBOUNDED_QUANTIFIERS) {
-            return `Pattern exceeds safe limit of ${MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers (ReDoS risk).`
-          }
-          if (prevUnboundedToken !== null && prevUnboundedToken === token) {
-            return 'Adjacent identical unbounded quantifiers are rejected for ReDoS safety.'
-          }
-          prevUnboundedToken = token
-        } else {
-          prevUnboundedToken = null
-        }
+        prevUnboundedToken = frame ? frame.prevUnboundedBeforeGroup : null
+        const err = applyQuantifier(q, token)
+        if (err) return err
         i = q.endIndex - 1
       } else {
         prevUnboundedToken = null
@@ -1811,21 +2057,17 @@ function matchRoutePatternSegments(routeSegs: string[], reqSegs: string[]): numb
     } else if (rSeg.toLowerCase() === qSeg.toLowerCase()) {
       score += 8
     } else if (/\{[^}]+\}|\[[^\]]+\]|:[A-Za-z_][A-Za-z0-9_-]*/.test(rSeg)) {
-      // Partial inline param segment like `{id}.json` or `item-:id`
-      const reStr =
-        '^' +
-        rSeg
-          .split(/(\{\{[^}]+\}\}|\{[^}]+\}|\[[^\]]+\]|:[A-Za-z_][A-Za-z0-9_-]*)/g)
-          .map((part) =>
-            !part
-              ? ''
-              : PARAM_SEG_RE.test(part)
-                ? '[^/]+'
-                : escapeRegExpLiteral(part)
-          )
-          .join('') +
-        '$'
-      if (!new RegExp(reStr).test(qSeg)) return -1
+      // Partial inline param segment like `{id}.json` or `item-:id` (linear-time, ReDoS-safe)
+      if (
+        !matchInlineParamSegment(
+          rSeg,
+          qSeg,
+          /(\{\{[^}]+\}\}|\{[^}]+\}|\[[^\]]+\]|:[A-Za-z_][A-Za-z0-9_-]*)/g,
+          (part) => PARAM_SEG_RE.test(part)
+        )
+      ) {
+        return -1
+      }
       score += 5
     } else {
       return -1

@@ -6,14 +6,14 @@
 
 **Every release, protocol milestone, UI craft upgrade, and security hardening shipped in [API Studio for Orca](./README.md).**
 
-[![Latest Release](https://img.shields.io/badge/latest-v2.0.1-0ea5e9?style=flat-square)](https://github.com/zdraveski/IGM-API-Studio/releases/tag/v2.0.1)
+[![Latest Release](https://img.shields.io/badge/latest-v2.0.2-0ea5e9?style=flat-square)](https://github.com/zdraveski/IGM-API-Studio/releases/tag/v2.0.2)
 [![Keep a Changelog](https://img.shields.io/badge/changelog-Keep%20a%20Changelog%201.1.0-6366f1?style=flat-square)](https://keepachangelog.com/en/1.1.0/)
 [![Semantic Versioning](https://img.shields.io/badge/semver-2.0.0-8b5cf6?style=flat-square)](https://semver.org/spec/v2.0.0.html)
 [![Zero Runtime Deps](https://img.shields.io/badge/runtime%20deps-0%20npm%20packages-10b981?style=flat-square)](./CONTRIBUTING.md)
-[![Tests](https://img.shields.io/badge/tests-84%2F84%20passing-10b981?style=flat-square)](./scripts/ci-check.mjs)
+[![Tests](https://img.shields.io/badge/tests-88%2F88%20passing-10b981?style=flat-square)](./scripts/ci-check.mjs)
 [![CI 3-OS](https://github.com/zdraveski/IGM-API-Studio/actions/workflows/ci.yml/badge.svg)](https://github.com/zdraveski/IGM-API-Studio/actions/workflows/ci.yml)
 
-[🗺️ Timeline](#timeline) · [📈 Capability Growth](#evolution) · [🚀 Latest (`v2.0.1`)](#201---2026-12-28) · [📖 README](./README.md) · [🛡️ Security](./SECURITY.md) · [📦 Releases](https://github.com/zdraveski/IGM-API-Studio/releases)
+[🗺️ Timeline](#timeline) · [📈 Capability Growth](#evolution) · [🚀 Latest (`v2.0.2`)](#202---2026-12-28) · [📖 README](./README.md) · [🛡️ Security](./SECURITY.md) · [📦 Releases](https://github.com/zdraveski/IGM-API-Studio/releases)
 
 </div>
 
@@ -28,6 +28,7 @@
 
 | Release | Date | Type | Headline Highlights | Diff |
 | :--- | :---: | :---: | :--- | :---: |
+| **[`2.0.2`](#202---2026-12-28)** | 2026-12-28 | `Patch` | 🛡️ 75 deep bug-hunt & audit fixes: Orca `256 KiB`/`200 posts/10s` limits, pure-Node RFC 6455 WS teardown, enforced `PROD` modals, Constructable `CSSStyleSheet` strict CSP, Invoker Commands, `moveBefore()`, ReDoS/proto/3-way-merge/proxy hardening | [`v2.0.1...v2.0.2`](https://github.com/zdraveski/IGM-API-Studio/compare/v2.0.1...v2.0.2) |
 | **[`2.0.1`](#201---2026-12-28)** | 2026-12-28 | `Patch` | 🎨 88-icon SVG system, Unified Request Capsule, `PROD` guard, Interactive JSON Tree, JWT 3-part anatomy, visual telemetry SVGs, 5-Tab Guide Hub, Live Sandbox & 32 audit fixes | [`v2.0.0...v2.0.1`](https://github.com/zdraveski/IGM-API-Studio/compare/v2.0.0...v2.0.1) |
 | **[`2.0.0`](#200---2026-12-27)** | 2026-12-27 | `Major` | 🚀 6-protocol workbench: OpenAPI 3.1 2-way sync & live validator, 9 auth schemes, gated VM scripts, gRPC 4-mode streaming & Reflection, GraphQL WS subs, MCP Form Studio, Recording Proxy, 14-lang codegen, Data/DAG/Suite runners & deep security hardening | [`cc90eb9...v2.0.0`](https://github.com/zdraveski/IGM-API-Studio/compare/cc90eb9...v2.0.0) |
 | **[`1.2.0`](#120---2026-12-27)** | 2026-12-27 | `Minor` | ⚡ Zero-dependency gRPC/Protobuf unary inspector, OAuth 2.0 Auth Code + PKCE (`S256`), `# @sleep` / `# @retry` flow directives, HAR 1.2 & Insomnia v4 importers | [`ff5bb07...cc90eb9`](https://github.com/zdraveski/IGM-API-Studio/compare/ff5bb07...cc90eb9) |
@@ -36,27 +37,59 @@
 
 <a id="evolution"></a>
 <details>
-<summary><strong>📈 Capability Growth Matrix (<code>v1.0.0</code> → <code>v2.0.1</code>)</strong></summary>
+<summary><strong>📈 Capability Growth Matrix (<code>v1.0.0</code> → <code>v2.0.2</code>)</strong></summary>
 
 <br />
 
-| Dimension | `v1.0.0` | `v1.1.0` | `v1.2.0` | `v2.0.0` | `v2.0.1` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Protocols & Studios** | HTTP, GraphQL, WS/SSE | + MCP, LLM SSE | + gRPC Unary | + gRPC 4-Mode/Web/Reflection, GQL Subs, Recording Proxy | + Visual Telemetry & Live Sandbox |
-| **Auth & Signing** | 3 (`Bearer`, `Basic`, `API Key`) | + OAuth 2.0 (`client_credentials`, `refresh_token`) | + OAuth 2.0 PKCE (`S256`) | **9** (+ Device Code, AWS SigV4, Digest, OAuth 1.0a, JWT, `# @auth-default`) | + Visual JWT Anatomy & OAuth TTL Bar |
-| **Ecosystem Importers** | 3 (`cURL`, `OpenAPI`, `Postman`) | 3 | 5 (+ `HAR 1.2`, `Insomnia v4`) | **7** (+ `Bruno`, `Hoppscotch`) | 7 |
-| **Exporters & Codegen** | 6 codegen targets | + CI `.mjs` + GHA YAML | + flow directive parity | **14** targets + OpenAPI/Postman/HAR + TS/Zod/JSON Schema + JUnit/MD/HTML | Default-ON secret masking + starter kit |
-| **Iconography & Visuals** | Text glyphs | Dark + Light parity | — | 5x Impeccable polish | **88** crisp 16×16 SVG icons + 6 duotone empty states + inline SVG charts |
-| **Runtime Dependencies** | `0` | `0` | `0` | `0` | **`0`** |
-| **Verified Plugin Tests** | Core suite | Expanded | Expanded | `75/75` | **`84/84`** (`+234` CDP E2E assertions) |
+| Dimension | `v1.0.0` | `v1.1.0` | `v1.2.0` | `v2.0.0` | `v2.0.1` | `v2.0.2` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Protocols & Studios** | HTTP, GraphQL, WS/SSE | + MCP, LLM SSE | + gRPC Unary | + gRPC 4-Mode/Web/Reflection, GQL Subs, Recording Proxy | + Visual Telemetry & Live Sandbox | + Pure-Node RFC 6455 WS & HTTPS Proxy TLS |
+| **Auth & Signing** | 3 (`Bearer`, `Basic`, `API Key`) | + OAuth 2.0 (`client_credentials`, `refresh_token`) | + OAuth 2.0 PKCE (`S256`) | **9** (+ Device Code, AWS SigV4, Digest, OAuth 1.0a, JWT, `# @auth-default`) | + Visual JWT Anatomy & OAuth TTL Bar | + Post-PreScript OAuth2 & Enforced `PROD` Modals |
+| **Ecosystem Importers** | 3 (`cURL`, `OpenAPI`, `Postman`) | 3 | 5 (+ `HAR 1.2`, `Insomnia v4`) | **7** (+ `Bruno`, `Hoppscotch`) | 7 | Hardened fuzz/type-safe (`0` crashes) |
+| **Exporters & Codegen** | 6 codegen targets | + CI `.mjs` + GHA YAML | + flow directive parity | **14** targets + OpenAPI/Postman/HAR + TS/Zod/JSON Schema + JUnit/MD/HTML | Default-ON secret masking + starter kit | `\u2028`/`\u2029` safe + template-aware CI `# @expect` |
+| **Web Platform & A11y** | Text glyphs | Dark + Light parity | — | 5x Impeccable polish | **88** SVG icons + 6 empty states | Invokers, `moveBefore()`, Constructable CSS (`0` CSP), `forced-colors` |
+| **Runtime Dependencies** | `0` | `0` | `0` | `0` | `0` | **`0`** |
+| **Verified Plugin Tests** | Core suite | Expanded | Expanded | `75/75` | `84/84` | **`88/88`** (`25` CI units · `62/62` live RPCs) |
 
 </details>
 
 ---
 
-## [Unreleased]
+## [2.0.2] - 2026-12-28
 
-_No unreleased changes queued yet — [`v2.0.1`](#201---2026-12-28) is the latest published release._
+[![Release v2.0.2](https://img.shields.io/badge/release-v2.0.2-0ea5e9?style=flat-square)](https://github.com/zdraveski/IGM-API-Studio/releases/tag/v2.0.2)
+[![Tag](https://img.shields.io/badge/tag-v2.0.2-6366f1?style=flat-square)](https://github.com/zdraveski/IGM-API-Studio/releases/tag/v2.0.2)
+[![Diff](https://img.shields.io/badge/diff-v2.0.1...v2.0.2-64748b?style=flat-square)](https://github.com/zdraveski/IGM-API-Studio/compare/v2.0.1...v2.0.2)
+[![Tests](https://img.shields.io/badge/tests-88%2F88%20passing-10b981?style=flat-square)](./scripts/ci-check.mjs)
+
+> [!TIP]
+> **Hardening, Modern Web Platform & Zero-Leak Runtime Release** — `v2.0.2` resolves **75 verified findings** from a 5-track execution-first bug-hunt and independent quality review: Orca `256 KiB` / `200 posts/10s` limit enforcement, socket-owned pure-Node RFC 6455 WebSocket teardown, enforced `PROD` confirmation modals, strict `style-src 'self'` CSP compliance via Constructable `CSSStyleSheet`, native Invoker Commands & `moveBefore()`, linear-time ReDoS defenses, and full-stack Chrome 159 ↔ live worker E2E verification (`62/62` RPCs, `13/13` live events, `0` errors).
+
+### 🎨 Improved — Modern Web Platform, CSP & Accessibility
+
+- 🎨 **Declarative Invoker Commands (`commandfor` / `command`):** Migrated modal close buttons (Guide Hub, Command Palette, Environment Matrix, Suite & Data Runner) and popover triggers (Send Split-Button menu, HTTP Status Explainer, Timing Breakdown) to native `commandfor`/`command` with feature-detected fallbacks (`supportsInvokerCommands()`).
+- 🌐 **Sortable Data Table (`moveBefore` & WAI-ARIA):** Upgraded Response Studio's sortable table (`src/shared/response-preview.ts`) to reorder existing `<tr>` DOM nodes in place via `moveBefore()` (preserving DOM state), omit `aria-sort` on unsorted headers (no `aria-sort="none"`), add `aria-description="Sortable"`, wire `--sort` commands, link `role="region"` to `<caption>` via `aria-labelledby`, reuse a shared `Intl.Collator`, and announce sorts via a `role="status"` live region.
+- 🎨 **Constructable Stylesheets, Windows High Contrast & Top-Layer Transitions:** Upgraded `mountStudioStyles()` to adopt a per-document Constructable `CSSStyleSheet` (`WeakMap<Document, CSSStyleSheet>`) via `document.adoptedStyleSheets` (achieving `0` CSP violations even under strict `style-src 'self'` without `'unsafe-inline'`), fixed invisible keyboard focus on `.req-capsule` controls and button borders under `@media (forced-colors: active)`, added `dialog::backdrop` entry/exit animations and properly cascaded `@media (prefers-reduced-motion: reduce)` `80ms` non-translating fades, added `@media (prefers-contrast: more)` scrollbars, upgraded `color-mix()` to `in oklab`, and eliminated dangling `aria-controls` IDREFs on `File @vars` and Suite Runner tabs.
+- 🎨 **Popup Menu, Focus Retention & Read-Only Polish:** Added desktop hover-follows-focus, drag-off-safe pointer tracking, non-Popover `hidden = true` initialization, and open-scoped outside-`focusin` dismissal to popup menus, active `[aria-expanded="true"]` trigger styling, focus-preserving `readonly` clipboard fallback, VoiceOver NBSP toast toggling, and disabled JSON Tree `+ Set` / `+ Expect` mutation controls in read-only editor mode.
+
+### 🛡️ Fixed & Hardened — Orca Runtime Limits, Security, Parsers & Live Sync
+
+- 🛡️ **Orca Runtime Limits & Clean Teardown (`256 KiB` / `200 posts / 10s` / `deactivate()`):** Added centralized UTF-8 JSON byte-budgeting (`<= 220 KiB`, protecting ID/path keys and preserving full mock routes in storage while capping emitted `webhook.status` snapshots) and a monotonic priority-split sliding-window panel-post pacer (`<= 195 posts / 10s`, purging stale coalesced events on immediate/clear updates) across `history.updated`, `grpc.event`, `webhook.status`, `graphql.subEvent`, `stream.message`, and `cookies.updated`; replaced Undici `WebSocket` teardown with socket-owned pure-Node RFC 6455 clients (16 MiB frame cap, `Sec-WebSocket-Protocol` validation, and reliable 200ms half-open close teardown) so `deactivate()` destroys unresponsive WS/WSS/GraphQL-sub TCP/TLS sockets synchronously with `0` leaked handles.
+- 🔐 **Enforced `PROD` Safety Guard Confirmation Modals:** Wired re-entrancy-safe `confirmActionDialog` confirmation gates (with stale-state checks and `Mod+K` modal guards) into `sendCurrentRequest()`, `runAllRequests()`, `runUpstreamChainForSelected()`, `runBenchmarkForActiveRequest()` (HTTP `PUT`/`PATCH`/`DELETE` in `prod`), and GraphQL `sendQuery()` (mutations in `prod`) so destructive live operations never execute without explicit confirmation; forced immediate `PROD` pill redraw when switching environments in the panel header.
+- 🌐 **Worker Protocol, Environment & Proxy Fixes:** Fixed `env.deleteCustom` stranding `activeEnv` on phantom `"default"` instead of workspace `"default (.env)"`; subscribed `worker.ts` to `orca.settings.onDidChange` so toggling `allowScripts` live-unlocks open editors; moved OAuth2 resolution in `http.send` / `http.sendFromFile` after `# @pre-script` so dynamic `env.set()` mutations apply; passed `customCaPath`, `allowInsecureLocalhost`, proxy TLS `servername`, and `agent: false` into outbound `https://` forward proxy connections; stripped RFC 9110 §7.6.1 hop-by-hop response headers in `RecordingProxyServer`; preserved `targetUrl` base path prefix on native HTTP/2 gRPC calls and gRPC Server Reflection (`v1`/`v1alpha`); enforced UTF-8-boundary-safe 8 KiB cookie value caps across `load`/`set`/`Set-Cookie`; eliminated duplicate case-insensitive `User-Agent`/`Accept-Encoding` wire headers.
+- ⚡ **ReDoS, Stack-Overflow, Prototype Safety & Codegen Security:** Hardened `checkPatternSafety` with exact ASCII character-set intersection (`atomsMayOverlap`, including control-char escape codes, conservative `\x`/`\u`/`\p` handling, quantified-group `prevUnboundedBeforeGroup` tracking, and variable `{m,n}` repeat counting) blocking overlapping classes and chained quantifiers while preserving disjoint patterns (`^[a-z]+[0-9]+$`); replaced exponential/quadratic regexes in `parseExpectRule`, `encodePreservingTemplates`, `safeDecode`, `redactTextSecrets`, `matchOpenApiSegment` (tracking consecutive param minimum length), and `matchRoutePatternSegments` with linear-time scanners; capped `extractTemplateVarsFromString` recursion depth; switched `proto-parser` `messages`, `enums`, and `valuesByName` to null-prototype maps rejecting `FORBIDDEN_KEYS` and ignoring `option` inside `oneof`; escaped `\u2028`/`\u2029` line terminators across JS/TS/Python/PHP in `codegen.ts` and avoided `http://{{baseUrl}}` double-scheme prefixes; resolved embedded `{{var}}` templates inside `# @expect` in `ci-export.ts`.
+- 🔄 **3-Way Merge, Round-Trip & Importer Resilience:** Fixed `mergeHttpDocuments` (occurrence-indexed variables preserving duplicates, local edits surviving external deletes without resurrecting unchanged deletes, preserved local request reorders, consistent local-wins preamble) and `mergeGraphqlDocuments` (local header edits surviving external deletes & concurrent adds); added collision-free RFC-safe multipart boundary selection, `apikey` query param upsert, empty GraphQL `# @auth bearer`/`basic` round-trips, YAML 1.2 column-0 `---` markers & lone-quote scalars, and malformed-type/empty-`raw` URL guards in Postman/OpenAPI/HAR importers.
+- ⌨️ **IME Composition Safety, Live-Event Focus & Partial-Shape Resilience:** Guarded all 12 custom `Enter`/`Escape` inputs (including Environment Matrix cell inputs) against CJK IME composition (`isComposing` / `keyCode === 229`); switched editable form/runner dialogs (`Env Matrix`, `Runner Modal`, `CI Export`) to `closedby="closerequest"` and hardened read-only backdrop light-dismiss against drag-out false closes; protected focused inputs, active button clicks (`pointerdown` → `click`), and open modals from live-event clobbering (`webhook.hit`, SSE `Last-Event-ID`, panel header Env select, Pre-Script, Diff baseline); hardened all 15 UI views against partial/null RPC shapes (`0/56` crashes); propagated `{ cause: err }` across 7 error wrappers.
+
+### ✅ Quality Gates Verified
+
+| Gate | Result | Scope |
+| :--- | :---: | :--- |
+| **Strict TypeScript (`tsc --noEmit`)** | `0` errors | All `56` `.ts` source files (incl. tests) |
+| **Orca Plugin Tests (`orca plugin test .`)** | **`88/88` passed** | 3 test suites (incl. Stage 2 & Round 2 regression suites) |
+| **Cross-OS CI Check (`scripts/ci-check.mjs`)** | **`5/5` passed** | `62/62` RPC parity · `25` unit checks · `14` manifest assets |
+| **Chrome 159 UI / CSP / A11y Gauntlet** | **`0` issues** | `0` CSP violations (3 strict policies) · `0/56` fuzz crashes · `0` AXTree issues (16 views) |
+| **Chrome 159 ↔ Live Worker Full-Stack E2E** | **`62/62` RPCs** | `13/13` live events · `0` console/page/RPC errors |
 
 ---
 
@@ -259,10 +292,11 @@ _No unreleased changes queued yet — [`v2.0.1`](#201---2026-12-28) is the lates
 > [!NOTE]
 > **Upgrading & Verifying Locally**
 >
-> Update API Studio from Orca's **Plugins** panel or run `node scripts/ci-check.mjs && orca plugin test .` inside a local clone to verify all `5/5` CI checks and `84/84` plugin tests.
+> Update API Studio from Orca's **Plugins** panel or run `node scripts/ci-check.mjs && orca plugin test .` inside a local clone to verify all `5/5` CI checks and `88/88` plugin tests.
 
 <!-- Markdown Reference Links (Verified Tags & Commits) -->
-[Unreleased]: https://github.com/zdraveski/IGM-API-Studio/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/zdraveski/IGM-API-Studio/compare/v2.0.2...HEAD
+[2.0.2]: https://github.com/zdraveski/IGM-API-Studio/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/zdraveski/IGM-API-Studio/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/zdraveski/IGM-API-Studio/compare/cc90eb9...v2.0.0
 [1.2.0]: https://github.com/zdraveski/IGM-API-Studio/compare/ff5bb07...cc90eb9

@@ -13,8 +13,8 @@ const ENDPOINT_RE = /^#\s*@endpoint\s+(.+)$/i
 const HEADER_DIRECTIVE_RE = /^#\s*@header\s+([^:]+):\s*(.*)$/i
 const DISABLED_HEADER_DIRECTIVE_RE = /^#\s*@header-disabled\s+([^:]+):\s*(.*)$/i
 const VARS_DIRECTIVE_RE = /^#\s*@variables\s+(.+)$/i
-const AUTH_BEARER_RE = /^#\s*@auth\s+bearer\s+(.+)$/i
-const AUTH_BASIC_RE = /^#\s*@auth\s+basic\s+(.+)$/i
+const AUTH_BEARER_RE = /^#\s*@auth\s+bearer(?:\s+(.*))?$/i
+const AUTH_BASIC_RE = /^#\s*@auth\s+basic(?:\s+(.*))?$/i
 const AUTH_APIKEY_RE = /^#\s*@auth\s+apikey\s+(header|query)\s+(\S+)\s*(.*)$/i
 const AUTH_OAUTH2_RE = /^#\s*@auth\s+oauth2\s+(\{.+\})\s*$/i
 const AUTH_SIGV4_RE = /^#\s*@auth\s+aws-sigv4\s+(\{.+\})\s*$/i
@@ -113,14 +113,16 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
       }
       const ab = trimmed.match(AUTH_BEARER_RE)
       if (ab) {
-        auth = { type: 'bearer', token: ab[1].trim() }
+        auth = { type: 'bearer', token: (ab[1] || '').trim() }
         sawHeaderDirective = true
         continue
       }
       const abas = trimmed.match(AUTH_BASIC_RE)
       if (abas) {
-        const raw = abas[1].trim()
-        if (raw.includes(':')) {
+        const raw = (abas[1] || '').trim()
+        if (!raw) {
+          auth = { type: 'basic', username: '', password: '' }
+        } else if (raw.includes(':')) {
           const sep = raw.indexOf(':')
           auth = { type: 'basic', username: raw.slice(0, sep), password: raw.slice(sep + 1) }
         } else {
@@ -233,10 +235,11 @@ export function parseGraphqlDocument(text: string): GraphqlDocument {
 
 function serializeAuthDirective(auth?: AuthConfig): string {
   if (!auth || auth.type === 'none' || auth.type === 'inherit') return ''
-  if (auth.type === 'bearer' && auth.token.trim()) {
-    return `# @auth bearer ${auth.token.trim()}`
+  if (auth.type === 'bearer') {
+    return auth.token.trim() ? `# @auth bearer ${auth.token.trim()}` : '# @auth bearer'
   }
-  if (auth.type === 'basic' && (auth.username || auth.password)) {
+  if (auth.type === 'basic') {
+    if (!auth.username && !auth.password) return '# @auth basic'
     if (auth.username.includes('{{') || auth.password.includes('{{')) {
       return `# @auth basic ${auth.username}:${auth.password}`
     }
@@ -548,14 +551,19 @@ function mergeHeadersByKey(
     const mh = mIdx.map.get(id)
     if (!mh) {
       if (!bh) merged.push(oh)
-    } else if (bh && JSON.stringify(mh) !== JSON.stringify(bh)) {
+    } else if (!bh) {
+      // Concurrent add of same header key: local wins (consistent with endpoint/auth/query/vars)
+      merged.push(mh)
+    } else if (JSON.stringify(mh) !== JSON.stringify(bh)) {
       merged.push(mh)
     } else {
       merged.push(oh)
     }
   }
   for (const { id, row: mh } of mIdx.entries) {
-    if (!seen.has(id) && !oIdx.map.has(id) && !bIdx.map.has(id)) {
+    if (seen.has(id) || oIdx.map.has(id)) continue
+    const bh = bIdx.map.get(id)
+    if (!bh || JSON.stringify(mh) !== JSON.stringify(bh)) {
       merged.push(mh)
     }
   }

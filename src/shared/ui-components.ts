@@ -22,8 +22,9 @@ export function plural(count: number, singular: string, pluralForm?: string): st
 }
 
 export function truncateCodePoints(str: string, maxChars: number): string {
-  const chars = [...str]
-  if (chars.length <= maxChars) return str
+  const safe = typeof str === 'string' ? str : String(str ?? '')
+  const chars = [...safe]
+  if (chars.length <= maxChars) return safe
   return `${chars.slice(0, maxChars).join('')}…`
 }
 
@@ -38,7 +39,7 @@ const KNOWN_HTTP_METHODS = new Set([
 ])
 
 export function methodBadgeClass(method: string): string {
-  const m = method.toUpperCase()
+  const m = (typeof method === 'string' ? method : String(method || 'GET')).toUpperCase()
   return KNOWN_HTTP_METHODS.has(m) ? `m-${m}` : 'm-HEAD'
 }
 
@@ -67,11 +68,40 @@ export function debounce<T extends (...args: never[]) => void>(fn: T, waitMs: nu
 }
 
 /**
+ * Feature-detects native Invoker Commands API (`commandfor` / `command`) on HTMLButtonElement.prototype.
+ */
+export function supportsInvokerCommands(): boolean {
+  return (
+    typeof HTMLButtonElement !== 'undefined' &&
+    'commandForElement' in HTMLButtonElement.prototype
+  )
+}
+
+/**
+ * Wires a button to close a `<dialog>` declaratively using Invoker Commands (`commandfor`/`command="close"`),
+ * attaching a click listener fallback only when native Invoker Commands are unsupported.
+ */
+export function wireDeclarativeDialogClose(
+  btn: HTMLButtonElement,
+  dlg: HTMLDialogElement
+): void {
+  if (!dlg.id) dlg.id = nextUid('dlg')
+  btn.type = 'button'
+  btn.setAttribute('commandfor', dlg.id)
+  btn.setAttribute('command', 'close')
+  if (!supportsInvokerCommands()) {
+    btn.addEventListener('click', () => {
+      if (dlg.open) dlg.close()
+    })
+  }
+}
+
+/**
  * Wires Modern Web Guidance light-dismiss fallback for `<dialog closedby="any">`:
  * - Resets `dlg.returnValue = ''` on close.
- * - Only attaches backdrop-click fallback when native `HTMLDialogElement.prototype.closedBy`
- *   is unsupported, checking pointer coordinates against the dialog's bounding rect so
- *   internal padding/gap clicks never accidentally dismiss the dialog.
+ * - Only attaches backdrop fallback when native `HTMLDialogElement.prototype.closedBy`
+ *   is unsupported, requiring BOTH `pointerdown` and `pointerup` outside the dialog's
+ *   bounding rect so dragging text selection onto the backdrop never dismisses the modal.
  */
 export function wireDialogLightDismissFallback(dlg: HTMLDialogElement): void {
   dlg.addEventListener('close', () => {
@@ -80,15 +110,23 @@ export function wireDialogLightDismissFallback(dlg: HTMLDialogElement): void {
   if (typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype) {
     return
   }
-  dlg.addEventListener('click', (e) => {
-    if (e.target !== dlg) return
+  const isOutside = (e: PointerEvent): boolean => {
     const rect = dlg.getBoundingClientRect()
-    const outside =
+    return (
       e.clientX < rect.left ||
       e.clientX > rect.right ||
       e.clientY < rect.top ||
       e.clientY > rect.bottom
-    if (outside && dlg.open) {
+    )
+  }
+  let pressedOutside = false
+  dlg.addEventListener('pointerdown', (e) => {
+    pressedOutside = e.target === dlg && isOutside(e)
+  })
+  dlg.addEventListener('pointerup', (e) => {
+    const shouldClose = pressedOutside && e.target === dlg && isOutside(e)
+    pressedOutside = false
+    if (shouldClose && dlg.open) {
       dlg.close('dismiss')
     }
   })
@@ -347,12 +385,13 @@ export function createPopupMenu(opts: {
   }
   if (opts.triggerTrailingIcon) trigger.append(createIcon(opts.triggerTrailingIcon, 12))
 
+  const supportsPopover = Object.hasOwn(HTMLElement.prototype, 'popover')
   const menu = document.createElement('div')
   menu.id = menuId
   menu.className = 'popover-menu'
-  try {
+  if (supportsPopover) {
     menu.setAttribute('popover', 'auto')
-  } catch {
+  } else {
     menu.hidden = true
   }
 
@@ -397,11 +436,41 @@ export function createPopupMenu(opts: {
   }
   menu.append(list)
 
-  const supportsPopover = Object.hasOwn(HTMLElement.prototype, 'popover')
+  const useNativeInvoker = supportsPopover && supportsInvokerCommands()
   const supportsAnchor =
     typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('position-area', 'block-end')
 
+  if (useNativeInvoker) {
+    trigger.setAttribute('commandfor', menuId)
+    trigger.setAttribute('command', 'toggle-popover')
+  }
+
   let keyboardOpen = false
+  let programmaticOpen = false
+  let pointerPressed = false
+  let outsideFocusListener: ((ev: FocusEvent) => void) | null = null
+
+  const detachOutsideFocus = () => {
+    if (outsideFocusListener) {
+      document.removeEventListener('focusin', outsideFocusListener)
+      outsideFocusListener = null
+    }
+  }
+
+  const attachOutsideFocus = () => {
+    if (outsideFocusListener) return
+    outsideFocusListener = (ev: FocusEvent) => {
+      if (!menu.isConnected) {
+        detachOutsideFocus()
+        return
+      }
+      const target = ev.target as Node | null
+      if (target && !menu.contains(target) && target !== trigger && !trigger.contains(target)) {
+        hideMenu()
+      }
+    }
+    document.addEventListener('focusin', outsideFocusListener)
+  }
 
   const positionFallback = () => {
     if (supportsAnchor) return
@@ -433,6 +502,13 @@ export function createPopupMenu(opts: {
 
   const showMenu = (fromKeyboard: boolean) => {
     keyboardOpen = fromKeyboard
+    if (useNativeInvoker) {
+      if (!isMenuOpen()) {
+        programmaticOpen = fromKeyboard
+        trigger.click()
+      }
+      return
+    }
     if (supportsPopover) {
       try {
         ;(menu as HTMLElement & { showPopover: (o?: { source?: Element }) => void }).showPopover({
@@ -446,6 +522,7 @@ export function createPopupMenu(opts: {
       menu.hidden = false
       positionFallback()
       trigger.setAttribute('aria-expanded', 'true')
+      attachOutsideFocus()
       if (fromKeyboard) {
         const first = buttons.find((b) => !b.disabled)
         first?.focus({ preventScroll: true })
@@ -454,6 +531,7 @@ export function createPopupMenu(opts: {
   }
 
   const hideMenu = () => {
+    detachOutsideFocus()
     if (supportsPopover) {
       try {
         if (isMenuOpen()) (menu as HTMLElement & { hidePopover: () => void }).hidePopover()
@@ -472,20 +550,71 @@ export function createPopupMenu(opts: {
     trigger.setAttribute('aria-expanded', String(open))
     if (open) {
       positionFallback()
+      attachOutsideFocus()
       if (keyboardOpen) {
         const first = buttons.find((b) => !b.disabled)
         first?.focus({ preventScroll: true })
       }
       keyboardOpen = false
+    } else {
+      detachOutsideFocus()
     }
   })
 
-  trigger.addEventListener('click', (e) => {
-    const fromKb = e.detail === 0
-    if (isMenuOpen()) {
-      hideMenu()
+  const clearPointerPressedSoon = () => {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pointerup', clearPointerPressedSoon)
+      window.removeEventListener('pointercancel', clearPointerPressedSoon)
+    }
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+      window.setTimeout(() => {
+        pointerPressed = false
+      }, 0)
     } else {
-      showMenu(fromKb)
+      pointerPressed = false
+    }
+  }
+
+  trigger.addEventListener('pointerdown', () => {
+    pointerPressed = true
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('pointerup', clearPointerPressedSoon, { once: true })
+      window.addEventListener('pointercancel', clearPointerPressedSoon, { once: true })
+    }
+  })
+  trigger.addEventListener('pointercancel', () => {
+    pointerPressed = false
+  })
+  trigger.addEventListener('blur', () => {
+    pointerPressed = false
+  })
+
+  if (useNativeInvoker) {
+    trigger.addEventListener('click', (e) => {
+      keyboardOpen = programmaticOpen || (!pointerPressed && e.detail === 0)
+      programmaticOpen = false
+      pointerPressed = false
+    })
+  } else {
+    trigger.addEventListener('click', (e) => {
+      const fromKb = programmaticOpen || (!pointerPressed && e.detail === 0)
+      programmaticOpen = false
+      pointerPressed = false
+      if (isMenuOpen()) {
+        hideMenu()
+      } else {
+        showMenu(fromKb)
+      }
+    })
+  }
+
+  // Hover follows focus on fine-pointer desktops (no focus ring via native browser heuristics)
+  list.addEventListener('pointermove', (e) => {
+    if (e.pointerType !== 'mouse') return
+    const target = e.target as HTMLElement | null
+    const btn = target?.closest?.('button') as HTMLButtonElement | null
+    if (btn && !btn.disabled && list.contains(btn) && document.activeElement !== btn) {
+      btn.focus({ preventScroll: true })
     }
   })
 
@@ -933,6 +1062,12 @@ export function renderHttpStatusBadgeWithExplainer(
     pop.append(actions)
   }
 
+  const useNativeInvoker = supportsPopover && supportsInvokerCommands()
+  if (useNativeInvoker) {
+    trigger.setAttribute('commandfor', popId)
+    trigger.setAttribute('command', 'toggle-popover')
+  }
+
   if (supportsPopover) {
     pop.addEventListener('toggle', (ev) => {
       const open = (ev as ToggleEvent).newState === 'open'
@@ -941,39 +1076,41 @@ export function renderHttpStatusBadgeWithExplainer(
     })
   }
 
-  trigger.addEventListener('click', () => {
-    if (isOpen()) {
-      hidePop()
-      return
-    }
-    if (supportsPopover) {
-      try {
-        ;(pop as HTMLElement & { showPopover: (o?: { source?: Element }) => void }).showPopover({
-          source: trigger
-        })
-      } catch {
-        ;(pop as HTMLElement & { showPopover: () => void }).showPopover()
+  if (!useNativeInvoker) {
+    trigger.addEventListener('click', () => {
+      if (isOpen()) {
+        hidePop()
+        return
       }
-      positionFallback()
-    } else {
-      pop.hidden = false
-      trigger.setAttribute('aria-expanded', 'true')
-      positionFallback()
-      if (!fallbackKeydown) {
-        fallbackKeydown = (e: KeyboardEvent) => {
-          if (!pop.isConnected) {
-            detachFallbackKeydown()
-            return
-          }
-          if (e.key === 'Escape' && isOpen()) {
-            hidePop()
-            if (trigger.isConnected) trigger.focus({ preventScroll: true })
-          }
+      if (supportsPopover) {
+        try {
+          ;(pop as HTMLElement & { showPopover: (o?: { source?: Element }) => void }).showPopover({
+            source: trigger
+          })
+        } catch {
+          ;(pop as HTMLElement & { showPopover: () => void }).showPopover()
         }
-        document.addEventListener('keydown', fallbackKeydown)
+        positionFallback()
+      } else {
+        pop.hidden = false
+        trigger.setAttribute('aria-expanded', 'true')
+        positionFallback()
+        if (!fallbackKeydown) {
+          fallbackKeydown = (e: KeyboardEvent) => {
+            if (!pop.isConnected) {
+              detachFallbackKeydown()
+              return
+            }
+            if (e.key === 'Escape' && isOpen()) {
+              hidePop()
+              if (trigger.isConnected) trigger.focus({ preventScroll: true })
+            }
+          }
+          document.addEventListener('keydown', fallbackKeydown)
+        }
       }
-    }
-  })
+    })
+  }
 
   wrap.append(trigger, pop)
   return wrap

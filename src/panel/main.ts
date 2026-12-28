@@ -333,7 +333,7 @@ const DEMO_MOCK_ROUTES: MockRouteRule[] = [
       {
         status: 'healthy',
         service: 'api-studio-demo',
-        version: '2.0.1',
+        version: '2.0.2',
         checks: { database: 'ok', cache: 'ok' }
       },
       null,
@@ -928,7 +928,7 @@ function openPanelGuide(): void {
   markOnboardingFlag('guideOpened')
   openStudioGuideModal({
     context: 'panel',
-    version: '2.0.1',
+    version: '2.0.2',
     onLaunchSandbox: () => launchFullSandbox(),
     onJumpToView: handleGuideJump
   })
@@ -1584,7 +1584,61 @@ function getLiveServices(): Array<{
   return active
 }
 
-function renderHeader(): void {
+let pendingHeaderRerender = false
+let pendingWebhookHitsRerender = false
+let pointerDownActive = false
+
+function isEditingHeaderInput(): boolean {
+  const el = document.activeElement
+  if (!el || !head.contains(el)) return false
+  return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
+}
+
+function flushDeferredPanelRerenders(): void {
+  if (pointerDownActive || document.querySelector('dialog[open]')) return
+  if (pendingHeaderRerender && !isEditingHeaderInput()) {
+    pendingHeaderRerender = false
+    renderHeader()
+  }
+  if (pendingBodyRerender && !isEditingPanelInput()) {
+    pendingBodyRerender = false
+    pendingWebhookHitsRerender = false
+    renderBody()
+  } else if (pendingWebhookHitsRerender && !isEditingWebhookHitsInput()) {
+    pendingWebhookHitsRerender = false
+    if (activeTab === 'webhooks' && serverSubTab === 'webhooks') renderWebhookHitsSection()
+  }
+}
+
+function scheduleDeferredPanelFlush(): void {
+  window.setTimeout(flushDeferredPanelRerenders, 0)
+}
+
+window.addEventListener(
+  'pointerdown',
+  () => {
+    pointerDownActive = true
+  },
+  true
+)
+const releasePanelPointer = (): void => {
+  if (!pointerDownActive) return
+  window.setTimeout(() => {
+    pointerDownActive = false
+    flushDeferredPanelRerenders()
+  }, 0)
+}
+window.addEventListener('pointerup', releasePanelPointer, true)
+window.addEventListener('pointercancel', releasePanelPointer, true)
+window.addEventListener('focusin', scheduleDeferredPanelFlush, true)
+head.addEventListener('focusout', scheduleDeferredPanelFlush)
+
+function renderHeader(force = false): void {
+  if (!force && isEditingHeaderInput()) {
+    pendingHeaderRerender = true
+    return
+  }
+  pendingHeaderRerender = false
   head.textContent = ''
   const top = document.createElement('div')
   top.className = 'row'
@@ -1655,6 +1709,12 @@ function renderHeader(): void {
       await orca.plugin.request('env.select', { name: targetEnv })
       markOnboardingFlag('envInspected')
       await refreshWorkspace(true)
+      const stillFocused = document.activeElement === envSel
+      renderHeader(true)
+      if (stillFocused) {
+        const nextSel = head.querySelector<HTMLSelectElement>('select[aria-label="Active environment"]')
+        nextSel?.focus({ preventScroll: true })
+      }
       showToast(`Switched environment to ${targetEnv}`, 'ok')
     } catch (err) {
       envSel.value = workspace?.activeEnv || 'default'
@@ -1891,7 +1951,7 @@ async function runQuickRequest(
 }
 
 function resolveDefaultBaseUrl(): string {
-  const activeProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const activeProfile = (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === workspace?.activeEnv)
   const fromEnv =
     activeProfile?.variables?.baseUrl ||
     activeProfile?.variables?.BASE_URL ||
@@ -2086,6 +2146,7 @@ function renderFilesTab(): void {
   })
   qUrl.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
+      if (e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       void runQuickRequest(quickMethod, quickUrl, { fromScratchpad: true })
     }
@@ -2531,7 +2592,9 @@ function handleIncomingStreamMessage(msg: StreamMessage): void {
   streamMessages = [msg, ...streamMessages].slice(0, 200)
   if (msg.eventId) {
     sseLastEventId = msg.eventId
-    if (sseLastEventIdInputEl) sseLastEventIdInputEl.value = sseLastEventId
+    if (sseLastEventIdInputEl && document.activeElement !== sseLastEventIdInputEl) {
+      sseLastEventIdInputEl.value = sseLastEventId
+    }
   }
   if (streamClearBtnEl) streamClearBtnEl.disabled = false
   if (msg.direction === 'in') {
@@ -2950,6 +3013,7 @@ function renderStreamsTab(): void {
     discBtn.addEventListener('click', () => void discoverMcpStudio(mcpOpts))
     urlInp.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
+        if (e.isComposing || e.keyCode === 229) return
         e.preventDefault()
         void discoverMcpStudio(mcpOpts)
       }
@@ -3009,6 +3073,7 @@ function renderStreamsTab(): void {
 
   urlInp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !getActiveStreamConn()) {
+      if (e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       void triggerConnect()
     }
@@ -3115,6 +3180,7 @@ function renderStreamsTab(): void {
     draftInp.addEventListener('keydown', (e) => {
       const liveConn = getActiveStreamConn()
       if (e.key === 'Enter' && liveConn && liveConn.kind === 'ws' && liveConn.state === 'open') {
+        if (e.isComposing || e.keyCode === 229) return
         e.preventDefault()
         void doSendFrame()
       }
@@ -3813,6 +3879,7 @@ function renderWebhooksTab(): void {
 }
 
 function renderWebhookHitsSection(): void {
+  pendingWebhookHitsRerender = false
   const container = webhookHitsContainerEl
   if (!container) return
   container.textContent = ''
@@ -4169,6 +4236,7 @@ function renderImportAndEnvTab(): void {
   }
   oaInp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !openApiFetching) {
+      if (e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       void doFetchOpenApi()
     }
@@ -4379,7 +4447,7 @@ function renderImportAndEnvTab(): void {
 
   // 3. Active Environment Variables Preview + Per-Env Network Override (Proxy / CA / mTLS)
   const activeEnvName = workspace?.activeEnv || 'default'
-  const activeProfile = workspace?.environments.find((e) => e.name === activeEnvName)
+  const activeProfile = (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === activeEnvName)
   const activeCount = activeProfile ? Object.keys(activeProfile.variables).length : 0
   const envSec = createDisclosureCard(
     'active-env',
@@ -4408,7 +4476,7 @@ function renderImportAndEnvTab(): void {
   const renderEnvNetworkOverrideDisclosure = (targetEnvName: string): HTMLDetailsElement => {
     const curOverride: EnvNetworkOverride | undefined =
       workspace?.envNetworkOverrides?.[targetEnvName] ||
-      workspace?.environments.find((e) => e.name === targetEnvName)?.network
+      (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === targetEnvName)?.network
     const hasCustom = Boolean(
       curOverride &&
         (curOverride.proxyUrl ||
@@ -4843,6 +4911,7 @@ function openOpenApiMockDialog(): void {
 
 function renderBody(): void {
   pendingBodyRerender = false
+  pendingWebhookHitsRerender = false
   streamLogBoxEl = null
   streamStatusLabelEl = null
   streamClearBtnEl = null
@@ -4871,14 +4940,13 @@ function isEditingPanelInput(): boolean {
   return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
 }
 
-body.addEventListener('focusout', () => {
-  window.setTimeout(() => {
-    if (pendingBodyRerender && !isEditingPanelInput()) {
-      pendingBodyRerender = false
-      renderBody()
-    }
-  }, 0)
-})
+function isEditingWebhookHitsInput(): boolean {
+  const el = document.activeElement
+  if (!el || !webhookHitsContainerEl || !webhookHitsContainerEl.contains(el)) return false
+  return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
+}
+
+body.addEventListener('focusout', scheduleDeferredPanelFlush)
 
 async function boot(): Promise<void> {
   try {
@@ -4926,7 +4994,12 @@ async function boot(): Promise<void> {
         historyState.compareIds = historyState.compareIds.filter((id) => id !== removedId)
       } else if (payload.latest) {
         const latest = payload.latest
-        history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 200)
+        const existsIdx = history.findIndex((h) => h.id === latest.id)
+        if (existsIdx >= 0) {
+          history = history.map((h) => (h.id === latest.id ? latest : h))
+        } else {
+          history = [latest, ...history].slice(0, 200)
+        }
         if (!historyState.selectedId) historyState.selectedId = latest.id
       }
       renderTabs()
@@ -4968,7 +5041,9 @@ async function boot(): Promise<void> {
       ].slice(0, MAX_STREAM_CONNECTIONS)
       if (status.lastEventId) {
         sseLastEventId = status.lastEventId
-        if (sseLastEventIdInputEl) sseLastEventIdInputEl.value = sseLastEventId
+        if (sseLastEventIdInputEl && document.activeElement !== sseLastEventIdInputEl) {
+          sseLastEventIdInputEl.value = sseLastEventId
+        }
       }
       if (status.state === 'open') {
         activeStreamId = status.connectionId
@@ -5070,7 +5145,18 @@ async function boot(): Promise<void> {
     })
 
     orca.plugin.on('webhook.status', (status) => {
-      webhookStatus = status
+      // Broadcasts cap mockRoutes to <=64 KiB for Orca's 256 KiB post budget; preserve full editable routes already loaded via RPC
+      webhookStatus =
+        status.mockRoutesTruncated &&
+        !webhookStatus.mockRoutesTruncated &&
+        webhookStatus.mockRoutes.length > 0
+          ? {
+              ...status,
+              mockRoutes: webhookStatus.mockRoutes,
+              mockRoutesTruncated: false,
+              totalMockRoutes: webhookStatus.mockRoutes.length
+            }
+          : status
       if (!selectedWebhookId && webhookStatus.hits[0]) {
         selectedWebhookId = webhookStatus.hits[0].id
       }
@@ -5078,7 +5164,10 @@ async function boot(): Promise<void> {
       renderTabs()
       if (ignoreNextWebhookStatusRender) {
         ignoreNextWebhookStatusRender = false
-        if (activeTab === 'webhooks' && serverSubTab === 'webhooks') renderWebhookHitsSection()
+        if (activeTab === 'webhooks' && serverSubTab === 'webhooks') {
+          if (isEditingWebhookHitsInput()) pendingWebhookHitsRerender = true
+          else renderWebhookHitsSection()
+        }
         return
       }
       if (
@@ -5087,7 +5176,9 @@ async function boot(): Promise<void> {
       ) {
         renderBody()
       } else if (activeTab === 'webhooks' && serverSubTab === 'webhooks') {
-        renderWebhookHitsSection()
+        if (isEditingWebhookHitsInput()) pendingWebhookHitsRerender = true
+        else renderWebhookHitsSection()
+        pendingBodyRerender = true
       } else if ((activeTab === 'webhooks' && serverSubTab !== 'proxy') || activeTab === 'files') {
         pendingBodyRerender = true
       }
@@ -5101,7 +5192,10 @@ async function boot(): Promise<void> {
       if (!selectedWebhookId) selectedWebhookId = hit.id
       renderHeader()
       renderTabs()
-      if (activeTab === 'webhooks' && serverSubTab === 'webhooks') renderWebhookHitsSection()
+      if (activeTab === 'webhooks' && serverSubTab === 'webhooks') {
+        if (isEditingWebhookHitsInput()) pendingWebhookHitsRerender = true
+        else renderWebhookHitsSection()
+      }
     })
 
     const [snapRes, histRes, whRes, stRes, ckRes, pxRes] = await Promise.allSettled([

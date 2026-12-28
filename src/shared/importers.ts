@@ -443,7 +443,8 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
     throw new Error('Not a valid Postman Collection v2.x JSON (missing "item" array).')
   }
 
-  const variables: KeyValueRow[] = (parsed.variable || [])
+  const rawVars = Array.isArray(parsed.variable) ? parsed.variable : []
+  const variables: KeyValueRow[] = rawVars
     .filter((v) => v && typeof v.key === 'string' && v.key.trim())
     .map((v) => ({
       key: v.key!.trim(),
@@ -485,8 +486,15 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
           path?: string | string[]
           query?: { key?: string; value?: string; disabled?: boolean }[]
         }
-        if (u.raw) {
+        if (typeof u.raw === 'string' && u.raw.trim()) {
           url = u.raw
+        } else if (
+          typeof u.raw !== 'string' &&
+          u.raw !== undefined &&
+          u.raw !== null &&
+          typeof u.raw !== 'object'
+        ) {
+          url = sanitizeSingleLine(u.raw)
         } else {
           const hostStr = Array.isArray(u.host) ? u.host.join('.') : String(u.host || '')
           const pathStr = Array.isArray(u.path) ? u.path.join('/') : String(u.path || '')
@@ -494,10 +502,10 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
           url = `${u.protocol || 'https'}://${hostStr}${portStr}/${pathStr.replace(/^\/+/, '')}`
           if (Array.isArray(u.query)) {
             const qs = u.query
-              .filter((q) => q?.key && !q.disabled)
+              .filter((q) => q && q.key !== undefined && q.key !== null && String(q.key).trim() && !q.disabled)
               .map(
                 (q) =>
-                  `${encodePreservingTemplates(q.key!)}=${encodePreservingTemplates(q.value || '')}`
+                  `${encodePreservingTemplates(sanitizeSingleLine(q.key))}=${encodePreservingTemplates(String(q.value ?? ''))}`
               )
               .join('&')
             if (qs) url += `?${qs}`
@@ -507,9 +515,10 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
 
       const headers: KeyValueRow[] = []
       if (Array.isArray(req.header)) {
-        for (const h of req.header as { key?: string; value?: string; disabled?: boolean }[]) {
-          if (!h?.key) continue
-          headers.push({ key: h.key, value: String(h.value ?? ''), enabled: !h.disabled })
+        for (const h of req.header as { key?: unknown; value?: unknown; disabled?: boolean }[]) {
+          const hk = h && h.key !== undefined && h.key !== null ? sanitizeSingleLine(h.key) : ''
+          if (!hk) continue
+          headers.push({ key: hk, value: String(h.value ?? ''), enabled: !h.disabled })
         }
       }
 
@@ -539,9 +548,9 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
         } else if (b.mode === 'urlencoded' && Array.isArray(b.urlencoded)) {
           bodyKind = 'form'
           formFields = b.urlencoded
-            .filter((x) => x?.key)
+            .filter((x) => x && x.key !== undefined && x.key !== null && sanitizeSingleLine(x.key))
             .map((x) => ({
-              key: x.key!,
+              key: sanitizeSingleLine(x.key),
               value: String(x.value ?? ''),
               kind: 'text' as const,
               enabled: !x.disabled
@@ -563,9 +572,9 @@ export function importPostmanCollection(jsonText: string): HttpDocument {
         } else if (b.mode === 'formdata' && Array.isArray(b.formdata)) {
           bodyKind = 'multipart'
           formFields = b.formdata
-            .filter((x) => x?.key)
+            .filter((x) => x && x.key !== undefined && x.key !== null && sanitizeSingleLine(x.key))
             .map((x) => ({
-              key: x.key!,
+              key: sanitizeSingleLine(x.key),
               value: x.type === 'file' ? String(x.src ?? x.value ?? '') : String(x.value ?? ''),
               kind: (x.type === 'file' ? 'file' : 'text') as 'text' | 'file',
               enabled: !x.disabled
@@ -789,8 +798,10 @@ export function importOpenApiSpec(jsonOrYamlText: string): HttpDocument {
   const info = (spec.info || {}) as { title?: string; version?: string }
   let baseUrl = 'http://localhost:3000'
   if (Array.isArray(spec.servers) && spec.servers.length > 0) {
-    const s0 = spec.servers[0] as { url?: string }
-    if (s0?.url) baseUrl = s0.url.replace(/\/$/, '')
+    const s0 = spec.servers[0] as { url?: unknown } | null | undefined
+    if (s0 && typeof s0.url === 'string' && s0.url.trim()) {
+      baseUrl = s0.url.trim().replace(/\/$/, '')
+    }
   } else if (typeof spec.host === 'string') {
     const scheme = Array.isArray(spec.schemes) && spec.schemes[0] ? String(spec.schemes[0]) : 'https'
     const basePath = typeof spec.basePath === 'string' ? spec.basePath : ''
@@ -1131,13 +1142,15 @@ function isLikelyStaticHarEntry(
   },
   keepOptions = false
 ): boolean {
-  const rt = (entry._resourceType || '').toLowerCase()
+  const rt = (typeof entry._resourceType === 'string' ? entry._resourceType : '').toLowerCase()
   if (['image', 'stylesheet', 'font', 'media', 'manifest', 'other'].includes(rt)) return true
-  const m = (entry.request?.method || '').toUpperCase()
+  const m = (typeof entry.request?.method === 'string' ? entry.request.method : '').toUpperCase()
   if (m === 'OPTIONS' && !keepOptions) return true
-  const url = entry.request?.url || ''
+  const url = typeof entry.request?.url === 'string' ? entry.request.url : ''
   if (HAR_STATIC_EXT_RE.test(url)) return true
-  const mime = (entry.response?.content?.mimeType || '').toLowerCase()
+  const mime = (
+    typeof entry.response?.content?.mimeType === 'string' ? entry.response.content.mimeType : ''
+  ).toLowerCase()
   if (
     mime.startsWith('image/') ||
     mime.startsWith('font/') ||

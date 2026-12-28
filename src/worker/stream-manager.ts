@@ -15,9 +15,8 @@ const MAX_SSE_BUFFER_BYTES = 128 * 1024
 const MAX_SSE_REDIRECTS = 5
 const MAX_GQL_SUBSCRIPTIONS = 8
 const DEFAULT_GQL_ACK_TIMEOUT_MS = 10_000
-const MAX_GQL_EVENT_CHARS = 64 * 1024
 const MAX_LAST_KNOWN_META = 100
-const MAX_LOCAL_WS_FRAME_BYTES = 1024 * 1024
+const MAX_WS_FRAME_BYTES = 16 * 1024 * 1024
 const VALID_HTTP_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -103,10 +102,38 @@ interface ManagedWebSocket {
   readonly protocol: string
   send(data: string): void
   close(code?: number, reason?: string): void
+  terminate?(): void
   addEventListener(type: 'open', listener: () => void): void
   addEventListener(type: 'message', listener: (ev: { data: unknown }) => void): void
   addEventListener(type: 'error', listener: (ev: unknown) => void): void
   addEventListener(type: 'close', listener: (ev: { code: number; reason: string }) => void): void
+}
+
+const MAX_STREAM_JSON_BYTES = 64 * 1024
+const MAX_GQL_ERROR_JSON_BYTES = 4 * 1024
+
+export function clipStringForJsonBytes(str: string, maxJsonBytes: number): string {
+  if (!str || maxJsonBytes <= 2) return ''
+  // Fast path: worst-case JSON expansion per UTF-16 code unit is 6 bytes (\u00xx)
+  if (str.length * 6 + 2 <= maxJsonBytes) return str
+  if (Buffer.byteLength(JSON.stringify(str), 'utf8') <= maxJsonBytes) return str
+  let lo = 0
+  let hi = Math.min(str.length, maxJsonBytes)
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >>> 1
+    const candidate = str.slice(0, mid)
+    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') <= maxJsonBytes) {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  // Avoid splitting a UTF-16 surrogate pair
+  if (lo > 0) {
+    const code = str.charCodeAt(lo - 1)
+    if (code >= 0xd800 && code <= 0xdbff) lo -= 1
+  }
+  return str.slice(0, lo)
 }
 
 function encodeClientWsFrame(opcode: number, payload: Buffer): Buffer {
@@ -135,13 +162,15 @@ function encodeClientWsFrame(opcode: number, payload: Buffer): Buffer {
 }
 
 /**
- * Minimal pure-Node RFC 6455 client over `https.request({ rejectUnauthorized: false })`
- * used ONLY when `allowInsecureLocalhost` is explicitly enabled for local `wss://` targets.
+ * Pure-Node RFC 6455 client over `http.request` / `https.request` with explicit socket
+ * ownership so `close()` and `terminate()` never leak ref'd TCP/TLS sockets when a peer
+ * ignores WebSocket Close handshakes.
  */
-function createInsecureLocalWssSocket(
+function createRawNodeWebSocket(
   parsedUrl: URL,
   headers: Record<string, string>,
-  protocols: string[]
+  protocols: string[],
+  allowInsecureLocalhost: boolean
 ): ManagedWebSocket {
   const listeners: Record<string, ((ev: never) => void)[]> = {
     open: [],
@@ -158,11 +187,19 @@ function createInsecureLocalWssSocket(
   let readyState = 0
   let negotiatedProtocol = ''
   let sock: net.Socket | null = null
+  let forceDestroyTimer: ReturnType<typeof setTimeout> | null = null
   let closedEmitted = false
   let recvBuf: Buffer = Buffer.alloc(0)
   let fragOpcode: number | null = null
   let fragChunks: Buffer[] = []
   let fragBytes = 0
+
+  const clearForceDestroyTimer = () => {
+    if (forceDestroyTimer) {
+      clearTimeout(forceDestroyTimer)
+      forceDestroyTimer = null
+    }
+  }
 
   const emitCloseOnce = (code: number, reason: string) => {
     if (closedEmitted) return
@@ -173,6 +210,7 @@ function createInsecureLocalWssSocket(
 
   const failProtocol = (code: number, msg: string) => {
     dispatch('error', { message: msg })
+    clearForceDestroyTimer()
     if (sock && !sock.destroyed) {
       try {
         const closePayload = Buffer.alloc(2)
@@ -208,14 +246,14 @@ function createInsecureLocalWssSocket(
       } else if (payloadLen === 127) {
         if (recvBuf.byteLength < 10) return
         const bigLen = recvBuf.readBigUInt64BE(2)
-        if (bigLen > BigInt(MAX_LOCAL_WS_FRAME_BYTES)) {
+        if (bigLen > BigInt(MAX_WS_FRAME_BYTES)) {
           failProtocol(1009, 'WebSocket frame exceeded size limit.')
           return
         }
         payloadLen = Number(bigLen)
         off = 10
       }
-      if (payloadLen > MAX_LOCAL_WS_FRAME_BYTES) {
+      if (payloadLen > MAX_WS_FRAME_BYTES) {
         failProtocol(1009, 'WebSocket frame exceeded size limit.')
         return
       }
@@ -243,6 +281,7 @@ function createInsecureLocalWssSocket(
             // ignore
           }
         }
+        clearForceDestroyTimer()
         sock?.destroy()
         emitCloseOnce(closeCode, closeReason)
         return
@@ -273,7 +312,7 @@ function createInsecureLocalWssSocket(
         }
       } else if (opcode === 0x0 && fragOpcode !== null) {
         fragBytes += payload.byteLength
-        if (fragBytes > MAX_LOCAL_WS_FRAME_BYTES) {
+        if (fragBytes > MAX_WS_FRAME_BYTES) {
           failProtocol(1009, 'Fragmented WebSocket message exceeded size limit.')
           return
         }
@@ -312,16 +351,36 @@ function createInsecureLocalWssSocket(
     ...(protocols.length > 0 ? { 'Sec-WebSocket-Protocol': protocols.join(', ') } : {})
   }
 
-  const req = https.request({
-    hostname: hostBare,
-    port: parsedUrl.port ? Number(parsedUrl.port) : 443,
-    path: `${parsedUrl.pathname || '/'}${parsedUrl.search}`,
-    method: 'GET',
-    headers: reqHeaders,
-    rejectUnauthorized: false
-  })
+  const isSecure = parsedUrl.protocol === 'wss:'
+  const rejectUnauthorized = !(
+    isSecure &&
+    allowInsecureLocalhost &&
+    isLocalHostname(parsedUrl.hostname)
+  )
+  const req = isSecure
+    ? https.request({
+        hostname: hostBare,
+        port: parsedUrl.port ? Number(parsedUrl.port) : 443,
+        path: `${parsedUrl.pathname || '/'}${parsedUrl.search}`,
+        method: 'GET',
+        headers: reqHeaders,
+        agent: false,
+        rejectUnauthorized
+      })
+    : http.request({
+        hostname: hostBare,
+        port: parsedUrl.port ? Number(parsedUrl.port) : 80,
+        path: `${parsedUrl.pathname || '/'}${parsedUrl.search}`,
+        method: 'GET',
+        headers: reqHeaders,
+        agent: false
+      })
 
   req.on('upgrade', (res, socket, head) => {
+    if (closedEmitted) {
+      socket.destroy()
+      return
+    }
     const accept = typeof res.headers['sec-websocket-accept'] === 'string'
       ? res.headers['sec-websocket-accept'].trim()
       : ''
@@ -335,6 +394,17 @@ function createInsecureLocalWssSocket(
       typeof res.headers['sec-websocket-protocol'] === 'string'
         ? res.headers['sec-websocket-protocol'].trim()
         : ''
+    if (
+      negotiatedProtocol &&
+      (protocols.length === 0 || !protocols.includes(negotiatedProtocol))
+    ) {
+      socket.destroy()
+      dispatch('error', {
+        message: `Unexpected WebSocket Sec-WebSocket-Protocol "${negotiatedProtocol}".`
+      })
+      emitCloseOnce(1002, 'Unexpected Sec-WebSocket-Protocol')
+      return
+    }
     sock = socket
     readyState = 1
     dispatch('open')
@@ -347,6 +417,7 @@ function createInsecureLocalWssSocket(
       dispatch('error', { message: formatNetError(err) })
     })
     socket.on('close', () => {
+      clearForceDestroyTimer()
       emitCloseOnce(1006, '')
     })
 
@@ -383,7 +454,10 @@ function createInsecureLocalWssSocket(
       sock.write(encodeClientWsFrame(0x1, Buffer.from(data, 'utf8')))
     },
     close(code = 1000, reason = '') {
-      if (readyState === 3) return
+      if (readyState === 3) {
+        if (sock && !sock.destroyed) sock.destroy()
+        return
+      }
       if (readyState === 0) {
         readyState = 3
         req.destroy()
@@ -392,17 +466,41 @@ function createInsecureLocalWssSocket(
       }
       readyState = 2
       if (sock && !sock.destroyed) {
+        const s = sock
         const reasonBuf = Buffer.from(reason, 'utf8').subarray(0, 123)
         const payload = Buffer.allocUnsafe(2 + reasonBuf.byteLength)
         payload.writeUInt16BE(code, 0)
         reasonBuf.copy(payload, 2)
         try {
-          sock.end(encodeClientWsFrame(0x8, payload))
+          s.end(encodeClientWsFrame(0x8, payload))
         } catch {
-          sock.destroy()
+          s.destroy()
         }
+        clearForceDestroyTimer()
+        forceDestroyTimer = setTimeout(() => {
+          forceDestroyTimer = null
+          if (!s.destroyed) s.destroy()
+        }, 200)
+        forceDestroyTimer.unref?.()
       }
       emitCloseOnce(code, reason)
+    },
+    terminate() {
+      clearForceDestroyTimer()
+      readyState = 3
+      try {
+        req.destroy()
+      } catch {
+        // ignore
+      }
+      if (sock && !sock.destroyed) {
+        try {
+          sock.destroy()
+        } catch {
+          // ignore
+        }
+      }
+      emitCloseOnce(1000, '')
     },
     addEventListener(type: string, listener: (ev: never) => void) {
       if (!listeners[type]) listeners[type] = []
@@ -411,43 +509,15 @@ function createInsecureLocalWssSocket(
   }
 }
 
-type NodeWebSocketCtor = {
-  new (url: string, options?: unknown): ManagedWebSocket
-}
-
 function createNodeWebSocket(
   wsUrl: string,
   headers: Record<string, string>,
   protocols: string[],
   allowInsecureLocalhost = false
-): ManagedWebSocket | null {
+): ManagedWebSocket {
   const cleanHeaders = validateWsHeaders(headers)
   const parsed = new URL(wsUrl)
-  if (allowInsecureLocalhost && parsed.protocol === 'wss:' && isLocalHostname(parsed.hostname)) {
-    return createInsecureLocalWssSocket(parsed, cleanHeaders, protocols)
-  }
-
-  const WsCtor = globalThis.WebSocket as unknown as NodeWebSocketCtor
-  if (typeof WsCtor !== 'function') return null
-  const hasHeaders = Object.keys(cleanHeaders).length > 0
-  const hasProtocols = protocols.length > 0
-
-  if (hasHeaders) {
-    try {
-      return new WsCtor(wsUrl, {
-        ...(hasProtocols ? { protocols } : {}),
-        headers: cleanHeaders
-      })
-    } catch (err) {
-      throw new Error(
-        `Failed to initialize WebSocket with custom headers: ${err instanceof Error ? err.message : String(err)}`
-      )
-    }
-  }
-  if (hasProtocols) {
-    return new WsCtor(wsUrl, protocols)
-  }
-  return new WsCtor(wsUrl)
+  return createRawNodeWebSocket(parsed, cleanHeaders, protocols, allowInsecureLocalhost)
 }
 
 export class StreamManager {
@@ -543,23 +613,14 @@ export class StreamManager {
       wsUrl = normalizeWsUrl(url)
     } catch (err) {
       throw new Error(
-        `Invalid WebSocket URL: ${err instanceof Error ? err.message : String(err)}`
+        `Invalid WebSocket URL: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err }
       )
     }
 
     status.url = wsUrl
     const ws = createNodeWebSocket(wsUrl, headers, protocols, allowInsecureLocalhost)
     this.recordLastKnownMeta(connectionId, { kind: 'ws', url: wsUrl })
-
-    if (!ws) {
-      const errStatus: StreamStatus = {
-        ...status,
-        state: 'error',
-        error: 'Native WebSocket is not available in this Node runtime.'
-      }
-      this.emitStatus(errStatus)
-      return errStatus
-    }
 
     let aborted = false
     let hadError = false
@@ -570,7 +631,8 @@ export class StreamManager {
       close: () => {
         aborted = true
         try {
-          ws.close()
+          if (this.shuttingDown && ws.terminate) ws.terminate()
+          else ws.close()
         } catch {
           // ignore
         }
@@ -618,7 +680,7 @@ export class StreamManager {
           id: this.nextMsgId(),
           connectionId,
           direction: 'in',
-          data: payload.slice(0, 64 * 1024),
+          data: clipStringForJsonBytes(payload, MAX_STREAM_JSON_BYTES),
           timestamp: Date.now()
         })
       } else if (payload instanceof ArrayBuffer) {
@@ -628,33 +690,15 @@ export class StreamManager {
           id: this.nextMsgId(),
           connectionId,
           direction: 'in',
-          data: `[Binary ${buf.byteLength} bytes] ${text}`.slice(0, 64 * 1024),
+          data: clipStringForJsonBytes(`[Binary ${buf.byteLength} bytes] ${text}`, MAX_STREAM_JSON_BYTES),
           timestamp: Date.now()
         })
-      } else if (typeof Blob !== 'undefined' && payload instanceof Blob) {
-        void payload
-          .arrayBuffer()
-          .then((ab) => {
-            if (aborted) return
-            const buf = Buffer.from(ab)
-            const text = buf.subarray(0, 64 * 1024).toString('utf8')
-            this.emitMessage({
-              id: this.nextMsgId(),
-              connectionId,
-              direction: 'in',
-              data: `[Binary ${buf.byteLength} bytes] ${text}`.slice(0, 64 * 1024),
-              timestamp: Date.now()
-            })
-          })
-          .catch(() => {
-            // ignore blob read errors on close
-          })
       } else {
         this.emitMessage({
           id: this.nextMsgId(),
           connectionId,
           direction: 'in',
-          data: String(payload).slice(0, 64 * 1024),
+          data: clipStringForJsonBytes(String(payload), MAX_STREAM_JSON_BYTES),
           timestamp: Date.now()
         })
       }
@@ -725,7 +769,9 @@ export class StreamManager {
         throw new Error(`Unsupported SSE protocol: ${initialParsed.protocol}`)
       }
     } catch (err) {
-      throw new Error(`Invalid SSE URL: ${err instanceof Error ? err.message : String(err)}`)
+      throw new Error(`Invalid SSE URL: ${err instanceof Error ? err.message : String(err)}`, {
+        cause: err
+      })
     }
 
     const cleanLastEventId =
@@ -878,7 +924,6 @@ export class StreamManager {
           if (eventIdUpdated && trackedLastEventId !== undefined) {
             eventIdUpdated = false
             entry.status = { ...stripError(entry.status), lastEventId: trackedLastEventId }
-            this.emitStatus(entry.status)
           }
           this.emitMessage({
             id: this.nextMsgId(),
@@ -886,7 +931,7 @@ export class StreamManager {
             direction: 'in',
             eventType,
             ...(trackedLastEventId !== undefined ? { eventId: trackedLastEventId } : {}),
-            data: dataLines.join('\n').slice(0, 64 * 1024),
+            data: clipStringForJsonBytes(dataLines.join('\n'), MAX_STREAM_JSON_BYTES),
             timestamp: Date.now()
           })
           eventType = 'message'
@@ -1095,7 +1140,8 @@ export class StreamManager {
       wsUrl = normalizeWsUrl(options.url)
     } catch (err) {
       throw new Error(
-        `Invalid GraphQL subscription URL: ${err instanceof Error ? err.message : String(err)}`
+        `Invalid GraphQL subscription URL: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err }
       )
     }
 
@@ -1111,9 +1157,6 @@ export class StreamManager {
       ['graphql-transport-ws'],
       Boolean(options.allowInsecureLocalhost)
     )
-    if (!ws) {
-      throw new Error('Native WebSocket is not available in this Node runtime.')
-    }
 
     let acked = false
     let finished = false
@@ -1167,7 +1210,8 @@ export class StreamManager {
           // ignore send error on teardown
         }
         try {
-          ws.close(1000, 'Stopped')
+          if (this.shuttingDown && ws.terminate) ws.terminate()
+          else ws.close(1000, 'Stopped')
         } catch {
           // ignore
         }
@@ -1280,7 +1324,7 @@ export class StreamManager {
         emitSub({
           subscriptionId,
           kind: 'next',
-          data: dataStr.slice(0, MAX_GQL_EVENT_CHARS),
+          data: clipStringForJsonBytes(dataStr, MAX_STREAM_JSON_BYTES),
           timestamp: Date.now()
         })
         return
@@ -1305,16 +1349,20 @@ export class StreamManager {
         } else if (msg.payload && typeof msg.payload === 'object' && 'message' in msg.payload) {
           errText = String((msg.payload as { message?: unknown }).message || errText)
         }
+        const safeErrText = clipStringForJsonBytes(errText, MAX_GQL_ERROR_JSON_BYTES)
         let rawPayloadStr = ''
         try {
-          rawPayloadStr = JSON.stringify(msg.payload ?? null).slice(0, MAX_GQL_EVENT_CHARS)
+          rawPayloadStr = clipStringForJsonBytes(
+            JSON.stringify(msg.payload ?? null),
+            MAX_STREAM_JSON_BYTES
+          )
         } catch {
-          rawPayloadStr = errText
+          rawPayloadStr = safeErrText
         }
         emitSub({
           subscriptionId,
           kind: 'error',
-          error: errText,
+          error: safeErrText,
           data: rawPayloadStr,
           timestamp: Date.now()
         })

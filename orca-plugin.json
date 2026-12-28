@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "api-studio",
   "name": "API Studio",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Git-native, zero-dependency API workbench for Orca with visual .http and .graphql editors. Includes gRPC & MCP studios, recording proxy, OpenAPI sync, CI export, and Agent handoff.",
   "icon": "images/icon.png",
   "author": {

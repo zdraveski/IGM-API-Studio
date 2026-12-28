@@ -297,7 +297,8 @@ export function renderScriptConsoleSection(
     head.append(varsBadge)
   }
 
-  if (scriptResult.logs.length > 0) {
+  const logs = Array.isArray(scriptResult.logs) ? scriptResult.logs : []
+  if (logs.length > 0) {
     const copyBtn = document.createElement('button')
     copyBtn.type = 'button'
     copyBtn.className = 'sm ghost'
@@ -306,8 +307,8 @@ export function renderScriptConsoleSection(
     cpTxt.textContent = 'Copy Logs'
     copyBtn.append(cpTxt)
     copyBtn.addEventListener('click', () => {
-      const text = scriptResult.logs
-        .map((l) => `[${l.phase}:${l.level}] ${l.message}`)
+      const text = logs
+        .map((l) => `[${l?.phase || 'post'}:${l?.level || 'log'}] ${l?.message ?? ''}`)
         .join('\n')
       void copyWithFeedback(copyBtn, text, 'Redacted script console logs copied')
     })
@@ -352,43 +353,45 @@ export function renderScriptConsoleSection(
     card.append(err)
   }
 
-  if (scriptResult.logs.length > 0) {
+  if (logs.length > 0) {
     const consoleEl = document.createElement('div')
     consoleEl.className = 'script-console'
     const frag = document.createDocumentFragment()
 
-    scriptResult.logs.forEach((entry, idx) => {
+    logs.forEach((entry, idx) => {
+      const level = entry?.level || 'log'
+      const phase = entry?.phase || 'post'
       const line = document.createElement('div')
       line.className = `script-log-line${
-        entry.level === 'error'
+        level === 'error'
           ? ' is-error'
-          : entry.level === 'warn'
+          : level === 'warn'
             ? ' is-warn'
             : ''
       }${idx >= 40 ? ' cv-row' : ''}`
 
       const phaseBadge = document.createElement('span')
       phaseBadge.className = `badge ${
-        entry.level === 'error'
+        level === 'error'
           ? 'st-5xx'
-          : entry.level === 'warn'
+          : level === 'warn'
             ? 'st-4xx'
-            : entry.phase === 'pre'
+            : phase === 'pre'
               ? 'm-PUT'
               : 'm-GET'
       }`
       phaseBadge.textContent =
-        entry.level === 'log' || entry.level === 'info'
-          ? entry.phase.toUpperCase()
-          : `${entry.phase.toUpperCase()}:${entry.level.toUpperCase()}`
+        level === 'log' || level === 'info'
+          ? phase.toUpperCase()
+          : `${phase.toUpperCase()}:${level.toUpperCase()}`
 
       const timeEl = document.createElement('span')
       timeEl.className = 'script-log-time'
-      timeEl.textContent = new Date(entry.timestamp).toLocaleTimeString()
+      timeEl.textContent = new Date(entry?.timestamp || 0).toLocaleTimeString()
 
       const msgEl = document.createElement('span')
       msgEl.className = 'grow'
-      msgEl.textContent = entry.message
+      msgEl.textContent = String(entry?.message ?? '')
 
       line.append(phaseBadge, timeEl, msgEl)
       frag.append(line)

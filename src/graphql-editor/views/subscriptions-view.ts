@@ -251,6 +251,8 @@ function badgeForSubKind(kind: GraphqlSubEvent['kind']): {
       return { className: 'st-5xx', label: 'ERROR', icon: 'alertTriangle' }
     case 'closed':
       return { className: 'm-HEAD', label: 'CLOSED', icon: 'xCircle' }
+    default:
+      return { className: 'm-HEAD', label: String(kind || 'EVENT').toUpperCase(), icon: 'radio' }
   }
 }
 
@@ -449,7 +451,7 @@ export function renderGraphqlSubscriptionsView(
 
   const matchesSubEventFilter = (ev: GraphqlSubEvent, q: string): boolean =>
     !q ||
-    ev.kind.toLowerCase().includes(q) ||
+    String(ev.kind || '').toLowerCase().includes(q) ||
     (ev.data || '').toLowerCase().includes(q) ||
     (ev.error || '').toLowerCase().includes(q)
 

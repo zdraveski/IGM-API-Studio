@@ -1,7 +1,13 @@
 import { createIcon } from './icons'
 import { suggestVarName } from './json-highlight'
 import { copyText, formatBytes, showToast } from './styles'
-import { copyWithFeedback, debounce, nextUid, renderTruncationNotice } from './ui-components'
+import {
+  copyWithFeedback,
+  debounce,
+  nextUid,
+  renderTruncationNotice,
+  supportsInvokerCommands
+} from './ui-components'
 
 export interface JsonPathEvalResult {
   ok: boolean
@@ -772,7 +778,8 @@ function stripUnsafeHtmlFallback(source: string): string {
 }
 
 export function buildSandboxedPreviewSrcdoc(rawSource: string, isSvg: boolean): string {
-  const withoutDoctype = rawSource.replace(/^\s*<!doctype\b[^>]*>/i, '')
+  const safeSource = typeof rawSource === 'string' ? rawSource : String(rawSource ?? '')
+  const withoutDoctype = safeSource.replace(/^\s*<!doctype\b[^>]*>/i, '')
   const wrapped = isSvg
     ? `<head><style>html,body{margin:0;padding:12px;min-height:100vh;box-sizing:border-box;display:grid;place-items:center;background:#fff;}svg{max-width:100%;max-height:88vh;height:auto;}</style></head><body>${withoutDoctype}</body>`
     : withoutDoctype
@@ -853,6 +860,8 @@ export function renderSandboxedHtmlPreview(htmlOrSvg: string, contentType: strin
   return wrap
 }
 
+const tableCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+
 function compareCells(a: string, b: string, dir: 'ascending' | 'descending'): number {
   const ta = a.trim()
   const tb = b.trim()
@@ -866,14 +875,16 @@ function compareCells(a: string, b: string, dir: 'ascending' | 'descending'): nu
   if (Number.isFinite(na) && Number.isFinite(nb)) {
     cmp = na - nb
   } else {
-    cmp = ta.localeCompare(tb, undefined, { numeric: true, sensitivity: 'base' })
+    cmp = tableCollator.compare(ta, tb)
   }
   return dir === 'ascending' ? cmp : -cmp
 }
 
 /**
  * Renders an accessible, horizontally scrollable, click-to-sort data table
- * with sticky column headers, `aria-sort`, `tabular-nums`, and `.cv-row` at `idx >= 40`.
+ * (Modern Web Guidance `sortable-table` compliant: Invoker Commands `--sort` with fallback,
+ * in-place `moveBefore` row reordering preserving DOM state, `aria-sort` only on the active
+ * column, `aria-description="Sortable"`, `role="status"` announcements, and `.cv-row` at `idx >= 40`).
  */
 export function renderSortableDataTable(
   headers: string[],
@@ -884,18 +895,38 @@ export function renderSortableDataTable(
   const outer = document.createElement('div')
   outer.className = 'stack-sm'
 
+  const tableId = nextUid('sort-tbl')
+  const capId = nextUid('sort-cap')
+
   const scrollWrap = document.createElement('div')
   scrollWrap.className = 'table-wrapper'
   scrollWrap.tabIndex = 0
   scrollWrap.setAttribute('role', 'region')
-  scrollWrap.setAttribute('aria-label', caption)
+  scrollWrap.setAttribute('aria-labelledby', capId)
 
   const table = document.createElement('table')
+  table.id = tableId
   table.className = 'data-table'
 
+  const safeHeaders = Array.isArray(headers) ? headers : []
+  const safeRows = Array.isArray(rows) ? rows : []
+  headers = safeHeaders
+  rows = safeRows
   const capEl = document.createElement('caption')
+  capEl.id = capId
   capEl.textContent = `${caption} · ${rows.length} ${rows.length === 1 ? 'row' : 'rows'}${truncated ? ' (capped)' : ''}`
   table.append(capEl)
+
+  const statusLive = document.createElement('div')
+  statusLive.className = 'sr-only'
+  statusLive.setAttribute('role', 'status')
+  statusLive.setAttribute('aria-atomic', 'true')
+  let lastStatusMsg = ''
+  const announceSort = (msg: string) => {
+    const next = msg === lastStatusMsg ? `${msg}\u00A0` : msg
+    lastStatusMsg = next
+    statusLive.textContent = next
+  }
 
   let sortCol = -1
   let sortDir: 'none' | 'ascending' | 'descending' = 'none'
@@ -906,43 +937,68 @@ export function renderSortableDataTable(
 
   const tbody = document.createElement('tbody')
 
-  const renderRows = () => {
-    tbody.textContent = ''
-    const dir = sortDir
-    const displayRows =
-      sortCol >= 0 && dir !== 'none'
-        ? [...rows].sort((ra, rb) => compareCells(ra[sortCol] ?? '', rb[sortCol] ?? '', dir))
-        : rows
-
-    if (displayRows.length === 0) {
-      const tr = document.createElement('tr')
+  // Build row elements once so sorting moves existing <tr> nodes in place via moveBefore()
+  const rowRecords = rows.map((r, origIdx) => {
+    const tr = document.createElement('tr')
+    if (origIdx >= 40) tr.className = 'cv-row'
+    for (let c = 0; c < headers.length; c++) {
       const td = document.createElement('td')
-      td.colSpan = Math.max(1, headers.length)
-      td.className = 'muted'
-      td.textContent = '(no data rows)'
+      const val = r[c] ?? ''
+      td.textContent = val
+      if (val.length > 44) td.title = val
       tr.append(td)
-      tbody.append(tr)
-      return
     }
+    return { tr, cells: r, origIdx }
+  })
 
-    displayRows.forEach((r, idx) => {
-      const tr = document.createElement('tr')
-      if (idx >= 40) tr.className = 'cv-row'
-      for (let c = 0; c < headers.length; c++) {
-        const td = document.createElement('td')
-        const val = r[c] ?? ''
-        td.textContent = val
-        if (val.length > 44) td.title = val
-        tr.append(td)
-      }
+  if (rowRecords.length === 0) {
+    const tr = document.createElement('tr')
+    const td = document.createElement('td')
+    td.colSpan = Math.max(1, headers.length)
+    td.className = 'muted'
+    td.textContent = '(no data rows)'
+    tr.append(td)
+    tbody.append(tr)
+  } else {
+    const frag = document.createDocumentFragment()
+    for (const rec of rowRecords) frag.append(rec.tr)
+    tbody.append(frag)
+  }
+
+  const moveRowInPlace = (tr: HTMLTableRowElement) => {
+    const parentWithMove = tbody as HTMLElement & {
+      moveBefore?: (node: Node, child: Node | null) => void
+    }
+    if (typeof parentWithMove.moveBefore === 'function') {
+      parentWithMove.moveBefore(tr, null)
+    } else {
       tbody.append(tr)
+    }
+  }
+
+  const reorderRows = () => {
+    if (rowRecords.length === 0) return
+    const dir = sortDir
+    const ordered =
+      sortCol >= 0 && dir !== 'none'
+        ? [...rowRecords].sort(
+            (a, b) => compareCells(a.cells[sortCol] ?? '', b.cells[sortCol] ?? '', dir) || a.origIdx - b.origIdx
+          )
+        : rowRecords
+    ordered.forEach((rec, idx) => {
+      rec.tr.classList.toggle('cv-row', idx >= 40)
+      moveRowInPlace(rec.tr)
     })
   }
 
   const syncHeaderSort = () => {
     thCells.forEach((th, idx) => {
       const state = idx === sortCol ? sortDir : 'none'
-      th.setAttribute('aria-sort', state)
+      if (state === 'none') {
+        th.removeAttribute('aria-sort')
+      } else {
+        th.setAttribute('aria-sort', state)
+      }
       const iconSlot = th.querySelector<HTMLElement>('[data-sort-icon="true"]')
       if (iconSlot) {
         iconSlot.textContent = ''
@@ -952,36 +1008,64 @@ export function renderSortableDataTable(
     })
   }
 
+  const triggerSortByCol = (colIdx: number) => {
+    if (sortCol !== colIdx) {
+      sortCol = colIdx
+      sortDir = 'ascending'
+    } else if (sortDir === 'ascending') {
+      sortDir = 'descending'
+    } else {
+      sortCol = -1
+      sortDir = 'none'
+    }
+    syncHeaderSort()
+    reorderRows()
+    const colName = headers[colIdx] || `column ${colIdx + 1}`
+    const rowWord = rows.length === 1 ? 'row' : 'rows'
+    announceSort(
+      sortDir === 'none'
+        ? `Restored original row order, ${rows.length} ${rowWord}`
+        : `Sorted by ${colName}, ${sortDir}, ${rows.length} ${rowWord}`
+    )
+  }
+
+  const hasInvokers = supportsInvokerCommands()
+  if (hasInvokers) {
+    table.addEventListener('command', (ev) => {
+      const ce = ev as Event & { command?: string; source?: Element | null }
+      if (ce.command !== '--sort' || !ce.source) return
+      const colAttr = ce.source.getAttribute('data-sort-col')
+      const colIdx = colAttr !== null ? Number(colAttr) : -1
+      if (Number.isInteger(colIdx) && colIdx >= 0 && colIdx < headers.length) {
+        triggerSortByCol(colIdx)
+      }
+    })
+  }
+
   headers.forEach((h, colIdx) => {
     const th = document.createElement('th')
     th.scope = 'col'
-    th.setAttribute('aria-sort', 'none')
 
     const btn = document.createElement('button')
     btn.type = 'button'
     btn.className = 'sm ghost'
+    btn.dataset.sortCol = String(colIdx)
+    btn.setAttribute('commandfor', tableId)
+    btn.setAttribute('command', '--sort')
+    btn.setAttribute('aria-description', 'Sortable')
     btn.style.cssText =
-      'inline-size:100%;justify-content:flex-start;padding:0;border:0;min-block-size:24px;font-weight:600;'
+      'inline-size:100%;justify-content:flex-start;border:0;min-block-size:24px;font-weight:600;'
     const lbl = document.createElement('span')
     lbl.textContent = h
     const iconSlot = document.createElement('span')
     iconSlot.dataset.sortIcon = 'true'
+    iconSlot.setAttribute('aria-hidden', 'true')
     iconSlot.style.display = 'inline-flex'
     btn.append(lbl, iconSlot)
 
-    btn.addEventListener('click', () => {
-      if (sortCol !== colIdx) {
-        sortCol = colIdx
-        sortDir = 'ascending'
-      } else if (sortDir === 'ascending') {
-        sortDir = 'descending'
-      } else {
-        sortCol = -1
-        sortDir = 'none'
-      }
-      syncHeaderSort()
-      renderRows()
-    })
+    if (!hasInvokers) {
+      btn.addEventListener('click', () => triggerSortByCol(colIdx))
+    }
 
     th.append(btn)
     thCells.push(th)
@@ -991,9 +1075,7 @@ export function renderSortableDataTable(
   thead.append(headTr)
   table.append(thead, tbody)
   scrollWrap.append(table)
-  outer.append(scrollWrap)
-
-  renderRows()
+  outer.append(scrollWrap, statusLive)
 
   if (truncated) {
     const note = document.createElement('div')
@@ -1007,7 +1089,8 @@ export function renderSortableDataTable(
 }
 
 function decodeBase64ToBytes(raw: string): Uint8Array<ArrayBuffer> {
-  const clean = raw.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '')
+  const safeRaw = typeof raw === 'string' ? raw : String(raw ?? '')
+  const clean = safeRaw.replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '')
   if (!clean) return new Uint8Array(new ArrayBuffer(0))
   try {
     const bin = atob(clean)
@@ -1015,7 +1098,7 @@ function decodeBase64ToBytes(raw: string): Uint8Array<ArrayBuffer> {
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
     return out
   } catch {
-    const encoded = new TextEncoder().encode(raw)
+    const encoded = new TextEncoder().encode(safeRaw)
     const copy = new Uint8Array(new ArrayBuffer(encoded.byteLength))
     copy.set(encoded)
     return copy
@@ -1248,10 +1331,12 @@ export function createResponseSearchBar(
   inp.addEventListener('input', debouncedRecompute)
   inp.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
+      if (e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       if (inp.value !== currentQuery) recompute()
       else stepMatch(e.shiftKey ? -1 : 1)
     } else if (e.key === 'Escape') {
+      if (e.isComposing || e.keyCode === 229) return
       if (inp.value) {
         e.preventDefault()
         inp.value = ''

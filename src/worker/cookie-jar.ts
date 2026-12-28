@@ -68,6 +68,31 @@ function normalizeManualPath(raw: string): string {
   return cleaned.startsWith('/') ? cleaned : `/${cleaned}`
 }
 
+const MAX_COOKIE_VALUE_BYTES = 8192
+
+function capCookieValueUtf8(raw: string): string {
+  const buf = Buffer.from(raw, 'utf8')
+  if (buf.byteLength <= MAX_COOKIE_VALUE_BYTES) return raw
+  let end = MAX_COOKIE_VALUE_BYTES
+  // Back up over any trailing UTF-8 continuation bytes (10xxxxxx) and lead byte if truncated mid-char
+  let contCount = 0
+  while (end > 0 && (buf[end - 1] & 0xc0) === 0x80) {
+    end -= 1
+    contCount += 1
+  }
+  if (end > 0) {
+    const lead = buf[end - 1]
+    const expectedLen =
+      (lead & 0x80) === 0 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : 4
+    if (1 + contCount < expectedLen) {
+      end -= 1
+    } else {
+      end += contCount
+    }
+  }
+  return buf.subarray(0, end).toString('utf8')
+}
+
 export class CookieJar {
   private entries: CookieEntry[] = []
 
@@ -94,12 +119,13 @@ export class CookieJar {
       if (!name || /[=;\s]/.test(name)) continue
       const rawPath = typeof c.path === 'string' ? c.path : '/'
       const cookiePath = normalizeManualPath(rawPath)
-      const value =
+      const rawValue =
         typeof c.value === 'string'
           ? stripControlChars(c.value)
           : c.value === undefined || c.value === null
             ? ''
             : stripControlChars(String(c.value))
+      const value = capCookieValueUtf8(rawValue)
       valid.push({
         domain,
         path: cookiePath,
@@ -166,7 +192,7 @@ export class CookieJar {
       throw new Error('Cookie name must be non-empty and must not contain spaces, "=" or ";".')
     }
     const cookiePath = normalizeManualPath(String(cookie.path ?? '/'))
-    const value = stripControlChars(String(cookie.value ?? ''))
+    const value = capCookieValueUtf8(stripControlChars(String(cookie.value ?? '')))
     const secure = Boolean(cookie.secure)
     const httpOnly = Boolean(cookie.httpOnly)
     const hostOnly = cookie.hostOnly === undefined ? false : Boolean(cookie.hostOnly)
@@ -254,7 +280,7 @@ export class CookieJar {
       const eq = nameValuePart.indexOf('=')
       if (eq <= 0) continue
       const name = nameValuePart.slice(0, eq).trim()
-      const value = nameValuePart.slice(eq + 1).trim()
+      const value = capCookieValueUtf8(nameValuePart.slice(eq + 1).trim())
       if (!name || /[=;\s]/.test(name)) continue
 
       let domain = reqHost

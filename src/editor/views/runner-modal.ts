@@ -31,7 +31,7 @@ import {
   nextUid,
   plural,
   truncateCodePoints,
-  wireDialogLightDismissFallback
+  wireDeclarativeDialogClose
 } from '../../shared/ui-components'
 
 export type RunnerModalTab = 'dataset' | 'chain' | 'workspace'
@@ -489,9 +489,14 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
   const previouslyFocused =
     document.activeElement instanceof HTMLElement ? document.activeElement : null
 
+  const safeWorkspaceFiles = Array.isArray(opts.workspaceFiles) ? opts.workspaceFiles : []
+  const safeRequests = Array.isArray(opts.doc?.requests) ? opts.doc.requests : []
+  const safeDoc = opts.doc ? { ...opts.doc, requests: safeRequests } : ({ preamble: [], variables: [], requests: [] } as RunnerModalOptions['doc'])
+  opts = { ...opts, doc: safeDoc, workspaceFiles: safeWorkspaceFiles }
+
   const dlg = document.createElement('dialog')
   dlg.className = 'wide-dialog'
-  dlg.setAttribute('closedby', 'any')
+  dlg.setAttribute('closedby', 'closerequest')
   const titleId = nextUid('runner-title')
   dlg.setAttribute('aria-labelledby', titleId)
 
@@ -550,30 +555,29 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
 
   const closeIconBtn = createIconButton({
     icon: 'close',
-    label: 'Close runner dialog',
-    onClick: () => dlg.close()
+    label: 'Close runner dialog'
   })
+  wireDeclarativeDialogClose(closeIconBtn, dlg)
   head.append(h1, envBadge, closeIconBtn)
 
+  const panelHostId = nextUid('runner-tabpanel')
+
   // Accessible Tablist
-  const tabDefs: { id: RunnerModalTab; label: string; tabId: string; panelId: string }[] = [
+  const tabDefs: { id: RunnerModalTab; label: string; tabId: string }[] = [
     {
       id: 'dataset',
       label: 'Data-Driven (CSV/JSON)',
-      tabId: nextUid('runner-tab-ds'),
-      panelId: nextUid('runner-panel-ds')
+      tabId: nextUid('runner-tab-ds')
     },
     {
       id: 'chain',
       label: `Dependency Chain (${depGraph.length})`,
-      tabId: nextUid('runner-tab-chain'),
-      panelId: nextUid('runner-panel-chain')
+      tabId: nextUid('runner-tab-chain')
     },
     {
       id: 'workspace',
       label: `Workspace Suite (${opts.workspaceFiles.length})`,
-      tabId: nextUid('runner-tab-ws'),
-      panelId: nextUid('runner-panel-ws')
+      tabId: nextUid('runner-tab-ws')
     }
   ]
 
@@ -588,7 +592,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
     btn.type = 'button'
     btn.id = t.tabId
     btn.setAttribute('role', 'tab')
-    btn.setAttribute('aria-controls', t.panelId)
+    btn.setAttribute('aria-controls', panelHostId)
     btn.setAttribute('aria-selected', String(t.id === activeTab))
     btn.textContent = t.label
     btn.addEventListener('click', () => {
@@ -615,6 +619,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
   body.className = 'env-matrix-body'
 
   const panelHost = document.createElement('div')
+  panelHost.id = panelHostId
   panelHost.className = 'scroll grow stack'
   panelHost.setAttribute('role', 'tabpanel')
   body.append(panelHost)
@@ -646,7 +651,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
   const doneBtn = document.createElement('button')
   doneBtn.type = 'button'
   doneBtn.textContent = 'Close'
-  doneBtn.addEventListener('click', () => dlg.close())
+  wireDeclarativeDialogClose(doneBtn, dlg)
 
   foot.append(statusSpan, cancelFooterBtn, doneBtn)
 
@@ -1623,7 +1628,6 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
 
   const renderActivePanel = () => {
     const activeDef = tabDefs.find((t) => t.id === activeTab) || tabDefs[0]
-    panelHost.id = activeDef.panelId
     panelHost.setAttribute('aria-labelledby', activeDef.tabId)
     panelHost.textContent = ''
     if (activeTab === 'dataset') {
@@ -1635,8 +1639,6 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
     }
     if (progressText) statusSpan.textContent = progressText
   }
-
-  wireDialogLightDismissFallback(dlg)
 
   dlg.addEventListener('close', () => {
     dlg.returnValue = ''

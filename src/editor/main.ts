@@ -92,6 +92,7 @@ import type {
   WorkspaceSnapshot
 } from '../shared/types'
 import {
+  confirmActionDialog,
   copyWithFeedback,
   createCheckboxHitbox,
   createIconButton,
@@ -107,7 +108,8 @@ import {
   renderContractView,
   renderDiffView,
   renderHttpStatusBadgeWithExplainer,
-  renderTruncationNotice
+  renderTruncationNotice,
+  wireDialogLightDismissFallback
 } from '../shared/ui-components'
 import {
   buildCaptureRuleFromJsonPath,
@@ -161,6 +163,9 @@ let jwtInspectorOpenIds = new Set<string>()
 let railFilter = ''
 let sendingReqId: string | null = null
 let runningAll = false
+let confirmingProd = false
+let pendingReqPaneRerender = false
+let pendingResPaneRerender = false
 let runAllProgress = ''
 let benchmarkingReqId: string | null = null
 let activeSendAbort: AbortController | null = null
@@ -464,6 +469,7 @@ curlDialog.addEventListener('close', () => {
 
 // Codegen modal dialog (14 languages)
 const codeDialog = document.createElement('dialog')
+codeDialog.setAttribute('closedby', 'any')
 codeDialog.setAttribute('aria-labelledby', 'code-dlg-title')
 const codeForm = document.createElement('form')
 codeForm.method = 'dialog'
@@ -514,15 +520,12 @@ codeFooter.append(codeCopyBtn, codeCloseBtn)
 codeForm.append(codeHead, codeMaskRow, codeOut, codeFooter)
 codeDialog.append(codeForm)
 document.body.append(codeDialog)
-
-codeDialog.addEventListener('close', () => {
-  codeDialog.returnValue = ''
-})
+wireDialogLightDismissFallback(codeDialog)
 
 function openCodegenDialog(): void {
   codeLangSel.value = codegenLang
   codeMaskCb.checked = codegenMaskSecrets
-  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const envProfile = (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === workspace?.activeEnv)
   const vars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
   const update = () => {
     codegenLang = codeLangSel.value as CodegenTarget
@@ -584,7 +587,7 @@ async function exportSuiteFormat(kind: 'openapi' | 'postman' | 'har'): Promise<v
 }
 
 function buildActiveCurlSnippet(): string {
-  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const envProfile = (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === workspace?.activeEnv)
   const vars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
   return generateCodeSnippet('curl', activeRequest(), vars, httpDoc.defaultAuth, {
     maskSecrets: true
@@ -752,7 +755,7 @@ function insertGuideSnippetIntoActiveRequest(snippet: string, label: string): vo
 function openEditorGuideModal(initialTab?: StudioGuideTab): void {
   openStudioGuideModal({
     context: 'http-editor',
-    version: '2.0.1',
+    version: '2.0.2',
     ...(initialTab ? { initialTab } : {}),
     onInsertSnippet: (snippet, label) => insertGuideSnippetIntoActiveRequest(snippet, label),
     onJumpToView: (target) => {
@@ -846,36 +849,79 @@ function openEditorRunner(initialTab: RunnerModalTab = 'dataset'): void {
   })
 }
 
+async function confirmProdMutation(opts: {
+  title: string
+  message: string
+  confirmLabel: string
+}): Promise<{ ok: boolean; envName: string }> {
+  const envName = workspace?.activeEnv || 'default'
+  if (classifyEnvTone(envName) !== 'prod') return { ok: true, envName }
+  if (confirmingProd) return { ok: false, envName }
+  confirmingProd = true
+  try {
+    const ok = await confirmActionDialog({
+      ...opts,
+      danger: true
+    })
+    return { ok, envName }
+  } finally {
+    confirmingProd = false
+  }
+}
+
 async function runUpstreamChainForSelected(): Promise<void> {
-  if (runningAll || sendingReqId !== null) return
+  if (runningAll || sendingReqId !== null || confirmingProd) return
   const indices = getUpstreamChainIndices(httpDoc, selectedReqIdx)
   if (indices.length <= 1) {
     await sendCurrentRequest()
     return
   }
+  const snapshotChain = indices
+    .map((idx) => httpDoc.requests[idx])
+    .filter((r): r is HttpRequestBlock => Boolean(r && r.url.trim()))
+    .map((r) => structuredClone(r))
+  if (snapshotChain.length === 0) return
+
+  let targetEnvName = workspace?.activeEnv
+  const destructiveCount = snapshotChain.filter((r) => isDestructiveMethod(r.method)).length
+  if (destructiveCount > 0) {
+    const activeEnvLabel = workspace?.activeEnv || 'default'
+    const { ok, envName } = await confirmProdMutation({
+      title: 'Run destructive upstream chain in PROD?',
+      message: `This dependency chain includes ${plural(destructiveCount, 'destructive request')} (PUT/PATCH/DELETE) targeting live environment "${activeEnvLabel}".`,
+      confirmLabel: 'Run Chain in PROD'
+    })
+    if (!ok) return
+    if (runningAll || sendingReqId !== null) return
+    if ((workspace?.activeEnv || 'default') !== envName) {
+      showToast('Environment changed while confirming — upstream chain cancelled.', 'warn')
+      return
+    }
+    targetEnvName = workspace?.activeEnv
+  }
+
   runningAll = true
   activeSendAbort = new AbortController()
-  runAllProgress = `Chain 0/${indices.length}…`
+  runAllProgress = `Chain 0/${snapshotChain.length}…`
   render()
   let passed = 0
   try {
-    for (let step = 0; step < indices.length; step++) {
+    for (let step = 0; step < snapshotChain.length; step++) {
       if (activeSendAbort.signal.aborted) break
-      const reqIdx = indices[step]
-      const req = httpDoc.requests[reqIdx]
-      if (!req || !req.url.trim()) continue
-      selectedReqIdx = reqIdx
-      runAllProgress = `Chain ${step + 1}/${indices.length}…`
+      const req = snapshotChain[step]
+      const liveIdx = httpDoc.requests.findIndex((r) => r.id === req.id)
+      if (liveIdx >= 0) selectedReqIdx = liveIdx
+      runAllProgress = `Chain ${step + 1}/${snapshotChain.length}…`
       renderRail()
       renderTopBar()
-      await runSingleRequest(req, activeSendAbort.signal)
+      await runSingleRequest(req, activeSendAbort.signal, targetEnvName)
       if (runResults.get(req.id)?.ok) passed += 1
       renderRail()
       renderResponsePane()
     }
     showToast(
-      `Upstream chain finished: ${passed}/${indices.length} passed`,
-      passed === indices.length ? 'ok' : 'warn'
+      `Upstream chain finished: ${passed}/${snapshotChain.length} passed`,
+      passed === snapshotChain.length ? 'ok' : 'warn'
     )
   } catch (err) {
     showToast(err instanceof Error ? err.message : 'Upstream chain stopped', 'err')
@@ -1087,6 +1133,7 @@ const editorCommandPalette = createCommandPalette(() => buildEditorCommandItems(
 
 function openCiExportDialog(): void {
   const dlg = document.createElement('dialog')
+  dlg.setAttribute('closedby', 'closerequest')
   const titleId = nextUid('ci-dlg-title')
   dlg.setAttribute('aria-labelledby', titleId)
 
@@ -1094,7 +1141,7 @@ function openCiExportDialog(): void {
   form.method = 'dialog'
   form.className = 'dialog-body'
 
-  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const envProfile = (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === workspace?.activeEnv)
   const scriptText = generateCiTestScript(httpDoc, goldens, envProfile?.variables || {})
   let activeView: 'script' | 'workflow' = 'script'
   let filePath = 'tests/api-studio.test.mjs'
@@ -1368,7 +1415,7 @@ function updateVarChipsBar(): void {
 
   varChipsBarEl.style.display = ''
   const activeEnv = workspace?.activeEnv || 'default'
-  const envProfile = workspace?.environments.find((e) => e.name === activeEnv)
+  const envProfile = (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === activeEnv)
   const envVars = envProfile?.variables || {}
   const fileVars = new Map<string, string>()
   for (const v of httpDoc.variables) {
@@ -1460,7 +1507,7 @@ function updateVarChipsBar(): void {
 
 function updateUrlPreview(): void {
   const req = activeRequest()
-  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const envProfile = (Array.isArray(workspace?.environments) ? workspace.environments : []).find((e) => e.name === workspace?.activeEnv)
   const previewVars = { ...(envProfile?.variables || {}), ...fileVarsMap() }
   const withPathParams = applyPathParams(req.url, req.pathParams, previewVars)
   const resolvedPreview = resolveTemplate(withPathParams, previewVars)
@@ -1515,9 +1562,10 @@ function updateUrlPreview(): void {
 
 function syncEnvMatrixButton(): void {
   if (!envMatrixBtnEl) return
-  const envProfile = workspace?.environments.find((e) => e.name === workspace?.activeEnv)
+  const envList = Array.isArray(workspace?.environments) ? workspace.environments : []
+  const envProfile = envList.find((e) => e.name === workspace?.activeEnv)
   const resolved = { ...(envProfile?.variables || {}), ...fileVarsMap() }
-  const unresolved = findUnresolvedVarsInDocument(httpDoc, resolved, workspace?.secretKeys || [])
+  const unresolved = findUnresolvedVarsInDocument(httpDoc, resolved, Array.isArray(workspace?.secretKeys) ? workspace.secretKeys : [])
   envMatrixBtnEl.textContent = ''
   envMatrixBtnEl.append(createIcon('table', 13))
   const lbl = document.createElement('span')
@@ -1535,7 +1583,9 @@ function syncEnvMatrixButton(): void {
 
 function syncEnvDropdown(): void {
   if (!envSelEl) return
-  const envNames = workspace?.environments.map((e) => e.name) || ['default']
+  const envList = Array.isArray(workspace?.environments) ? workspace.environments : []
+  const envNames = envList.map((e) => e.name)
+  if (envNames.length === 0) envNames.push('default')
   const active = workspace?.activeEnv || 'default'
   if (!envNames.includes(active)) envNames.unshift(active)
   envSelEl.textContent = ''
@@ -1765,14 +1815,19 @@ function checkRawJsonLint(
   }
 }
 
-async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Promise<void> {
+async function runSingleRequest(
+  req: HttpRequestBlock,
+  signal?: AbortSignal,
+  envNameOverride?: string
+): Promise<void> {
+  const effectiveEnvName = envNameOverride !== undefined ? envNameOverride : workspace?.activeEnv
   const res = await orca.plugin.request(
     'http.send',
     {
       request: req,
       ...(httpDoc.defaultAuth ? { defaultAuth: httpDoc.defaultAuth } : {}),
       fileVariables: fileVarsMap(),
-      ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {})
+      ...(effectiveEnvName ? { envName: effectiveEnvName } : {})
     },
     signal ? { signal, timeoutMs: 120_000 } : { timeoutMs: 120_000 }
   )
@@ -1794,12 +1849,12 @@ async function runSingleRequest(req: HttpRequestBlock, signal?: AbortSignal): Pr
 }
 
 async function sendCurrentRequest(): Promise<void> {
-  const req = activeRequest()
+  const req = structuredClone(activeRequest())
   if (sendingReqId !== null) {
     if (sendingReqId === req.id) activeSendAbort?.abort()
     return
   }
-  if (runningAll) return
+  if (runningAll || confirmingProd) return
   if (!req.url.trim()) {
     showToast('Enter a URL first.', 'warn')
     urlInputEl?.focus()
@@ -1816,6 +1871,28 @@ async function sendCurrentRequest(): Promise<void> {
       }
     }
   }
+  let targetEnvName = workspace?.activeEnv
+  if (isDestructiveMethod(req.method)) {
+    const activeEnvName = workspace?.activeEnv || 'default'
+    const { ok, envName } = await confirmProdMutation({
+      title: 'Send destructive request to PROD?',
+      message: `${req.method} ${req.url} will run against live environment "${activeEnvName}".`,
+      confirmLabel: `Send ${req.method} to PROD`
+    })
+    if (!ok) return
+    if (sendingReqId !== null || runningAll) return
+    const curReq = activeRequest()
+    if (
+      curReq.id !== req.id ||
+      curReq.method !== req.method ||
+      curReq.url !== req.url ||
+      (workspace?.activeEnv || 'default') !== envName
+    ) {
+      showToast('Request or environment changed while confirming — cancelled.', 'warn')
+      return
+    }
+    targetEnvName = workspace?.activeEnv
+  }
   pickedJsonLeaf = null
   sendingReqId = req.id
   activeSendAbort = new AbortController()
@@ -1825,7 +1902,7 @@ async function sendCurrentRequest(): Promise<void> {
   renderTopBar()
   renderResponsePane()
   try {
-    await runSingleRequest(req, activeSendAbort.signal)
+    await runSingleRequest(req, activeSendAbort.signal, targetEnvName)
     const cur = responseByReqId.get(req.id)
     if (
       activeRequest().id === req.id &&
@@ -1858,13 +1935,31 @@ async function runAllRequests(): Promise<void> {
     activeSendAbort?.abort()
     return
   }
-  if (sendingReqId !== null || httpDoc.requests.length === 0) return
+  if (sendingReqId !== null || confirmingProd || httpDoc.requests.length === 0) return
+  const snapshotReqs = structuredClone(httpDoc.requests)
+  const runnable = snapshotReqs.filter((r) => r.url.trim())
+  if (runnable.length === 0) return
+  let targetEnvName = workspace?.activeEnv
+  const destructiveCount = runnable.filter((r) => isDestructiveMethod(r.method)).length
+  if (destructiveCount > 0) {
+    const activeEnvName = workspace?.activeEnv || 'default'
+    const { ok, envName } = await confirmProdMutation({
+      title: 'Run destructive requests in PROD?',
+      message: `This collection includes ${plural(destructiveCount, 'destructive request')} (PUT/PATCH/DELETE) targeting live environment "${activeEnvName}".`,
+      confirmLabel: 'Run All in PROD'
+    })
+    if (!ok) return
+    if (runningAll || sendingReqId !== null) return
+    if ((workspace?.activeEnv || 'default') !== envName) {
+      showToast('Environment changed while confirming — collection run cancelled.', 'warn')
+      return
+    }
+    targetEnvName = workspace?.activeEnv
+  }
   runningAll = true
   activeSendAbort = new AbortController()
   chainedVars = {}
   runResults.clear()
-  const snapshotReqs = structuredClone(httpDoc.requests)
-  const runnable = snapshotReqs.filter((r) => r.url.trim())
   runAllProgress = `Running 0/${runnable.length}…`
   render()
   let passed = 0
@@ -1886,7 +1981,7 @@ async function runAllRequests(): Promise<void> {
       pickedJsonLeaf = null
       renderRail()
       renderTopBar()
-      await runSingleRequest(req, activeSendAbort.signal)
+      await runSingleRequest(req, activeSendAbort.signal, targetEnvName)
       ran += 1
       const outcome = runResults.get(req.id)
       const fullRes = responseByReqId.get(req.id)?.response
@@ -1948,6 +2043,7 @@ function openCollectionReportDialog(): void {
   const slowest = [...summary.items].sort((a, b) => b.totalMs - a.totalMs)[0]
 
   const dlg = document.createElement('dialog')
+  dlg.setAttribute('closedby', 'any')
   const titleId = nextUid('col-report-title')
   dlg.setAttribute('aria-labelledby', titleId)
 
@@ -2074,6 +2170,7 @@ function openCollectionReportDialog(): void {
   form.append(h1, statsRow, list, footer)
   dlg.append(form)
   document.body.append(dlg)
+  wireDialogLightDismissFallback(dlg)
   dlg.addEventListener('close', () => {
     dlg.returnValue = ''
     dlg.remove()
@@ -2423,7 +2520,7 @@ function renderRail(): void {
   toggleBtn.className = 'ghost sm'
   toggleBtn.style.cssText = 'inline-size:100%;justify-content:space-between;'
   toggleBtn.setAttribute('aria-expanded', String(showVars))
-  toggleBtn.setAttribute('aria-controls', varPanelId)
+  if (showVars) toggleBtn.setAttribute('aria-controls', varPanelId)
   const toggleLeft = document.createElement('span')
   toggleLeft.className = 'row'
   toggleLeft.append(createIcon(showVars ? 'chevronDown' : 'chevronRight', 13))
@@ -2870,6 +2967,7 @@ function renderTopBar(): void {
   })
   urlInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.isComposing || e.keyCode === 229) return
       e.preventDefault()
       void sendCurrentRequest()
     }
@@ -3023,6 +3121,7 @@ function renderTopBar(): void {
 }
 
 function renderRequestPane(): void {
+  pendingReqPaneRerender = false
   reqPane.textContent = ''
   const req = activeRequest()
   const locked = isReadOnly || runningAll
@@ -4412,17 +4511,39 @@ function renderRequestPane(): void {
 }
 
 async function runBenchmarkForActiveRequest(countOverride?: number): Promise<void> {
-  const reqNow = activeRequest()
+  const reqNow = structuredClone(activeRequest())
   if (benchmarkingReqId === reqNow.id) {
     activeBenchAbort?.abort()
     return
   }
-  if (benchmarkingReqId !== null) return
+  if (benchmarkingReqId !== null || confirmingProd) return
   if (!reqNow.url.trim()) {
     showToast('Enter a URL first.', 'warn')
     return
   }
   const effectiveCount = countOverride ?? benchCount
+  let targetEnvName = workspace?.activeEnv
+  if (isDestructiveMethod(reqNow.method)) {
+    const activeEnvName = workspace?.activeEnv || 'default'
+    const { ok, envName } = await confirmProdMutation({
+      title: 'Benchmark destructive request in PROD?',
+      message: `${effectiveCount}× ${reqNow.method} ${reqNow.url} will execute against live environment "${activeEnvName}".`,
+      confirmLabel: `Benchmark ${effectiveCount}× in PROD`
+    })
+    if (!ok) return
+    if (benchmarkingReqId !== null) return
+    const curReq = activeRequest()
+    if (
+      curReq.id !== reqNow.id ||
+      curReq.method !== reqNow.method ||
+      curReq.url !== reqNow.url ||
+      (workspace?.activeEnv || 'default') !== envName
+    ) {
+      showToast('Request or environment changed while confirming — benchmark cancelled.', 'warn')
+      return
+    }
+    targetEnvName = workspace?.activeEnv
+  }
   benchmarkingReqId = reqNow.id
   activeBenchAbort = new AbortController()
   syncSendButton()
@@ -4434,7 +4555,7 @@ async function runBenchmarkForActiveRequest(countOverride?: number): Promise<voi
         request: reqNow,
         ...(httpDoc.defaultAuth ? { defaultAuth: httpDoc.defaultAuth } : {}),
         fileVariables: fileVarsMap(),
-        ...(workspace?.activeEnv ? { envName: workspace.activeEnv } : {}),
+        ...(targetEnvName ? { envName: targetEnvName } : {}),
         count: effectiveCount,
         concurrency: benchConcurrency
       },
@@ -5002,6 +5123,7 @@ function renderOpenApiContractSection(
 }
 
 function renderResponsePane(): void {
+  pendingResPaneRerender = false
   resPane.textContent = ''
   resSearchInputEl = null
 
@@ -5127,12 +5249,13 @@ function renderResponsePane(): void {
     line1.append(attB)
   }
 
-  const hasFailedAssertions = r.assertions.some((a) => !a.passed)
-  if (r.assertions.length > 0) {
-    const passed = r.assertions.filter((a) => a.passed).length
+  const assertions = Array.isArray(r.assertions) ? r.assertions : []
+  const hasFailedAssertions = assertions.some((a) => !a.passed)
+  if (assertions.length > 0) {
+    const passed = assertions.filter((a) => a.passed).length
     const ab = document.createElement('span')
-    ab.className = `badge ${passed === r.assertions.length ? 'st-2xx' : 'st-5xx'}`
-    ab.textContent = `Tests ${passed}/${r.assertions.length}`
+    ab.className = `badge ${passed === assertions.length ? 'st-2xx' : 'st-5xx'}`
+    ab.textContent = `Tests ${passed}/${assertions.length}`
     line1.append(ab)
   }
 
@@ -5216,9 +5339,9 @@ function renderResponsePane(): void {
 
   const tabs: { id: ResTab; label: string; icon: IconName; count?: string | number }[] = [
     { id: 'body', label: 'Body', icon: 'code' },
-    { id: 'headers', label: 'Headers', icon: 'list', count: Object.keys(r.headers).length },
+    { id: 'headers', label: 'Headers', icon: 'list', count: Object.keys(r.headers || {}).length },
     { id: 'timing', label: 'Timing', icon: 'clock' },
-    { id: 'tests', label: 'Tests', icon: 'checkCircle', count: r.assertions.length },
+    { id: 'tests', label: 'Tests', icon: 'checkCircle', count: assertions.length },
     { id: 'diff', label: 'Diff', icon: 'gitCompare' },
     {
       id: 'contract',
@@ -5357,7 +5480,7 @@ function renderResponsePane(): void {
       }
 
       // Auto-Detected JWT Banner + 1-click inline JWT Anatomy Card
-      const detectedJwt = detectJwtInResponse(r.body, r.headers)
+      const detectedJwt = detectJwtInResponse(r.body || '', r.headers || {})
       if (detectedJwt) {
         const entryKey = lastEntry.id || `${activeRequest().id}:${r.timestamp}`
         const isOpen = jwtInspectorOpenIds.has(entryKey)
@@ -5536,37 +5659,42 @@ function renderResponsePane(): void {
       content.append(tools)
 
       if (effectiveMode === 'tree' && formattedJson.isJson) {
+        const canMutateTree = !(isReadOnly || runningAll)
         const treeEl = renderInteractiveJsonTree(formattedJson.formatted, {
-          onAddCapture: (jsonPath, suggestedVar) => {
-            if (isReadOnly || runningAll) {
-              showToast('Document is read-only or currently running.', 'warn')
-              return
-            }
-            const cap = buildCaptureRuleFromJsonPath(jsonPath, suggestedVar)
-            if (!cap) return
-            updateActiveRequest((item) => ({
-              ...item,
-              captures: [...(item.captures || []), cap]
-            }))
-            reqTab = 'tests'
-            renderRequestPane()
-            showToast(`Added # @set ${cap.raw}`, 'ok')
-          },
-          onAddAssert: (jsonPath, sampleValue) => {
-            if (isReadOnly || runningAll) {
-              showToast('Document is read-only or currently running.', 'warn')
-              return
-            }
-            const rule = buildExpectRuleFromJsonLeaf(jsonPath, sampleValue)
-            if (!rule) return
-            updateActiveRequest((item) => ({
-              ...item,
-              expects: [...item.expects, rule]
-            }))
-            reqTab = 'tests'
-            renderRequestPane()
-            showToast(`Added # @expect ${rule.raw}`, 'ok')
-          },
+          ...(canMutateTree
+            ? {
+                onAddCapture: (jsonPath, suggestedVar) => {
+                  if (isReadOnly || runningAll) {
+                    showToast('Document is read-only or currently running.', 'warn')
+                    return
+                  }
+                  const cap = buildCaptureRuleFromJsonPath(jsonPath, suggestedVar)
+                  if (!cap) return
+                  updateActiveRequest((item) => ({
+                    ...item,
+                    captures: [...(item.captures || []), cap]
+                  }))
+                  reqTab = 'tests'
+                  renderRequestPane()
+                  showToast(`Added # @set ${cap.raw}`, 'ok')
+                },
+                onAddAssert: (jsonPath, sampleValue) => {
+                  if (isReadOnly || runningAll) {
+                    showToast('Document is read-only or currently running.', 'warn')
+                    return
+                  }
+                  const rule = buildExpectRuleFromJsonLeaf(jsonPath, sampleValue)
+                  if (!rule) return
+                  updateActiveRequest((item) => ({
+                    ...item,
+                    expects: [...item.expects, rule]
+                  }))
+                  reqTab = 'tests'
+                  renderRequestPane()
+                  showToast(`Added # @expect ${rule.raw}`, 'ok')
+                }
+              }
+            : {}),
           onOpenUrl: (url) => {
             if (isReadOnly || runningAll) {
               void copyText(url).then(() => showToast('URL copied to clipboard', 'ok'))
@@ -5822,13 +5950,14 @@ function renderResponsePane(): void {
       }
     }
   } else if (resTab === 'headers') {
-    if (r.redirects.length > 0) {
+    const redirects = Array.isArray(r.redirects) ? r.redirects : []
+    if (redirects.length > 0) {
       const redBox = document.createElement('div')
       redBox.className = 'card stack-sm'
       const rTitle = document.createElement('strong')
-      rTitle.textContent = `Redirects (${r.redirects.length})`
+      rTitle.textContent = `Redirects (${redirects.length})`
       redBox.append(rTitle)
-      for (const hop of r.redirects) {
+      for (const hop of redirects) {
         const p = document.createElement('div')
         p.className = 'mono muted'
         p.textContent = `${hop.status}: ${hop.from} → ${hop.to}${hop.latencyMs !== undefined ? ` (${hop.latencyMs} ms)` : ''}`
@@ -5839,7 +5968,7 @@ function renderResponsePane(): void {
     const pre = document.createElement('pre')
     pre.className = 'code-view'
     pre.textContent =
-      Object.entries(r.headers)
+      Object.entries(r.headers || {})
         .map(([k, v]) => `${k}: ${v}`)
         .join('\n') || '(no headers)'
     content.append(pre)
@@ -5856,14 +5985,14 @@ function renderResponsePane(): void {
       r.scriptResult,
       r.capturedVars ? Object.keys(r.capturedVars).length : undefined
     )
-    if (r.assertions.length === 0 && !scriptConsoleEl) {
+    if (assertions.length === 0 && !scriptConsoleEl) {
       const empty = document.createElement('div')
       empty.className = 'empty-state'
       empty.textContent =
         'No # @expect rules on this request. Add assertions or scripts in the Request → Tests tab.'
       content.append(empty)
     } else {
-      for (const a of r.assertions) {
+      for (const a of assertions) {
         const card = document.createElement('div')
         card.className = 'card row wrap'
         const b = document.createElement('span')
@@ -5978,6 +6107,12 @@ function render(): void {
 window.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey
   if (mod && e.key.toLowerCase() === 'k') {
+    if (
+      !editorCommandPalette.isOpen() &&
+      (curlDialog.open || codeDialog.open || document.querySelector('dialog[open]'))
+    ) {
+      return
+    }
     e.preventDefault()
     if (editorCommandPalette.isOpen()) editorCommandPalette.close()
     else editorCommandPalette.open()
@@ -6130,6 +6265,46 @@ async function boot(): Promise<void> {
 
   render()
 
+  let pointerDownActive = false
+  const isEditingInside = (container: HTMLElement): boolean => {
+    const el = document.activeElement
+    if (!el || !container.contains(el)) return false
+    return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT'
+  }
+  const flushDeferredPaneRerenders = (): void => {
+    if (pointerDownActive || document.querySelector('dialog[open]')) return
+    if (pendingReqPaneRerender && !isEditingInside(reqPane)) {
+      pendingReqPaneRerender = false
+      if (reqTab === 'tests') renderRequestPane()
+    }
+    if (pendingResPaneRerender && !isEditingInside(resPane)) {
+      pendingResPaneRerender = false
+      if (resTab === 'diff') renderResponsePane()
+    }
+  }
+  const scheduleDeferredFlush = (): void => {
+    window.setTimeout(flushDeferredPaneRerenders, 0)
+  }
+  window.addEventListener(
+    'pointerdown',
+    () => {
+      pointerDownActive = true
+    },
+    true
+  )
+  const releasePointer = (): void => {
+    if (!pointerDownActive) return
+    window.setTimeout(() => {
+      pointerDownActive = false
+      flushDeferredPaneRerenders()
+    }, 0)
+  }
+  window.addEventListener('pointerup', releasePointer, true)
+  window.addEventListener('pointercancel', releasePointer, true)
+  window.addEventListener('focusin', scheduleDeferredFlush, true)
+  reqPane.addEventListener('focusout', scheduleDeferredFlush)
+  resPane.addEventListener('focusout', scheduleDeferredFlush)
+
   orca.plugin.on('editor.focusRequest', (target) => {
     applyFocusTarget(target, true)
   })
@@ -6138,7 +6313,8 @@ async function boot(): Promise<void> {
     workspace = snap
     syncEnvDropdown()
     if (prevScripts !== snap.allowScripts && reqTab === 'tests') {
-      renderRequestPane()
+      if (isEditingInside(reqPane)) pendingReqPaneRerender = true
+      else renderRequestPane()
     }
   })
   orca.plugin.on('history.updated', (payload) => {
@@ -6148,12 +6324,20 @@ async function boot(): Promise<void> {
       history = history.filter((h) => h.id !== payload.removedId)
     } else if (payload.latest) {
       const latest = payload.latest
-      history = [latest, ...history.filter((h) => h.id !== latest.id)].slice(0, 50)
+      const existsIdx = history.findIndex((h) => h.id === latest.id)
+      if (existsIdx >= 0) {
+        history = history.map((h) => (h.id === latest.id ? latest : h))
+      } else {
+        history = [latest, ...history].slice(0, 50)
+      }
     }
     if (diffCompareId && !history.some((h) => h.id === diffCompareId)) {
       diffCompareId = ''
     }
-    if (resTab === 'diff') renderResponsePane()
+    if (resTab === 'diff') {
+      if (isEditingInside(resPane)) pendingResPaneRerender = true
+      else renderResponsePane()
+    }
   })
   orca.plugin.on('history.cleared', () => {
     history = []

@@ -107,13 +107,36 @@ export function decodeBase64Utf8(b64: string): string {
   return new TextDecoder().decode(bytes)
 }
 
-export function encodePreservingTemplates(val: string): string {
+function mapOutsideTemplates(val: string, transform: (chunk: string) => string): string {
   if (!val) return ''
-  if (!val.includes('{{')) return encodeURIComponent(val)
-  return val
-    .split(/(\{\{[^}]+\}\})/g)
-    .map((part, idx) => (idx % 2 === 1 ? part : encodeURIComponent(part)))
-    .join('')
+  if (!val.includes('{{') || !val.includes('}}')) return transform(val)
+  let out = ''
+  let i = 0
+  while (i < val.length) {
+    const open = val.indexOf('{{', i)
+    if (open === -1) {
+      out += transform(val.slice(i))
+      break
+    }
+    const singleClose = val.indexOf('}', open + 2)
+    if (singleClose === -1) {
+      out += transform(val.slice(i))
+      break
+    }
+    if (singleClose > open + 2 && val[singleClose + 1] === '}') {
+      if (open > i) out += transform(val.slice(i, open))
+      out += val.slice(open, singleClose + 2)
+      i = singleClose + 2
+    } else {
+      out += transform(val.slice(i, singleClose + 1))
+      i = singleClose + 1
+    }
+  }
+  return out
+}
+
+export function encodePreservingTemplates(val: string): string {
+  return mapOutsideTemplates(val, (part) => encodeURIComponent(part))
 }
 
 export function appendQueryParamSafe(url: string, key: string, value: string): string {
@@ -127,6 +150,24 @@ export function appendQueryParamSafe(url: string, key: string, value: string): s
     [...params, { key: cleanKey, value, enabled: true }],
     hash
   )
+}
+
+function upsertQueryParamSafe(url: string, key: string, value: string): string {
+  const cleanKey = key.trim()
+  if (!cleanKey) return url
+  const { baseUrl, params, hash } = parseQueryParams(url)
+  let replaced = false
+  const nextParams = params.map((p) => {
+    if (!replaced && p.enabled && p.key === cleanKey) {
+      replaced = true
+      return { ...p, value }
+    }
+    return p
+  })
+  if (!replaced) {
+    nextParams.push({ key: cleanKey, value, enabled: true })
+  }
+  return buildUrlWithParams(baseUrl, nextParams, hash)
 }
 
 function makeStableId(name: string, method: string, url: string, idx: number): string {
@@ -185,16 +226,81 @@ export function parseExpectRule(raw: string): ExpectRule {
       expected: stripQuotes(headerMatch[3].trim())
     }
   }
-  const jsonMatch = trimmed.match(
-    /^json\s+((?:[^\s"'[\]]+|\[(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\]]*)\])+)\s*(==|!=|<=|>=|<|>|contains|exists)?\s*(.*)$/i
-  )
-  if (jsonMatch) {
-    return {
-      raw: trimmed,
-      kind: 'json',
-      target: jsonMatch[1],
-      operator: (jsonMatch[2]?.toLowerCase() as ExpectRule['operator']) || 'exists',
-      expected: stripQuotes((jsonMatch[3] || '').trim())
+  const jsonPrefix = trimmed.match(/^json\s+/i)
+  if (jsonPrefix && !/[\r\n]/.test(trimmed)) {
+    const rest = trimmed.slice(jsonPrefix[0].length)
+    let pos = 0
+    let validPath = true
+    while (pos < rest.length) {
+      const ch = rest[pos]
+      if (/\s/.test(ch)) break
+      if (ch === '[') {
+        pos += 1
+        let quote: '"' | "'" | null = null
+        let closed = false
+        while (pos < rest.length) {
+          const bc = rest[pos]
+          if (quote) {
+            if (bc === '\\') {
+              pos += 2
+              continue
+            }
+            if (bc === quote) quote = null
+            pos += 1
+            continue
+          }
+          if (bc === '"' || bc === "'") {
+            quote = bc
+            pos += 1
+            continue
+          }
+          if (bc === ']') {
+            pos += 1
+            closed = true
+            break
+          }
+          pos += 1
+        }
+        if (!closed) {
+          validPath = false
+          break
+        }
+      } else if (ch === '"' || ch === "'" || ch === ']') {
+        validPath = false
+        break
+      } else {
+        pos += 1
+      }
+    }
+    const targetPath = rest.slice(0, pos)
+    if (validPath && targetPath.length > 0) {
+      const tail = rest.slice(pos).trim()
+      const opMatch = tail.match(/^(==|!=|<=|>=|<|>|(?:contains|exists)\b)\s*(.*)$/i)
+      if (!tail) {
+        return {
+          raw: trimmed,
+          kind: 'json',
+          target: targetPath,
+          operator: 'exists',
+          expected: ''
+        }
+      }
+      if (opMatch) {
+        return {
+          raw: trimmed,
+          kind: 'json',
+          target: targetPath,
+          operator: opMatch[1].toLowerCase() as ExpectRule['operator'],
+          expected: stripQuotes((opMatch[2] || '').trim())
+        }
+      }
+      return {
+        raw: trimmed,
+        kind: 'json',
+        target: targetPath,
+        operator: 'exists',
+        expected: stripQuotes(tail)
+      }
     }
   }
   const containsMatch = trimmed.match(/^contains\s+(.+)$/i)
@@ -945,12 +1051,39 @@ function shortenUrlForName(url: string): string {
   return cleaned.slice(0, 42) || url.slice(0, 42) || 'Untitled'
 }
 
-function serializeMultipartFields(fields: FormFieldRow[]): string {
+function pickMultipartBoundary(
+  fields: FormFieldRow[],
+  headers: KeyValueRow[]
+): string {
+  const existingCt = headers.find(
+    (h) => h.enabled && h.key.trim().toLowerCase() === 'content-type'
+  )?.value
+  const existingMatch = existingCt?.match(/boundary=(?:"([^"]+)"|([^\s;]+))/i)
+  const preferred = (existingMatch?.[1] || existingMatch?.[2] || '').trim()
+  const collides = (b: string) =>
+    fields.some((f) => f.enabled && f.kind !== 'file' && f.value.includes(`--${b}`))
+  if (preferred && !/[\r\n"\s;,]/.test(preferred) && !collides(preferred)) {
+    return preferred
+  }
+  if (!collides(DEFAULT_MULTIPART_BOUNDARY)) {
+    return DEFAULT_MULTIPART_BOUNDARY
+  }
+  let suffix = 1
+  while (collides(`${DEFAULT_MULTIPART_BOUNDARY}_${suffix}`)) {
+    suffix += 1
+  }
+  return `${DEFAULT_MULTIPART_BOUNDARY}_${suffix}`
+}
+
+function serializeMultipartFields(
+  fields: FormFieldRow[],
+  boundary = DEFAULT_MULTIPART_BOUNDARY
+): string {
   const lines: string[] = []
   for (const f of fields) {
     if (!f.enabled || !f.key.trim()) continue
     const cleanKey = f.key.trim().replace(/["\r\n]/g, '')
-    lines.push(`--${DEFAULT_MULTIPART_BOUNDARY}`)
+    lines.push(`--${boundary}`)
     if (f.kind === 'file') {
       const filePath = f.value.replace(/^@/, '').trim()
       const fileName = (filePath.split(/[\\/]/).pop() || 'upload').replace(/["\r\n]/g, '')
@@ -963,7 +1096,7 @@ function serializeMultipartFields(fields: FormFieldRow[]): string {
       lines.push(f.value)
     }
   }
-  lines.push(`--${DEFAULT_MULTIPART_BOUNDARY}--`)
+  lines.push(`--${boundary}--`)
   return lines.join('\n')
 }
 
@@ -1159,7 +1292,7 @@ export function serializeHttpDocument(doc: HttpDocument): string {
 
     let finalUrl = req.url.trim()
     if (req.auth.type === 'apikey' && req.auth.in === 'query' && req.auth.key.trim()) {
-      finalUrl = appendQueryParamSafe(finalUrl, req.auth.key.trim(), req.auth.value)
+      finalUrl = upsertQueryParamSafe(finalUrl, req.auth.key.trim(), req.auth.value)
     }
 
     if (!finalUrl) {
@@ -1204,9 +1337,10 @@ export function serializeHttpDocument(doc: HttpDocument): string {
         )
         .join('&')
     } else if (req.bodyKind === 'multipart' && req.formFields) {
-      overrideContentType = `multipart/form-data; boundary=${DEFAULT_MULTIPART_BOUNDARY}`
       const activeFields = req.formFields.filter((f) => f.enabled && f.key.trim())
-      bodyToWrite = activeFields.length > 0 ? serializeMultipartFields(activeFields) : ''
+      const boundary = pickMultipartBoundary(activeFields, req.headers || [])
+      overrideContentType = `multipart/form-data; boundary=${boundary}`
+      bodyToWrite = activeFields.length > 0 ? serializeMultipartFields(activeFields, boundary) : ''
     }
 
     let wroteCt = false
@@ -1469,7 +1603,8 @@ function evalTemplateExpr(
         return options.jwt(alg, secretVal, payloadVal)
       } catch (err) {
         throw new Error(
-          `{{$jwt ${alg}}} signing failed: ${err instanceof Error ? err.message : String(err)}`
+          `{{$jwt ${alg}}} signing failed: ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err }
         )
       }
     }
@@ -1738,24 +1873,13 @@ export function buildUrlWithParams(
 
 function safeDecode(v: string): string {
   if (!v) return ''
-  if (v.includes('{{')) {
-    return v
-      .split(/(\{\{[^}]+\}\})/g)
-      .map((part, idx) => {
-        if (idx % 2 === 1) return part
-        try {
-          return decodeURIComponent(part.replace(/\+/g, ' '))
-        } catch {
-          return part
-        }
-      })
-      .join('')
-  }
-  try {
-    return decodeURIComponent(v.replace(/\+/g, ' '))
-  } catch {
-    return v
-  }
+  return mapOutsideTemplates(v, (part) => {
+    try {
+      return decodeURIComponent(part.replace(/\+/g, ' '))
+    } catch {
+      return part
+    }
+  })
 }
 
 export function buildEffectiveHeaders(
@@ -2254,7 +2378,7 @@ export function mergeHttpDocuments(
     return earlyWarnings.length > 0 ? { ...mine, parseWarnings: earlyWarnings } : mine
   }
 
-  // 3-way preamble merge
+  // 3-way preamble merge (local-wins on concurrent conflict, matching defaultAuth/vars/requests)
   const basePre = base.preamble.join('\n')
   const outPre = outside.preamble.join('\n')
   const myPre = mine.preamble.join('\n')
@@ -2263,7 +2387,7 @@ export function mergeHttpDocuments(
       ? mine.preamble
       : outPre !== basePre && myPre === basePre
         ? outside.preamble
-        : outside.preamble
+        : mine.preamble
 
   // 3-way defaultAuth merge
   const baseDefAuth = serializeDefaultAuthDirective(base.defaultAuth)
@@ -2276,33 +2400,21 @@ export function mergeHttpDocuments(
         ? outside.defaultAuth
         : mine.defaultAuth
 
-  // 3-way variables merge (respecting external deletes & enabled toggles)
-  const baseVarMap = new Map(base.variables.map((v) => [v.key, v]))
-  const outVarMap = new Map(outside.variables.map((v) => [v.key, v]))
-  const myVarMap = new Map(mine.variables.map((v) => [v.key, v]))
-  const mergedVars: KeyValueRow[] = []
-  const seenVars = new Set<string>()
-  for (const v of outside.variables) {
-    seenVars.add(v.key)
-    const bv = baseVarMap.get(v.key)
-    const mv = myVarMap.get(v.key)
-    if (!mv) {
-      if (!bv) mergedVars.push(v)
-    } else if (bv && (mv.value !== bv.value || mv.enabled !== bv.enabled)) {
-      mergedVars.push(mv)
-    } else {
-      mergedVars.push(v)
-    }
-  }
-  for (const v of mine.variables) {
-    if (!seenVars.has(v.key) && !outVarMap.has(v.key) && !baseVarMap.has(v.key)) {
-      mergedVars.push(v)
-    }
-  }
+  // 3-way variables merge (occurrence-indexed: preserves duplicate keys & local edits on external delete)
+  const mergedVars = mergeKeyedList(
+    base.variables,
+    outside.variables,
+    mine.variables,
+    (v) => v.key
+  )
 
   // O(N) multi-pass indexed matching: signature -> method+url -> id -> name
   const outToBase = matchRequestListsIndexed(outside.requests, base.requests)
   const baseToMine = matchRequestListsIndexed(base.requests, mine.requests)
+  const mineToBase = new Map<number, number>()
+  for (const [bIdx, mIdx] of baseToMine.entries()) {
+    mineToBase.set(mIdx, bIdx)
+  }
   const usedMine = new Set<number>()
   for (const bIdx of outToBase.values()) {
     const mIdx = baseToMine.get(bIdx)
@@ -2325,6 +2437,27 @@ export function mergeHttpDocuments(
     usedMine.add(mIdx)
   }
 
+  const isStrictlyIncreasing = (seq: number[]): boolean => {
+    for (let k = 1; k < seq.length; k++) {
+      if (seq[k] <= seq[k - 1]) return false
+    }
+    return true
+  }
+  const outMatchedBaseSeq: number[] = []
+  for (let oIdx = 0; oIdx < outside.requests.length; oIdx++) {
+    const bIdx = outToBase.get(oIdx)
+    if (bIdx !== undefined) outMatchedBaseSeq.push(bIdx)
+  }
+  const mineMatchedBaseSeq: number[] = []
+  for (let mIdx = 0; mIdx < mine.requests.length; mIdx++) {
+    const bIdx = mineToBase.get(mIdx)
+    if (bIdx !== undefined) mineMatchedBaseSeq.push(bIdx)
+  }
+  const preserveMineOrder =
+    isStrictlyIncreasing(outMatchedBaseSeq) && !isStrictlyIncreasing(mineMatchedBaseSeq)
+
+  const mergedByMineIdx = new Map<number, HttpRequestBlock>()
+  const addedOutReqs: HttpRequestBlock[] = []
   const mergedReqs: HttpRequestBlock[] = []
   for (let oIdx = 0; oIdx < outside.requests.length; oIdx++) {
     const outReq = outside.requests[oIdx]
@@ -2335,22 +2468,55 @@ export function mergeHttpDocuments(
 
     if (!mr) {
       // Only keep if genuinely added externally (not locally deleted from base)
-      if (!br) mergedReqs.push(outReq)
+      if (!br) {
+        if (preserveMineOrder) addedOutReqs.push(outReq)
+        else mergedReqs.push(outReq)
+      }
       continue
     }
-    if (!br) {
-      mergedReqs.push(mr)
-      continue
+    const mergedItem = !br ? mr : mergeRequestFields(br, outReq, mr)
+    if (preserveMineOrder && mIdx !== undefined) {
+      mergedByMineIdx.set(mIdx, mergedItem)
+    } else {
+      mergedReqs.push(mergedItem)
     }
-    mergedReqs.push(mergeRequestFields(br, outReq, mr))
   }
 
-  // Append requests newly added locally (skip ones that existed in base and were deleted externally)
-  const mineMatchedToBase = new Set<number>(baseToMine.values())
-  for (let i = 0; i < mine.requests.length; i++) {
-    if (usedMine.has(i)) continue
-    if (mineMatchedToBase.has(i)) continue
-    mergedReqs.push(mine.requests[i])
+  const sameRequestContent = (a: HttpRequestBlock, b: HttpRequestBlock): boolean => {
+    const { id: _aId, ...aRest } = a
+    const { id: _bId, ...bRest } = b
+    return JSON.stringify(aRest) === JSON.stringify(bRest)
+  }
+
+  if (preserveMineOrder) {
+    for (let mIdx = 0; mIdx < mine.requests.length; mIdx++) {
+      const existing = mergedByMineIdx.get(mIdx)
+      if (existing) {
+        mergedReqs.push(existing)
+        continue
+      }
+      const bIdx = mineToBase.get(mIdx)
+      if (bIdx === undefined) {
+        mergedReqs.push(mine.requests[mIdx])
+      } else if (!sameRequestContent(mine.requests[mIdx], base.requests[bIdx])) {
+        // Local edit survives external deletion
+        mergedReqs.push(mine.requests[mIdx])
+      }
+    }
+    for (const added of addedOutReqs) mergedReqs.push(added)
+  } else {
+    // Append requests newly added locally, plus locally modified requests that were externally deleted
+    for (let i = 0; i < mine.requests.length; i++) {
+      if (usedMine.has(i)) continue
+      const bIdx = mineToBase.get(i)
+      if (bIdx !== undefined) {
+        if (!sameRequestContent(mine.requests[i], base.requests[bIdx])) {
+          mergedReqs.push(mine.requests[i])
+        }
+        continue
+      }
+      mergedReqs.push(mine.requests[i])
+    }
   }
 
   const parseWarnings = Array.from(

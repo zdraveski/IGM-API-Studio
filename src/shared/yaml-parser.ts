@@ -37,7 +37,10 @@ function parseScalar(raw: string, depth = 0): unknown {
   if (s === 'true') return true
   if (s === 'false') return false
   if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) return Number(s)
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+  if (
+    s.length >= 2 &&
+    ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))
+  ) {
     if (s.startsWith('"')) {
       try {
         return JSON.parse(s)
@@ -227,7 +230,7 @@ export function parseSimpleYaml(input: string): unknown {
 
   const rawLines = noBom.replace(/\r\n|\r/g, '\n').split('\n')
   const lines: RawYamlLine[] = rawLines.map((raw) => {
-    const isDocMarker = /^\s*---\s*$/.test(raw) || /^\s*\.\.\.\s*$/.test(raw)
+    const isDocMarker = /^---\s*$/.test(raw) || /^\.\.\.\s*$/.test(raw)
     const cleaned = stripInlineComment(raw)
     const isBlankOrComment = isDocMarker || !cleaned.trim()
     const indent = isBlankOrComment

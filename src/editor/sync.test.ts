@@ -1,5 +1,7 @@
 import { assert, mockEditorHost, test } from 'orca/testing'
+import { filterHistoryEntries } from '../panel/views/history-view'
 import { createCommandPalette } from '../shared/command-palette'
+import { tryFormatJson } from '../shared/diff'
 import {
   classifyEnvTone,
   createBenchmarkVisuals,
@@ -38,14 +40,21 @@ import {
 } from '../shared/icons'
 import { suggestVarName } from '../shared/json-highlight'
 import {
+  createResponseSearchBar,
   detectJwtInResponse,
-  renderInteractiveJsonTree
+  renderInteractiveJsonTree,
+  renderSortableDataTable
 } from '../shared/response-preview'
-import { mountStudioStyles } from '../shared/styles'
+import { mountStudioStyles, showToast } from '../shared/styles'
 import {
   copyWithFeedback,
+  createPopupMenu,
+  methodBadgeClass,
   renderDiffView,
-  renderHttpStatusBadgeWithExplainer
+  renderHttpStatusBadgeWithExplainer,
+  truncateCodePoints,
+  wireDeclarativeDialogClose,
+  wireDialogLightDismissFallback
 } from '../shared/ui-components'
 import {
   buildCaptureRuleFromJsonPath,
@@ -53,7 +62,9 @@ import {
   buildGetRequestFromUrl,
   startHttpEditorSession
 } from './sync'
-import { renderSentWireSection } from './views/telemetry-view'
+import { openEnvMatrixDialog } from './views/env-matrix'
+import { openRunnerModal } from './views/runner-modal'
+import { renderSentWireSection, renderTimingPopoverTrigger, renderTimingTab } from './views/telemetry-view'
 
 test('decodes .http document, edits request, and flushes valid .http text', async () => {
   const initial = `@baseUrl = http://localhost:3000\n\n### Health\nGET {{baseUrl}}/health\nAccept: application/json\n`
@@ -779,6 +790,8 @@ interface MinimalMockNode {
   removeAttribute: (k: string) => void
   append: (...nodes: (MinimalMockNode | string)[]) => void
   prepend: (...nodes: (MinimalMockNode | string)[]) => void
+  moveBefore?: (node: MinimalMockNode, before: MinimalMockNode | null) => void
+  contains: (other: MinimalMockNode | null) => boolean
   remove: () => void
   cloneNode: (deep?: boolean) => MinimalMockNode
   addEventListener: (type: string, fn: (ev: unknown) => void) => void
@@ -877,7 +890,25 @@ function createMinimalNode(
     scrollTop: 0,
     offsetHeight: 140,
     style: {},
-    dataset: {},
+    dataset: new Proxy<Record<string, string>>(
+      {},
+      {
+        get(target, prop) {
+          if (typeof prop !== 'string') return undefined
+          const attrKey = `data-${prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`
+          return Object.prototype.hasOwnProperty.call(attrs, attrKey) ? attrs[attrKey] : target[prop]
+        },
+        set(target, prop, value) {
+          if (typeof prop === 'string') {
+            const strVal = String(value)
+            target[prop] = strVal
+            const attrKey = `data-${prop.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`
+            attrs[attrKey] = strVal
+          }
+          return true
+        }
+      }
+    ),
     get className() {
       return cls
     },
@@ -977,6 +1008,14 @@ function createMinimalNode(
         }
       }
       kids.unshift(...toAdd)
+    },
+    contains(other: MinimalMockNode | null) {
+      let cur = other
+      while (cur) {
+        if (cur === node) return true
+        cur = cur.parentNode
+      }
+      return false
     },
     remove() {
       if (!node.parentNode) return
@@ -1081,7 +1120,9 @@ interface MinimalDomEnv {
   head: MinimalMockNode
   body: MinimalMockNode
   docListeners: Map<string, Set<(ev: unknown) => void>>
+  winListeners: Map<string, Set<{ fn: (ev: unknown) => void; once: boolean }>>
   dispatchDocEvent: (ev: { type: string; [k: string]: unknown }) => void
+  dispatchWinEvent: (ev: { type: string; [k: string]: unknown }) => void
   flushTimers: () => void
   pendingTimerCount: () => number
   copiedTexts: string[]
@@ -1108,6 +1149,7 @@ function withMinimalDom<T>(fn: (env: MinimalDomEnv) => T): T {
   connectedRoots.add(body)
 
   const docListeners = new Map<string, Set<(ev: unknown) => void>>()
+  const winListeners = new Map<string, Set<{ fn: (ev: unknown) => void; once: boolean }>>()
   const timers = new Map<number, () => void>()
   let nextTimerId = 1
   const copiedTexts: string[] = []
@@ -1162,6 +1204,22 @@ function withMinimalDom<T>(fn: (env: MinimalDomEnv) => T): T {
     },
     clearTimeout(id: number) {
       timers.delete(id)
+    },
+    addEventListener(type: string, fn: (ev: unknown) => void, opts?: { once?: boolean } | boolean) {
+      let set = winListeners.get(type)
+      if (!set) {
+        set = new Set()
+        winListeners.set(type, set)
+      }
+      const once = typeof opts === 'object' && opts !== null ? Boolean(opts.once) : false
+      set.add({ fn, once })
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      const set = winListeners.get(type)
+      if (!set) return
+      for (const item of Array.from(set)) {
+        if (item.fn === fn) set.delete(item)
+      }
     }
   }
   Object.defineProperty(globalThis, 'navigator', {
@@ -1181,11 +1239,20 @@ function withMinimalDom<T>(fn: (env: MinimalDomEnv) => T): T {
     head,
     body,
     docListeners,
+    winListeners,
     dispatchDocEvent(ev) {
       const set = docListeners.get(ev.type)
       if (!set) return
       for (const listener of Array.from(set)) {
         listener({ preventDefault() {}, stopPropagation() {}, ...ev })
+      }
+    },
+    dispatchWinEvent(ev) {
+      const set = winListeners.get(ev.type)
+      if (!set) return
+      for (const item of Array.from(set)) {
+        if (item.once) set.delete(item)
+        item.fn({ preventDefault() {}, stopPropagation() {}, ...ev })
       }
     },
     flushTimers() {
@@ -1939,4 +2006,463 @@ test('v2.0.1 Round 1 regressions: editor/sync.ts JSON Tree .http mutation builde
   assert.equal(goodReq!.method, 'GET')
   assert.equal(goodReq!.name, '/v1/orders')
   assert.equal(goodReq!.url, 'https://api.example.com/v1/orders?status=open')
+})
+
+test('Modern Web Guidance & E2E regressions: sortable table moveBefore/ARIA, IME safety, drag-safe dialog, declarative close, NBSP toast, and missing tlsInfo.sans', () => {
+  withMinimalDom((env) => {
+    // 1. Sortable Data Table: no aria-sort="none", aria-description, command="--sort", in-place <tr> reuse, role="status"
+    const tblWrap = renderSortableDataTable(
+      ['id', 'name'],
+      [
+        ['30', 'Charlie'],
+        ['5', 'Alice'],
+        ['12', 'Bob']
+      ],
+      'Orders'
+    ) as unknown as MinimalMockNode
+    const scrollRegion = tblWrap.querySelector('.table-wrapper')!
+    const table = tblWrap.querySelector('table.data-table')!
+    const caption = table.querySelector('caption')!
+    assert.ok(caption.id && scrollRegion.getAttribute('aria-labelledby') === caption.id)
+
+    const ths = table.querySelectorAll('th')
+    assert.equal(ths.length, 2)
+    assert.equal(ths[0].getAttribute('aria-sort'), null, 'Unsorted headers must omit aria-sort')
+    assert.equal(ths[1].getAttribute('aria-sort'), null)
+
+    const sortBtn0 = ths[0].querySelector('button')!
+    assert.equal(sortBtn0.getAttribute('aria-description'), 'Sortable')
+    assert.equal(sortBtn0.getAttribute('command'), '--sort')
+    assert.equal(sortBtn0.getAttribute('commandfor'), table.id)
+
+    const tbody = table.querySelector('tbody')!
+    const initialTrs = [...tbody.children]
+    assert.equal(initialTrs.length, 3)
+
+    // 1st click: ascending numeric (5, 12, 30) while keeping exact <tr> DOM instances
+    sortBtn0.click()
+    assert.equal(ths[0].getAttribute('aria-sort'), 'ascending')
+    assert.equal(ths[1].getAttribute('aria-sort'), null)
+    assert.deepEqual(
+      tbody.children.map((tr) => tr.children[0].textContent),
+      ['5', '12', '30']
+    )
+    assert.ok(
+      tbody.children.every((tr) => initialTrs.includes(tr)),
+      'Sorting must reorder existing <tr> nodes in place rather than rebuilding tbody'
+    )
+    const statusRegion = tblWrap.querySelector('[role="status"]')!
+    assert.ok(statusRegion.textContent.includes('Sorted by id, ascending'))
+
+    // 2nd click: descending; 3rd click: restored order + aria-sort removed
+    sortBtn0.click()
+    assert.equal(ths[0].getAttribute('aria-sort'), 'descending')
+    assert.deepEqual(
+      tbody.children.map((tr) => tr.children[0].textContent),
+      ['30', '12', '5']
+    )
+    sortBtn0.click()
+    assert.equal(ths[0].getAttribute('aria-sort'), null)
+    assert.deepEqual(
+      tbody.children.map((tr) => tr.children[0].textContent),
+      ['30', '5', '12']
+    )
+
+    // 2. wireDeclarativeDialogClose sets commandfor/command="close" and falls back when commandForElement is absent
+    const dlg = document.createElement('dialog') as unknown as MinimalMockNode
+    dlg.open = true
+    let closedCount = 0
+    dlg.close = () => {
+      dlg.open = false
+      closedCount += 1
+    }
+    const closeBtn = document.createElement('button') as unknown as MinimalMockNode
+    wireDeclarativeDialogClose(
+      closeBtn as unknown as HTMLButtonElement,
+      dlg as unknown as HTMLDialogElement
+    )
+    assert.ok(dlg.id)
+    assert.equal(closeBtn.getAttribute('commandfor'), dlg.id)
+    assert.equal(closeBtn.getAttribute('command'), 'close')
+    closeBtn.click()
+    assert.equal(closedCount, 1)
+
+    // 3. wireDialogLightDismissFallback ignores inside->outside drag and closes outside->outside click
+    const dragDlg = document.createElement('dialog') as unknown as MinimalMockNode
+    dragDlg.open = true
+    let dragClosed = 0
+    dragDlg.close = () => {
+      dragDlg.open = false
+      dragClosed += 1
+    }
+    dragDlg.getBoundingClientRect = () => ({
+      left: 100,
+      right: 300,
+      top: 100,
+      bottom: 250,
+      width: 200,
+      height: 150
+    })
+    wireDialogLightDismissFallback(dragDlg as unknown as HTMLDialogElement)
+    // Inside pointerdown -> outside pointerup must NOT close
+    dragDlg.dispatchEvent({ type: 'pointerdown', target: dragDlg, clientX: 150, clientY: 150 })
+    dragDlg.dispatchEvent({ type: 'pointerup', target: dragDlg, clientX: 20, clientY: 20 })
+    assert.equal(dragClosed, 0)
+    // Outside pointerdown -> outside pointerup MUST close
+    dragDlg.dispatchEvent({ type: 'pointerdown', target: dragDlg, clientX: 20, clientY: 20 })
+    dragDlg.dispatchEvent({ type: 'pointerup', target: dragDlg, clientX: 20, clientY: 20 })
+    assert.equal(dragClosed, 1)
+
+    // 4. IME composition safety in createResponseSearchBar and createCommandPalette
+    let highlights = 0
+    const searchBar = createResponseSearchBar(
+      () => 'alpha beta alpha',
+      () => {
+        highlights += 1
+      }
+    ) as unknown as MinimalMockNode
+    const searchInp = searchBar.querySelector('input')!
+    searchInp.value = 'alpha'
+    searchInp.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      isComposing: true,
+      preventDefault() {}
+    })
+    searchInp.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      keyCode: 229,
+      preventDefault() {}
+    })
+    assert.equal(highlights, 0, 'Composing Enter must not trigger search step')
+    searchInp.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      isComposing: false,
+      keyCode: 13,
+      preventDefault() {}
+    })
+    assert.equal(highlights, 1)
+
+    let palRan = 0
+    const pal = createCommandPalette(() => [
+      { id: 'x', group: 'Test', label: 'Run X', run: () => { palRan += 1 } }
+    ])
+    pal.open()
+    const palInp = env.body.querySelector('dialog.cmd-palette')!.querySelector('input')!
+    palInp.dispatchEvent({
+      type: 'keydown',
+      key: 'Enter',
+      isComposing: true,
+      preventDefault() {}
+    })
+    assert.equal(palRan, 0)
+    assert.equal(pal.isOpen(), true)
+    pal.close()
+
+    // 5. showToast toggles trailing NBSP on identical repeated announcements (VoiceOver reliability)
+    mountStudioStyles('Toast Test')
+    showToast('Copied JSONPath', 'ok')
+    const firstToastText = env.body.querySelector('.toast-region')!.querySelector('.toast')!.querySelector('span')!.textContent
+    showToast('Copied JSONPath', 'ok')
+    const secondToastText = env.body.querySelector('.toast-region')!.querySelector('.toast')!.querySelector('span')!.textContent
+    assert.notEqual(firstToastText, secondToastText)
+    assert.equal(secondToastText.trim(), firstToastText.trim())
+
+    // 6. renderTimingTab survives partial/legacy tlsInfo missing `sans` array
+    const timingEl = renderTimingTab({
+      status: 200,
+      statusText: 'OK',
+      ok: true,
+      headers: {},
+      body: '{}',
+      bodyTruncated: false,
+      sizeBytes: 2,
+      contentType: 'application/json',
+      timing: { dnsMs: 1, tcpMs: 2, tlsMs: 3, ttfbMs: 4, downloadMs: 1, totalMs: 11 },
+      redirects: [],
+      assertions: [],
+      url: 'https://api.test/v1',
+      method: 'GET',
+      timestamp: Date.now(),
+      tlsInfo: {
+        protocol: 'TLSv1.3',
+        cipher: 'TLS_AES_256_GCM_SHA384',
+        subject: 'api.test',
+        issuer: 'CA',
+        validFrom: new Date(Date.now() - 86400e3).toISOString(),
+        validTo: new Date(Date.now() + 86400e3 * 30).toISOString(),
+        daysRemaining: 30,
+        authorized: true,
+        reused: false
+      } as unknown as NonNullable<Parameters<typeof renderTimingTab>[0]['tlsInfo']>
+    }) as unknown as MinimalMockNode
+    assert.ok(timingEl.querySelector('.tls-timeline'))
+
+    // 7. Stage 2 bug-hunt regressions: partial/null shapes, closedby='closerequest', Runner aria-controls
+    assert.deepEqual(tryFormatJson(undefined as unknown as string), { formatted: '', isJson: false })
+    assert.equal(methodBadgeClass(undefined as unknown as string), 'm-GET')
+    assert.equal(truncateCodePoints(undefined as unknown as string, 10), '')
+    assert.ok(
+      renderTimingPopoverTrigger({
+        status: 200,
+        statusText: 'OK',
+        ok: true
+      } as unknown as Parameters<typeof renderTimingPopoverTrigger>[0])
+    )
+    const filteredBroken = filterHistoryEntries(
+      [
+        {
+          id: 'b1',
+          name: 'Broken',
+          method: 'GET',
+          url: 'https://a.test',
+          resolvedUrl: 'https://a.test',
+          requestHeaders: {},
+          requestBody: '',
+          envName: 'dev',
+          workspaceName: 'ws',
+          response: undefined as unknown as Parameters<typeof renderTimingPopoverTrigger>[0]
+        }
+      ],
+      {
+        searchText: '',
+        methodFilter: 'ALL',
+        statusFilter: 'all',
+        latencyFilter: 'all',
+        pinnedOnly: false
+      }
+    )
+    assert.equal(filteredBroken.length, 1)
+    openRunnerModal({
+      doc: { preamble: [], variables: [], requests: [] },
+      activeRequestIndex: 0,
+      workspaceFiles: undefined as unknown as [],
+      envName: 'default',
+      runRequest: async () => {
+        throw new Error('not invoked')
+      }
+    })
+    const runnerDlg = env.body.querySelector('dialog.wide-dialog')!
+    assert.equal(runnerDlg.getAttribute('closedby'), 'closerequest')
+    const runnerPanel = runnerDlg.querySelector('[role="tabpanel"]')!
+    assert.ok(runnerPanel.id, 'Runner tabpanel must have a stable non-empty id')
+    for (const tabBtn of runnerDlg.querySelectorAll('[role="tab"]')) {
+      assert.equal(tabBtn.getAttribute('aria-controls'), runnerPanel.id)
+    }
+    runnerDlg.close()
+  })
+})
+
+test('Round 2 pony regressions: moveBefore(), native commandfor CommandEvent, per-document CSSStyleSheet WeakMap + reduced-motion cascade, createPopupMenu drag-off, and env-matrix IME Escape', () => {
+  withMinimalDom((env) => {
+    const g = globalThis as unknown as {
+      HTMLButtonElement?: unknown
+      CSSStyleSheet?: unknown
+      document: Record<string, unknown>
+    }
+    const prevBtnCtor = g.HTMLButtonElement
+    const prevCssSheet = g.CSSStyleSheet
+
+    try {
+      // 1. Native Invoker Commands (`commandForElement`) + `moveBefore()` in renderSortableDataTable & wireDeclarativeDialogClose
+      class MockHTMLButtonElement {}
+      Object.defineProperty(MockHTMLButtonElement.prototype, 'commandForElement', {
+        configurable: true,
+        writable: true,
+        value: null
+      })
+      g.HTMLButtonElement = MockHTMLButtonElement
+
+      const tblWrap = renderSortableDataTable(
+        ['score', 'label'],
+        [
+          ['20', 'B'],
+          ['3', 'A'],
+          ['100', 'C']
+        ],
+        'Scores'
+      ) as unknown as MinimalMockNode
+      const table = tblWrap.querySelector('table.data-table')!
+      const tbody = table.querySelector('tbody')!
+      const th0 = table.querySelectorAll('th')[0]
+      const sortBtn0 = th0.querySelector('button')!
+      let moveBeforeCalls = 0
+      tbody.moveBefore = (child: MinimalMockNode, before: MinimalMockNode | null) => {
+        moveBeforeCalls += 1
+        const idx = tbody.children.indexOf(child)
+        if (idx >= 0) tbody.children.splice(idx, 1)
+        if (before) {
+          const bIdx = tbody.children.indexOf(before)
+          if (bIdx >= 0) tbody.children.splice(bIdx, 0, child)
+          else tbody.children.push(child)
+        } else {
+          tbody.children.push(child)
+        }
+        child.parentNode = tbody
+      }
+
+      // Under native invoker support, dispatching CommandEvent `--sort` reorders via moveBefore()
+      table.dispatchEvent({ type: 'command', command: '--sort', source: sortBtn0 })
+      assert.ok(moveBeforeCalls >= 3, 'Sortable table must use tbody.moveBefore() when supported')
+      assert.equal(th0.getAttribute('aria-sort'), 'ascending')
+      assert.deepEqual(
+        tbody.children.map((tr) => tr.children[0].textContent),
+        ['3', '20', '100']
+      )
+
+      // wireDeclarativeDialogClose relies on native command="close" without attaching a duplicate JS click closer
+      const nativeDlg = document.createElement('dialog') as unknown as MinimalMockNode
+      nativeDlg.open = true
+      let jsCloseCalls = 0
+      nativeDlg.close = () => {
+        nativeDlg.open = false
+        jsCloseCalls += 1
+      }
+      const nativeCloseBtn = document.createElement('button') as unknown as MinimalMockNode
+      wireDeclarativeDialogClose(
+        nativeCloseBtn as unknown as HTMLButtonElement,
+        nativeDlg as unknown as HTMLDialogElement
+      )
+      assert.equal(nativeCloseBtn.getAttribute('command'), 'close')
+      assert.equal(nativeCloseBtn.getAttribute('commandfor'), nativeDlg.id)
+      nativeCloseBtn.click()
+      assert.equal(jsCloseCalls, 0, 'Native commandfor path must not install duplicate click closer')
+
+      // 2. Per-document CSSStyleSheet WeakMap adoption & reduced-motion cascade ordering
+      const sheetsCreated: { css: string }[] = []
+      class MockCSSStyleSheet {
+        css = ''
+        replaceSync(text: string) {
+          this.css = text
+          sheetsCreated.push(this)
+        }
+      }
+      g.CSSStyleSheet = MockCSSStyleSheet
+      const doc1 = g.document
+      doc1.adoptedStyleSheets = []
+      mountStudioStyles('Doc 1')
+      mountStudioStyles('Doc 1 Repeat')
+      assert.equal((doc1.adoptedStyleSheets as unknown[]).length, 1)
+      const doc1Sheet = (doc1.adoptedStyleSheets as { css: string }[])[0]
+      assert.ok(
+        doc1Sheet.css.lastIndexOf('@media (prefers-reduced-motion: reduce)') >
+          doc1Sheet.css.indexOf('dialog::backdrop'),
+        'Reduced-motion media query must cascade after dialog::backdrop, .splitter::after, and .tree-row'
+      )
+      assert.ok(
+        doc1Sheet.css.lastIndexOf('@media (prefers-reduced-motion: reduce)') >
+          doc1Sheet.css.indexOf('.tree-row {'),
+        'Reduced-motion media query must cascade after .tree-row'
+      )
+
+      const doc2Head = createMinimalNode('head')
+      const doc2Body = createMinimalNode('body')
+      const doc2 = {
+        ...doc1,
+        head: doc2Head,
+        body: doc2Body,
+        adoptedStyleSheets: [] as unknown[],
+        querySelector: (sel: string) => doc2Head.querySelector(sel) || doc2Body.querySelector(sel),
+        querySelectorAll: (sel: string) => [...doc2Head.querySelectorAll(sel), ...doc2Body.querySelectorAll(sel)]
+      }
+      g.document = doc2
+      mountStudioStyles('Doc 2')
+      assert.equal(doc2.adoptedStyleSheets.length, 1)
+      assert.notEqual(
+        doc2.adoptedStyleSheets[0],
+        doc1Sheet,
+        'Each Document must adopt its own CSSStyleSheet instance via WeakMap'
+      )
+
+      // Fallback <style data-as-styles="1"> deduplication when CSSStyleSheet is absent
+      g.CSSStyleSheet = undefined
+      g.document = doc1
+      mountStudioStyles('Fallback 1')
+      mountStudioStyles('Fallback 2')
+      assert.equal(env.head.querySelectorAll('style[data-as-styles="1"]').length, 1)
+
+      // 3. createPopupMenu drag-off recovers pointerPressed so keyboard Enter still focuses first item
+      g.HTMLButtonElement = undefined
+      const pop = createPopupMenu({
+        triggerLabel: 'Actions',
+        triggerAriaLabel: 'Actions',
+        items: [
+          { label: 'First', onSelect: () => undefined },
+          { label: 'Second', onSelect: () => undefined }
+        ]
+      })
+      const trigger = pop.trigger as unknown as MinimalMockNode
+      const menuEl = pop.menu as unknown as MinimalMockNode
+      const firstItemBtn = menuEl.querySelectorAll('button')[0]
+      let focusedFirst = 0
+      firstItemBtn.focus = () => {
+        focusedFirst += 1
+      }
+      // Press on trigger, drag off, release on window (no click on trigger)
+      trigger.dispatchEvent({ type: 'pointerdown' })
+      env.dispatchWinEvent({ type: 'pointerup' })
+      env.flushTimers()
+      assert.equal(
+        env.winListeners.get('pointercancel')?.size ?? 0,
+        0,
+        'pointerup must remove paired window pointercancel listener to avoid leaks'
+      )
+      // Subsequent keyboard Enter click (detail === 0) must open in keyboard mode & focus first item
+      trigger.dispatchEvent({ type: 'click', detail: 0 })
+      assert.equal(focusedFirst, 1, 'Drag-off must clear pointerPressed so keyboard open focuses item 0')
+
+      // 4. openEnvMatrixDialog cell input ignores Escape during IME composition (isComposing / keyCode 229)
+      openEnvMatrixDialog({
+        doc: {
+          preamble: [],
+          variables: [],
+          requests: [
+            {
+              ...createEmptyRequest(1),
+              url: 'https://api.test/{{API_HOST}}'
+            }
+          ]
+        },
+        workspace: {
+          workspaceId: 'ws-1',
+          workspaceName: 'test-ws',
+          branch: null,
+          rootPath: null,
+          activeEnv: 'staging',
+          files: [],
+          environments: [
+            {
+              name: 'staging',
+              source: 'custom',
+              variables: { API_HOST: 'staging.example.com' }
+            }
+          ],
+          secretKeys: [],
+          secretsAvailable: false,
+          allowScripts: false
+        }
+      })
+      const matrixDlg = env.body.querySelector('dialog.env-matrix-dialog')!
+      const cellInp = matrixDlg
+        .querySelectorAll('input')
+        .find((inp) => inp.getAttribute('aria-label') === 'API_HOST in environment staging')!
+      assert.ok(cellInp, 'Env matrix editable cell input should exist')
+      const parentTd = cellInp.parentNode!
+      let tdFocused = 0
+      parentTd.focus = () => {
+        tdFocused += 1
+      }
+      cellInp.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: true })
+      cellInp.dispatchEvent({ type: 'keydown', key: 'Escape', keyCode: 229 })
+      assert.equal(tdFocused, 0, 'Composing Escape must not steal focus from env-matrix cell input')
+      cellInp.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: false, keyCode: 27 })
+      assert.equal(tdFocused, 1, 'Non-composing Escape must return focus to parent cell')
+      matrixDlg.close()
+    } finally {
+      g.HTMLButtonElement = prevBtnCtor
+      g.CSSStyleSheet = prevCssSheet
+    }
+  })
 })

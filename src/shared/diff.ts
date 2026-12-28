@@ -1,14 +1,15 @@
 import type { DiffLine } from './types'
 
 export function tryFormatJson(raw: string): { formatted: string; isJson: boolean } {
-  const trimmed = raw.trim()
+  const safe = typeof raw === 'string' ? raw : String(raw ?? '')
+  const trimmed = safe.trim()
   if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) {
-    return { formatted: raw, isJson: false }
+    return { formatted: safe, isJson: false }
   }
   try {
     return { formatted: JSON.stringify(JSON.parse(trimmed), null, 2), isJson: true }
   } catch {
-    return { formatted: raw, isJson: false }
+    return { formatted: safe, isJson: false }
   }
 }
 
