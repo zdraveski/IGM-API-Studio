@@ -1,0 +1,752 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <script src="theme-init.js"></script>
+  <title>API Studio for Orca — Plain-Text API Bench &amp; Secret-Redacted Agent Handoff</title>
+  <meta name="description" content="Plain-text .http, .graphql, and .proto files in Git. Zero runtime dependencies. 6 live protocols, 9 auth flows, 14 codegen languages, 3-way Git merge, and secret-redacted AI agent handoff for Orca.">
+  <link rel="canonical" href="https://zdraveski.github.io/IGM-API-Studio/">
+  <link rel="icon" type="image/png" href="assets/icon.png">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="API Studio for Orca — Zero-Dependency Plain-Text API Bench">
+  <meta property="og:description" content="Plain-text .http, .graphql, and .proto files in Git. 6 live protocols, 9 auth flows, 14 codegen languages, 3-way AST merge, and secret-redacted AI agent handoff.">
+  <meta property="og:url" content="https://zdraveski.github.io/IGM-API-Studio/">
+  <meta property="og:image" content="https://zdraveski.github.io/IGM-API-Studio/assets/og-cover.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="API Studio for Orca — Zero-Dependency Plain-Text API Bench">
+  <meta name="twitter:description" content="Plain-text .http, .graphql, and .proto files in Git. 0 runtime deps, 6 live protocols, 14 codegen languages, and secret-redacted AI agent handoff.">
+  <meta name="twitter:image" content="https://zdraveski.github.io/IGM-API-Studio/assets/og-cover.png">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'self'; form-action 'none';">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "API Studio for Orca",
+      "softwareVersion": "2.0.2",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "Windows, macOS, Linux",
+      "url": "https://zdraveski.github.io/IGM-API-Studio/",
+      "downloadUrl": "https://github.com/zdraveski/IGM-API-Studio/releases/tag/v2.0.2",
+      "codeRepository": "https://github.com/zdraveski/IGM-API-Studio",
+      "license": "https://opensource.org/licenses/MIT",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "description": "Zero-dependency Git-native API testing plugin for Orca supporting HTTP, GraphQL, gRPC, MCP (Streamable HTTP), WebSockets, SSE, Local Recording Proxy (MITM-free HTTPS CONNECT), 9 auth flows, 14 codegen languages, 3-way Git merge, and secret-redacted AI coding agent handoff."
+    }
+  </script>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#merge-lab">Skip to interactive bench</a>
+
+  <main class="bench-shell">
+    <!-- ===================================================================
+         FIRST VIEWPORT: MEASURED NIXIE BENCH HERO (1344x756 aspect)
+         =================================================================== -->
+    <section class="hero-chassis" aria-label="API Studio Nixie Bench">
+      <div class="rack-rail rack-rail--left" aria-hidden="true">
+        <span class="screw"></span><span class="screw"></span><span class="screw"></span>
+        <span class="screw"></span><span class="screw"></span><span class="screw"></span>
+        <span class="screw"></span><span class="screw"></span><span class="screw"></span>
+        <span class="screw"></span>
+      </div>
+      <div class="rack-rail rack-rail--right" aria-hidden="true">
+        <span class="screw"></span><span class="screw"></span><span class="screw"></span>
+        <span class="screw"></span><span class="screw"></span><span class="screw"></span>
+        <span class="screw"></span><span class="screw"></span><span class="screw"></span>
+        <span class="screw"></span>
+      </div>
+
+      <div class="band-top-rail" aria-hidden="true"></div>
+      <div class="band-thesis" aria-hidden="true"></div>
+      <div class="steel-surface-patch" aria-hidden="true"></div>
+      <div class="band-nixie-bridge" aria-hidden="true">
+        <span class="rivet r-tl"></span><span class="rivet r-tr"></span>
+        <span class="rivet r-bl"></span><span class="rivet r-br"></span>
+      </div>
+      <div class="nixie-bezel-frame" aria-hidden="true">
+        <span class="rivet r-tl"></span><span class="rivet r-tr"></span>
+        <span class="rivet r-bl"></span><span class="rivet r-br"></span>
+        <div class="nixie-legend-bar">
+          <span class="rivet r-l"></span>
+          <span class="legend-sep sep-1"></span>
+          <span class="legend-sep sep-2"></span>
+          <span class="rivet r-r"></span>
+        </div>
+      </div>
+
+      <div class="pcb-trace pcb-trace--left" aria-hidden="true">
+        <span class="trace-line trace-top"></span>
+        <span class="trace-line trace-mid"></span>
+        <span class="trace-line trace-bot"></span>
+        <span class="trace-node node-a"></span>
+        <span class="trace-node node-b"></span>
+      </div>
+      <div class="pcb-trace pcb-trace--right" aria-hidden="true">
+        <span class="trace-line trace-top"></span>
+        <span class="trace-line trace-mid"></span>
+        <span class="trace-line trace-bot"></span>
+        <span class="trace-node node-a"></span>
+        <span class="trace-node node-b"></span>
+      </div>
+
+      <div class="bay-workbench-housing" aria-hidden="true">
+        <span class="rivet r-tl"></span><span class="rivet r-tr"></span>
+        <span class="rivet r-bl"></span><span class="rivet r-br"></span>
+        <div class="bay-workbench-screen"></div>
+      </div>
+      <div class="bay-selector-housing" aria-hidden="true">
+        <span class="rivet r-tl"></span><span class="rivet r-tr"></span>
+        <span class="rivet r-bl"></span><span class="rivet r-br"></span>
+      </div>
+      <div class="bay-next-peek" aria-hidden="true">
+        <span class="rivet r-tl"></span><span class="rivet r-tr"></span>
+      </div>
+
+      <header class="r-brand-plaque brand-plaque">
+        <span class="rivet r-tl" aria-hidden="true"></span>
+        <span class="rivet r-tr" aria-hidden="true"></span>
+        <span class="rivet r-bl" aria-hidden="true"></span>
+        <span class="rivet r-br" aria-hidden="true"></span>
+        <svg class="brand-mark" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true" fill="none">
+          <path d="M9.5 4.5C7.2 4.5 6.5 5.8 6.5 7.5V11C6.5 12.6 5.5 13.7 4 14C5.5 14.3 6.5 15.4 6.5 17V20.5C6.5 22.2 7.2 23.5 9.5 23.5" stroke="#ff9a3c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M18.5 4.5C20.8 4.5 21.5 5.8 21.5 7.5V11C21.5 12.6 22.5 13.7 24 14C22.5 14.3 21.5 15.4 21.5 17V20.5C21.5 22.2 20.8 23.5 18.5 23.5" stroke="#ff9a3c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M15.2 6.5L10.4 14.8H14L12.8 21.5L17.6 13.2H14L15.2 6.5Z" fill="#ff9a3c"/>
+        </svg>
+        <span class="brand-text">API STUDIO <span class="brand-dot" aria-hidden="true">&middot;</span> ORCA PLUGIN <span class="brand-dot" aria-hidden="true">&middot;</span> v2.0.2</span>
+      </header>
+
+      <nav class="r-nav-links top-nav" aria-label="Primary sections">
+        <span class="nav-pilot" aria-hidden="true"></span>
+        <a href="#workbench" class="nav-link is-active">WORKBENCH</a>
+        <span class="nav-sep" aria-hidden="true">&middot;</span>
+        <a href="#protocols-bench" class="nav-link">PROTOCOLS</a>
+        <span class="nav-sep" aria-hidden="true">&middot;</span>
+        <a href="#merge-lab" class="nav-link">MERGE</a>
+        <span class="nav-sep" aria-hidden="true">&middot;</span>
+        <a href="#security" class="nav-link">SECURITY</a>
+        <span class="nav-sep" aria-hidden="true">&middot;</span>
+        <a href="#install" class="nav-link">DOCS</a>
+        <span class="nav-end-node" aria-hidden="true"></span>
+      </nav>
+
+      <div class="r-status-plaque status-plaque" aria-label="88 of 88 Orca tests passing">
+        <span class="rivet r-tl" aria-hidden="true"></span>
+        <span class="rivet r-tr" aria-hidden="true"></span>
+        <span class="rivet r-bl" aria-hidden="true"></span>
+        <span class="rivet r-br" aria-hidden="true"></span>
+        <span class="status-led" aria-hidden="true"></span>
+        <span class="status-text">88/88 TESTS</span>
+      </div>
+
+      <h1 class="r-hero-headline hero-headline">PLAIN-TEXT API BENCH FOR ORCA</h1>
+      <p class="r-hero-subtitle hero-subtitle">Plain-text .http, .graphql, and .proto files in Git. Zero runtime dependencies. Secret-redacted AI agent handoff.</p>
+
+      <a class="r-cta-install switch-btn switch-btn--primary" id="btn-install-orca" href="#install">
+        <span class="rivet r-tl" aria-hidden="true"></span>
+        <span class="rivet r-tr" aria-hidden="true"></span>
+        <span class="rivet r-bl" aria-hidden="true"></span>
+        <span class="rivet r-br" aria-hidden="true"></span>
+        <span class="switch-cap">INSTALL IN ORCA</span>
+      </a>
+
+      <figure class="r-nixie-tubes nixie-bay">
+        <img class="nixie-plate-img" src="assets/plates/nixie-tubes.png" alt="Six illuminated borosilicate Nixie tubes showing 00 runtime dependencies, 06 live protocols, and 14 codegen languages" width="1316" height="344" fetchpriority="high" decoding="async">
+      </figure>
+
+      <p class="r-legend-deps nixie-legend">RUNTIME DEPS</p>
+      <p class="r-legend-protocols nixie-legend">PROTOCOLS</p>
+      <p class="r-legend-codegen nixie-legend">CODEGEN LANGS</p>
+
+      <button type="button" class="r-cta-cli switch-btn switch-btn--secondary" id="btn-copy-cli" data-cli="orca plugin install zdraveski/IGM-API-Studio@v2.0.2">
+        <span class="rivet r-tl" aria-hidden="true"></span>
+        <span class="rivet r-tr" aria-hidden="true"></span>
+        <span class="rivet r-bl" aria-hidden="true"></span>
+        <span class="rivet r-br" aria-hidden="true"></span>
+        <span class="switch-cap">COPY CLI INSTALL</span>
+      </button>
+
+      <h2 class="r-workbench-title bay-title" id="workbench">.HTTP WORKBENCH</h2>
+      <pre class="r-workbench-code workbench-code" id="hero-code-preview"><code><span class="tok-method">POST</span> <span class="tok-tpl">{{baseUrl}}</span><span class="tok-path">/api/orders</span>
+<span class="tok-comment"># @expect status 201</span></code></pre>
+      <div class="r-workbench-status workbench-status" id="hero-status-badge" aria-live="polite" title="Simulated local demo telemetry">DEMO &middot; 201 CREATED &middot; 18 MS</div>
+
+      <div class="r-oscilloscope-trace scope-wrap">
+        <canvas id="hero-scope" class="scope-canvas" width="856" height="320" aria-label="Live request latency oscilloscope trace"></canvas>
+      </div>
+
+      <h2 class="r-selector-title bay-title" id="protocols">PROTOCOL SELECTOR</h2>
+      <button type="button" class="r-toggle-http proto-toggle is-active" data-proto="http" aria-pressed="true">
+        <span class="toggle-led" aria-hidden="true"></span>
+        <span class="toggle-label">HTTP</span>
+        <span class="toggle-track" aria-hidden="true"><span class="toggle-knob"></span></span>
+        <span class="toggle-screw" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="r-toggle-graphql proto-toggle" data-proto="graphql" aria-pressed="false">
+        <span class="toggle-led" aria-hidden="true"></span>
+        <span class="toggle-label">GRAPHQL</span>
+        <span class="toggle-track" aria-hidden="true"><span class="toggle-knob"></span></span>
+        <span class="toggle-screw" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="r-toggle-grpc proto-toggle" data-proto="grpc" aria-pressed="false">
+        <span class="toggle-led" aria-hidden="true"></span>
+        <span class="toggle-label">GRPC</span>
+        <span class="toggle-track" aria-hidden="true"><span class="toggle-knob"></span></span>
+        <span class="toggle-screw" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="r-toggle-mcp proto-toggle" data-proto="mcp" aria-pressed="false">
+        <span class="toggle-led" aria-hidden="true"></span>
+        <span class="toggle-label">MCP</span>
+        <span class="toggle-track" aria-hidden="true"><span class="toggle-knob"></span></span>
+        <span class="toggle-screw" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="r-toggle-ws proto-toggle" data-proto="ws" aria-pressed="false">
+        <span class="toggle-led" aria-hidden="true"></span>
+        <span class="toggle-label">WS / SSE</span>
+        <span class="toggle-track" aria-hidden="true"><span class="toggle-knob"></span></span>
+        <span class="toggle-screw" aria-hidden="true"></span>
+      </button>
+
+      <div class="r-keyring-badge keyring-badge" aria-label="Secrets stored in OS Keyring and redacted before agent handoff">
+        <span class="rivet r-l" aria-hidden="true"></span>
+        <svg class="lock-icon" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none">
+          <rect x="3" y="7" width="10" height="7" rx="1.2" fill="#9a9c97"/>
+          <path d="M5.2 7V5.1C5.2 3.5 6.4 2.3 8 2.3C9.6 2.3 10.8 3.5 10.8 5.1V7" stroke="#9a9c97" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+        <span class="keyring-text">OS KEYRING &middot; [REDACTED]</span>
+        <span class="rivet r-r" aria-hidden="true"></span>
+      </div>
+
+      <h2 class="r-next-section-heading next-peek-heading" id="merge">GIT-NATIVE 3-WAY MERGE</h2>
+    </section>
+
+    <!-- ===================================================================
+         CONTINUOUS RACK CHASSIS BELOW THE FOLD
+         =================================================================== -->
+    <div class="chassis-body">
+      <div class="rack-rail rack-rail--left rack-rail--body" aria-hidden="true"></div>
+      <div class="rack-rail rack-rail--right rack-rail--body" aria-hidden="true"></div>
+
+      <div class="chassis-inner">
+
+        <!-- ===============================================================
+             SECTION 2: LIVE 3-WAY GIT MERGE + 14-LANG CODEGEN / PROTO / JWT
+             =============================================================== -->
+        <section id="merge-lab" class="bench-section bench-section--flush" aria-labelledby="merge">
+          <div class="section-bay section-bay--joined">
+            <span class="rivet r-bl" aria-hidden="true"></span>
+            <span class="rivet r-br" aria-hidden="true"></span>
+
+            <div class="bay-header bay-header--joined">
+              <div>
+                <h2 class="section-heading mobile-only-heading">GIT-NATIVE 3-WAY MERGE</h2>
+                <p class="section-lead">Every control below runs API Studio&rsquo;s actual TypeScript engine (<code>src/shared/</code>) compiled with zero npm dependencies: 3-way <code>.http</code> merge, 14-language codegen with secret masking, binary <code>proto3</code> framing, and JSON/JWT inspection.</p>
+              </div>
+              <span class="telemetry-pill telemetry-pill--green"><span class="led-dot led-dot--green" aria-hidden="true"></span>ENGINE LIVE &middot; 0 DEPS</span>
+            </div>
+
+            <div class="bench-tabs" role="tablist" aria-label="Interactive API Studio labs" focusgroup="tablist nomemory">
+              <button type="button" class="bench-tab is-selected" role="tab" id="tab-merge" aria-selected="true" aria-controls="panel-merge" focusgroupstart>3-WAY .HTTP MERGE</button>
+              <button type="button" class="bench-tab" role="tab" id="tab-codegen" aria-selected="false" aria-controls="panel-codegen">14-LANG CODEGEN</button>
+              <button type="button" class="bench-tab" role="tab" id="tab-proto" aria-selected="false" aria-controls="panel-proto">PROTOBUF WIRE</button>
+              <button type="button" class="bench-tab" role="tab" id="tab-inspect" aria-selected="false" aria-controls="panel-inspect">JSON TREE &amp; JWT</button>
+              <span class="bench-tab-indicator" aria-hidden="true"></span>
+            </div>
+
+            <!-- TAB 1: LIVE 3-WAY MERGE -->
+            <div class="bench-panel" role="tabpanel" id="panel-merge" aria-labelledby="tab-merge">
+              <div class="panel-toolbar">
+                <div class="toolbar-group" role="group" aria-label="Merge scenarios">
+                  <button type="button" class="steel-chip is-active" data-merge-preset="concurrent">Concurrent Agent + Local Edit</button>
+                  <button type="button" class="steel-chip" data-merge-preset="headers">Parallel Header &amp; Assert</button>
+                  <button type="button" class="steel-chip" data-merge-preset="chain">Multi-Request Capture Edit</button>
+                </div>
+                <span class="panel-readout" id="merge-readout" aria-live="polite">3-WAY AST MERGE READY</span>
+              </div>
+
+              <div class="merge-grid">
+                <label class="monitor-box">
+                  <span class="monitor-label">BASE COMMIT (HEAD)</span>
+                  <textarea id="merge-base" class="code-input" rows="8" spellcheck="false"></textarea>
+                </label>
+                <label class="monitor-box">
+                  <span class="monitor-label">EXTERNAL / AI AGENT EDIT ON DISK</span>
+                  <textarea id="merge-outside" class="code-input" rows="8" spellcheck="false"></textarea>
+                </label>
+                <label class="monitor-box">
+                  <span class="monitor-label">YOUR UNSAVED EDIT IN ORCA</span>
+                  <textarea id="merge-mine" class="code-input" rows="8" spellcheck="false"></textarea>
+                </label>
+              </div>
+
+              <div class="merge-output-grid">
+                <div class="monitor-box monitor-box--accent">
+                  <div class="monitor-bar">
+                    <span class="monitor-label">MERGED .HTTP OUTPUT (mergeHttpDocuments)</span>
+                    <button type="button" class="steel-mini-btn" id="btn-copy-merged">COPY MERGED</button>
+                  </div>
+                  <pre class="code-display" id="merge-result-code"></pre>
+                </div>
+                <div class="monitor-box">
+                  <div class="monitor-bar">
+                    <span class="monitor-label">UNIFIED LINE DIFF (diffLines vs BASE)</span>
+                    <span class="diff-stats" id="merge-diff-stats"></span>
+                  </div>
+                  <div class="diff-viewer" id="merge-diff-view" aria-live="polite"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 2: 14-LANGUAGE CODEGEN -->
+            <div class="bench-panel" role="tabpanel" id="panel-codegen" aria-labelledby="tab-codegen" hidden="until-found">
+              <div class="panel-toolbar">
+                <label class="inline-select">
+                  <span class="select-label">TARGET</span>
+                  <select id="codegen-target" class="steel-select" aria-label="Codegen language target"></select>
+                </label>
+                <label class="mask-switch">
+                  <input type="checkbox" id="codegen-mask" checked>
+                  <span class="mask-track" aria-hidden="true"><span class="mask-knob"></span></span>
+                  <span class="mask-text">MASK SECRETS</span>
+                </label>
+                <button type="button" class="steel-mini-btn" id="btn-copy-codegen">COPY SNIPPET</button>
+              </div>
+
+              <div class="dual-lab-grid">
+                <label class="monitor-box">
+                  <span class="monitor-label">LIVE .HTTP SOURCE (parseHttpDocument)</span>
+                  <textarea id="codegen-source" class="code-input" rows="12" spellcheck="false"></textarea>
+                </label>
+                <div class="monitor-box monitor-box--accent">
+                  <div class="monitor-bar">
+                    <span class="monitor-label" id="codegen-out-label">GENERATED CODE (generateCodeSnippet)</span>
+                    <span class="telemetry-pill telemetry-pill--amber" id="codegen-lang-badge">14 TARGETS</span>
+                  </div>
+                  <pre class="code-display" id="codegen-output"></pre>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 3: LIVE PROTOBUF WIRE -->
+            <div class="bench-panel" role="tabpanel" id="panel-proto" aria-labelledby="tab-proto" hidden="until-found">
+              <div class="panel-toolbar">
+                <span class="panel-readout" id="proto-readout">PROTO3 SCHEMA PARSER + BINARY WIRE CODEC</span>
+                <button type="button" class="steel-mini-btn" id="btn-proto-reset">RESET SAMPLE .PROTO</button>
+              </div>
+
+              <div class="dual-lab-grid">
+                <label class="monitor-box">
+                  <span class="monitor-label">LIVE .PROTO SCHEMA (parseProtoSchema)</span>
+                  <textarea id="proto-source" class="code-input" rows="13" spellcheck="false"></textarea>
+                </label>
+                <div class="monitor-stack">
+                  <div class="monitor-box">
+                    <div class="monitor-bar">
+                      <span class="monitor-label">DISCOVERED SERVICES &amp; SAMPLE PAYLOAD</span>
+                      <span class="telemetry-pill telemetry-pill--green" id="proto-service-count">0 SERVICES</span>
+                    </div>
+                    <pre class="code-display code-display--compact" id="proto-payload"></pre>
+                  </div>
+                  <div class="monitor-box monitor-box--accent">
+                    <div class="monitor-bar">
+                      <span class="monitor-label">ENCODED WIRE BYTES &amp; ROUND-TRIP DECODE</span>
+                      <span class="diff-stats" id="proto-byte-count">0 BYTES</span>
+                    </div>
+                    <pre class="code-display code-display--compact" id="proto-wire-hex"></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 4: JSON TREE & 3-PART JWT ANATOMY -->
+            <div class="bench-panel" role="tabpanel" id="panel-inspect" aria-labelledby="tab-inspect" hidden="until-found">
+              <div class="dual-lab-grid">
+                <div class="monitor-box">
+                  <div class="monitor-bar">
+                    <span class="monitor-label">JSON CAPTURE PATHS (extractJsonPaths — CLICK ANY LEAF)</span>
+                    <span class="diff-stats" id="json-capture-copied">CLICK TO COPY @set</span>
+                  </div>
+                  <div class="json-path-list" id="json-path-list"></div>
+                </div>
+                <div class="monitor-box monitor-box--accent">
+                  <div class="monitor-bar">
+                    <span class="monitor-label">3-PART JWT ANATOMY INSPECTOR</span>
+                    <span class="telemetry-pill telemetry-pill--amber" id="jwt-exp-badge">HS256 &middot; DEMO TOKEN</span>
+                  </div>
+                  <label class="jwt-input-wrap">
+                    <span class="sr-only">JWT token string</span>
+                    <textarea id="jwt-input" class="code-input code-input--short" rows="3" spellcheck="false"></textarea>
+                  </label>
+                  <div class="jwt-parts" id="jwt-anatomy-view"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===============================================================
+             SECTION 3: 6 LIVE PROTOCOLS + LIVE DEPENDENCY CHAIN DAG
+             =============================================================== -->
+        <section id="protocols-bench" class="bench-section" aria-labelledby="protocols-bench-title">
+          <div class="asymmetric-grid">
+            <div class="section-bay">
+              <span class="rivet r-tl" aria-hidden="true"></span>
+              <span class="rivet r-tr" aria-hidden="true"></span>
+              <span class="rivet r-bl" aria-hidden="true"></span>
+              <span class="rivet r-br" aria-hidden="true"></span>
+
+              <div class="bay-header">
+                <div>
+                  <h2 id="protocols-bench-title" class="section-heading">SIX LIVE PROTOCOLS IN ONE ZERO-DEP ENGINE</h2>
+                  <p class="section-lead">Switch channels to inspect how API Studio executes HTTP/REST, GraphQL, gRPC with reflection, MCP Streamable HTTP servers, WebSockets/SSE, and Local Recording Proxy captures (HTTP + MITM-free HTTPS CONNECT) directly from plain files in Orca.</p>
+                </div>
+              </div>
+
+              <div class="channel-matrix" role="tablist" aria-label="Protocol channels" focusgroup="tablist nomemory">
+                <button type="button" class="channel-btn is-selected" role="tab" id="ch-tab-http" aria-selected="true" aria-controls="channel-detail-view" data-channel="http" focusgroupstart>HTTP / REST</button>
+                <button type="button" class="channel-btn" role="tab" id="ch-tab-graphql" aria-selected="false" aria-controls="channel-detail-view" data-channel="graphql">GRAPHQL</button>
+                <button type="button" class="channel-btn" role="tab" id="ch-tab-grpc" aria-selected="false" aria-controls="channel-detail-view" data-channel="grpc">GRPC + REFLECTION</button>
+                <button type="button" class="channel-btn" role="tab" id="ch-tab-mcp" aria-selected="false" aria-controls="channel-detail-view" data-channel="mcp">MCP TOOLS</button>
+                <button type="button" class="channel-btn" role="tab" id="ch-tab-streams" aria-selected="false" aria-controls="channel-detail-view" data-channel="streams">WS &amp; SSE</button>
+                <button type="button" class="channel-btn" role="tab" id="ch-tab-proxy" aria-selected="false" aria-controls="channel-detail-view" data-channel="proxy">LOCAL PROXY</button>
+              </div>
+
+              <div class="channel-readout" id="channel-detail-view" role="tabpanel" aria-labelledby="ch-tab-http" aria-live="polite">
+                <div class="channel-meta">
+                  <h3 class="channel-name" id="channel-name">HTTP / REST + 9 AUTH FLOWS</h3>
+                  <p class="channel-summary" id="channel-summary">Plain-text .http files with {{variables}}, @set capture chains, @expect assertions, CSV/JSON dataset sweeps, timing waterfalls, TLS cert inspection, and zero-dep OAuth2/PKCE, OAuth 1.0a, AWS SigV4, HTTP Digest, JWT Signer, and mTLS.</p>
+                  <ul class="channel-specs" id="channel-specs">
+                    <li>9 built-in auth flows stored in OS Keyring</li>
+                    <li>7 importers (Postman, Insomnia, Bruno, Hoppscotch, OpenAPI, cURL, HAR) &middot; 3 exporters (OpenAPI, Postman, HAR)</li>
+                    <li>Streaming responses + DNS/TCP/TLS/TTFB timing bars</li>
+                  </ul>
+                </div>
+                <div class="monitor-box">
+                  <div class="monitor-bar">
+                    <span class="monitor-label" id="channel-file-label">orders.http</span>
+                    <span class="telemetry-pill telemetry-pill--green" id="channel-pill">DEMO &middot; TLS 1.3 &middot; 18 MS</span>
+                  </div>
+                  <pre class="code-display" id="channel-code"></pre>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-bay">
+              <span class="rivet r-tl" aria-hidden="true"></span>
+              <span class="rivet r-tr" aria-hidden="true"></span>
+              <span class="rivet r-bl" aria-hidden="true"></span>
+              <span class="rivet r-br" aria-hidden="true"></span>
+
+              <div class="bay-header bay-header--tight">
+                <div>
+                  <h2 class="section-heading">REQUEST CHAIN DAG</h2>
+                  <p class="section-lead">Powered by <code>buildRequestDependencyGraph()</code>. Click any step to trace its upstream <code>@set</code> capture chain.</p>
+                </div>
+              </div>
+
+              <div class="dag-stage" id="dag-stage" role="group" aria-label="Interactive request dependency graph"></div>
+
+              <div class="timing-panel">
+                <div class="monitor-bar">
+                  <span class="monitor-label">REQUEST WATERFALL TELEMETRY (SAMPLE TRACE)</span>
+                  <span class="diff-stats" id="dag-chain-readout">DEMO &middot; 3 STEPS &middot; 58 MS TOTAL</span>
+                </div>
+                <div class="waterfall-bars" id="waterfall-bars"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===============================================================
+             SECTION 4: SECRET-REDACTED AGENT HANDOFF & PROD GUARD
+             =============================================================== -->
+        <section id="security" class="bench-section" aria-labelledby="security-title">
+          <div class="section-bay">
+            <span class="rivet r-tl" aria-hidden="true"></span>
+            <span class="rivet r-tr" aria-hidden="true"></span>
+            <span class="rivet r-bl" aria-hidden="true"></span>
+            <span class="rivet r-br" aria-hidden="true"></span>
+
+            <div class="bay-header">
+              <div>
+                <h2 id="security-title" class="section-heading">SECRET-REDACTED AI AGENT HANDOFF &amp; PROD SAFETY GUARD</h2>
+                <p class="section-lead">Hand failing requests directly to Claude Code or Codex in Orca with zero leaked credentials. Powered live by <code>buildAgentBrief()</code> from <code>src/shared/redaction.ts</code>.</p>
+              </div>
+              <div class="env-guard-bar" role="group" aria-label="Environment safety mode">
+                <button type="button" class="env-pill env-pill--dev is-active" data-env="dev">DEV</button>
+                <button type="button" class="env-pill env-pill--staging" data-env="staging">STAGING</button>
+                <button type="button" class="env-pill env-pill--prod" data-env="prod">PROD LOCK</button>
+              </div>
+            </div>
+
+            <div class="prod-warning-banner" id="prod-guard-banner" hidden>
+              <span class="led-dot led-dot--red" aria-hidden="true"></span>
+              <span><strong>PROD ENVIRONMENT GUARD ACTIVE:</strong> Destructive <code>POST</code> / <code>PUT</code> / <code>PATCH</code> / <code>DELETE</code> sends require explicit confirmation in Orca before a single byte leaves your machine.</span>
+            </div>
+
+            <div class="panel-toolbar">
+              <div class="toolbar-group" role="group" aria-label="Agent handoff goals">
+                <button type="button" class="steel-chip is-active" data-agent-goal="debug">Debug Failure</button>
+                <button type="button" class="steel-chip" data-agent-goal="types">Generate Types</button>
+                <button type="button" class="steel-chip" data-agent-goal="tests">Write Tests</button>
+                <button type="button" class="steel-chip" data-agent-goal="contract">Check Contract</button>
+                <button type="button" class="steel-chip" data-agent-goal="perf">Profile Latency</button>
+                <button type="button" class="steel-chip" data-agent-goal="explain">Explain Flow</button>
+              </div>
+              <span class="telemetry-pill telemetry-pill--green" id="redaction-audit-badge" aria-live="polite">4 SECRETS SCRUBBED &middot; 0 LEAKED</span>
+            </div>
+
+            <div class="dual-lab-grid">
+              <div class="monitor-box">
+                <div class="monitor-bar">
+                  <span class="monitor-label">RAW WIRE INPUT (EDIT SECRETS TO TEST LIVE REDACTION)</span>
+                  <span class="diff-stats">SYNTHETIC DEMO TOKENS</span>
+                </div>
+                <label class="field-row">
+                  <span class="field-key">Authorization</span>
+                  <input type="text" id="sec-auth" class="steel-input" value="Bearer sk_live_demo_9f8a7b6c5d4e3f2a1b">
+                </label>
+                <label class="field-row">
+                  <span class="field-key">X-Api-Key</span>
+                  <input type="text" id="sec-apikey" class="steel-input" value="orca_key_demo_44129877a">
+                </label>
+                <label class="field-row">
+                  <span class="field-key">URL Query</span>
+                  <input type="text" id="sec-url" class="steel-input" value="https://api.example.com/v2/orders?api_key=query_secret_7721&amp;region=eu">
+                </label>
+                <label class="field-row field-row--area">
+                  <span class="field-key">Response Body</span>
+                  <textarea id="sec-body" class="code-input code-input--short" rows="4" spellcheck="false">{"error":"upstream_timeout","order_id":"ord_9012","refresh_token":"rt_demo_secret_88219","client_secret":"cs_demo_hidden_991"}</textarea>
+                </label>
+              </div>
+
+              <div class="monitor-box monitor-box--accent">
+                <div class="monitor-bar">
+                  <span class="monitor-label">GENERATED AGENT HANDOFF BRIEF (buildAgentBrief)</span>
+                  <button type="button" class="steel-mini-btn" id="btn-copy-brief">COPY BRIEF</button>
+                </div>
+                <pre class="code-display code-display--wrap" id="agent-brief-output"></pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===============================================================
+             SECTION 5: REAL SHIPPING SCREENSHOTS IN ORCA (DARK & LIGHT)
+             =============================================================== -->
+        <section id="screenshots" class="bench-section" aria-labelledby="screenshots-title">
+          <div class="section-bay">
+            <span class="rivet r-tl" aria-hidden="true"></span>
+            <span class="rivet r-tr" aria-hidden="true"></span>
+            <span class="rivet r-bl" aria-hidden="true"></span>
+            <span class="rivet r-br" aria-hidden="true"></span>
+
+            <div class="bay-header">
+              <div>
+                <h2 id="screenshots-title" class="section-heading">INSIDE ORCA — SHIPPED v2.0.2 INTERFACE</h2>
+                <p class="section-lead">Real captures from API Studio v2.0.2 running inside Orca across Dark and Light themes. Click any screen to inspect full 1600&times;1000 resolution.</p>
+              </div>
+              <div class="toolbar-group" role="group" aria-label="Screenshot view selector">
+                <button type="button" class="steel-chip is-active" data-shot-filter="all">All 6 Views</button>
+                <button type="button" class="steel-chip" data-shot-filter="dark">Dark Mode</button>
+                <button type="button" class="steel-chip" data-shot-filter="light">Light Mode</button>
+              </div>
+            </div>
+
+            <div class="gallery-grid" id="screenshot-gallery">
+              <figure class="shot-frame" data-shot-mode="dark">
+                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-dark.png" data-caption="HTTP Workbench (Dark) — Plain-text .http editor, headers, auth, and live response inspector inside Orca">
+                  <picture>
+                    <source srcset="assets/screenshots/screenshot-dark.webp" type="image/webp">
+                    <img src="assets/screenshots/screenshot-dark.png" alt="API Studio HTTP Workbench running in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
+                  </picture>
+                </button>
+                <figcaption class="shot-caption">HTTP Workbench &middot; Dark Theme</figcaption>
+              </figure>
+
+              <figure class="shot-frame" data-shot-mode="light">
+                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-light.png" data-caption="HTTP Workbench (Light) — High-contrast Orca Light theme parity with full token adaptation">
+                  <picture>
+                    <source srcset="assets/screenshots/screenshot-light.webp" type="image/webp">
+                    <img src="assets/screenshots/screenshot-light.png" alt="API Studio HTTP Workbench running in Orca Light theme" width="1600" height="1000" loading="lazy" decoding="async">
+                  </picture>
+                </button>
+                <figcaption class="shot-caption">HTTP Workbench &middot; Light Theme</figcaption>
+              </figure>
+
+              <figure class="shot-frame" data-shot-mode="dark">
+                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-graphql-dark.png" data-caption="GraphQL Studio (Dark) — Schema introspection, query explorer, variables, and subscription stream">
+                  <picture>
+                    <source srcset="assets/screenshots/screenshot-graphql-dark.webp" type="image/webp">
+                    <img src="assets/screenshots/screenshot-graphql-dark.png" alt="API Studio GraphQL explorer in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
+                  </picture>
+                </button>
+                <figcaption class="shot-caption">GraphQL Explorer &middot; Dark Theme</figcaption>
+              </figure>
+
+              <figure class="shot-frame" data-shot-mode="light">
+                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-graphql-light.png" data-caption="GraphQL Studio (Light) — Crisp schema tree and query editor in Orca Light mode">
+                  <picture>
+                    <source srcset="assets/screenshots/screenshot-graphql-light.webp" type="image/webp">
+                    <img src="assets/screenshots/screenshot-graphql-light.png" alt="API Studio GraphQL explorer in Orca Light theme" width="1600" height="1000" loading="lazy" decoding="async">
+                  </picture>
+                </button>
+                <figcaption class="shot-caption">GraphQL Explorer &middot; Light Theme</figcaption>
+              </figure>
+
+              <figure class="shot-frame" data-shot-mode="dark">
+                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-grpc-mcp-dark.png" data-caption="gRPC &amp; MCP Console — Pure-TS protobuf framing, server reflection, and live MCP tool invocation">
+                  <picture>
+                    <source srcset="assets/screenshots/screenshot-grpc-mcp-dark.webp" type="image/webp">
+                    <img src="assets/screenshots/screenshot-grpc-mcp-dark.png" alt="API Studio gRPC and MCP bench in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
+                  </picture>
+                </button>
+                <figcaption class="shot-caption">gRPC &amp; MCP Console &middot; Dark Theme</figcaption>
+              </figure>
+
+              <figure class="shot-frame" data-shot-mode="dark">
+                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-tools-dark.png" data-caption="Diff, Benchmark &amp; CI Export — Latency histograms, response diffing, and node --test .mjs, GitHub Actions, JUnit XML, Markdown, and HTML exports">
+                  <picture>
+                    <source srcset="assets/screenshots/screenshot-tools-dark.webp" type="image/webp">
+                    <img src="assets/screenshots/screenshot-tools-dark.png" alt="API Studio diff, benchmark, and tools view in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
+                  </picture>
+                </button>
+                <figcaption class="shot-caption">Benchmarks, Diff &amp; CI Export &middot; Dark Theme</figcaption>
+              </figure>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===============================================================
+             SECTION 6: VERIFIED ARCHITECTURE SPECS & INSTALL CONSOLE
+             =============================================================== -->
+        <section id="install" class="bench-section" aria-labelledby="install-title">
+          <div class="asymmetric-grid asymmetric-grid--install">
+            <div class="section-bay">
+              <span class="rivet r-tl" aria-hidden="true"></span>
+              <span class="rivet r-tr" aria-hidden="true"></span>
+              <span class="rivet r-bl" aria-hidden="true"></span>
+              <span class="rivet r-br" aria-hidden="true"></span>
+
+              <h2 class="section-heading">SHIPPED SPECIFICATIONS (v2.0.2)</h2>
+              <div class="spec-table-wrap">
+                <table class="spec-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Capability</th>
+                      <th scope="col">API Studio for Orca</th>
+                      <th scope="col">Cloud-Synced GUI Clients</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">Storage format</th>
+                      <td class="spec-good">Plain-text <code>.http</code>, <code>.graphql</code>, <code>.proto</code> in Git</td>
+                      <td>Proprietary cloud collections or JSON blobs</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Runtime dependencies</th>
+                      <td class="spec-good"><code>0</code> npm runtime packages</td>
+                      <td>Electron shell + hundreds of packages</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Concurrent agent edits</th>
+                      <td class="spec-good">3-way AST merge (<code>mergeHttpDocuments</code>)</td>
+                      <td>Manual overwrite or cloud sync lock</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Secret isolation</th>
+                      <td class="spec-good">OS Keyring + automatic <code>[REDACTED]</code> agent brief</td>
+                      <td>Cloud vaults or manual redaction</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Protocols</th>
+                      <td class="spec-good">HTTP, GraphQL, gRPC, MCP, WS/SSE, Local Proxy &amp; Mock</td>
+                      <td>Varies by paid tier</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Auth &amp; Codegen</th>
+                      <td class="spec-good">9 auth flows &middot; 14 languages &middot; 62 worker RPCs</td>
+                      <td>Limited without account sign-in</td>
+                    </tr>
+                    <tr>
+                      <th scope="row">Verification</th>
+                      <td class="spec-good">88/88 Orca tests &middot; 3-OS CI (Linux, macOS, Windows)</td>
+                      <td>Closed binary</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="section-bay section-bay--install">
+              <span class="rivet r-tl" aria-hidden="true"></span>
+              <span class="rivet r-tr" aria-hidden="true"></span>
+              <span class="rivet r-bl" aria-hidden="true"></span>
+              <span class="rivet r-br" aria-hidden="true"></span>
+
+              <h2 id="install-title" class="section-heading">INSTALL IN ORCA</h2>
+              <p class="section-lead">Install directly from the Orca Community Marketplace or run the one-line CLI command inside any Orca workspace. Zero account, zero telemetry, zero external binaries.</p>
+
+              <div class="install-cmd-box">
+                <code id="install-cli-text">orca plugin install zdraveski/IGM-API-Studio@v2.0.2</code>
+                <button type="button" class="steel-mini-btn steel-mini-btn--amber" id="btn-copy-install-box">COPY</button>
+              </div>
+
+              <ol class="install-steps">
+                <li>Open <strong>Orca</strong> &rarr; <strong>Settings &rarr; Plugins &rarr; Marketplace</strong> and install <code>API Studio</code>, or run the CLI command above.</li>
+                <li>Open any folder containing <code>.http</code>, <code>.graphql</code>, or <code>.proto</code> files — or import Postman, Insomnia, Bruno, OpenAPI, cURL, or HAR in one click.</li>
+                <li>Store environment secrets in your OS Keyring and send redacted failure briefs straight to your Orca coding agent.</li>
+              </ol>
+
+              <div class="install-actions">
+                <a class="bench-link-btn bench-link-btn--primary" href="https://www.onorca.dev/plugins/zdraveski/IGM-API-Studio" target="_blank" rel="noopener noreferrer">ORCA MARKETPLACE</a>
+                <a class="bench-link-btn" href="https://github.com/zdraveski/IGM-API-Studio/releases/tag/v2.0.2" target="_blank" rel="noopener noreferrer">RELEASE v2.0.2</a>
+                <a class="bench-link-btn" href="https://github.com/zdraveski/IGM-API-Studio" target="_blank" rel="noopener noreferrer">GITHUB REPOSITORY</a>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===============================================================
+             BENCH FOOTER
+             =============================================================== -->
+        <footer id="docs" class="bench-footer">
+          <div class="footer-left">
+            <span class="footer-brand">API STUDIO FOR ORCA &middot; v2.0.2 &middot; MIT LICENSE</span>
+            <span class="footer-meta">0 runtime dependencies &middot; 62 worker RPCs &middot; 88/88 tests passing</span>
+          </div>
+          <div class="footer-right">
+            <a href="https://github.com/zdraveski/IGM-API-Studio#readme" target="_blank" rel="noopener noreferrer">Docs</a>
+            <a href="https://github.com/zdraveski/IGM-API-Studio/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+            <a href="https://github.com/zdraveski/IGM-API-Studio/issues" target="_blank" rel="noopener noreferrer">Issues</a>
+            <button type="button" class="steel-mini-btn" id="btn-theme-toggle" aria-pressed="false">DAYLIGHT SCHEMATIC</button>
+          </div>
+        </footer>
+
+      </div>
+    </div>
+  </main>
+
+  <!-- Full-resolution screenshot lightbox using modern <dialog closedby="any"> -->
+  <dialog id="shot-lightbox" class="shot-lightbox" closedby="any" aria-label="Full resolution screenshot preview">
+    <div class="lightbox-frame">
+      <div class="lightbox-bar">
+        <p id="lightbox-caption" class="lightbox-caption"></p>
+        <button type="button" class="steel-mini-btn" id="btn-close-lightbox">CLOSE (ESC)</button>
+      </div>
+      <img id="lightbox-img" alt="" width="1600" height="1000">
+    </div>
+  </dialog>
+
+  <div class="toast-rail" id="toast-rail" role="status" aria-live="polite"></div>
+
+  <script src="hero-scope.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

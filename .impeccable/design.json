@@ -1,0 +1,754 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-28T11:20:00.000Z",
+  "title": "Design System: API Studio — Nixie Bench",
+  "extensions": {
+    "colorMeta": {
+      "plasma-orange": {
+        "role": "primary",
+        "displayName": "Plasma Orange",
+        "canonical": "#ff8a00",
+        "tonalRamp": [
+          "#2d1a06",
+          "#4f2d08",
+          "#78440a",
+          "#a85d08",
+          "#dc7903",
+          "#ff8a00",
+          "#ffb45c",
+          "#fff0db"
+        ]
+      },
+      "plasma-bright": {
+        "role": "primary",
+        "displayName": "Plasma Bright",
+        "canonical": "#f2b47c",
+        "tonalRamp": [
+          "#2a1d13",
+          "#493221",
+          "#6f4d34",
+          "#986a48",
+          "#c28a5d",
+          "#f2b47c",
+          "#f8d3b2",
+          "#fcf3ea"
+        ]
+      },
+      "plasma-filament": {
+        "role": "primary",
+        "displayName": "Plasma Filament",
+        "canonical": "#ffc78a",
+        "tonalRamp": [
+          "#2b2014",
+          "#4d3822",
+          "#755635",
+          "#9f7649",
+          "#cc985f",
+          "#ffc78a",
+          "#ffe0bc",
+          "#fff6ec"
+        ]
+      },
+      "plasma-edge": {
+        "role": "primary",
+        "displayName": "Plasma Edge",
+        "canonical": "#e48430",
+        "tonalRamp": [
+          "#2b1a0c",
+          "#4b2c12",
+          "#71421a",
+          "#9c5b22",
+          "#c5732a",
+          "#e48430",
+          "#f2b47b",
+          "#fbf0e6"
+        ]
+      },
+      "plasma-trim": {
+        "role": "primary",
+        "displayName": "Plasma Trim",
+        "canonical": "#e49957",
+        "tonalRamp": [
+          "#2a1d12",
+          "#4a331e",
+          "#704d2e",
+          "#9a6a3f",
+          "#c28650",
+          "#e49957",
+          "#f2c39a",
+          "#fcf2e9"
+        ]
+      },
+      "plasma-deep": {
+        "role": "primary",
+        "displayName": "Plasma Deep",
+        "canonical": "#422e23",
+        "tonalRamp": [
+          "#1c1410",
+          "#2f2119",
+          "#422e23",
+          "#644838",
+          "#886450",
+          "#ae846c",
+          "#d5b4a1",
+          "#f4ebe6"
+        ]
+      },
+      "nominal-green": {
+        "role": "secondary",
+        "displayName": "Nominal Green",
+        "canonical": "#4ed178",
+        "tonalRamp": [
+          "#102918",
+          "#1a4629",
+          "#25693d",
+          "#328f53",
+          "#3fb568",
+          "#4ed178",
+          "#9ae7b2",
+          "#e8faee"
+        ]
+      },
+      "nominal-ink": {
+        "role": "secondary",
+        "displayName": "Nominal Ink",
+        "canonical": "#84cf99",
+        "tonalRamp": [
+          "#16271b",
+          "#26442f",
+          "#386545",
+          "#4c895e",
+          "#66ac7a",
+          "#84cf99",
+          "#b7e5c4",
+          "#edf8f0"
+        ]
+      },
+      "nominal-bg": {
+        "role": "secondary",
+        "displayName": "Nominal Background",
+        "canonical": "#153523",
+        "tonalRamp": [
+          "#0d2015",
+          "#153523",
+          "#215036",
+          "#2f704c",
+          "#429265",
+          "#60b384",
+          "#98d2b1",
+          "#e9f6ee"
+        ]
+      },
+      "nominal-border": {
+        "role": "secondary",
+        "displayName": "Nominal Border",
+        "canonical": "#2c6d46",
+        "tonalRamp": [
+          "#102519",
+          "#1d442d",
+          "#2c6d46",
+          "#3c925f",
+          "#53b47a",
+          "#78cd9a",
+          "#b0e2c4",
+          "#ebf7f0"
+        ]
+      },
+      "guard-red": {
+        "role": "secondary",
+        "displayName": "Guard Red",
+        "canonical": "#f87171",
+        "tonalRamp": [
+          "#2d1414",
+          "#502222",
+          "#7a3434",
+          "#a84848",
+          "#d65d5d",
+          "#f87171",
+          "#fbb0b0",
+          "#feecec"
+        ]
+      },
+      "guard-bg": {
+        "role": "secondary",
+        "displayName": "Guard Background",
+        "canonical": "#2e1515",
+        "tonalRamp": [
+          "#1a0d0d",
+          "#2e1515",
+          "#4d2424",
+          "#703838",
+          "#945050",
+          "#b87373",
+          "#d9a9a9",
+          "#f6eaea"
+        ]
+      },
+      "syntax-method": {
+        "role": "tertiary",
+        "displayName": "Syntax Method",
+        "canonical": "#b583d1",
+        "tonalRamp": [
+          "#211827",
+          "#3a2944",
+          "#583e66",
+          "#78558c",
+          "#976cb0",
+          "#b583d1",
+          "#d6b7e7",
+          "#f5eef9"
+        ]
+      },
+      "syntax-template": {
+        "role": "tertiary",
+        "displayName": "Syntax Template",
+        "canonical": "#d6965d",
+        "tonalRamp": [
+          "#281d13",
+          "#473220",
+          "#6c4d31",
+          "#936943",
+          "#b98454",
+          "#d6965d",
+          "#e9c19d",
+          "#faf1e8"
+        ]
+      },
+      "jwt-signature": {
+        "role": "tertiary",
+        "displayName": "JWT Signature",
+        "canonical": "#7ec7e6",
+        "tonalRamp": [
+          "#14242b",
+          "#223f4b",
+          "#335e70",
+          "#468199",
+          "#5ea4c1",
+          "#7ec7e6",
+          "#b6e0f2",
+          "#ecf7fc"
+        ]
+      },
+      "chassis-black": {
+        "role": "neutral",
+        "displayName": "Chassis Black",
+        "canonical": "#0f1315",
+        "tonalRamp": [
+          "#0f1315",
+          "#20272a",
+          "#353f44",
+          "#4d5a60",
+          "#69777e",
+          "#8a989f",
+          "#b6c0c5",
+          "#eaeeef"
+        ]
+      },
+      "code-recess": {
+        "role": "neutral",
+        "displayName": "Code Recess",
+        "canonical": "#0c1012",
+        "tonalRamp": [
+          "#0c1012",
+          "#1e2528",
+          "#333d42",
+          "#4b585e",
+          "#67757c",
+          "#88969d",
+          "#b5bfc4",
+          "#eaeef0"
+        ]
+      },
+      "chassis-field": {
+        "role": "neutral",
+        "displayName": "Chassis Field",
+        "canonical": "#121618",
+        "tonalRamp": [
+          "#121618",
+          "#232a2d",
+          "#384246",
+          "#505d63",
+          "#6c7a80",
+          "#8d9aa0",
+          "#b8c1c5",
+          "#ebeeef"
+        ]
+      },
+      "gunmetal-deep": {
+        "role": "neutral",
+        "displayName": "Gunmetal Deep",
+        "canonical": "#15191b",
+        "tonalRamp": [
+          "#15191b",
+          "#262d30",
+          "#3b4549",
+          "#536065",
+          "#6f7d83",
+          "#909da3",
+          "#bac3c7",
+          "#ecefef"
+        ]
+      },
+      "chassis-steel": {
+        "role": "neutral",
+        "displayName": "Chassis Steel",
+        "canonical": "#1c2021",
+        "tonalRamp": [
+          "#151819",
+          "#1c2021",
+          "#333a3c",
+          "#4b5457",
+          "#677275",
+          "#899497",
+          "#b6bebf",
+          "#ebeded"
+        ]
+      },
+      "gunmetal": {
+        "role": "neutral",
+        "displayName": "Gunmetal",
+        "canonical": "#232729",
+        "tonalRamp": [
+          "#16191a",
+          "#232729",
+          "#373e41",
+          "#50595d",
+          "#6d787c",
+          "#8f9a9e",
+          "#babfc2",
+          "#eceeef"
+        ]
+      },
+      "mesh-gray": {
+        "role": "neutral",
+        "displayName": "Mesh Gray",
+        "canonical": "#3a3f42",
+        "tonalRamp": [
+          "#17191a",
+          "#282c2e",
+          "#3a3f42",
+          "#555c60",
+          "#737c80",
+          "#959fa3",
+          "#bec5c8",
+          "#eef0f1"
+        ]
+      },
+      "steel-edge": {
+        "role": "neutral",
+        "displayName": "Steel Edge",
+        "canonical": "#4f5457",
+        "tonalRamp": [
+          "#181a1b",
+          "#2b2e30",
+          "#3e4345",
+          "#4f5457",
+          "#747b7f",
+          "#989fa3",
+          "#c1c6c9",
+          "#eff0f1"
+        ]
+      },
+      "ink-muted": {
+        "role": "neutral",
+        "displayName": "Ink Muted",
+        "canonical": "#9b9d99",
+        "tonalRamp": [
+          "#1b1c1b",
+          "#313230",
+          "#4b4c49",
+          "#686a66",
+          "#838581",
+          "#9b9d99",
+          "#c7c8c5",
+          "#f1f2f0"
+        ]
+      },
+      "ink-primary": {
+        "role": "neutral",
+        "displayName": "Ink Primary",
+        "canonical": "#c0bfb8",
+        "tonalRamp": [
+          "#1d1d1b",
+          "#343430",
+          "#51504b",
+          "#717069",
+          "#94938b",
+          "#c0bfb8",
+          "#d9d8d3",
+          "#f4f4f1"
+        ]
+      },
+      "ink-bright": {
+        "role": "neutral",
+        "displayName": "Ink Bright",
+        "canonical": "#d4d3cc",
+        "tonalRamp": [
+          "#1d1d1b",
+          "#353532",
+          "#52514c",
+          "#73726c",
+          "#989790",
+          "#bcbab3",
+          "#d4d3cc",
+          "#f5f5f2"
+        ]
+      },
+      "daylight-ground": {
+        "role": "neutral",
+        "displayName": "Daylight Ground",
+        "canonical": "#e7e5de",
+        "tonalRamp": [
+          "#1f1e1b",
+          "#373630",
+          "#55534b",
+          "#77756a",
+          "#9c9a8d",
+          "#c1bfb3",
+          "#e7e5de",
+          "#f7f6f2"
+        ]
+      },
+      "daylight-bay": {
+        "role": "neutral",
+        "displayName": "Daylight Bay",
+        "canonical": "#f4f2ec",
+        "tonalRamp": [
+          "#1f1e1c",
+          "#383631",
+          "#57554d",
+          "#79766d",
+          "#9f9c92",
+          "#c6c3ba",
+          "#e5e2d9",
+          "#f4f2ec"
+        ]
+      },
+      "daylight-border": {
+        "role": "neutral",
+        "displayName": "Daylight Border",
+        "canonical": "#b4b0a5",
+        "tonalRamp": [
+          "#1e1d1a",
+          "#35332e",
+          "#524f47",
+          "#737065",
+          "#949084",
+          "#b4b0a5",
+          "#d3d0c8",
+          "#f3f2ee"
+        ]
+      },
+      "daylight-ink": {
+        "role": "neutral",
+        "displayName": "Daylight Ink",
+        "canonical": "#1c2021",
+        "tonalRamp": [
+          "#151819",
+          "#1c2021",
+          "#333a3c",
+          "#4b5457",
+          "#677275",
+          "#899497",
+          "#b6bebf",
+          "#ebeded"
+        ]
+      },
+      "daylight-accent": {
+        "role": "neutral",
+        "displayName": "Daylight Accent",
+        "canonical": "#b55400",
+        "tonalRamp": [
+          "#2a1504",
+          "#4d2605",
+          "#763904",
+          "#984802",
+          "#b55400",
+          "#d9731c",
+          "#eba86c",
+          "#fbeef0"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Display",
+        "purpose": "Primary hero nameplate only (PLAIN-TEXT API BENCH FOR ORCA); scales fluidly in cqw on desktop."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Below-the-fold instrument bay headings with engraved trailing rule."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Sub-bay titles (.HTTP WORKBENCH, PROTOCOL SELECTOR, GIT-NATIVE 3-WAY MERGE) and active channel headings."
+      },
+      "subtitle": {
+        "displayName": "Subtitle",
+        "purpose": "Single-line hero summary directly below the display nameplate."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Section leads (max 72ch), channel summaries, install instructions, and specification tables."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Engraved uppercase condensed navigation, tabs, switches, Nixie legends, protocol toggles, and monitor bars."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Plain-text .http, .graphql, .proto, JSON, JWT, diff viewer, and CLI install strings."
+      },
+      "telemetry": {
+        "displayName": "Telemetry",
+        "purpose": "Tabular-figure status badges, latency readouts, diff statistics, and request timing waterfalls."
+      }
+    },
+    "shadows": [
+      {
+        "name": "bay-lift",
+        "value": "inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 6px 18px rgba(0, 0, 0, 0.58)",
+        "purpose": "Machined gunmetal outer section bays resting on the blackened-steel chassis."
+      },
+      {
+        "name": "switch-seat",
+        "value": "inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 -1px 0 rgba(0, 0, 0, 0.65), 0 2px 6px rgba(0, 0, 0, 0.72)",
+        "purpose": "Riveted physical action switches and top-rail nameplates."
+      },
+      {
+        "name": "plasma-glow",
+        "value": "0 0 11px rgba(255, 146, 56, 0.62), inset 0 2px 3px rgba(255, 224, 184, 0.20), inset 0 -2px 3px rgba(0, 0, 0, 0.52)",
+        "purpose": "Illuminated primary switch cap (INSTALL IN ORCA)."
+      },
+      {
+        "name": "plasma-glow-hover",
+        "value": "0 0 16px rgba(255, 138, 0, 0.72), inset 0 0 0 2px #261e19",
+        "purpose": "Hover bloom on primary backlit action switch."
+      },
+      {
+        "name": "toggle-lit",
+        "value": "0 0 9px rgba(255, 146, 56, 0.34), inset 0 0 8px rgba(255, 138, 0, 0.14), inset 0 1px 0 rgba(255, 224, 184, 0.22)",
+        "purpose": "Active protocol selector switch row."
+      },
+      {
+        "name": "recess-screen",
+        "value": "inset 0 2px 10px rgba(0, 0, 0, 0.85), 0 1px 0 rgba(255, 255, 255, 0.06)",
+        "purpose": "Sunken workbench display bay and hardware slider tracks."
+      },
+      {
+        "name": "toast-float",
+        "value": "0 8px 24px rgba(0, 0, 0, 0.7)",
+        "purpose": "Bottom-right clipboard confirmation toast."
+      },
+      {
+        "name": "modal-deep",
+        "value": "0 24px 64px rgba(0, 0, 0, 0.85)",
+        "purpose": "Full-resolution screenshot lightbox dialog."
+      }
+    ],
+    "motion": [
+      {
+        "name": "duration-snap",
+        "value": "120ms",
+        "purpose": "Tactile switch press depress and leaf button border feedback."
+      },
+      {
+        "name": "duration-control",
+        "value": "150ms",
+        "purpose": "Standard border, color, mask-switch, and DAG highlight transitions."
+      },
+      {
+        "name": "duration-detent",
+        "value": "160ms",
+        "purpose": "Protocol hardware toggle knob travel."
+      },
+      {
+        "name": "duration-panel",
+        "value": "180ms",
+        "purpose": "Lightbox open/close fade-scale and screenshot frame hover lift."
+      },
+      {
+        "name": "duration-indicator",
+        "value": "200ms",
+        "purpose": "CSS Anchor Positioning active tab underline glide."
+      },
+      {
+        "name": "ease-standard",
+        "value": "ease",
+        "purpose": "Default damped mechanical control transition."
+      },
+      {
+        "name": "ease-detent-out",
+        "value": "cubic-bezier(0.22, 1, 0.36, 1)",
+        "purpose": "Crisp deceleration for the anchor-positioned plasma tab bar."
+      },
+      {
+        "name": "scroll-reveal",
+        "value": "bay-rise linear both (animation-timeline: view(); animation-range: entry 0% entry 24%)",
+        "purpose": "Progressive full-opacity 14px rise for below-the-fold bays when reduced motion is off."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "mobile-min",
+        "value": "390px"
+      },
+      {
+        "name": "mobile-rack",
+        "value": "820px"
+      },
+      {
+        "name": "tablet-collapse",
+        "value": "1020px"
+      },
+      {
+        "name": "desktop-comp",
+        "value": "1344px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Riveted Switch",
+      "kind": "button",
+      "refersTo": "switch-primary",
+      "description": "Backlit plasma-orange riveted primary CTA switch used for INSTALL IN ORCA.",
+      "html": "<button type=\"button\" class=\"ds-switch ds-switch-primary\"><span class=\"ds-rivet ds-r-tl\" aria-hidden=\"true\"></span><span class=\"ds-rivet ds-r-tr\" aria-hidden=\"true\"></span><span class=\"ds-rivet ds-r-bl\" aria-hidden=\"true\"></span><span class=\"ds-rivet ds-r-br\" aria-hidden=\"true\"></span><span class=\"ds-switch-cap\">INSTALL IN ORCA</span></button>",
+      "css": ".ds-switch { position: relative; display: inline-flex; align-items: center; justify-content: center; padding: 11px 14px; border-radius: 7px; cursor: pointer; border: 1.5px solid #544b45; background: linear-gradient(180deg, #4a413c 0%, #3b332e 55%, #302925 100%); box-shadow: inset 0 1px 0 rgba(255, 210, 170, 0.22), 0 0 10px rgba(255, 138, 0, 0.22), 0 2px 7px rgba(0, 0, 0, 0.72); transition: transform 120ms ease, box-shadow 180ms ease; } .ds-switch:active { transform: translateY(1px); } .ds-switch:focus-visible { outline: 2px solid var(--plasma-orange, #ff8a00); outline-offset: 2px; } .ds-switch-cap { display: inline-flex; align-items: center; justify-content: center; min-width: 172px; padding: 11px 18px; border-radius: 7px; background: linear-gradient(180deg, #433933 0%, #372f2a 60%, #2f2824 100%); border: 2.5px solid #f4b77b; color: #e4b282; font-family: \"Sofia Sans Extra Condensed\", sans-serif; font-weight: 600; font-size: 21px; letter-spacing: 0.02em; text-transform: uppercase; line-height: 1; box-shadow: 0 0 11px rgba(255, 146, 56, 0.62), inset 0 2px 3px rgba(255, 224, 184, 0.20), inset 0 -2px 3px rgba(0, 0, 0, 0.52); transition: border-color 150ms ease, color 150ms ease, box-shadow 180ms ease; } .ds-switch-primary:hover .ds-switch-cap { border-color: #ffd09a; color: #ffe2c2; box-shadow: 0 0 16px rgba(255, 138, 0, 0.72), inset 0 0 0 2px #261e19; } .ds-rivet { position: absolute; width: 6px; height: 6px; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #7a7f82 0%, #2a2e30 65%, #0f1113 100%); box-shadow: 0 1px 1px rgba(0, 0, 0, 0.8); pointer-events: none; } .ds-r-tl { top: 5px; left: 5px; } .ds-r-tr { top: 5px; right: 5px; } .ds-r-bl { bottom: 5px; left: 5px; } .ds-r-br { bottom: 5px; right: 5px; }"
+    },
+    {
+      "name": "Secondary Steel Switch",
+      "kind": "button",
+      "refersTo": "switch-secondary",
+      "description": "Riveted brushed dark-steel secondary action switch used for COPY CLI INSTALL.",
+      "html": "<button type=\"button\" class=\"ds-switch-sec\"><span class=\"ds-sec-rivet ds-sr-tl\" aria-hidden=\"true\"></span><span class=\"ds-sec-rivet ds-sr-tr\" aria-hidden=\"true\"></span><span class=\"ds-sec-rivet ds-sr-bl\" aria-hidden=\"true\"></span><span class=\"ds-sec-rivet ds-sr-br\" aria-hidden=\"true\"></span><span class=\"ds-switch-sec-cap\">COPY CLI INSTALL</span></button>",
+      "css": ".ds-switch-sec { position: relative; display: inline-flex; align-items: center; justify-content: center; padding: 11px 14px; border-radius: 7px; cursor: pointer; border: 1.5px solid #4a4f52; background: linear-gradient(180deg, #35393c 0%, #282c2f 55%, #212527 100%); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 -1px 0 rgba(0, 0, 0, 0.65), 0 2px 6px rgba(0, 0, 0, 0.72); transition: transform 120ms ease; } .ds-switch-sec:active { transform: translateY(1px); } .ds-switch-sec:focus-visible { outline: 2px solid var(--plasma-orange, #ff8a00); outline-offset: 2px; } .ds-switch-sec-cap { display: inline-flex; align-items: center; justify-content: center; min-width: 172px; padding: 11px 18px; border-radius: 7px; background: linear-gradient(180deg, #33373a 0%, #272b2e 65%, #222629 100%); border: 2px solid #121517; color: #bebfb8; font-family: \"Sofia Sans Extra Condensed\", sans-serif; font-weight: 600; font-size: 21px; letter-spacing: 0.02em; text-transform: uppercase; line-height: 1; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), inset 0 -1px 0 rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(105, 111, 115, 0.45); transition: color 150ms ease, box-shadow 180ms ease; } .ds-switch-sec:hover .ds-switch-sec-cap { color: #ecece6; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 0 0 1px rgba(140, 146, 150, 0.6); } .ds-sec-rivet { position: absolute; width: 6px; height: 6px; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #7a7f82 0%, #2a2e30 65%, #0f1113 100%); box-shadow: 0 1px 1px rgba(0, 0, 0, 0.8); pointer-events: none; } .ds-sr-tl { top: 5px; left: 5px; } .ds-sr-tr { top: 5px; right: 5px; } .ds-sr-bl { bottom: 5px; left: 5px; } .ds-sr-br { bottom: 5px; right: 5px; }"
+    },
+    {
+      "name": "Protocol Hardware Toggle",
+      "kind": "custom",
+      "refersTo": "proto-toggle",
+      "description": "Illuminated hardware rocker-slide switch pair showing active plasma-lit HTTP and inactive steel GRAPHQL states.",
+      "html": "<div class=\"ds-proto-stack\"><button type=\"button\" class=\"ds-proto-toggle ds-proto-active\" aria-pressed=\"true\"><span class=\"ds-toggle-led\" aria-hidden=\"true\"></span><span class=\"ds-toggle-label\">HTTP</span><span class=\"ds-toggle-track\" aria-hidden=\"true\"><span class=\"ds-toggle-knob\"></span></span><span class=\"ds-toggle-screw\" aria-hidden=\"true\"></span></button><button type=\"button\" class=\"ds-proto-toggle\" aria-pressed=\"false\"><span class=\"ds-toggle-led\" aria-hidden=\"true\"></span><span class=\"ds-toggle-label\">GRAPHQL</span><span class=\"ds-toggle-track\" aria-hidden=\"true\"><span class=\"ds-toggle-knob\"></span></span><span class=\"ds-toggle-screw\" aria-hidden=\"true\"></span></button></div>",
+      "css": ".ds-proto-stack { display: flex; flex-direction: column; gap: 8px; width: 264px; } .ds-proto-toggle { display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 12px; border-radius: 6px; border: 1.5px solid #52575a; background: linear-gradient(180deg, #33373a 0%, #272b2e 58%, #212528 100%); box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 -1px 0 rgba(0, 0, 0, 0.5); color: #a9aba5; cursor: pointer; transition: border-color 140ms ease, color 140ms ease, box-shadow 140ms ease; } .ds-proto-toggle:hover { border-color: #70767a; color: #e2e2db; } .ds-proto-toggle:active { transform: translateY(1px); } .ds-proto-toggle:focus-visible { outline: 2px solid var(--plasma-orange, #ff8a00); outline-offset: 2px; } .ds-toggle-led { width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid #15181a; background: radial-gradient(circle at 40% 35%, #484c50 0%, #2a2e30 70%, #171a1c 100%); flex-shrink: 0; } .ds-toggle-label { font-family: \"Sofia Sans Extra Condensed\", sans-serif; font-weight: 600; font-size: 20px; letter-spacing: 0.025em; line-height: 1; text-transform: uppercase; } .ds-toggle-track { margin-left: auto; width: 48px; height: 19px; border-radius: 4px; background: #141719; border: 1px solid #3c4144; box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.9); position: relative; flex-shrink: 0; } .ds-toggle-knob { position: absolute; top: 1px; bottom: 1px; left: 1px; width: 44%; border-radius: 2px; background: linear-gradient(90deg, #3c4043 0%, #585d61 36%, #313538 50%, #585d61 64%, #3c4043 100%); border: 1px solid #6b7074; transition: left 160ms ease; } .ds-toggle-screw { width: 9px; height: 9px; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #6a6f72 0%, #282c2e 60%, #101214 100%); box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.22), 0 1px 1px rgba(0, 0, 0, 0.8); flex-shrink: 0; } .ds-proto-active { border: 2px solid #e4ad7c; background: linear-gradient(180deg, #433a34 0%, #39312b 58%, #322a25 100%); box-shadow: 0 0 9px rgba(255, 146, 56, 0.34), inset 0 0 8px rgba(255, 138, 0, 0.14), inset 0 1px 0 rgba(255, 224, 184, 0.22); color: #d49e6e; } .ds-proto-active .ds-toggle-led { border-color: #b8743c; background: radial-gradient(circle at 40% 40%, #ffebd0 0%, #f5ab60 58%, #c76b1c 100%); box-shadow: 0 0 8px rgba(255, 152, 56, 0.85); } .ds-proto-active .ds-toggle-track { border-color: #241d17; background: #1b1714; } .ds-proto-active .ds-toggle-knob { left: 69%; width: 22%; border: 0; background: linear-gradient(180deg, #ffe0a8 0%, #f5ae5e 52%, #e09141 100%); box-shadow: 0 0 8px rgba(255, 160, 64, 0.90); }"
+    },
+    {
+      "name": "Bench Tab Strip",
+      "kind": "nav",
+      "refersTo": "bench-tab",
+      "description": "WAI-ARIA lab switcher with plasma-trimmed selected state and bottom signal underline.",
+      "html": "<div class=\"ds-bench-tabs\" role=\"tablist\"><button type=\"button\" class=\"ds-bench-tab ds-tab-selected\" role=\"tab\" aria-selected=\"true\">3-WAY .HTTP MERGE</button><button type=\"button\" class=\"ds-bench-tab\" role=\"tab\" aria-selected=\"false\">14-LANG CODEGEN</button><button type=\"button\" class=\"ds-bench-tab\" role=\"tab\" aria-selected=\"false\">PROTOBUF WIRE</button></div>",
+      "css": ".ds-bench-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 8px; border-bottom: 1px solid #383d40; } .ds-bench-tab { position: relative; padding: 8px 16px; border: 1px solid #414649; border-radius: 4px; background: linear-gradient(180deg, #2b2f32 0%, #202426 100%); color: #b4b5af; font-family: \"Sofia Sans Extra Condensed\", sans-serif; font-weight: 700; font-size: 18px; letter-spacing: 0.04em; text-transform: uppercase; cursor: pointer; transition: color 140ms ease, border-color 140ms ease, background 140ms ease; } .ds-bench-tab:hover { color: #ecece6; border-color: #6a7074; } .ds-bench-tab:active { transform: translateY(1px); } .ds-bench-tab:focus-visible { outline: 2px solid var(--plasma-orange, #ff8a00); outline-offset: 2px; } .ds-tab-selected { border-color: #e49957; background: linear-gradient(180deg, #3e3026 0%, #2e241d 100%); color: #f6c89a; box-shadow: inset 0 -2px 0 #ff8a00; }"
+    },
+    {
+      "name": "Steel Filter Chip",
+      "kind": "chip",
+      "refersTo": "steel-chip",
+      "description": "Compact preset and filter chip toggling between recessed gunmetal and heated copper active state.",
+      "html": "<div class=\"ds-chip-row\"><button type=\"button\" class=\"ds-steel-chip ds-chip-active\">Concurrent Agent + Local Edit</button><button type=\"button\" class=\"ds-steel-chip\">Parallel Header &amp; Assert</button></div>",
+      "css": ".ds-chip-row { display: flex; flex-wrap: wrap; gap: 8px; } .ds-steel-chip { padding: 6px 12px; border-radius: 4px; border: 1px solid #44494c; background: linear-gradient(180deg, #2a2e31 0%, #1f2326 100%); color: #b7b8b2; font-family: \"Finlandica Headline\", \"Finlandica\", sans-serif; font-size: 13.5px; font-weight: 500; cursor: pointer; transition: border-color 140ms ease, color 140ms ease, background 140ms ease; } .ds-steel-chip:hover { border-color: #6f7579; color: #ecece6; } .ds-steel-chip:active { transform: translateY(1px); } .ds-steel-chip:focus-visible { outline: 2px solid var(--plasma-orange, #ff8a00); outline-offset: 2px; } .ds-chip-active { border-color: #e49957; background: linear-gradient(180deg, #3f3128 0%, #2f251e 100%); color: #f6c99a; }"
+    },
+    {
+      "name": "Telemetry Nominal Pill",
+      "kind": "chip",
+      "refersTo": "telemetry-pill-nominal",
+      "description": "Monospace tabular-figure verification badge pairing a lit green LED with recessed emerald steel.",
+      "html": "<div class=\"ds-pill-row\"><span class=\"ds-telemetry-pill ds-pill-green\"><span class=\"ds-led-green\" aria-hidden=\"true\"></span>ENGINE LIVE &middot; 0 DEPS</span><span class=\"ds-telemetry-pill ds-pill-amber\">14 LANGUAGES</span></div>",
+      "css": ".ds-pill-row { display: inline-flex; flex-wrap: wrap; gap: 8px; } .ds-telemetry-pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border-radius: 3px; font-family: \"Google Sans Code\", monospace; font-weight: 500; font-size: 11.5px; letter-spacing: 0.05em; font-variant-numeric: tabular-nums; white-space: nowrap; } .ds-pill-green { background: #143222; border: 1px solid #2e6e48; color: #84cf99; } .ds-pill-amber { background: #332215; border: 1px solid #8c5628; color: #f3bd87; } .ds-led-green { width: 8px; height: 8px; border-radius: 50%; background: var(--nominal-green, #4ed178); border: 1px solid #236e3d; flex-shrink: 0; }"
+    },
+    {
+      "name": "Recessed Steel Input",
+      "kind": "input",
+      "refersTo": "steel-input",
+      "description": "Sunken phosphor terminal field for live wire headers, URLs, and redaction testing.",
+      "html": "<label class=\"ds-field\"><span class=\"ds-field-key\">Authorization</span><input type=\"text\" class=\"ds-steel-input\" value=\"Bearer sk_live_demo_9f8a7b6c5d4e\"></label>",
+      "css": ".ds-field { display: flex; flex-direction: column; gap: 4px; width: 320px; } .ds-field-key { font-family: \"Google Sans Code\", monospace; font-size: 11.5px; color: #a9aeab; letter-spacing: 0.03em; } .ds-steel-input { width: 100%; padding: 7px 10px; border-radius: 3px; border: 1px solid #2c3336; background: #0c1012; color: #e4e7e5; font-family: \"Google Sans Code\", monospace; font-size: 12.5px; caret-color: var(--plasma-orange, #ff8a00); transition: border-color 140ms ease; } .ds-steel-input:hover { border-color: #4a5256; } .ds-steel-input:focus { border-color: #d6853c; outline: none; } .ds-steel-input:focus-visible { outline: 2px solid var(--plasma-orange, #ff8a00); outline-offset: 2px; }"
+    },
+    {
+      "name": "Top Telemetry Rail",
+      "kind": "nav",
+      "refersTo": "top-nav",
+      "description": "Riveted top brand nameplate with inline SVG {⚡} mark and circuit-node navigation bar.",
+      "html": "<div class=\"ds-top-rail\"><div class=\"ds-brand-plaque\"><svg class=\"ds-brand-mark\" viewBox=\"0 0 28 28\" width=\"22\" height=\"22\" aria-hidden=\"true\" fill=\"none\"><path d=\"M9.5 4.5C7.2 4.5 6.5 5.8 6.5 7.5V11C6.5 12.6 5.5 13.7 4 14C5.5 14.3 6.5 15.4 6.5 17V20.5C6.5 22.2 7.2 23.5 9.5 23.5\" stroke=\"#ff9a3c\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M18.5 4.5C20.8 4.5 21.5 5.8 21.5 7.5V11C21.5 12.6 22.5 13.7 24 14C22.5 14.3 21.5 15.4 21.5 17V20.5C21.5 22.2 20.8 23.5 18.5 23.5\" stroke=\"#ff9a3c\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M15.2 6.5L10.4 14.8H14L12.8 21.5L17.6 13.2H14L15.2 6.5Z\" fill=\"#ff9a3c\"/></svg><span class=\"ds-brand-text\">API STUDIO &middot; v2.0.2</span></div><nav class=\"ds-nav\" aria-label=\"Primary sections\"><span class=\"ds-nav-pilot\" aria-hidden=\"true\"></span><a href=\"#workbench\" class=\"ds-nav-link ds-nav-active\">WORKBENCH</a><span class=\"ds-nav-sep\">&middot;</span><a href=\"#protocols\" class=\"ds-nav-link\">PROTOCOLS</a><span class=\"ds-nav-sep\">&middot;</span><a href=\"#merge\" class=\"ds-nav-link\">MERGE</a></nav></div>",
+      "css": ".ds-top-rail { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 10px 14px; background: linear-gradient(180deg, #2e3336 0%, #191d1f 100%); border: 1px solid #484d50; border-radius: 4px; } .ds-brand-plaque { display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; background: linear-gradient(180deg, #2b2f32 0%, #202426 100%); border: 1px solid #4d5255; border-radius: 3px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 6px rgba(0, 0, 0, 0.65); } .ds-brand-mark { flex-shrink: 0; filter: drop-shadow(0 0 5px rgba(255, 138, 0, 0.55)); } .ds-brand-text { font-family: \"Sofia Sans Extra Condensed\", sans-serif; font-weight: 600; font-size: 20px; letter-spacing: 0.03em; color: #cecec7; line-height: 1; } .ds-nav { display: inline-flex; align-items: center; gap: 10px; } .ds-nav-pilot { width: 7px; height: 7px; border-radius: 50%; background: #ff9c40; box-shadow: 0 0 8px rgba(255, 138, 0, 0.85); } .ds-nav-link { font-family: \"Sofia Sans Extra Condensed\", sans-serif; font-weight: 600; font-size: 20px; letter-spacing: 0.035em; color: #c8c8c1; text-decoration: none; line-height: 1; transition: color 150ms ease; } .ds-nav-link:hover, .ds-nav-active { color: #f3c497; } .ds-nav-link:focus-visible { outline: 2px solid var(--plasma-orange, #ff8a00); outline-offset: 2px; } .ds-nav-sep { color: #757978; }"
+    },
+    {
+      "name": "Riveted Instrument Bay",
+      "kind": "card",
+      "refersTo": "section-bay",
+      "description": "Machined gunmetal bay container with corner rivets, hairline-ruled recessed code monitor, and OS Keyring badge.",
+      "html": "<section class=\"ds-bay\"><span class=\"ds-bay-rivet ds-br-tl\" aria-hidden=\"true\"></span><span class=\"ds-bay-rivet ds-br-tr\" aria-hidden=\"true\"></span><div class=\"ds-bay-head\"><h3 class=\"ds-bay-title\">.HTTP WORKBENCH</h3><span class=\"ds-keyring\"><svg viewBox=\"0 0 16 16\" width=\"12\" height=\"12\" aria-hidden=\"true\" fill=\"none\"><rect x=\"3\" y=\"7\" width=\"10\" height=\"7\" rx=\"1.2\" fill=\"#9a9c97\"/><path d=\"M5.2 7V5.1C5.2 3.5 6.4 2.3 8 2.3C9.6 2.3 10.8 3.5 10.8 5.1V7\" stroke=\"#9a9c97\" stroke-width=\"1.6\" stroke-linecap=\"round\"/></svg>OS KEYRING &middot; [REDACTED]</span></div><div class=\"ds-monitor\"><div class=\"ds-monitor-label\">MERGED .HTTP OUTPUT</div><pre class=\"ds-code-well\">POST {{baseUrl}}/api/orders\n# @expect status 201</pre></div></section>",
+      "css": ".ds-bay { position: relative; max-width: 440px; background: linear-gradient(180deg, #25292b 0%, #1a1e20 100%); border: 1px solid #454a4d; border-radius: 5px; padding: 20px 22px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 6px 18px rgba(0, 0, 0, 0.58); color: #c0bfb8; } .ds-bay-rivet { position: absolute; width: 6px; height: 6px; border-radius: 50%; background: radial-gradient(circle at 35% 35%, #7a7f82 0%, #2a2e30 65%, #0f1113 100%); box-shadow: 0 1px 1px rgba(0, 0, 0, 0.8); } .ds-br-tl { top: 8px; left: 8px; } .ds-br-tr { top: 8px; right: 8px; } .ds-bay-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 14px; } .ds-bay-title { margin: 0; font-family: \"Sofia Sans Extra Condensed\", sans-serif; font-weight: 700; font-size: 24px; letter-spacing: 0.03em; text-transform: uppercase; color: #d2d1ca; line-height: 1; } .ds-keyring { display: inline-flex; align-items: center; gap: 6px; padding: 4px 9px; background: linear-gradient(180deg, #24282a 0%, #1a1e20 100%); border: 1px solid #44494c; border-radius: 3px; font-family: \"Sofia Sans Extra Condensed\", sans-serif; font-weight: 600; font-size: 14px; letter-spacing: 0.04em; color: #a6a8a2; } .ds-monitor { border-top: 2px solid #d9883b; padding-top: 10px; } .ds-monitor-label { font-family: \"Sofia Sans Extra Condensed\", sans-serif; font-weight: 700; font-size: 15px; letter-spacing: 0.05em; text-transform: uppercase; color: #b7b8b2; margin-bottom: 8px; } .ds-code-well { margin: 0; padding: 10px 12px; background: #0c1012; border: 1px solid #22282b; border-radius: 3px; font-family: \"Google Sans Code\", monospace; font-size: 12.8px; line-height: 1.55; color: #d5dad8; overflow-x: auto; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Nixie Bench",
+    "overview": "API Studio's visual world (`signals-instruments-nixie-laboratory-counter`, Full-Rack Telemetry Span, `seed:3d3d8a25c2f94d17`) is a precision blackened-steel laboratory instrument bolted into a continuous 19-inch bench rack. Rather than wrapping developer proof in cloud-SaaS dark-gradient hero cards, glowing neon blobs, or generic documentation templates, every surface reads as machined gunmetal, recessed phosphor glass, and warm plasma-orange telemetry driven by real zero-dependency code.\n\nPhysical materials stay strictly separated from semantic controls. Only optical hardware that benefits from authentic glass and brushed-metal photography ships as authored rasters: the six-tube borosilicate Nixie bridge (`00 · 06 · 14`) and the tileable blackened brushed-steel chassis grain. Every headline, navigation rail, switch cap, code editor, protocol toggle, diff viewer, dependency DAG, and oscilloscope trace is live semantic HTML, CSS, or runtime 2D canvas powered by API Studio's real `src/shared/` modules.\n\nBelow the blackened-steel first viewport, an opt-in **Daylight Schematic** toggle (`data-theme=\"daylight\"`) lets visitors inspect the working rack bays in warm technical-drafting polarity while keeping the hero Nixie chassis anchored in dark steel.",
+    "keyCharacteristics": [
+      "Continuous side-bolted rack rails with slotted screws, corner dome rivets, and engraved PCB navigation traces.",
+      "Warm blackened-steel chassis grounds calibrated to green-slate gunmetal rather than cold blue-black SaaS dark mode.",
+      "Plasma orange reserved exclusively for live signal states, active detents, focus rings, and illuminated telemetry filaments.",
+      "Condensed industrial display engravings paired with crisp technical sans prose and self-hosted monospace code cutouts.",
+      "Zero external runtime CDNs: all fonts (`WOFF2`), engine modules, and rasters ship self-hosted under a locked-down CSP (`font-src 'self'; connect-src 'none'`).",
+      "Verified visual-world plate provenance and authentic v2.0.2 Orca screenshots—zero fabricated logos, testimonials, or invented telemetry."
+    ],
+    "rules": [
+      {
+        "name": "The Plasma-for-Signal Rule",
+        "body": "Plasma orange (`#ff8a00` through `#ffc78a`) and its heated copper backing (`#422e23`) illuminate only active states, primary calls to action, live telemetry waveforms, focus rings, and interactive highlights; decorative chassis chrome stays strictly gunmetal and steel. Audit test: removing plasma orange from inactive chrome leaves every structural panel intact while active controls lose their lit filament cue.",
+        "section": "colors"
+      },
+      {
+        "name": "The Steel-Over-Gradient Rule",
+        "body": "Never wash backgrounds in purple/blue SaaS radial glows or multi-hue hero gradients. Every panel surface uses a subtle top-lit gunmetal value step (`#25292b` to `#1d2123`) over the tileable `steel-texture.png` plate so light reads as overhead bench illumination on brushed metal.",
+        "section": "colors"
+      },
+      {
+        "name": "The Daylight-Below-the-Fold Rule",
+        "body": "Dark blackened steel is the default polarity (`meta[name=\"color-scheme\"]` defaults to `dark`). When a visitor opts into Daylight Schematic via the footer switch (`localStorage` key `api-studio-theme=daylight`), only the below-the-fold `.chassis-body` switches to `#e7e5de` / `#f4f2ec` drafting tones while `.hero-chassis` stays blackened steel so the illuminated Nixie glass tubes never sit on bright paper.",
+        "section": "colors"
+      },
+      {
+        "name": "The Condensed-Engraving Rule",
+        "body": "Every uppercase faceplate label, tab, switch cap, and bay heading uses `Sofia Sans Extra Condensed` at weight `600`–`700` with `0.015em`–`0.05em` tracking; prose paragraphs and code never use the condensed face.",
+        "section": "typography"
+      },
+      {
+        "name": "The Tabular-Telemetry Rule",
+        "body": "Every numeric readout—test pass counts (`88/88 TESTS`), response latencies (`18 MS`), diff counters (`+4 / -2 lines`), byte counts, and waterfall rows—must declare `font-variant-numeric: tabular-nums` so live interactive updates never jitter horizontal layout.",
+        "section": "typography"
+      },
+      {
+        "name": "The Recessed-Cutout Rule",
+        "body": "Never nest elevated cards inside a `.section-bay`. Any code editor, diff viewer, JWT panel, or timing waterfall inside a bay must sit flat under a `2px` top hairline (`#353b3e` neutral, `#d9883b` primary output) with sunken `#0c1012` terminal wells.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Mechanical-Detent Rule",
+        "body": "Every interactive transition stays brief (`<= 200ms`), linear or cleanly damped (`cubic-bezier(0.22, 1, 0.36, 1)`), and reversible without bounce or overshoot—controls click into place like physical bench relays rather than springing like playful mobile widgets.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep blackened brushed steel (`#0f1315`, `#121618`, `#1c2021`, `#232729` over `steel-texture.png`) as the default visual chassis and reserve plasma orange (`#ff8a00`–`#ffc78a`) strictly for active states, primary CTAs, focus rings, and live telemetry signals.",
+      "Do self-host all three variable fonts (`Sofia Sans Extra Condensed`, `Finlandica Headline`, `Google Sans Code`) as `WOFF2` assets under `font-src 'self'` with `tabular-nums` on every counter, latency badge, and diff readout.",
+      "Do separate inner panels inside a `.section-bay` with flat `2px` top hairline rules (`#353b3e` or `#d9883b`) and recessed `#0c1012` code wells rather than nesting boxed cards.",
+      "Do label synthetic browser-demo responses and tokens plainly (`DEMO`, `SYNTHETIC DEMO TOKENS`) and drive interactive labs with API Studio's real `src/shared/` modules.",
+      "Do preserve WCAG AA contrast, `:focus-visible` `2px solid #ff8a00` outlines, `focusgroup` + `hidden=\"until-found\"` tab keyboard semantics, `@media (prefers-reduced-motion: reduce)`, and `@media (forced-colors: active)` across every new surface.",
+      "Do record provenance sidecars for every raster asset and keep live text, navigation, and controls as semantic HTML/CSS or runtime canvas."
+    ],
+    "donts": [
+      "Don't introduce generic SaaS dark-blue/purple radial gradients, glowing background blobs, or floating drop-shadow cards nested inside riveted instrument bays.",
+      "Don't use emoji characters, third-party icon fonts, or external Google Fonts/CDN stylesheets anywhere in the bench.",
+      "Don't rasterize interactive controls, buttons, headings, or code snippets into static images.",
+      "Don't invert the blackened-steel `.hero-chassis` into daylight mode—keep `data-theme=\"daylight\"` scoped to `.chassis-body` below the fold so the glowing Nixie tubes remain mounted on dark steel.",
+      "Don't invent eyebrow kickers above section headings, fake customer logos, testimonials, or unverified metrics outside shipped `PRODUCT.md` evidence.",
+      "Don't add bouncy spring animations or transitions longer than `200ms`, and never leave scroll-driven reveals hidden at `opacity: 0` when reduced motion or unsupported timelines apply."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "a5b1e7ab1ce09296fa634136b18a9d7d46b762d1d7b60fe82a772fc33225e118"
+  }
+}

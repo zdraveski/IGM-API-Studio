@@ -1,2 +1,8 @@
 node_modules/
 .orca/
+.impeccable/mocks/
+.impeccable/review/
+.impeccable/reference/
+.impeccable/build/
+.impeccable/config.local.json
+/assets/

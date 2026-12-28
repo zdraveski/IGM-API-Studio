@@ -12,7 +12,10 @@ Visual `.http` & `.graphql` editors, gRPC & MCP studios, local Recording Proxy, 
 [![Strict TypeScript](https://img.shields.io/badge/TypeScript-strict%20(0%20errors)-3178c6?style=flat-square)](#development--testing)
 [![CI 3-OS](https://github.com/zdraveski/IGM-API-Studio/actions/workflows/ci.yml/badge.svg)](https://github.com/zdraveski/IGM-API-Studio/actions/workflows/ci.yml)
 [![Orca Plugin](https://img.shields.io/badge/Orca%20Plugin-%3E%3D1.4.291-6366f1?style=flat-square)](https://www.onorca.dev/plugins/zdraveski/IGM-API-Studio)
+[![Live Showcase](https://img.shields.io/badge/Live%20Showcase-GitHub%20Pages-ff8a00?style=flat-square)](https://zdraveski.github.io/IGM-API-Studio/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-64748b?style=flat-square)](./orca-plugin.json)
+
+**[Explore the live interactive GitHub Page &rarr;](https://zdraveski.github.io/IGM-API-Studio/)** — run API Studio's real `.http` 3-way merge, 14-language codegen, Protobuf wire codec, dependency DAG, and secret-redacted AI agent handoff live in your browser.
 
 </div>
 
