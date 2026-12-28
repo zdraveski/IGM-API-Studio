@@ -1639,8 +1639,18 @@ function initThemeToggle() {
     }
   }
 
+  const lightPlate = document.querySelector('.nixie-plate-img--light')
+  const warmLightPlate = () => {
+    if (lightPlate && lightPlate.loading !== 'eager') {
+      lightPlate.loading = 'eager'
+    }
+  }
+
   btns.forEach((btn) => {
+    btn.addEventListener('pointerenter', warmLightPlate, { passive: true })
+    btn.addEventListener('focus', warmLightPlate)
     btn.addEventListener('click', () => {
+      warmLightPlate()
       const next = document.documentElement.dataset.theme === 'daylight' ? 'dark' : 'daylight'
       switchTheme(next, btn)
     })
