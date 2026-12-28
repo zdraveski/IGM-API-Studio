@@ -44,7 +44,30 @@
 <body>
   <a class="skip-link" href="#merge-lab">Skip to interactive bench</a>
 
-  <main class="bench-shell">
+  <!-- STATE-AWARE STICKY TELEMETRY BAR (reveals once scrolled past hero) -->
+  <div class="sticky-telemetry-bar" id="sticky-telemetry-bar" aria-hidden="true" inert>
+    <div class="sticky-telemetry-inner">
+      <a href="#top-bench" class="sticky-brand">
+        <span class="sticky-pilot" aria-hidden="true"></span>
+        <span>API STUDIO</span>
+        <span class="sticky-ver">v2.0.2</span>
+      </a>
+      <nav class="sticky-nav" aria-label="Section quick jump">
+        <a href="#merge-lab" class="sticky-link" data-spy-target="merge-lab">MERGE &amp; LABS</a>
+        <a href="#protocols-bench" class="sticky-link" data-spy-target="protocols-bench">PROTOCOLS</a>
+        <a href="#security" class="sticky-link" data-spy-target="security">SECURITY</a>
+        <a href="#screenshots" class="sticky-link" data-spy-target="screenshots">GALLERY</a>
+        <a href="#install" class="sticky-link" data-spy-target="install">INSTALL</a>
+      </nav>
+      <div class="sticky-actions">
+        <button type="button" class="steel-mini-btn js-theme-toggle" aria-pressed="false" title="Switch between Blackened Steel and Daylight Aluminum theme">DAYLIGHT</button>
+        <button type="button" class="steel-mini-btn steel-mini-btn--amber" id="btn-sticky-copy-cli" data-cli="orca plugin install zdraveski/IGM-API-Studio@v2.0.2">COPY CLI</button>
+      </div>
+    </div>
+    <div class="sticky-scroll-progress" aria-hidden="true"></div>
+  </div>
+
+  <main class="bench-shell" id="top-bench">
     <!-- ===================================================================
          FIRST VIEWPORT: MEASURED NIXIE BENCH HERO (1344x756 aspect)
          =================================================================== -->
@@ -114,9 +137,9 @@
         <span class="rivet r-bl" aria-hidden="true"></span>
         <span class="rivet r-br" aria-hidden="true"></span>
         <svg class="brand-mark" viewBox="0 0 28 28" width="24" height="24" aria-hidden="true" fill="none">
-          <path d="M9.5 4.5C7.2 4.5 6.5 5.8 6.5 7.5V11C6.5 12.6 5.5 13.7 4 14C5.5 14.3 6.5 15.4 6.5 17V20.5C6.5 22.2 7.2 23.5 9.5 23.5" stroke="#ff9a3c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M18.5 4.5C20.8 4.5 21.5 5.8 21.5 7.5V11C21.5 12.6 22.5 13.7 24 14C22.5 14.3 21.5 15.4 21.5 17V20.5C21.5 22.2 20.8 23.5 18.5 23.5" stroke="#ff9a3c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          <path d="M15.2 6.5L10.4 14.8H14L12.8 21.5L17.6 13.2H14L15.2 6.5Z" fill="#ff9a3c"/>
+          <path d="M9.5 4.5C7.2 4.5 6.5 5.8 6.5 7.5V11C6.5 12.6 5.5 13.7 4 14C5.5 14.3 6.5 15.4 6.5 17V20.5C6.5 22.2 7.2 23.5 9.5 23.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M18.5 4.5C20.8 4.5 21.5 5.8 21.5 7.5V11C21.5 12.6 22.5 13.7 24 14C22.5 14.3 21.5 15.4 21.5 17V20.5C21.5 22.2 20.8 23.5 18.5 23.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M15.2 6.5L10.4 14.8H14L12.8 21.5L17.6 13.2H14L15.2 6.5Z" fill="currentColor"/>
         </svg>
         <span class="brand-text">API STUDIO <span class="brand-dot" aria-hidden="true">&middot;</span> ORCA PLUGIN <span class="brand-dot" aria-hidden="true">&middot;</span> v2.0.2</span>
       </header>
@@ -157,11 +180,12 @@
 
       <figure class="r-nixie-tubes nixie-bay">
         <img class="nixie-plate-img" src="assets/plates/nixie-tubes.png" alt="Six illuminated borosilicate Nixie tubes showing 00 runtime dependencies, 06 live protocols, and 14 codegen languages" width="1316" height="344" fetchpriority="high" decoding="async">
+        <span class="nixie-filament-sheen" aria-hidden="true"></span>
       </figure>
 
-      <p class="r-legend-deps nixie-legend">RUNTIME DEPS</p>
-      <p class="r-legend-protocols nixie-legend">PROTOCOLS</p>
-      <p class="r-legend-codegen nixie-legend">CODEGEN LANGS</p>
+      <button type="button" class="r-legend-deps nixie-legend" data-nixie-jump="install" title="Jump to zero-dependency specifications">RUNTIME DEPS</button>
+      <button type="button" class="r-legend-protocols nixie-legend" data-nixie-jump="protocols-bench" title="Jump to 6 live protocol channels">PROTOCOLS</button>
+      <button type="button" class="r-legend-codegen nixie-legend" data-nixie-jump="codegen" title="Open live 14-language codegen lab">CODEGEN LANGS</button>
 
       <button type="button" class="r-cta-cli switch-btn switch-btn--secondary" id="btn-copy-cli" data-cli="orca plugin install zdraveski/IGM-API-Studio@v2.0.2">
         <span class="rivet r-tl" aria-hidden="true"></span>
@@ -178,6 +202,7 @@
 
       <div class="r-oscilloscope-trace scope-wrap">
         <canvas id="hero-scope" class="scope-canvas" width="856" height="320" aria-label="Live request latency oscilloscope trace"></canvas>
+        <button type="button" class="scope-hold-btn" id="btn-scope-hold" title="Pause or resume live oscilloscope sweep">PAUSE</button>
       </div>
 
       <h2 class="r-selector-title bay-title" id="protocols">PROTOCOL SELECTOR</h2>
@@ -215,8 +240,8 @@
       <div class="r-keyring-badge keyring-badge" aria-label="Secrets stored in OS Keyring and redacted before agent handoff">
         <span class="rivet r-l" aria-hidden="true"></span>
         <svg class="lock-icon" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none">
-          <rect x="3" y="7" width="10" height="7" rx="1.2" fill="#9a9c97"/>
-          <path d="M5.2 7V5.1C5.2 3.5 6.4 2.3 8 2.3C9.6 2.3 10.8 3.5 10.8 5.1V7" stroke="#9a9c97" stroke-width="1.6" stroke-linecap="round"/>
+          <rect x="3" y="7" width="10" height="7" rx="1.2" fill="currentColor"/>
+          <path d="M5.2 7V5.1C5.2 3.5 6.4 2.3 8 2.3C9.6 2.3 10.8 3.5 10.8 5.1V7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
         </svg>
         <span class="keyring-text">OS KEYRING &middot; [REDACTED]</span>
         <span class="rivet r-r" aria-hidden="true"></span>
@@ -243,11 +268,14 @@
             <span class="rivet r-br" aria-hidden="true"></span>
 
             <div class="bay-header bay-header--joined">
-              <div>
+              <div class="bay-header-copy">
                 <h2 class="section-heading mobile-only-heading">GIT-NATIVE 3-WAY MERGE</h2>
                 <p class="section-lead">Every control below runs API Studio&rsquo;s actual TypeScript engine (<code>src/shared/</code>) compiled with zero npm dependencies: 3-way <code>.http</code> merge, 14-language codegen with secret masking, binary <code>proto3</code> framing, and JSON/JWT inspection.</p>
               </div>
-              <span class="telemetry-pill telemetry-pill--green"><span class="led-dot led-dot--green" aria-hidden="true"></span>ENGINE LIVE &middot; 0 DEPS</span>
+              <div class="bay-header-controls">
+                <span class="telemetry-pill telemetry-pill--green"><span class="led-dot led-dot--green" aria-hidden="true"></span>ENGINE LIVE &middot; 0 DEPS</span>
+                <button type="button" class="steel-mini-btn js-theme-toggle" id="btn-header-theme-toggle" aria-pressed="false">DAYLIGHT THEME</button>
+              </div>
             </div>
 
             <div class="bench-tabs" role="tablist" aria-label="Interactive API Studio labs" focusgroup="tablist nomemory">
@@ -259,7 +287,7 @@
             </div>
 
             <!-- TAB 1: LIVE 3-WAY MERGE -->
-            <div class="bench-panel" role="tabpanel" id="panel-merge" aria-labelledby="tab-merge">
+            <div class="bench-panel is-active-panel" role="tabpanel" id="panel-merge" aria-labelledby="tab-merge">
               <div class="panel-toolbar">
                 <div class="toolbar-group" role="group" aria-label="Merge scenarios">
                   <button type="button" class="steel-chip is-active" data-merge-preset="concurrent">Concurrent Agent + Local Edit</button>
@@ -271,7 +299,7 @@
 
               <div class="merge-grid">
                 <label class="monitor-box">
-                  <span class="monitor-label">BASE COMMIT (HEAD)</span>
+                  <span class="monitor-label">BASE COMMIT <span class="label-meta">(HEAD)</span></span>
                   <textarea id="merge-base" class="code-input" rows="8" spellcheck="false"></textarea>
                 </label>
                 <label class="monitor-box">
@@ -287,17 +315,17 @@
               <div class="merge-output-grid">
                 <div class="monitor-box monitor-box--accent">
                   <div class="monitor-bar">
-                    <span class="monitor-label">MERGED .HTTP OUTPUT (mergeHttpDocuments)</span>
+                    <span class="monitor-label">MERGED .HTTP OUTPUT <code class="fn-chip">mergeHttpDocuments()</code></span>
                     <button type="button" class="steel-mini-btn" id="btn-copy-merged">COPY MERGED</button>
                   </div>
-                  <pre class="code-display" id="merge-result-code"></pre>
+                  <pre class="code-display code-display--merge scroll-hint-x" id="merge-result-code"></pre>
                 </div>
                 <div class="monitor-box">
                   <div class="monitor-bar">
-                    <span class="monitor-label">UNIFIED LINE DIFF (diffLines vs BASE)</span>
+                    <span class="monitor-label">UNIFIED LINE DIFF <code class="fn-chip">diffLines()</code></span>
                     <span class="diff-stats" id="merge-diff-stats"></span>
                   </div>
-                  <div class="diff-viewer" id="merge-diff-view" aria-live="polite"></div>
+                  <div class="diff-viewer scroll-hint-y" id="merge-diff-view" aria-live="polite"></div>
                 </div>
               </div>
             </div>
@@ -319,15 +347,15 @@
 
               <div class="dual-lab-grid">
                 <label class="monitor-box">
-                  <span class="monitor-label">LIVE .HTTP SOURCE (parseHttpDocument)</span>
-                  <textarea id="codegen-source" class="code-input" rows="12" spellcheck="false"></textarea>
+                  <span class="monitor-label">LIVE .HTTP SOURCE <code class="fn-chip">parseHttpDocument()</code></span>
+                  <textarea id="codegen-source" class="code-input code-input--tall" rows="13" spellcheck="false"></textarea>
                 </label>
                 <div class="monitor-box monitor-box--accent">
                   <div class="monitor-bar">
-                    <span class="monitor-label" id="codegen-out-label">GENERATED CODE (generateCodeSnippet)</span>
-                    <span class="telemetry-pill telemetry-pill--amber" id="codegen-lang-badge">14 TARGETS</span>
+                    <span class="monitor-label" id="codegen-out-label">GENERATED CODE <code class="fn-chip">generateCodeSnippet()</code></span>
+                    <span class="telemetry-pill telemetry-pill--amber" id="codegen-lang-badge">14 LANGUAGES</span>
                   </div>
-                  <pre class="code-display" id="codegen-output"></pre>
+                  <pre class="code-display code-display--tall scroll-hint-x" id="codegen-output"></pre>
                 </div>
               </div>
             </div>
@@ -341,8 +369,8 @@
 
               <div class="dual-lab-grid">
                 <label class="monitor-box">
-                  <span class="monitor-label">LIVE .PROTO SCHEMA (parseProtoSchema)</span>
-                  <textarea id="proto-source" class="code-input" rows="13" spellcheck="false"></textarea>
+                  <span class="monitor-label">LIVE .PROTO SCHEMA <code class="fn-chip">parseProtoSchema()</code></span>
+                  <textarea id="proto-source" class="code-input code-input--proto" rows="16" spellcheck="false"></textarea>
                 </label>
                 <div class="monitor-stack">
                   <div class="monitor-box">
@@ -350,14 +378,14 @@
                       <span class="monitor-label">DISCOVERED SERVICES &amp; SAMPLE PAYLOAD</span>
                       <span class="telemetry-pill telemetry-pill--green" id="proto-service-count">0 SERVICES</span>
                     </div>
-                    <pre class="code-display code-display--compact" id="proto-payload"></pre>
+                    <pre class="code-display code-display--compact scroll-hint-x" id="proto-payload"></pre>
                   </div>
                   <div class="monitor-box monitor-box--accent">
                     <div class="monitor-bar">
                       <span class="monitor-label">ENCODED WIRE BYTES &amp; ROUND-TRIP DECODE</span>
                       <span class="diff-stats" id="proto-byte-count">0 BYTES</span>
                     </div>
-                    <pre class="code-display code-display--compact" id="proto-wire-hex"></pre>
+                    <pre class="code-display code-display--wire scroll-hint-x" id="proto-wire-hex"></pre>
                   </div>
                 </div>
               </div>
@@ -368,10 +396,10 @@
               <div class="dual-lab-grid">
                 <div class="monitor-box">
                   <div class="monitor-bar">
-                    <span class="monitor-label">JSON CAPTURE PATHS (extractJsonPaths — CLICK ANY LEAF)</span>
-                    <span class="diff-stats" id="json-capture-copied">CLICK TO COPY @set</span>
+                    <span class="monitor-label">JSON CAPTURE PATHS <code class="fn-chip">extractJsonPaths()</code></span>
+                    <span class="diff-stats" id="json-capture-copied">CLICK LEAF TO COPY @set</span>
                   </div>
-                  <div class="json-path-list" id="json-path-list"></div>
+                  <div class="json-path-list scroll-hint-y" id="json-path-list"></div>
                 </div>
                 <div class="monitor-box monitor-box--accent">
                   <div class="monitor-bar">
@@ -380,8 +408,10 @@
                   </div>
                   <label class="jwt-input-wrap">
                     <span class="sr-only">JWT token string</span>
-                    <textarea id="jwt-input" class="code-input code-input--short" rows="3" spellcheck="false"></textarea>
+                    <textarea id="jwt-input" class="code-input code-input--jwt" rows="4" spellcheck="false"></textarea>
                   </label>
+                  <div class="jwt-ribbon" id="jwt-ribbon" aria-hidden="true"></div>
+                  <div class="jwt-claims-meta" id="jwt-claims-meta"></div>
                   <div class="jwt-parts" id="jwt-anatomy-view"></div>
                 </div>
               </div>
@@ -394,14 +424,14 @@
              =============================================================== -->
         <section id="protocols-bench" class="bench-section" aria-labelledby="protocols-bench-title">
           <div class="asymmetric-grid">
-            <div class="section-bay">
+            <div class="section-bay section-bay--protocols">
               <span class="rivet r-tl" aria-hidden="true"></span>
               <span class="rivet r-tr" aria-hidden="true"></span>
               <span class="rivet r-bl" aria-hidden="true"></span>
               <span class="rivet r-br" aria-hidden="true"></span>
 
               <div class="bay-header">
-                <div>
+                <div class="bay-header-copy">
                   <h2 id="protocols-bench-title" class="section-heading">SIX LIVE PROTOCOLS IN ONE ZERO-DEP ENGINE</h2>
                   <p class="section-lead">Switch channels to inspect how API Studio executes HTTP/REST, GraphQL, gRPC with reflection, MCP Streamable HTTP servers, WebSockets/SSE, and Local Recording Proxy captures (HTTP + MITM-free HTTPS CONNECT) directly from plain files in Orca.</p>
                 </div>
@@ -431,30 +461,36 @@
                     <span class="monitor-label" id="channel-file-label">orders.http</span>
                     <span class="telemetry-pill telemetry-pill--green" id="channel-pill">DEMO &middot; TLS 1.3 &middot; 18 MS</span>
                   </div>
-                  <pre class="code-display" id="channel-code"></pre>
+                  <pre class="code-display scroll-hint-x" id="channel-code"></pre>
                 </div>
+              </div>
+
+              <div class="capability-rail" id="channel-capability-rail" aria-label="Included protocol capabilities">
+                <span class="capability-rail-title" id="channel-cap-title">9 BUILT-IN AUTH FLOWS</span>
+                <div class="capability-tags" id="channel-cap-tags"></div>
               </div>
             </div>
 
-            <div class="section-bay">
+            <div class="section-bay section-bay--dag">
               <span class="rivet r-tl" aria-hidden="true"></span>
               <span class="rivet r-tr" aria-hidden="true"></span>
               <span class="rivet r-bl" aria-hidden="true"></span>
               <span class="rivet r-br" aria-hidden="true"></span>
 
               <div class="bay-header bay-header--tight">
-                <div>
+                <div class="bay-header-copy">
                   <h2 class="section-heading">REQUEST CHAIN DAG</h2>
-                  <p class="section-lead">Powered by <code>buildRequestDependencyGraph()</code>. Click any step to trace its upstream <code>@set</code> capture chain.</p>
+                  <p class="section-lead">Powered by <code>buildRequestDependencyGraph()</code>. Click any step or run the live signal trace.</p>
                 </div>
+                <button type="button" class="steel-mini-btn steel-mini-btn--amber" id="btn-run-dag">RUN CHAIN DEMO</button>
               </div>
 
               <div class="dag-stage" id="dag-stage" role="group" aria-label="Interactive request dependency graph"></div>
 
               <div class="timing-panel">
-                <div class="monitor-bar">
-                  <span class="monitor-label">REQUEST WATERFALL TELEMETRY (SAMPLE TRACE)</span>
-                  <span class="diff-stats" id="dag-chain-readout">DEMO &middot; 3 STEPS &middot; 58 MS TOTAL</span>
+                <div class="monitor-bar monitor-bar--wrap">
+                  <span class="monitor-label">WATERFALL TELEMETRY</span>
+                  <span class="diff-stats" id="dag-chain-readout">DEMO &middot; 3 STEPS &middot; 58 MS</span>
                 </div>
                 <div class="waterfall-bars" id="waterfall-bars"></div>
               </div>
@@ -473,7 +509,7 @@
             <span class="rivet r-br" aria-hidden="true"></span>
 
             <div class="bay-header">
-              <div>
+              <div class="bay-header-copy">
                 <h2 id="security-title" class="section-heading">SECRET-REDACTED AI AGENT HANDOFF &amp; PROD SAFETY GUARD</h2>
                 <p class="section-lead">Hand failing requests directly to Claude Code or Codex in Orca with zero leaked credentials. Powered live by <code>buildAgentBrief()</code> from <code>src/shared/redaction.ts</code>.</p>
               </div>
@@ -490,7 +526,7 @@
             </div>
 
             <div class="panel-toolbar">
-              <div class="toolbar-group" role="group" aria-label="Agent handoff goals">
+              <div class="toolbar-group toolbar-group--goals" role="group" aria-label="Agent handoff goals">
                 <button type="button" class="steel-chip is-active" data-agent-goal="debug">Debug Failure</button>
                 <button type="button" class="steel-chip" data-agent-goal="types">Generate Types</button>
                 <button type="button" class="steel-chip" data-agent-goal="tests">Write Tests</button>
@@ -501,10 +537,10 @@
               <span class="telemetry-pill telemetry-pill--green" id="redaction-audit-badge" aria-live="polite">4 SECRETS SCRUBBED &middot; 0 LEAKED</span>
             </div>
 
-            <div class="dual-lab-grid">
+            <div class="dual-lab-grid dual-lab-grid--security">
               <div class="monitor-box">
                 <div class="monitor-bar">
-                  <span class="monitor-label">RAW WIRE INPUT (EDIT SECRETS TO TEST LIVE REDACTION)</span>
+                  <span class="monitor-label">RAW WIRE INPUT <span class="label-meta">(LIVE SCRUBBING)</span></span>
                   <span class="diff-stats">SYNTHETIC DEMO TOKENS</span>
                 </div>
                 <label class="field-row">
@@ -521,16 +557,16 @@
                 </label>
                 <label class="field-row field-row--area">
                   <span class="field-key">Response Body</span>
-                  <textarea id="sec-body" class="code-input code-input--short" rows="4" spellcheck="false">{"error":"upstream_timeout","order_id":"ord_9012","refresh_token":"rt_demo_secret_88219","client_secret":"cs_demo_hidden_991"}</textarea>
+                  <textarea id="sec-body" class="code-input code-input--short" rows="5" spellcheck="false">{"error":"upstream_timeout","order_id":"ord_9012","refresh_token":"rt_demo_secret_88219","client_secret":"cs_demo_hidden_991"}</textarea>
                 </label>
               </div>
 
               <div class="monitor-box monitor-box--accent">
                 <div class="monitor-bar">
-                  <span class="monitor-label">GENERATED AGENT HANDOFF BRIEF (buildAgentBrief)</span>
+                  <span class="monitor-label">AGENT HANDOFF BRIEF <code class="fn-chip">buildAgentBrief()</code></span>
                   <button type="button" class="steel-mini-btn" id="btn-copy-brief">COPY BRIEF</button>
                 </div>
-                <pre class="code-display code-display--wrap" id="agent-brief-output"></pre>
+                <pre class="code-display code-display--wrap code-display--brief scroll-hint-y" id="agent-brief-output"></pre>
               </div>
             </div>
           </div>
@@ -547,7 +583,7 @@
             <span class="rivet r-br" aria-hidden="true"></span>
 
             <div class="bay-header">
-              <div>
+              <div class="bay-header-copy">
                 <h2 id="screenshots-title" class="section-heading">INSIDE ORCA — SHIPPED v2.0.2 INTERFACE</h2>
                 <p class="section-lead">Real captures from API Studio v2.0.2 running inside Orca across Dark and Light themes. Click any screen to inspect full 1600&times;1000 resolution.</p>
               </div>
@@ -559,62 +595,80 @@
             </div>
 
             <div class="gallery-grid" id="screenshot-gallery">
-              <figure class="shot-frame" data-shot-mode="dark">
-                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-dark.png" data-caption="HTTP Workbench (Dark) — Plain-text .http editor, headers, auth, and live response inspector inside Orca">
-                  <picture>
-                    <source srcset="assets/screenshots/screenshot-dark.webp" type="image/webp">
-                    <img src="assets/screenshots/screenshot-dark.png" alt="API Studio HTTP Workbench running in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
-                  </picture>
+              <figure class="shot-frame" data-shot-mode="dark" data-shot-index="0" data-pair-index="1">
+                <button type="button" class="shot-trigger" data-full-webp="assets/screenshots/screenshot-dark.webp" data-full-src="assets/screenshots/screenshot-dark.png" data-caption="HTTP Workbench (Dark) — Plain-text .http editor, headers, auth, and live response inspector inside Orca">
+                  <span class="shot-media">
+                    <picture>
+                      <source srcset="assets/screenshots/screenshot-dark.webp" type="image/webp">
+                      <img src="assets/screenshots/screenshot-dark.png" alt="API Studio HTTP Workbench running in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
+                    </picture>
+                    <span class="shot-hover-badge" aria-hidden="true">INSPECT 1600&times;1000</span>
+                  </span>
                 </button>
                 <figcaption class="shot-caption">HTTP Workbench &middot; Dark Theme</figcaption>
               </figure>
 
-              <figure class="shot-frame" data-shot-mode="light">
-                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-light.png" data-caption="HTTP Workbench (Light) — High-contrast Orca Light theme parity with full token adaptation">
-                  <picture>
-                    <source srcset="assets/screenshots/screenshot-light.webp" type="image/webp">
-                    <img src="assets/screenshots/screenshot-light.png" alt="API Studio HTTP Workbench running in Orca Light theme" width="1600" height="1000" loading="lazy" decoding="async">
-                  </picture>
+              <figure class="shot-frame" data-shot-mode="light" data-shot-index="1" data-pair-index="0">
+                <button type="button" class="shot-trigger" data-full-webp="assets/screenshots/screenshot-light.webp" data-full-src="assets/screenshots/screenshot-light.png" data-caption="HTTP Workbench (Light) — High-contrast Orca Light theme parity with full token adaptation">
+                  <span class="shot-media">
+                    <picture>
+                      <source srcset="assets/screenshots/screenshot-light.webp" type="image/webp">
+                      <img src="assets/screenshots/screenshot-light.png" alt="API Studio HTTP Workbench running in Orca Light theme" width="1600" height="1000" loading="lazy" decoding="async">
+                    </picture>
+                    <span class="shot-hover-badge" aria-hidden="true">INSPECT 1600&times;1000</span>
+                  </span>
                 </button>
                 <figcaption class="shot-caption">HTTP Workbench &middot; Light Theme</figcaption>
               </figure>
 
-              <figure class="shot-frame" data-shot-mode="dark">
-                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-graphql-dark.png" data-caption="GraphQL Studio (Dark) — Schema introspection, query explorer, variables, and subscription stream">
-                  <picture>
-                    <source srcset="assets/screenshots/screenshot-graphql-dark.webp" type="image/webp">
-                    <img src="assets/screenshots/screenshot-graphql-dark.png" alt="API Studio GraphQL explorer in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
-                  </picture>
+              <figure class="shot-frame" data-shot-mode="dark" data-shot-index="2" data-pair-index="3">
+                <button type="button" class="shot-trigger" data-full-webp="assets/screenshots/screenshot-graphql-dark.webp" data-full-src="assets/screenshots/screenshot-graphql-dark.png" data-caption="GraphQL Studio (Dark) — Schema introspection, query explorer, variables, and subscription stream">
+                  <span class="shot-media">
+                    <picture>
+                      <source srcset="assets/screenshots/screenshot-graphql-dark.webp" type="image/webp">
+                      <img src="assets/screenshots/screenshot-graphql-dark.png" alt="API Studio GraphQL explorer in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
+                    </picture>
+                    <span class="shot-hover-badge" aria-hidden="true">INSPECT 1600&times;1000</span>
+                  </span>
                 </button>
                 <figcaption class="shot-caption">GraphQL Explorer &middot; Dark Theme</figcaption>
               </figure>
 
-              <figure class="shot-frame" data-shot-mode="light">
-                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-graphql-light.png" data-caption="GraphQL Studio (Light) — Crisp schema tree and query editor in Orca Light mode">
-                  <picture>
-                    <source srcset="assets/screenshots/screenshot-graphql-light.webp" type="image/webp">
-                    <img src="assets/screenshots/screenshot-graphql-light.png" alt="API Studio GraphQL explorer in Orca Light theme" width="1600" height="1000" loading="lazy" decoding="async">
-                  </picture>
+              <figure class="shot-frame" data-shot-mode="light" data-shot-index="3" data-pair-index="2">
+                <button type="button" class="shot-trigger" data-full-webp="assets/screenshots/screenshot-graphql-light.webp" data-full-src="assets/screenshots/screenshot-graphql-light.png" data-caption="GraphQL Studio (Light) — Crisp schema tree and query editor in Orca Light mode">
+                  <span class="shot-media">
+                    <picture>
+                      <source srcset="assets/screenshots/screenshot-graphql-light.webp" type="image/webp">
+                      <img src="assets/screenshots/screenshot-graphql-light.png" alt="API Studio GraphQL explorer in Orca Light theme" width="1600" height="1000" loading="lazy" decoding="async">
+                    </picture>
+                    <span class="shot-hover-badge" aria-hidden="true">INSPECT 1600&times;1000</span>
+                  </span>
                 </button>
                 <figcaption class="shot-caption">GraphQL Explorer &middot; Light Theme</figcaption>
               </figure>
 
-              <figure class="shot-frame" data-shot-mode="dark">
-                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-grpc-mcp-dark.png" data-caption="gRPC &amp; MCP Console — Pure-TS protobuf framing, server reflection, and live MCP tool invocation">
-                  <picture>
-                    <source srcset="assets/screenshots/screenshot-grpc-mcp-dark.webp" type="image/webp">
-                    <img src="assets/screenshots/screenshot-grpc-mcp-dark.png" alt="API Studio gRPC and MCP bench in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
-                  </picture>
+              <figure class="shot-frame" data-shot-mode="dark" data-shot-index="4">
+                <button type="button" class="shot-trigger" data-full-webp="assets/screenshots/screenshot-grpc-mcp-dark.webp" data-full-src="assets/screenshots/screenshot-grpc-mcp-dark.png" data-caption="gRPC &amp; MCP Console — Pure-TS protobuf framing, server reflection, and live MCP tool invocation">
+                  <span class="shot-media">
+                    <picture>
+                      <source srcset="assets/screenshots/screenshot-grpc-mcp-dark.webp" type="image/webp">
+                      <img src="assets/screenshots/screenshot-grpc-mcp-dark.png" alt="API Studio gRPC and MCP bench in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
+                    </picture>
+                    <span class="shot-hover-badge" aria-hidden="true">INSPECT 1600&times;1000</span>
+                  </span>
                 </button>
                 <figcaption class="shot-caption">gRPC &amp; MCP Console &middot; Dark Theme</figcaption>
               </figure>
 
-              <figure class="shot-frame" data-shot-mode="dark">
-                <button type="button" class="shot-trigger" data-full-src="assets/screenshots/screenshot-tools-dark.png" data-caption="Diff, Benchmark &amp; CI Export — Latency histograms, response diffing, and node --test .mjs, GitHub Actions, JUnit XML, Markdown, and HTML exports">
-                  <picture>
-                    <source srcset="assets/screenshots/screenshot-tools-dark.webp" type="image/webp">
-                    <img src="assets/screenshots/screenshot-tools-dark.png" alt="API Studio diff, benchmark, and tools view in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
-                  </picture>
+              <figure class="shot-frame" data-shot-mode="dark" data-shot-index="5">
+                <button type="button" class="shot-trigger" data-full-webp="assets/screenshots/screenshot-tools-dark.webp" data-full-src="assets/screenshots/screenshot-tools-dark.png" data-caption="Diff, Benchmark &amp; CI Export — Latency histograms, response diffing, and node --test .mjs, GitHub Actions, JUnit XML, Markdown, and HTML exports">
+                  <span class="shot-media">
+                    <picture>
+                      <source srcset="assets/screenshots/screenshot-tools-dark.webp" type="image/webp">
+                      <img src="assets/screenshots/screenshot-tools-dark.png" alt="API Studio diff, benchmark, and tools view in Orca Dark theme" width="1600" height="1000" loading="lazy" decoding="async">
+                    </picture>
+                    <span class="shot-hover-badge" aria-hidden="true">INSPECT 1600&times;1000</span>
+                  </span>
                 </button>
                 <figcaption class="shot-caption">Benchmarks, Diff &amp; CI Export &middot; Dark Theme</figcaption>
               </figure>
@@ -634,7 +688,7 @@
               <span class="rivet r-br" aria-hidden="true"></span>
 
               <h2 class="section-heading">SHIPPED SPECIFICATIONS (v2.0.2)</h2>
-              <div class="spec-table-wrap">
+              <div class="spec-table-wrap scroll-hint-x">
                 <table class="spec-table">
                   <thead>
                     <tr>
@@ -690,19 +744,21 @@
               <span class="rivet r-bl" aria-hidden="true"></span>
               <span class="rivet r-br" aria-hidden="true"></span>
 
-              <h2 id="install-title" class="section-heading">INSTALL IN ORCA</h2>
-              <p class="section-lead">Install directly from the Orca Community Marketplace or run the one-line CLI command inside any Orca workspace. Zero account, zero telemetry, zero external binaries.</p>
+              <div class="install-body">
+                <h2 id="install-title" class="section-heading">INSTALL IN ORCA</h2>
+                <p class="section-lead">Install directly from the Orca Community Marketplace or run the one-line CLI command inside any Orca workspace. Zero account, zero telemetry, zero external binaries.</p>
 
-              <div class="install-cmd-box">
-                <code id="install-cli-text">orca plugin install zdraveski/IGM-API-Studio@v2.0.2</code>
-                <button type="button" class="steel-mini-btn steel-mini-btn--amber" id="btn-copy-install-box">COPY</button>
+                <div class="install-cmd-box">
+                  <code id="install-cli-text">orca plugin install zdraveski/IGM-API-Studio@v2.0.2</code>
+                  <button type="button" class="steel-mini-btn steel-mini-btn--amber" id="btn-copy-install-box">COPY</button>
+                </div>
+
+                <ol class="install-steps">
+                  <li>Open <strong>Orca</strong> &rarr; <strong>Settings &rarr; Plugins &rarr; Marketplace</strong> and install <code>API Studio</code>, or run the CLI command above.</li>
+                  <li>Open any folder containing <code>.http</code>, <code>.graphql</code>, or <code>.proto</code> files — or import Postman, Insomnia, Bruno, OpenAPI, cURL, or HAR in one click.</li>
+                  <li>Store environment secrets in your OS Keyring and send redacted failure briefs straight to your Orca coding agent.</li>
+                </ol>
               </div>
-
-              <ol class="install-steps">
-                <li>Open <strong>Orca</strong> &rarr; <strong>Settings &rarr; Plugins &rarr; Marketplace</strong> and install <code>API Studio</code>, or run the CLI command above.</li>
-                <li>Open any folder containing <code>.http</code>, <code>.graphql</code>, or <code>.proto</code> files — or import Postman, Insomnia, Bruno, OpenAPI, cURL, or HAR in one click.</li>
-                <li>Store environment secrets in your OS Keyring and send redacted failure briefs straight to your Orca coding agent.</li>
-              </ol>
 
               <div class="install-actions">
                 <a class="bench-link-btn bench-link-btn--primary" href="https://www.onorca.dev/plugins/zdraveski/IGM-API-Studio" target="_blank" rel="noopener noreferrer">ORCA MARKETPLACE</a>
@@ -725,7 +781,7 @@
             <a href="https://github.com/zdraveski/IGM-API-Studio#readme" target="_blank" rel="noopener noreferrer">Docs</a>
             <a href="https://github.com/zdraveski/IGM-API-Studio/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
             <a href="https://github.com/zdraveski/IGM-API-Studio/issues" target="_blank" rel="noopener noreferrer">Issues</a>
-            <button type="button" class="steel-mini-btn" id="btn-theme-toggle" aria-pressed="false">DAYLIGHT SCHEMATIC</button>
+            <button type="button" class="steel-mini-btn js-theme-toggle" id="btn-theme-toggle" aria-pressed="false">DAYLIGHT THEME</button>
           </div>
         </footer>
 
@@ -737,10 +793,20 @@
   <dialog id="shot-lightbox" class="shot-lightbox" closedby="any" aria-label="Full resolution screenshot preview">
     <div class="lightbox-frame">
       <div class="lightbox-bar">
-        <p id="lightbox-caption" class="lightbox-caption"></p>
-        <button type="button" class="steel-mini-btn" id="btn-close-lightbox">CLOSE (ESC)</button>
+        <div class="lightbox-meta">
+          <span class="telemetry-pill telemetry-pill--amber" id="lightbox-counter">1 / 6</span>
+          <p id="lightbox-caption" class="lightbox-caption"></p>
+        </div>
+        <div class="lightbox-controls">
+          <button type="button" class="steel-mini-btn" id="btn-lightbox-pair" hidden>FLIP THEME</button>
+          <button type="button" class="steel-mini-btn" id="btn-lightbox-prev" aria-label="Previous screenshot">&larr; PREV</button>
+          <button type="button" class="steel-mini-btn" id="btn-lightbox-next" aria-label="Next screenshot">NEXT &rarr;</button>
+          <button type="button" class="steel-mini-btn steel-mini-btn--amber" id="btn-close-lightbox">CLOSE</button>
+        </div>
       </div>
-      <img id="lightbox-img" alt="" width="1600" height="1000">
+      <div class="lightbox-stage">
+        <img id="lightbox-img" alt="" width="1600" height="1000" decoding="async">
+      </div>
     </div>
   </dialog>
 

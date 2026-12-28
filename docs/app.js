@@ -18,22 +18,35 @@ import {
   serializeHttpDocument,
   suggestVarName
 } from './assets/shared/index.js'
+import { highlightCodeHtml } from './highlight.js'
 
-const REDUCED_MOTION = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+const prefersReducedMotion = () => reducedMotionQuery.matches
 
 /* =========================================================================
-   UTILITIES: TOAST, CLIPBOARD, VIEW TRANSITIONS
+   UTILITIES: PULSE, TOAST, CLIPBOARD, SAFE VIEW TRANSITIONS
    ========================================================================= */
+function pulseElement(el) {
+  if (!el || prefersReducedMotion()) return
+  el.classList.remove('is-pulsed')
+  void el.offsetWidth
+  el.classList.add('is-pulsed')
+}
+
 function showToast(msg) {
   const rail = document.getElementById('toast-rail')
   if (!rail) return
+  while (rail.children.length >= 4) {
+    rail.firstElementChild?.remove()
+  }
   const item = document.createElement('div')
   item.className = 'bench-toast'
   item.textContent = msg
   rail.appendChild(item)
   setTimeout(() => {
-    item.remove()
-  }, 2400)
+    item.classList.add('is-leaving')
+    setTimeout(() => item.remove(), 220)
+  }, 2200)
 }
 
 async function copyText(text, label) {
@@ -60,8 +73,10 @@ async function copyText(text, label) {
   }
 }
 
+const activeElementTransitions = new WeakMap()
+
 function withViewTransition(el, name, updateFn) {
-  if (REDUCED_MOTION || typeof document.startViewTransition !== 'function' || !el) {
+  if (prefersReducedMotion() || typeof document.startViewTransition !== 'function' || !el) {
     updateFn()
     return
   }
@@ -70,10 +85,13 @@ function withViewTransition(el, name, updateFn) {
     const transition = document.startViewTransition(() => {
       updateFn()
     })
+    activeElementTransitions.set(el, transition)
     transition.updateCallbackDone?.catch(() => {})
-    transition.ready.catch(() => {})
-    transition.finished.catch(() => {}).finally(() => {
-      el.style.viewTransitionName = ''
+    transition.ready?.catch(() => {})
+    transition.finished?.catch(() => {}).finally(() => {
+      if (activeElementTransitions.get(el) === transition) {
+        el.style.viewTransitionName = ''
+      }
     })
   } catch {
     el.style.viewTransitionName = ''
@@ -82,7 +100,7 @@ function withViewTransition(el, name, updateFn) {
 }
 
 /* =========================================================================
-   1. HERO PROTOCOL SELECTOR + LIVE OSCILLOSCOPE + CLI COPY
+   1. HERO PROTOCOL SELECTOR + LIVE OSCILLOSCOPE + NIXIE JUMPS + CLI COPY
    ========================================================================= */
 const HERO_PROTOCOLS = {
   http: {
@@ -159,6 +177,8 @@ function drawHeroOscilloscope(bursts) {
   }
 }
 
+let activateLabTabById = null
+
 function initHeroControls() {
   const toggles = document.querySelectorAll('.proto-toggle')
   const titleEl = document.getElementById('workbench')
@@ -180,9 +200,36 @@ function initHeroControls() {
       withViewTransition(codeEl, 'hero-workbench-code', () => {
         if (titleEl) titleEl.textContent = spec.title
         if (codeEl) codeEl.innerHTML = `<code>${spec.lines.join('\n')}</code>`
-        if (statusEl) statusEl.textContent = spec.status
+        if (statusEl) {
+          statusEl.textContent = spec.status
+          pulseElement(statusEl)
+        }
         drawHeroOscilloscope(spec.bursts)
       })
+    })
+  })
+
+  // Oscilloscope Pause / Resume button (WCAG 2.2.2)
+  const holdBtn = document.getElementById('btn-scope-hold')
+  if (holdBtn) {
+    holdBtn.addEventListener('click', () => {
+      if (typeof window.__setHeroScopePaused !== 'function') return
+      const nowPaused = window.__setHeroScopePaused(!window.__isHeroScopePaused?.())
+      holdBtn.classList.toggle('is-paused', nowPaused)
+      holdBtn.textContent = nowPaused ? 'RESUME' : 'PAUSE'
+    })
+  }
+
+  // Clickable Nixie counter legends jump cleanly to matching live bench sections
+  document.querySelectorAll('[data-nixie-jump]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.nixieJump
+      if (target === 'codegen') {
+        activateLabTabById?.('tab-codegen')
+        document.getElementById('merge-lab')?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+        return
+      }
+      document.getElementById(target)?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
     })
   })
 
@@ -205,6 +252,14 @@ function initHeroControls() {
     })
   }
 
+  const stickyCopyBtn = document.getElementById('btn-sticky-copy-cli')
+  if (stickyCopyBtn) {
+    stickyCopyBtn.addEventListener('click', () => {
+      const cmd = stickyCopyBtn.dataset.cli || 'orca plugin install zdraveski/IGM-API-Studio@v2.0.2'
+      copyText(cmd, 'CLI install command')
+    })
+  }
+
   const installCopyBtn = document.getElementById('btn-copy-install-box')
   if (installCopyBtn) {
     installCopyBtn.addEventListener('click', () => {
@@ -213,6 +268,47 @@ function initHeroControls() {
         'orca plugin install zdraveski/IGM-API-Studio@v2.0.2'
       copyText(cmd, cmd)
     })
+  }
+}
+
+/* =========================================================================
+   1B. STATE-AWARE STICKY TELEMETRY BAR + SCROLL SPY
+   ========================================================================= */
+function initStickyTelemetryBar() {
+  const bar = document.getElementById('sticky-telemetry-bar')
+  const hero = document.querySelector('.hero-chassis')
+  const spyLinks = Array.from(document.querySelectorAll('.sticky-link[data-spy-target]'))
+  if (!bar || !hero || typeof IntersectionObserver !== 'function') return
+
+  const heroObserver = new IntersectionObserver(
+    (entries) => {
+      const heroVisible = entries.some((e) => e.isIntersecting)
+      bar.classList.toggle('is-visible', !heroVisible)
+      bar.inert = heroVisible
+      bar.setAttribute('aria-hidden', heroVisible ? 'true' : 'false')
+    },
+    { threshold: 0.08 }
+  )
+  heroObserver.observe(hero)
+
+  const sections = spyLinks
+    .map((link) => document.getElementById(link.dataset.spyTarget))
+    .filter(Boolean)
+
+  if (sections.length) {
+    const spyObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            spyLinks.forEach((link) => {
+              link.classList.toggle('is-active', link.dataset.spyTarget === entry.target.id)
+            })
+          }
+        }
+      },
+      { rootMargin: '-28% 0px -56% 0px', threshold: 0.01 }
+    )
+    sections.forEach((sec) => spyObserver.observe(sec))
   }
 }
 
@@ -238,11 +334,20 @@ function initLabTabs() {
     panels.forEach((p) => {
       if (p.id === targetId) {
         p.removeAttribute('hidden')
+        p.classList.remove('is-entering')
+        void p.offsetWidth
+        p.classList.add('is-entering')
       } else {
+        p.classList.remove('is-entering')
         p.setAttribute('hidden', 'until-found')
       }
     })
     if (focusTab) tab.focus()
+  }
+
+  activateLabTabById = (id) => {
+    const found = tabs.find((t) => t.id === id)
+    if (found) activateTab(found)
   }
 
   tabs.forEach((tab, idx) => {
@@ -365,6 +470,7 @@ function initMergeLab() {
   if (!baseEl || !outsideEl || !mineEl || !resultEl || !diffEl) return
 
   let latestMerged = ''
+  let initialized = false
 
   function recomputeMerge() {
     try {
@@ -372,10 +478,11 @@ function initMergeLab() {
       const outsideDoc = parseHttpDocument(outsideEl.value)
       const mineDoc = parseHttpDocument(mineEl.value)
       const mergedDoc = mergeHttpDocuments(baseDoc, outsideDoc, mineDoc)
-      latestMerged = serializeHttpDocument(mergedDoc)
-      resultEl.textContent = latestMerged
+      latestMerged = serializeHttpDocument(mergedDoc).trimEnd()
+      resultEl.innerHTML = highlightCodeHtml(latestMerged)
 
-      const lines = diffLines(baseEl.value, latestMerged)
+      // Match normalized line endings so no phantom trailing empty "+" row renders
+      const lines = diffLines(baseEl.value.trimEnd(), latestMerged)
       let added = 0
       let removed = 0
       diffEl.innerHTML = ''
@@ -397,6 +504,7 @@ function initMergeLab() {
       const reqCount = mergedDoc.requests.length
       if (readoutEl) {
         readoutEl.textContent = `MERGED ${reqCount} REQUEST${reqCount === 1 ? '' : 'S'} · BOTH EDITS PRESERVED`
+        if (initialized) pulseElement(readoutEl)
       }
     } catch (err) {
       latestMerged = ''
@@ -428,6 +536,7 @@ function initMergeLab() {
   }
 
   applyPreset('concurrent')
+  initialized = true
 }
 
 /* =========================================================================
@@ -465,6 +574,7 @@ function initCodegenLab() {
 
   srcEl.value = DEFAULT_CODEGEN_HTTP
   let latestSnippet = ''
+  let initialized = false
 
   function updateCodegen() {
     try {
@@ -482,7 +592,8 @@ function initCodegenLab() {
         undefined,
         { maskSecrets: maskEl.checked }
       )
-      outEl.textContent = latestSnippet
+      outEl.innerHTML = highlightCodeHtml(latestSnippet)
+      if (initialized && badgeEl) pulseElement(badgeEl)
     } catch (err) {
       latestSnippet = ''
       outEl.textContent = `Codegen error: ${err instanceof Error ? err.message : String(err)}`
@@ -496,6 +607,7 @@ function initCodegenLab() {
     copyBtn.addEventListener('click', () => copyText(latestSnippet, `${selectEl.value} snippet`))
   }
   updateCodegen()
+  initialized = true
 }
 
 /* =========================================================================
@@ -517,6 +629,7 @@ function initProtoLab() {
   if (!srcEl || !payloadEl || !hexEl) return
 
   srcEl.value = SAMPLE_GRPC_PROTO.trim()
+  let initialized = false
 
   function updateProto() {
     try {
@@ -526,7 +639,9 @@ function initProtoLab() {
       const firstMethod = firstSvc?.methods?.[0]
       if (svcBadge) {
         const rpcTotal = services.reduce((acc, s) => acc + (s.methods?.length || 0), 0)
-        svcBadge.textContent = `${services.length} SERVICE${services.length === 1 ? '' : 'S'} · ${rpcTotal} RPCS`
+        svcBadge.textContent =
+          `${services.length} SERVICE${services.length === 1 ? '' : 'S'} · ${rpcTotal} RPC${rpcTotal === 1 ? '' : 'S'}`
+        if (initialized) pulseElement(svcBadge)
       }
 
       const msgName = firstMethod?.inputType || Object.keys(schema.messages || {})[0]
@@ -540,13 +655,15 @@ function initProtoLab() {
       const encoded = encodeProtoMessage(schema, msgName, sample)
       const decoded = decodeProtoMessage(schema, msgName, encoded)
 
-      payloadEl.textContent =
+      const payloadText =
         `// Service: ${firstSvc ? firstSvc.name : 'n/a'} · Method: ${firstMethod ? firstMethod.name : msgName}\n` +
         JSON.stringify(sample, null, 2)
+      payloadEl.innerHTML = highlightCodeHtml(payloadText)
 
       if (byteBadge) byteBadge.textContent = `${encoded.length} WIRE BYTES`
-      hexEl.textContent =
+      const wireText =
         `HEX (${encoded.length}B):\n${bytesToHex(encoded)}\n\nDECODED ROUND-TRIP:\n${JSON.stringify(decoded, null, 2)}`
+      hexEl.innerHTML = highlightCodeHtml(wireText)
     } catch (err) {
       payloadEl.textContent = `Proto parse error: ${err instanceof Error ? err.message : String(err)}`
       hexEl.textContent = ''
@@ -563,6 +680,7 @@ function initProtoLab() {
     })
   }
   updateProto()
+  initialized = true
 }
 
 /* =========================================================================
@@ -601,12 +719,20 @@ function decodeBase64Url(segment) {
   return new TextDecoder().decode(bytes)
 }
 
+function formatUtcEpoch(sec) {
+  if (typeof sec !== 'number' || !Number.isFinite(sec)) return null
+  const d = new Date(sec * 1000)
+  return Number.isNaN(d.getTime()) ? null : d.toISOString().replace('T', ' ').slice(0, 19) + ' UTC'
+}
+
 function initInspectLab() {
   const listEl = document.getElementById('json-path-list')
   const copiedEl = document.getElementById('json-capture-copied')
   const jwtInput = document.getElementById('jwt-input')
   const jwtView = document.getElementById('jwt-anatomy-view')
   const jwtBadge = document.getElementById('jwt-exp-badge')
+  const jwtRibbon = document.getElementById('jwt-ribbon')
+  const jwtClaimsMeta = document.getElementById('jwt-claims-meta')
 
   if (listEl) {
     const leaves = extractJsonPaths(SAMPLE_RESPONSE_JSON, 30)
@@ -622,10 +748,17 @@ function initInspectLab() {
       valSpan.className = 'json-leaf-val'
       valSpan.textContent = leaf.displayValue ?? String(leaf.value ?? '')
       btn.append(pathSpan, valSpan)
+      let copyTimer = null
       btn.addEventListener('click', () => {
         const varName = suggestVarName(leaf.path)
         const rule = `# @set ${varName} = ${leaf.path}`
         copyText(rule, rule)
+        btn.classList.add('is-copied')
+        if (copyTimer) clearTimeout(copyTimer)
+        copyTimer = setTimeout(() => {
+          btn.classList.remove('is-copied')
+          copyTimer = null
+        }, 900)
         if (copiedEl) copiedEl.textContent = `COPIED ${varName}`
       })
       listEl.appendChild(btn)
@@ -635,6 +768,8 @@ function initInspectLab() {
   function renderJwtError(msg) {
     if (!jwtView) return
     if (jwtBadge) jwtBadge.textContent = 'INVALID TOKEN'
+    if (jwtRibbon) jwtRibbon.innerHTML = ''
+    if (jwtClaimsMeta) jwtClaimsMeta.innerHTML = ''
     jwtView.textContent = ''
     const card = document.createElement('div')
     card.className = 'jwt-card jwt-card--sig'
@@ -662,8 +797,39 @@ function initInspectLab() {
       if (jwtBadge) {
         jwtBadge.textContent = `${hdr.alg || 'JWT'} · KID ${hdr.kid || 'NONE'}`
       }
-      jwtView.textContent = ''
+      if (jwtRibbon) {
+        jwtRibbon.innerHTML = ''
+        const segs = [
+          ['hdr', parts[0].length],
+          ['pay', parts[1].length],
+          ['sig', parts[2].length]
+        ]
+        for (const [kind, len] of segs) {
+          const bar = document.createElement('span')
+          bar.className = `jwt-ribbon-seg jwt-ribbon-seg--${kind}`
+          bar.style.flexGrow = String(Math.max(12, len))
+          jwtRibbon.appendChild(bar)
+        }
+      }
+      if (jwtClaimsMeta) {
+        jwtClaimsMeta.innerHTML = ''
+        const iatText = formatUtcEpoch(pay.iat)
+        const expText = formatUtcEpoch(pay.exp)
+        const tags = []
+        if (iatText) tags.push(`IAT ${iatText}`)
+        if (expText) tags.push(`EXP ${expText}`)
+        if (typeof pay.iat === 'number' && typeof pay.exp === 'number' && pay.exp > pay.iat) {
+          tags.push(`TTL ${Math.round((pay.exp - pay.iat) / 60)} MIN`)
+        }
+        for (const t of tags) {
+          const span = document.createElement('span')
+          span.className = 'jwt-claim-tag'
+          span.textContent = t
+          jwtClaimsMeta.appendChild(span)
+        }
+      }
 
+      jwtView.textContent = ''
       const makeCard = (title, cls, content, extraCls = '') => {
         const card = document.createElement('div')
         card.className = `jwt-card ${extraCls}`
@@ -706,6 +872,8 @@ const CHANNEL_SPECS = {
       '7 importers (Postman, Insomnia, Bruno, Hoppscotch, OpenAPI, cURL, HAR) · 3 exporters (OpenAPI, Postman, HAR)',
       'Streaming responses + DNS/TCP/TLS/TTFB timing bars'
     ],
+    capTitle: '9 ZERO-DEP AUTH FLOWS IN OS KEYRING',
+    caps: ['Bearer', 'API Key', 'Basic', 'OAuth2 / PKCE', 'OAuth 1.0a', 'AWS SigV4', 'HTTP Digest', 'JWT Signer', 'mTLS'],
     file: 'orders.http',
     pill: 'DEMO · TLS 1.3 · 18 MS',
     code: [
@@ -729,6 +897,8 @@ const CHANNEL_SPECS = {
       'graphql-ws subscription frame stream viewer',
       'Shared environments & OS Keyring auth headers'
     ],
+    capTitle: 'GRAPHQL WORKBENCH CAPABILITIES',
+    caps: ['Schema Introspection', 'Field Explorer', 'Typed Variables', 'graphql-ws Subs', 'Response Diff', '.graphql in Git'],
     file: 'orders.graphql',
     pill: 'DEMO · 200 OK · 24 MS',
     code: [
@@ -751,6 +921,8 @@ const CHANNEL_SPECS = {
       'Unary, server-streaming, client-streaming, and bidi calls',
       'Live server reflection + FileDescriptorProto decoder'
     ],
+    capTitle: 'PURE-TS GRPC WIRE ENGINE',
+    caps: ['HTTP/2 Framing', 'Server Reflection', 'Unary & Bidi Streams', 'Metadata Headers', 'Sample Payload Gen', '0 External Binaries'],
     file: 'orders.proto',
     pill: 'DEMO · 0 OK · 9 MS',
     code: [
@@ -772,6 +944,8 @@ const CHANNEL_SPECS = {
       'Interactive tools, resources, and prompts inspection',
       'Zero external MCP CLI dependencies'
     ],
+    capTitle: 'MCP PROTOCOL SURFACE',
+    caps: ['Streamable HTTP', 'JSON-RPC 2.0', 'tools/list & call', 'resources/read', 'prompts/get', 'Session Headers'],
     file: 'mcp-tools.json',
     pill: 'DEMO · JSON-RPC 2.0 · 31 MS',
     code: [
@@ -795,6 +969,8 @@ const CHANNEL_SPECS = {
       'SSE event-type filtering + automatic token reassembly',
       'Zero-flicker streaming inspector inside Orca'
     ],
+    capTitle: 'REAL-TIME STREAM INSPECTOR',
+    caps: ['WebSocket Frames', 'Server-Sent Events', 'NDJSON', 'LLM Token Reassembly', 'Frame Search', 'Timestamps'],
     file: 'events.sse',
     pill: 'DEMO · 101 LIVE · 42 FRAMES',
     code: [
@@ -815,6 +991,8 @@ const CHANNEL_SPECS = {
       'Export captured calls directly to secret-scrubbed .http files',
       'Built-in 1-click OpenAPI mock server & webhook catcher'
     ],
+    capTitle: 'LOCAL NETWORKING TOOLS',
+    caps: ['HTTP Recording Proxy', 'MITM-Free CONNECT', '0 Root CA Installs', 'Scrubbed .http Export', 'OpenAPI Mock', 'Webhook Catcher'],
     file: 'proxy-capture.http',
     pill: 'DEMO · 127.0.0.1:8899',
     code: [
@@ -867,8 +1045,10 @@ function initProtocolsAndDag() {
   const fileEl = document.getElementById('channel-file-label')
   const pillEl = document.getElementById('channel-pill')
   const codeEl = document.getElementById('channel-code')
+  const capTitleEl = document.getElementById('channel-cap-title')
+  const capTagsEl = document.getElementById('channel-cap-tags')
 
-  function showChannel(key) {
+  function showChannel(key, animate = true) {
     const ch = CHANNEL_SPECS[key]
     if (!ch) return
     let activeTabId = ''
@@ -882,7 +1062,8 @@ function initProtocolsAndDag() {
     if (detailWrap && activeTabId) {
       detailWrap.setAttribute('aria-labelledby', activeTabId)
     }
-    withViewTransition(detailWrap, 'channel-detail-view', () => {
+
+    const applyContent = () => {
       if (nameEl) nameEl.textContent = ch.name
       if (sumEl) sumEl.textContent = ch.summary
       if (specsEl) {
@@ -895,22 +1076,47 @@ function initProtocolsAndDag() {
       }
       if (fileEl) fileEl.textContent = ch.file
       if (pillEl) pillEl.textContent = ch.pill
-      if (codeEl) codeEl.textContent = ch.code
-    })
+      if (codeEl) codeEl.innerHTML = highlightCodeHtml(ch.code)
+      if (capTitleEl) capTitleEl.textContent = ch.capTitle
+      if (capTagsEl) {
+        capTagsEl.textContent = ''
+        for (const tag of ch.caps) {
+          const span = document.createElement('span')
+          span.className = 'cap-tag'
+          span.textContent = tag
+          capTagsEl.appendChild(span)
+        }
+      }
+    }
+
+    if (animate) withViewTransition(detailWrap, 'channel-detail-view', applyContent)
+    else applyContent()
   }
 
-  btns.forEach((b) => b.addEventListener('click', () => showChannel(b.dataset.channel)))
-  showChannel('http')
+  btns.forEach((b) => b.addEventListener('click', () => showChannel(b.dataset.channel, true)))
+  showChannel('http', false)
 
   // Live Dependency Chain DAG powered by real buildRequestDependencyGraph + getUpstreamChainIndices
   const dagStage = document.getElementById('dag-stage')
   const wfEl = document.getElementById('waterfall-bars')
   const chainReadout = document.getElementById('dag-chain-readout')
+  const runDagBtn = document.getElementById('btn-run-dag')
   if (!dagStage || !wfEl) return
 
   const doc = parseHttpDocument(DAG_COLLECTION_HTTP)
   const nodes = buildRequestDependencyGraph(doc)
   let selectedIdx = nodes.length - 1
+  let runTimers = []
+  let firingIdx = -1
+  let pulsingConnIdx = -1
+
+  function clearRunTimers() {
+    for (const id of runTimers) clearTimeout(id)
+    runTimers = []
+    firingIdx = -1
+    pulsingConnIdx = -1
+    if (runDagBtn) runDagBtn.textContent = 'RUN CHAIN DEMO'
+  }
 
   function renderDag() {
     const chain = new Set(getUpstreamChainIndices(doc, selectedIdx))
@@ -925,6 +1131,7 @@ function initProtocolsAndDag() {
       btn.className = 'dag-node'
       if (idx === selectedIdx) btn.classList.add('is-selected')
       else if (chain.has(idx)) btn.classList.add('is-upstream')
+      if (idx === firingIdx) btn.classList.add('is-firing')
 
       const caps = (node.produces || []).map((c) => `@set ${c}`).join(' · ')
       const uses = (node.consumes || []).map((v) => `{{${v}}}`).join(', ')
@@ -948,6 +1155,7 @@ function initProtocolsAndDag() {
 
       btn.append(top, meta)
       btn.addEventListener('click', () => {
+        clearRunTimers()
         selectedIdx = idx
         renderDag()
       })
@@ -957,6 +1165,7 @@ function initProtocolsAndDag() {
         const conn = document.createElement('div')
         conn.className = 'dag-connector'
         if (chain.has(idx) && chain.has(idx + 1)) conn.classList.add('is-lit')
+        if (idx === pulsingConnIdx) conn.classList.add('is-pulsing')
         dagStage.appendChild(conn)
       }
     })
@@ -964,15 +1173,15 @@ function initProtocolsAndDag() {
     const activeIndices = Array.from(chain).sort((a, b) => a - b)
     const totalMs = activeIndices.reduce((acc, i) => acc + (DAG_TIMINGS[i]?.ms || 18), 0)
     if (chainReadout) {
-      chainReadout.textContent = `DEMO · ${activeIndices.length} STEP${activeIndices.length === 1 ? '' : 'S'} IN CHAIN · ${totalMs} MS TOTAL`
+      chainReadout.textContent = `DEMO · ${activeIndices.length} STEP${activeIndices.length === 1 ? '' : 'S'} · ${totalMs} MS`
     }
 
     const focusTiming = DAG_TIMINGS[selectedIdx] || DAG_TIMINGS[0]
     wfEl.innerHTML = ''
     let offset = 0
+    let phaseIdx = 0
     for (const [label, val] of Object.entries(focusTiming.phases)) {
       const pctLeft = (offset / focusTiming.ms) * 100
-      const pctWidth = Math.max(4, (val / focusTiming.ms) * 100)
       offset += val
 
       const row = document.createElement('div')
@@ -981,16 +1190,62 @@ function initProtocolsAndDag() {
       lbl.textContent = label
       const track = document.createElement('div')
       track.className = 'wf-track'
-      const fill = document.createElement('span')
-      fill.className = 'wf-fill'
-      fill.style.left = `${pctLeft.toFixed(1)}%`
-      fill.style.width = `${pctWidth.toFixed(1)}%`
-      track.appendChild(fill)
+
       const valSpan = document.createElement('span')
-      valSpan.textContent = `${val} ms`
+      if (val === 0) {
+        const tick = document.createElement('span')
+        tick.className = 'wf-zero-tick'
+        tick.style.left = `${pctLeft.toFixed(1)}%`
+        track.appendChild(tick)
+        valSpan.className = 'wf-val wf-val--reused'
+        valSpan.textContent = 'reused'
+      } else {
+        const pctWidth = Math.max(4, (val / focusTiming.ms) * 100)
+        const fill = document.createElement('span')
+        fill.className = 'wf-fill'
+        fill.style.left = `${pctLeft.toFixed(1)}%`
+        fill.style.width = `${pctWidth.toFixed(1)}%`
+        fill.style.setProperty('--wf-delay', `${phaseIdx * 45}ms`)
+        track.appendChild(fill)
+        valSpan.className = 'wf-val'
+        valSpan.textContent = `${val} ms`
+      }
+      phaseIdx++
+
       row.append(lbl, track, valSpan)
       wfEl.appendChild(row)
     }
+  }
+
+  if (runDagBtn) {
+    runDagBtn.addEventListener('click', () => {
+      clearRunTimers()
+      if (prefersReducedMotion()) {
+        selectedIdx = nodes.length - 1
+        renderDag()
+        showToast('Chain trace complete: 3 steps · 58 ms')
+        return
+      }
+      runDagBtn.textContent = 'TRACING...'
+      nodes.forEach((_, step) => {
+        const t = setTimeout(() => {
+          selectedIdx = step
+          firingIdx = step
+          pulsingConnIdx = step < nodes.length - 1 ? step : -1
+          renderDag()
+        }, step * 440)
+        runTimers.push(t)
+      })
+      const finishT = setTimeout(() => {
+        firingIdx = -1
+        pulsingConnIdx = -1
+        selectedIdx = nodes.length - 1
+        renderDag()
+        runDagBtn.textContent = 'RUN CHAIN DEMO'
+        if (chainReadout) pulseElement(chainReadout)
+      }, nodes.length * 440 + 280)
+      runTimers.push(finishT)
+    })
   }
 
   renderDag()
@@ -1015,6 +1270,7 @@ function initSecurityLab() {
   let activeGoal = 'debug'
   let activeEnv = 'dev'
   let latestBrief = ''
+  let initialized = false
 
   function extractSensitiveTokens(authVal, keyVal, urlVal, bodyVal) {
     const tokens = new Set()
@@ -1108,7 +1364,7 @@ function initSecurityLab() {
       'Focus on safe retry idempotency and verify zero secret exposure in logs.',
       explicitSecrets
     )
-    outEl.textContent = latestBrief
+    outEl.innerHTML = highlightCodeHtml(latestBrief, 'brief')
 
     let leaked = 0
     for (const token of auditedTokens) {
@@ -1119,6 +1375,7 @@ function initSecurityLab() {
       const redactedPreview = redactTextSecrets(authVal, explicitSecrets)
       auditEl.textContent = `${scrubbed} SECRET${scrubbed === 1 ? '' : 'S'} SCRUBBED · ${leaked} LEAKED`
       auditEl.title = `Authorization -> ${redactedPreview}`
+      if (initialized) pulseElement(auditEl)
     }
   }
 
@@ -1147,64 +1404,169 @@ function initSecurityLab() {
     copyBtn.addEventListener('click', () => copyText(latestBrief, 'redacted AI agent brief'))
   }
   updateBrief()
+  initialized = true
 }
 
 /* =========================================================================
-   9. SECTION 5: SCREENSHOT GALLERY FILTER & <dialog closedby="any"> LIGHTBOX
+   9. SECTION 5: SCREENSHOT GALLERY FILTER & INSTANT WEBP <dialog> LIGHTBOX
    ========================================================================= */
 function initGalleryAndLightbox() {
   const filterBtns = document.querySelectorAll('[data-shot-filter]')
-  const frames = document.querySelectorAll('.shot-frame')
+  const frames = Array.from(document.querySelectorAll('.shot-frame'))
   const gallery = document.getElementById('screenshot-gallery')
   const dialog = document.getElementById('shot-lightbox')
   const dialogImg = document.getElementById('lightbox-img')
   const dialogCap = document.getElementById('lightbox-caption')
+  const counterEl = document.getElementById('lightbox-counter')
+  const prevBtn = document.getElementById('btn-lightbox-prev')
+  const nextBtn = document.getElementById('btn-lightbox-next')
+  const pairBtn = document.getElementById('btn-lightbox-pair')
   const closeBtn = document.getElementById('btn-close-lightbox')
+
+  let currentIdx = 0
+
+  function visibleIndices() {
+    const vis = frames
+      .map((f, i) => (!f.hasAttribute('hidden') ? i : -1))
+      .filter((i) => i >= 0)
+    return vis.length ? vis : frames.map((_, i) => i)
+  }
+
+  function showSlide(index) {
+    const frame = frames[index]
+    if (!frame || !dialogImg || !dialogCap) return
+    currentIdx = index
+    const trigger = frame.querySelector('.shot-trigger')
+    const thumbImg = frame.querySelector('img')
+    const preferredSrc =
+      (thumbImg && thumbImg.currentSrc) ||
+      trigger?.dataset.fullWebp ||
+      trigger?.dataset.fullSrc ||
+      ''
+    const fallbackSrc = trigger?.dataset.fullSrc || ''
+
+    dialogImg.onerror = () => {
+      dialogImg.onerror = null
+      if (fallbackSrc && dialogImg.getAttribute('src') !== fallbackSrc) {
+        dialogImg.src = fallbackSrc
+      }
+    }
+    dialogImg.src = preferredSrc
+    dialogImg.alt = trigger?.dataset.caption || ''
+    dialogCap.textContent = trigger?.dataset.caption || ''
+
+    if (counterEl) {
+      counterEl.textContent = `${index + 1} / ${frames.length}`
+    }
+
+    if (pairBtn) {
+      const pairRaw = frame.dataset.pairIndex
+      if (pairRaw !== undefined && frames[Number(pairRaw)]) {
+        const pairMode = frames[Number(pairRaw)].dataset.shotMode
+        pairBtn.hidden = false
+        pairBtn.textContent = pairMode === 'light' ? 'VIEW LIGHT' : 'VIEW DARK'
+        pairBtn.dataset.targetIndex = pairRaw
+      } else {
+        pairBtn.hidden = true
+      }
+    }
+  }
+
+  function stepSlide(delta) {
+    const vis = visibleIndices()
+    const pos = vis.indexOf(currentIdx)
+    const nextPos = pos >= 0 ? (pos + delta + vis.length) % vis.length : 0
+    showSlide(vis[nextPos])
+  }
+
+  let activeGalleryTransition = null
 
   filterBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       const filter = btn.dataset.shotFilter
       filterBtns.forEach((b) => b.classList.toggle('is-active', b === btn))
-      withViewTransition(gallery, 'shot-gallery-grid', () => {
+      const applyFilter = () => {
         frames.forEach((frame) => {
           const match = filter === 'all' || frame.dataset.shotMode === filter
           if (match) frame.removeAttribute('hidden')
           else frame.setAttribute('hidden', '')
         })
-      })
+      }
+      if (!prefersReducedMotion() && typeof document.startViewTransition === 'function' && gallery) {
+        frames.forEach((frame, i) => {
+          frame.style.viewTransitionName = `shot-card-${i}`
+        })
+        try {
+          const vt = document.startViewTransition(applyFilter)
+          activeGalleryTransition = vt
+          vt.updateCallbackDone?.catch(() => {})
+          vt.ready?.catch(() => {})
+          vt.finished?.catch(() => {}).finally(() => {
+            if (activeGalleryTransition === vt) {
+              frames.forEach((frame) => {
+                frame.style.viewTransitionName = ''
+              })
+            }
+          })
+        } catch {
+          frames.forEach((frame) => {
+            frame.style.viewTransitionName = ''
+          })
+          applyFilter()
+        }
+      } else {
+        applyFilter()
+      }
     })
   })
 
-  document.querySelectorAll('.shot-trigger').forEach((trigger) => {
+  frames.forEach((frame, idx) => {
+    const trigger = frame.querySelector('.shot-trigger')
+    if (!trigger) return
     trigger.addEventListener('click', () => {
-      if (!dialog || !dialogImg || !dialogCap) return
-      dialogImg.src = trigger.dataset.fullSrc || ''
-      dialogImg.alt = trigger.dataset.caption || ''
-      dialogCap.textContent = trigger.dataset.caption || ''
+      if (!dialog) return
+      showSlide(idx)
       dialog.showModal()
     })
   })
 
-  if (closeBtn && dialog) {
-    closeBtn.addEventListener('click', () => dialog.close())
-  }
+  prevBtn?.addEventListener('click', () => stepSlide(-1))
+  nextBtn?.addEventListener('click', () => stepSlide(1))
+  pairBtn?.addEventListener('click', () => {
+    const target = Number(pairBtn.dataset.targetIndex)
+    if (Number.isInteger(target) && frames[target]) showSlide(target)
+  })
+  closeBtn?.addEventListener('click', () => dialog?.close())
+
   if (dialog) {
-    dialog.addEventListener('close', () => {
-      if (dialogImg) dialogImg.removeAttribute('src')
+    dialog.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        stepSlide(-1)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        stepSlide(1)
+      }
     })
-    // Fallback backdrop click close for browsers without closedby="any"
     dialog.addEventListener('click', (e) => {
-      if (e.target === dialog) dialog.close()
+      if (e.target !== dialog || (e.clientX === 0 && e.clientY === 0)) return
+      const rect = dialog.getBoundingClientRect()
+      const outside =
+        e.clientX < rect.left ||
+        e.clientX > rect.right ||
+        e.clientY < rect.top ||
+        e.clientY > rect.bottom
+      if (outside) dialog.close()
     })
   }
 }
 
 /* =========================================================================
-   10. DAYLIGHT SCHEMATIC THEME TOGGLE (CROSS-TAB SYNCED)
+   10. E2E DARK <-> DAYLIGHT THEME TOGGLE (CIRCULAR VIEW TRANSITION + SYNC)
    ========================================================================= */
 function initThemeToggle() {
-  const btn = document.getElementById('btn-theme-toggle')
-  if (!btn) return
+  const btns = Array.from(document.querySelectorAll('.js-theme-toggle'))
+  if (!btns.length) return
   const meta = document.querySelector('meta[name="color-scheme"]')
 
   function applyTheme(theme) {
@@ -1212,26 +1574,76 @@ function initThemeToggle() {
     if (isDaylight) {
       document.documentElement.dataset.theme = 'daylight'
       if (meta) meta.setAttribute('content', 'light')
-      btn.textContent = 'BLACKENED STEEL'
-      btn.setAttribute('aria-pressed', 'true')
     } else {
       delete document.documentElement.dataset.theme
       if (meta) meta.setAttribute('content', 'dark')
-      btn.textContent = 'DAYLIGHT SCHEMATIC'
-      btn.setAttribute('aria-pressed', 'false')
+    }
+
+    btns.forEach((btn) => {
+      const isCompact = btn.closest('.sticky-telemetry-bar') !== null
+      btn.textContent = isDaylight
+        ? (isCompact ? 'DARK' : 'BLACKENED STEEL')
+        : (isCompact ? 'DAYLIGHT' : 'DAYLIGHT THEME')
+      btn.setAttribute('aria-pressed', isDaylight ? 'true' : 'false')
+    })
+
+    if (typeof window.__redrawHeroScope === 'function') {
+      window.__redrawHeroScope()
     }
   }
 
   applyTheme(document.documentElement.dataset.theme === 'daylight' ? 'daylight' : 'dark')
 
-  btn.addEventListener('click', () => {
-    const next = document.documentElement.dataset.theme === 'daylight' ? 'dark' : 'daylight'
-    applyTheme(next)
-    try {
-      localStorage.setItem('api-studio-theme', next)
-    } catch {
-      // ignore private storage restrictions
+  let activeThemeTransition = null
+
+  function switchTheme(next, originBtn) {
+    const commit = () => {
+      applyTheme(next)
+      try {
+        localStorage.setItem('api-studio-theme', next)
+      } catch {
+        // ignore private storage restrictions
+      }
     }
+
+    if (prefersReducedMotion() || typeof document.startViewTransition !== 'function' || !originBtn) {
+      commit()
+      return
+    }
+
+    const rect = originBtn.getBoundingClientRect()
+    const x = rect.left + rect.width / 2
+    const y = rect.top + rect.height / 2
+    const maxR = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y)
+    )
+    document.documentElement.style.setProperty('--theme-x', `${Math.round(x)}px`)
+    document.documentElement.style.setProperty('--theme-y', `${Math.round(y)}px`)
+    document.documentElement.style.setProperty('--theme-r', `${Math.ceil(maxR)}px`)
+    document.documentElement.classList.add('is-theme-transitioning')
+
+    try {
+      const vt = document.startViewTransition(commit)
+      activeThemeTransition = vt
+      vt.updateCallbackDone?.catch(() => {})
+      vt.ready?.catch(() => {})
+      vt.finished?.catch(() => {}).finally(() => {
+        if (activeThemeTransition === vt) {
+          document.documentElement.classList.remove('is-theme-transitioning')
+        }
+      })
+    } catch {
+      document.documentElement.classList.remove('is-theme-transitioning')
+      commit()
+    }
+  }
+
+  btns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'daylight' ? 'dark' : 'daylight'
+      switchTheme(next, btn)
+    })
   })
 
   window.addEventListener('storage', (e) => {
@@ -1245,6 +1657,7 @@ function initThemeToggle() {
    BOOT ALL INTERACTIVE STUDIOS
    ========================================================================= */
 initHeroControls()
+initStickyTelemetryBar()
 initLabTabs()
 initMergeLab()
 initCodegenLab()

@@ -194,6 +194,7 @@ const { StreamManager } = await import('../src/worker/stream-manager.ts')
 const { RecordingProxyServer } = await import('../src/worker/recording-proxy.ts')
 const { WebhookCatcherServer } = await import('../src/worker/webhook-server.ts')
 const { CookieJar } = await import('../src/worker/cookie-jar.ts')
+const docsHighlight = await import('../docs/highlight.js')
 
 addUnitCheck('parser+ci-export', () => {
   const parsed = httpParser.parseHttpDocument(`### Demo
@@ -256,6 +257,27 @@ addUnitCheck('proto-parser', () => {
   const pSchema = protoParser.parseProtoSchema(protoParser.SAMPLE_GRPC_PROTO)
   const pBytes = protoParser.encodeProtoMessage(pSchema, 'HelloRequest', { name: 'CI', count: 2, tags: ['ok'] })
   assert.deepEqual(protoParser.decodeProtoMessage(pSchema, 'HelloRequest', pBytes), { name: 'CI', count: 2, tags: ['ok'] })
+})
+
+addUnitCheck('docs-highlight-security-and-syntax', () => {
+  const xss = docsHighlight.highlightCodeHtml('<img src=x onerror="alert(1)"> "[REDACTED]"', 'code')
+  assert.ok(!xss.includes('<img') && xss.includes('&lt;img') && xss.includes('class="hl-redacted"'))
+
+  const brief = docsHighlight.highlightCodeHtml('## Request\nAuthorization: Bearer [REDACTED]\nurl?api_key=%5BREDACTED%5D\n<script>x</script>', 'brief')
+  assert.ok(!brief.includes('<script>') && brief.includes('class="hl-head"') && (brief.match(/hl-redacted/g) || []).length === 2)
+
+  // Bounded linear runtime on 10,000 repeated unclosed [REDACTED tokens (no O(n^2) ReDoS)
+  const evil = '[REDACTED '.repeat(10000)
+  const t0 = performance.now()
+  docsHighlight.highlightCodeHtml(evil, 'code')
+  docsHighlight.highlightCodeHtml(evil, 'brief')
+  assert.ok(performance.now() - t0 < 200, 'highlightCodeHtml must stay linear on repeated unclosed [REDACTED')
+
+  // Escaped quotes inside Go / Java generated snippets must stay one intact string span
+  const goLit = 'body := strings.NewReader("{\\"sku\\":\\"NX-18\\",\\"qty\\":2}")'
+  const hlGo = docsHighlight.highlightCodeHtml(goLit, 'code')
+  assert.equal((hlGo.match(/class="hl-str"/g) || []).length, 1)
+  assert.ok(hlGo.includes('\\&quot;sku\\&quot;'))
 })
 
 addUnitCheck('env-loader-security-and-scanners', async () => {
