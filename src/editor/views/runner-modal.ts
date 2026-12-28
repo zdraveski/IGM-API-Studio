@@ -218,7 +218,8 @@ function renderSummaryAndExportBar(opts: {
   metricsRow.className = 'row wrap'
   metricsRow.style.alignItems = 'center'
 
-  const skipped = Math.max(0, opts.report.total - stats.passed - stats.failed)
+  const planned = Math.max(opts.report.total, opts.report.plannedTotal ?? opts.report.total)
+  const skipped = opts.running ? 0 : Math.max(0, planned - stats.passed - stats.failed)
   metricsRow.append(createPassRateDonut(stats.passed, stats.failed, skipped))
 
   const addChip = (label: string, className: string) => {
@@ -231,6 +232,7 @@ function renderSummaryAndExportBar(opts: {
   addChip(`Total ${stats.total}`, 'm-HEAD')
   addChip(`Passed ${stats.passed}`, 'st-2xx')
   addChip(`Failed ${stats.failed}`, stats.failed > 0 ? 'st-5xx' : 'm-HEAD')
+  if (skipped > 0) addChip(`Skipped ${skipped}`, 'st-4xx')
   addChip(`P50 ${stats.p50Ms} ms`, 'm-PUT')
   addChip(`P95 ${stats.p95Ms} ms`, 'm-PATCH')
   if (opts.report.durationMs > 0) {
@@ -273,7 +275,7 @@ function buildRunResultRow(
   idx: number,
   hasRows: boolean,
   maxLatencyMs: number
-): HTMLTableRowElement {
+): { tr: HTMLTableRowElement; fillEl: HTMLElement | null; latencyMs: number } {
   const tr = document.createElement('tr')
   if (idx >= 40) tr.className = 'cv-row'
 
@@ -325,6 +327,7 @@ function buildRunResultRow(
   tdHttp.append(hBadge)
   tr.append(tdHttp)
 
+  const safeLat = Number.isFinite(item.latencyMs) && item.latencyMs > 0 ? item.latencyMs : 0
   const tdLat = document.createElement('td')
   tdLat.className = 'mono muted'
   const latWrap = document.createElement('span')
@@ -332,8 +335,10 @@ function buildRunResultRow(
   latWrap.style.gap = '6px'
   latWrap.style.alignItems = 'center'
   const latVal = document.createElement('span')
-  latVal.textContent = `${Math.round(item.latencyMs)} ms`
-  latWrap.append(latVal, createLatencySparkBar(item.latencyMs, maxLatencyMs))
+  latVal.textContent = `${Math.round(safeLat)} ms`
+  const spark = createLatencySparkBar(safeLat, maxLatencyMs)
+  const fillEl = spark.querySelector<HTMLElement>('.spark-bar-fill')
+  latWrap.append(latVal, spark)
   tdLat.append(latWrap)
   tr.append(tdLat)
 
@@ -360,7 +365,7 @@ function buildRunResultRow(
     tdDet.textContent = item.passed ? 'OK' : `HTTP ${item.status}`
   }
   tr.append(tdDet)
-  return tr
+  return { tr, fillEl, latencyMs: safeLat }
 }
 
 interface IncrementalResultsController {
@@ -379,6 +384,7 @@ function createIncrementalResultsController(
   let mountedHasRows = false
   let renderedCount = 0
   let currentMaxLatency = 1
+  let rowBars: Array<{ fillEl: HTMLElement | null; latencyMs: number }> = []
 
   const renderFull = (report: SuiteRunReport | null, running: boolean) => {
     host.textContent = ''
@@ -387,9 +393,13 @@ function createIncrementalResultsController(
     tbodyEl = null
     renderedCount = 0
     currentMaxLatency = 1
+    rowBars = []
     if (!report || report.items.length === 0) return
 
-    currentMaxLatency = Math.max(1, ...report.items.map((it) => it.latencyMs || 0))
+    currentMaxLatency = Math.max(
+      1,
+      ...report.items.map((it) => (Number.isFinite(it.latencyMs) && it.latencyMs > 0 ? it.latencyMs : 0))
+    )
 
     summarySlot = document.createElement('div')
     summarySlot.append(renderSummaryAndExportBar({ report, prefix, running }))
@@ -425,7 +435,9 @@ function createIncrementalResultsController(
     tbodyEl = document.createElement('tbody')
     const frag = document.createDocumentFragment()
     report.items.forEach((item, idx) => {
-      frag.append(buildRunResultRow(item, idx, mountedHasRows, currentMaxLatency))
+      const built = buildRunResultRow(item, idx, mountedHasRows, currentMaxLatency)
+      rowBars.push({ fillEl: built.fillEl, latencyMs: built.latencyMs })
+      frag.append(built.tr)
     })
     tbodyEl.append(frag)
     renderedCount = report.items.length
@@ -443,16 +455,26 @@ function createIncrementalResultsController(
       !capEl ||
       !tbodyEl.isConnected ||
       (itemHasRow && !mountedHasRows) ||
-      renderedCount !== report.items.length - 1 ||
-      (item.latencyMs || 0) > currentMaxLatency
+      renderedCount !== report.items.length - 1
     ) {
       renderFull(report, running)
       return
     }
+    const itemLat = Number.isFinite(item.latencyMs) && item.latencyMs > 0 ? item.latencyMs : 0
+    if (itemLat > currentMaxLatency) {
+      currentMaxLatency = itemLat
+      for (const entry of rowBars) {
+        if (!entry.fillEl) continue
+        const pct = Math.min(100, Math.max(6, (entry.latencyMs / currentMaxLatency) * 100))
+        entry.fillEl.style.inlineSize = `${pct.toFixed(1)}%`
+      }
+    }
     summarySlot.textContent = ''
     summarySlot.append(renderSummaryAndExportBar({ report, prefix, running }))
     capEl.textContent = `${caption} (${plural(report.items.length, 'result')})`
-    tbodyEl.append(buildRunResultRow(item, renderedCount, mountedHasRows, currentMaxLatency))
+    const built = buildRunResultRow(item, renderedCount, mountedHasRows, currentMaxLatency)
+    rowBars.push({ fillEl: built.fillEl, latencyMs: built.latencyMs })
+    tbodyEl.append(built.tr)
     renderedCount += 1
   }
 
@@ -491,6 +513,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
   const depGraph: RequestDependencyNode[] = buildRequestDependencyGraph(opts.doc)
   let chainRunningIdx: number | null = null
   let chainReport: SuiteRunReport | null = null
+  const chainStatusByIdx = new Map<number, 'pass' | 'fail'>()
 
   // Tab 3 state: Workspace Suite
   const selectedFilePaths = new Set<string>(
@@ -904,6 +927,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
         startedAt: startedIso,
         durationMs: 0,
         total: 0,
+        plannedTotal: rows.length * targetReqs.length,
         passed: 0,
         failed: 0,
         items
@@ -1029,15 +1053,9 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       return
     }
 
-    // Visual Dependency Chain SVG DAG above the per-request cards
-    const chainStatusByKey = new Map<string, 'pass' | 'fail'>()
-    if (chainReport) {
-      for (const it of chainReport.items) {
-        chainStatusByKey.set(`${it.method.toUpperCase()}::${it.requestName}`, it.passed ? 'pass' : 'fail')
-      }
-    }
+    // Visual Dependency Chain SVG DAG above the per-request cards (keyed by reqIdx)
     const dagNodes = depGraph.map((node) => {
-      const st = chainStatusByKey.get(`${node.method.toUpperCase()}::${node.name}`)
+      const st = chainStatusByIdx.get(node.index)
       return {
         id: node.id,
         index: node.index,
@@ -1092,11 +1110,13 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       const t0 = performance.now()
       const items: RunReportItem[] = []
 
+      chainStatusByIdx.clear()
       chainReport = {
         title,
         startedAt: startedIso,
         durationMs: 0,
         total: 0,
+        plannedTotal: chainIndices.length,
         passed: 0,
         failed: 0,
         items
@@ -1144,6 +1164,7 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
               }
             }
             items.push(item)
+            chainStatusByIdx.set(reqIdx, item.passed ? 'pass' : 'fail')
             if (item.passed) passedCnt += 1
             chainReport!.durationMs = Math.round(performance.now() - t0)
             chainReport!.total = items.length
@@ -1488,11 +1509,13 @@ export function openRunnerModal(opts: RunnerModalOptions): void {
       const startedIso = new Date().toISOString()
       const t0 = performance.now()
       const items: RunReportItem[] = []
+      const plannedTotal = chosenFiles.reduce((acc, f) => acc + f.requestCount, 0)
       workspaceReport = {
         title,
         startedAt: startedIso,
         durationMs: 0,
         total: 0,
+        plannedTotal,
         passed: 0,
         failed: 0,
         items

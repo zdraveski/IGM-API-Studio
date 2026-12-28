@@ -109,7 +109,12 @@ import {
   renderHttpStatusBadgeWithExplainer,
   renderTruncationNotice
 } from '../shared/ui-components'
-import { startHttpEditorSession } from './sync'
+import {
+  buildCaptureRuleFromJsonPath,
+  buildExpectRuleFromJsonLeaf,
+  buildGetRequestFromUrl,
+  startHttpEditorSession
+} from './sync'
 import { findUnresolvedVarsInDocument, openEnvMatrixDialog } from './views/env-matrix'
 import { openRunnerModal, type RunnerModalTab } from './views/runner-modal'
 import { renderScriptConsoleSection, renderScriptEditorSection } from './views/script-view'
@@ -234,6 +239,16 @@ function setBoundedResponse(
   }
 }
 
+function addBoundedJwtInspectorId(entryKey: string): void {
+  jwtInspectorOpenIds.delete(entryKey)
+  jwtInspectorOpenIds.add(entryKey)
+  while (jwtInspectorOpenIds.size > MAX_CACHED_RESPONSES) {
+    const oldest = jwtInspectorOpenIds.values().next().value
+    if (oldest === undefined) break
+    jwtInspectorOpenIds.delete(oldest)
+  }
+}
+
 function pruneStaleRequestState(): void {
   const liveIds = new Set(httpDoc.requests.map((r) => r.id))
   for (const map of [
@@ -248,6 +263,13 @@ function pruneStaleRequestState(): void {
     for (const id of map.keys()) {
       if (!liveIds.has(id)) map.delete(id)
     }
+  }
+  const liveEntryKeys = new Set<string>()
+  for (const [reqId, rec] of responseByReqId.entries()) {
+    liveEntryKeys.add(rec.entry.id || `${reqId}:${rec.response.timestamp}`)
+  }
+  for (const key of jwtInspectorOpenIds) {
+    if (!liveEntryKeys.has(key)) jwtInspectorOpenIds.delete(key)
   }
   pruneJwtDrafts(liveIds)
 }
@@ -285,6 +307,9 @@ let undoBtnEl: HTMLButtonElement | null = null
 let redoBtnEl: HTMLButtonElement | null = null
 let sendBtnEl: HTMLButtonElement | null = null
 let sendSplitMenuTriggerEl: HTMLButtonElement | null = null
+let sendSplitSendItemEl: HTMLButtonElement | null = null
+let sendSplitBenchItemEl: HTMLButtonElement | null = null
+let sendSplitRunAllItemEl: HTMLButtonElement | null = null
 let urlInputEl: HTMLInputElement | null = null
 let urlPreviewEl: HTMLDivElement | null = null
 let introspectBtnEl: HTMLButtonElement | null = null
@@ -731,7 +756,23 @@ function openEditorGuideModal(initialTab?: StudioGuideTab): void {
     ...(initialTab ? { initialTab } : {}),
     onInsertSnippet: (snippet, label) => insertGuideSnippetIntoActiveRequest(snippet, label),
     onJumpToView: (target) => {
-      if (target === 'matrix') openEditorEnvMatrix()
+      if (target === 'matrix') {
+        openEditorEnvMatrix()
+      } else if (target === 'http') {
+        urlInputEl?.focus()
+        urlInputEl?.select()
+      } else if (target === 'graphql') {
+        showToast(
+          'Open a .graphql file or switch to the API Studio sidebar panel for GraphQL Studio.',
+          'info'
+        )
+      } else if (target === 'grpc') {
+        showToast('Open the API Studio sidebar panel → Streams → gRPC Studio.', 'info')
+      } else if (target === 'mcp') {
+        showToast('Open the API Studio sidebar panel → Streams → MCP Studio.', 'info')
+      } else if (target === 'proxy') {
+        showToast('Open the API Studio sidebar panel → Servers → Recording Proxy.', 'info')
+      }
     }
   })
 }
@@ -1527,6 +1568,22 @@ function syncSendButton(): void {
     sendSplitMenuTriggerEl.className = isSendingActive ? 'danger' : 'primary'
     sendSplitMenuTriggerEl.disabled = runningAll
   }
+  if (sendSplitSendItemEl) {
+    sendSplitSendItemEl.disabled = runningAll || (sendingReqId !== null && !isSendingActive)
+    const lbl = sendSplitSendItemEl.querySelector('span')
+    if (lbl) {
+      lbl.textContent = isSendingActive
+        ? 'Cancel Request'
+        : `Send (${formatShortcut('Mod+Enter')})`
+    }
+  }
+  if (sendSplitBenchItemEl) {
+    sendSplitBenchItemEl.disabled = runningAll || benchmarkingReqId !== null
+  }
+  if (sendSplitRunAllItemEl) {
+    sendSplitRunAllItemEl.disabled =
+      runningAll || sendingReqId !== null || httpDoc.requests.length === 0
+  }
 }
 
 function normalizeDocAndSelection(prevReqId?: string): void {
@@ -1790,6 +1847,8 @@ async function sendCurrentRequest(): Promise<void> {
     activeSendAbort = null
     renderRail()
     syncSendButton()
+    syncEnvMatrixButton()
+    updateUrlPreview()
     renderResponsePane()
   }
 }
@@ -2464,6 +2523,8 @@ function renderRail(): void {
         delete nextDoc.defaultAuth
       }
       commitDoc(nextDoc, true, prevType !== nextType ? 0 : 450)
+      syncEnvMatrixButton()
+      updateUrlPreview()
       if (prevType !== nextType) {
         renderRail()
         if (reqTab === 'auth') renderRequestPane()
@@ -2573,6 +2634,7 @@ function renderTopBar(): void {
     { id: 'vertical', icon: 'splitVertical', label: 'Vertical split (top and bottom)' },
     { id: 'focus-res', icon: 'maximize', label: 'Focus response pane' }
   ]
+  const layoutBtns: Array<{ id: EditorLayoutMode; btn: HTMLButtonElement }> = []
   for (const choice of layoutChoices) {
     const lb = document.createElement('button')
     lb.type = 'button'
@@ -2584,8 +2646,11 @@ function renderTopBar(): void {
     lb.addEventListener('click', () => {
       if (layoutMode === choice.id) return
       applyLayoutMode(choice.id, true)
-      renderTopBar()
+      for (const item of layoutBtns) {
+        item.btn.setAttribute('aria-pressed', String(item.id === layoutMode))
+      }
     })
+    layoutBtns.push({ id: choice.id, btn: lb })
     layoutSeg.append(lb)
   }
 
@@ -2829,24 +2894,28 @@ function renderTopBar(): void {
   sendBtnEl = sendBtn
   sendBtn.addEventListener('click', () => void sendCurrentRequest())
 
+  const isSendingActiveNow = sendingReqId !== null && sendingReqId === activeRequest().id
   const sendMenu = createPopupMenu({
     triggerIcon: 'chevronDown',
     triggerAriaLabel: 'More send options',
     triggerTitle: 'Send, Benchmark 10×, Run All in File, or Copy as cURL',
-    triggerClass: 'primary',
+    triggerClass: isSendingActiveNow ? 'danger' : 'primary',
     disabled: runningAll,
     items: [
       {
-        label: `Send (${formatShortcut('Mod+Enter')})`,
+        label: isSendingActiveNow
+          ? 'Cancel Request'
+          : `Send (${formatShortcut('Mod+Enter')})`,
         icon: 'play',
-        disabled: runningAll,
+        disabled: runningAll || (sendingReqId !== null && !isSendingActiveNow),
         onSelect: () => void sendCurrentRequest()
       },
       {
         label: 'Benchmark 10×',
         icon: 'gauge',
-        disabled: runningAll,
+        disabled: runningAll || benchmarkingReqId !== null,
         onSelect: () => {
+          if (runningAll || benchmarkingReqId !== null) return
           benchCount = 10
           resTab = 'benchmark'
           narrowPane = 'response'
@@ -2858,7 +2927,7 @@ function renderTopBar(): void {
       {
         label: 'Run All in File',
         icon: 'layers',
-        disabled: httpDoc.requests.length === 0,
+        disabled: runningAll || sendingReqId !== null || httpDoc.requests.length === 0,
         onSelect: () => void runAllRequests()
       },
       { kind: 'separator' },
@@ -2874,6 +2943,10 @@ function renderTopBar(): void {
   })
   sendMenu.wrap.classList.add('send-split-menu')
   sendSplitMenuTriggerEl = sendMenu.trigger
+  const sendMenuButtons = Array.from(sendMenu.menu.querySelectorAll<HTMLButtonElement>('button'))
+  sendSplitSendItemEl = sendMenuButtons[0] || null
+  sendSplitBenchItemEl = sendMenuButtons[1] || null
+  sendSplitRunAllItemEl = sendMenuButtons[2] || null
   sendSplit.append(sendBtn, sendMenu.wrap)
 
   row2.append(methodSel, prodPill, protoBadge, urlInput, copyCurlBtn, sendSplit)
@@ -2955,7 +3028,6 @@ function renderRequestPane(): void {
   const locked = isReadOnly || runningAll
   const parsedQuery = parseQueryParams(req.url)
   const detectedPathParams = extractPathParams(req.url)
-  const hasScripts = Boolean(req.preScript?.trim() || req.postScript?.trim())
 
   const tabBtns = new Map<ReqTab, HTMLButtonElement>()
   const setReqTabButtonLabel = (btn: HTMLButtonElement, id: ReqTab, targetReq: HttpRequestBlock) => {
@@ -2984,7 +3056,6 @@ function renderRequestPane(): void {
     }
   }
   const tabIds: ReqTab[] = ['params', 'headers', 'auth', 'body', 'tests']
-  void hasScripts
 
   const tablist = document.createElement('div')
   tablist.className = 'tablist'
@@ -4354,6 +4425,7 @@ async function runBenchmarkForActiveRequest(countOverride?: number): Promise<voi
   const effectiveCount = countOverride ?? benchCount
   benchmarkingReqId = reqNow.id
   activeBenchAbort = new AbortController()
+  syncSendButton()
   renderResponsePane()
   try {
     const bRes = await orca.plugin.request(
@@ -4375,6 +4447,7 @@ async function runBenchmarkForActiveRequest(countOverride?: number): Promise<voi
   } finally {
     benchmarkingReqId = null
     activeBenchAbort = null
+    syncSendButton()
     renderResponsePane()
   }
 }
@@ -5332,7 +5405,7 @@ function renderResponsePane(): void {
         }
         toggleBtn.addEventListener('click', () => {
           const nextOpen = !jwtInspectorOpenIds.has(entryKey)
-          if (nextOpen) jwtInspectorOpenIds.add(entryKey)
+          if (nextOpen) addBoundedJwtInspectorId(entryKey)
           else jwtInspectorOpenIds.delete(entryKey)
           syncJwtCard(nextOpen)
         })
@@ -5463,80 +5536,57 @@ function renderResponsePane(): void {
       content.append(tools)
 
       if (effectiveMode === 'tree' && formattedJson.isJson) {
-        content.append(
-          renderInteractiveJsonTree(formattedJson.formatted, {
-            onAddCapture: (jsonPath, suggestedVar) => {
-              if (isReadOnly || runningAll) {
-                showToast('Document is read-only or currently running.', 'warn')
-                return
-              }
-              const capRaw = `${suggestedVar} = ${jsonPath}`
-              updateActiveRequest((item) => ({
-                ...item,
-                captures: [
-                  ...(item.captures || []),
-                  { raw: capRaw, varName: suggestedVar, jsonPath }
-                ]
-              }))
-              reqTab = 'tests'
-              renderRequestPane()
-              showToast(`Added # @set ${capRaw}`, 'ok')
-            },
-            onAddAssert: (jsonPath, sampleValue) => {
-              if (isReadOnly || runningAll) {
-                showToast('Document is read-only or currently running.', 'warn')
-                return
-              }
-              let ruleRaw: string
-              if (
-                sampleValue === null ||
-                sampleValue === undefined ||
-                typeof sampleValue === 'object'
-              ) {
-                ruleRaw = `json ${jsonPath} exists`
-              } else if (typeof sampleValue === 'string') {
-                const lit =
-                  sampleValue === '' || /\s/.test(sampleValue)
-                    ? JSON.stringify(sampleValue)
-                    : sampleValue
-                ruleRaw = `json ${jsonPath} == ${lit}`
-              } else {
-                ruleRaw = `json ${jsonPath} == ${String(sampleValue)}`
-              }
-              updateActiveRequest((item) => ({
-                ...item,
-                expects: [...item.expects, parseExpectRule(ruleRaw)]
-              }))
-              reqTab = 'tests'
-              renderRequestPane()
-              showToast(`Added # @expect ${ruleRaw}`, 'ok')
-            },
-            onOpenUrl: (url) => {
-              if (isReadOnly || runningAll) {
-                void copyText(url).then(() => showToast('URL copied to clipboard', 'ok'))
-                return
-              }
-              let reqName = url
-              try {
-                const parsed = new URL(url)
-                reqName = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : parsed.host
-              } catch {
-                // keep raw url as name
-              }
-              const created: HttpRequestBlock = {
-                ...createEmptyRequest(httpDoc.requests.length + 1),
-                name: reqName.slice(0, 48),
-                method: 'GET',
-                url
-              }
-              commitDoc({ ...httpDoc, requests: [...httpDoc.requests, created] })
-              selectedReqIdx = httpDoc.requests.length - 1
-              pickedJsonLeaf = null
-              render()
-              showToast(`Created GET request for ${url}`, 'ok')
+        const treeEl = renderInteractiveJsonTree(formattedJson.formatted, {
+          onAddCapture: (jsonPath, suggestedVar) => {
+            if (isReadOnly || runningAll) {
+              showToast('Document is read-only or currently running.', 'warn')
+              return
             }
-          })
-        )
+            const cap = buildCaptureRuleFromJsonPath(jsonPath, suggestedVar)
+            if (!cap) return
+            updateActiveRequest((item) => ({
+              ...item,
+              captures: [...(item.captures || []), cap]
+            }))
+            reqTab = 'tests'
+            renderRequestPane()
+            showToast(`Added # @set ${cap.raw}`, 'ok')
+          },
+          onAddAssert: (jsonPath, sampleValue) => {
+            if (isReadOnly || runningAll) {
+              showToast('Document is read-only or currently running.', 'warn')
+              return
+            }
+            const rule = buildExpectRuleFromJsonLeaf(jsonPath, sampleValue)
+            if (!rule) return
+            updateActiveRequest((item) => ({
+              ...item,
+              expects: [...item.expects, rule]
+            }))
+            reqTab = 'tests'
+            renderRequestPane()
+            showToast(`Added # @expect ${rule.raw}`, 'ok')
+          },
+          onOpenUrl: (url) => {
+            if (isReadOnly || runningAll) {
+              void copyText(url).then(() => showToast('URL copied to clipboard', 'ok'))
+              return
+            }
+            const created = buildGetRequestFromUrl(url, httpDoc.requests.length + 1)
+            if (!created) {
+              showToast('Blocked invalid or unsafe URL from response.', 'warn')
+              return
+            }
+            cancelPendingAuthForReq(activeRequest().id)
+            commitDoc({ ...httpDoc, requests: [...httpDoc.requests, created] })
+            selectedReqIdx = httpDoc.requests.length - 1
+            pickedJsonLeaf = null
+            render()
+            showToast(`Created GET request for ${created.url}`, 'ok')
+          }
+        })
+        resSearchInputEl = treeEl.querySelector<HTMLInputElement>('input[type="search"]')
+        content.append(treeEl)
       } else if (effectiveMode === 'preview' && isHtmlOrSvg) {
         content.append(renderSandboxedHtmlPreview(r.body, r.contentType))
       } else if (effectiveMode === 'table' && parsedTable) {
@@ -5675,17 +5725,15 @@ function renderResponsePane(): void {
           assertEqBtn.textContent = '+ Assert =='
           assertEqBtn.disabled = isReadOnly || runningAll
           assertEqBtn.addEventListener('click', () => {
-            const valLiteral = /\s/.test(leaf.displayValue)
-              ? JSON.stringify(leaf.displayValue)
-              : leaf.displayValue
-            const ruleRaw = `json ${leaf.path} == ${valLiteral}`
+            const rule = buildExpectRuleFromJsonLeaf(leaf.path, leaf.value)
+            if (!rule) return
             updateActiveRequest((item) => ({
               ...item,
-              expects: [...item.expects, parseExpectRule(ruleRaw)]
+              expects: [...item.expects, rule]
             }))
             reqTab = 'tests'
             renderRequestPane()
-            showToast(`Added # @expect ${ruleRaw}`, 'ok')
+            showToast(`Added # @expect ${rule.raw}`, 'ok')
           })
 
           const assertExBtn = document.createElement('button')
@@ -5694,14 +5742,15 @@ function renderResponsePane(): void {
           assertExBtn.textContent = '+ Exists'
           assertExBtn.disabled = isReadOnly || runningAll
           assertExBtn.addEventListener('click', () => {
-            const ruleRaw = `json ${leaf.path} exists`
+            const rule = buildExpectRuleFromJsonLeaf(leaf.path, null)
+            if (!rule) return
             updateActiveRequest((item) => ({
               ...item,
-              expects: [...item.expects, parseExpectRule(ruleRaw)]
+              expects: [...item.expects, rule]
             }))
             reqTab = 'tests'
             renderRequestPane()
-            showToast(`Added # @expect ${ruleRaw}`, 'ok')
+            showToast(`Added # @expect ${rule.raw}`, 'ok')
           })
 
           const capBtn = document.createElement('button')
@@ -5710,17 +5759,15 @@ function renderResponsePane(): void {
           capBtn.textContent = `+ Capture {{${leaf.suggestedVar}}}`
           capBtn.disabled = isReadOnly || runningAll
           capBtn.addEventListener('click', () => {
-            const capRaw = `${leaf.suggestedVar} = ${leaf.path}`
+            const cap = buildCaptureRuleFromJsonPath(leaf.path, leaf.suggestedVar)
+            if (!cap) return
             updateActiveRequest((item) => ({
               ...item,
-              captures: [
-                ...(item.captures || []),
-                { raw: capRaw, varName: leaf.suggestedVar, jsonPath: leaf.path }
-              ]
+              captures: [...(item.captures || []), cap]
             }))
             reqTab = 'tests'
             renderRequestPane()
-            showToast(`Added # @set ${capRaw}`, 'ok')
+            showToast(`Added # @set ${cap.raw}`, 'ok')
           })
 
           const cpBtn = document.createElement('button')
@@ -5796,7 +5843,11 @@ function renderResponsePane(): void {
         .map(([k, v]) => `${k}: ${v}`)
         .join('\n') || '(no headers)'
     content.append(pre)
-    const sentWireEl = renderSentWireSection(r, activeRequest())
+    const activeReq = activeRequest()
+    const sentWireEl = renderSentWireSection(r, {
+      headers: activeReq.headers,
+      auth: resolveEffectiveAuth(activeReq.auth, httpDoc.defaultAuth)
+    })
     if (sentWireEl) content.append(sentWireEl)
   } else if (resTab === 'timing') {
     content.append(renderTimingTab(r))
@@ -5932,11 +5983,20 @@ window.addEventListener('keydown', (e) => {
     else editorCommandPalette.open()
     return
   }
-  if (curlDialog.open || codeDialog.open || document.querySelector('dialog[open]')) return
-  if (mod && (e.key === '?' || (e.shiftKey && e.key === '/'))) {
+  if (mod && !e.altKey && (e.key === '?' || (e.shiftKey && e.key === '/'))) {
+    const openGuide = document.querySelector<HTMLDialogElement>('dialog.guide-dialog[open]')
+    if (openGuide) {
+      e.preventDefault()
+      openGuide.close('toggle')
+      return
+    }
+    if (curlDialog.open || codeDialog.open || document.querySelector('dialog[open]')) return
     e.preventDefault()
     openEditorGuideModal()
-  } else if (mod && e.key === 'Enter') {
+    return
+  }
+  if (curlDialog.open || codeDialog.open || document.querySelector('dialog[open]')) return
+  if (mod && e.key === 'Enter') {
     e.preventDefault()
     void sendCurrentRequest()
   } else if (mod && e.key.toLowerCase() === 'l') {

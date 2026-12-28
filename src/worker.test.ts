@@ -61,6 +61,11 @@ import {
   SAMPLE_GRPC_PROTO,
   WELL_KNOWN_PROTO_SOURCES
 } from './shared/proto-parser'
+import {
+  buildCaptureRuleFromJsonPath,
+  buildExpectRuleFromJsonLeaf,
+  buildGetRequestFromUrl
+} from './editor/sync'
 import { findUnresolvedVarsInDocument } from './editor/views/env-matrix'
 import { computeRunSummaryStats } from './editor/views/runner-modal'
 import { buildGraphqlOperationSnippet } from './graphql-editor/views/schema-explorer'
@@ -121,6 +126,7 @@ import { executeGrpcUnaryCall, GrpcStreamManager, reflectGrpcServer } from './wo
 import { loadWorkspaceProto } from './worker/proto-loader'
 import {
   buildMultipartBody,
+  evaluateAssertions,
   executeHttpRequest,
   loadWorkspacePemFile,
   resolveTemplateNode,
@@ -11434,4 +11440,124 @@ test('v2.0.1 regression: safeWriteWorkspaceFile allows .proto while keeping trav
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
+})
+
+test('v2.0.1 Round 1 worker regressions: JSON Tree expect builders pass evaluateAssertions and block-scoped script presets compile cleanly', () => {
+  const samplePayload = {
+    status: 'healthy',
+    greeting: 'hello world',
+    multiline: 'line1\nline2',
+    tabbed: 'col1\tcol2',
+    quoted: 'say "hi"',
+    wrapped: '"admin"',
+    singleQuoted: "it's fine",
+    huge: 'A'.repeat(250),
+    count: 42,
+    active: true,
+    nullable: null
+  }
+  const expects = [
+    buildExpectRuleFromJsonLeaf('$.status', samplePayload.status)!,
+    buildExpectRuleFromJsonLeaf('$.greeting', samplePayload.greeting)!,
+    buildExpectRuleFromJsonLeaf('$.multiline', samplePayload.multiline)!,
+    buildExpectRuleFromJsonLeaf('$.tabbed', samplePayload.tabbed)!,
+    buildExpectRuleFromJsonLeaf('$.quoted', samplePayload.quoted)!,
+    buildExpectRuleFromJsonLeaf('$.wrapped', samplePayload.wrapped)!,
+    buildExpectRuleFromJsonLeaf('$.singleQuoted', samplePayload.singleQuoted)!,
+    buildExpectRuleFromJsonLeaf('$.huge', samplePayload.huge)!,
+    buildExpectRuleFromJsonLeaf('$.count', samplePayload.count)!,
+    buildExpectRuleFromJsonLeaf('$.active', samplePayload.active)!,
+    buildExpectRuleFromJsonLeaf('$.nullable', samplePayload.nullable)!
+  ]
+  const cap = buildCaptureRuleFromJsonPath('$.status', 'status')!
+  const rawHttp = serializeHttpDocument({
+    preamble: [],
+    variables: [],
+    requests: [
+      {
+        id: 'r-1',
+        name: 'RoundTrip',
+        method: 'GET',
+        url: 'https://api.test/orders',
+        headers: [],
+        body: '',
+        auth: { type: 'none' },
+        comments: [],
+        expects,
+        captures: [cap]
+      }
+    ]
+  })
+  const parsed = parseHttpDocument(rawHttp)
+  assert.equal(parsed.parseWarnings?.length ?? 0, 0)
+  const evalResults = evaluateAssertions(parsed.requests[0].expects, {
+    status: 200,
+    statusText: 'OK',
+    ok: true,
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(samplePayload),
+    bodyTruncated: false,
+    sizeBytes: 512,
+    contentType: 'application/json',
+    timing: { dnsMs: 1, tcpMs: 1, tlsMs: 0, ttfbMs: 5, downloadMs: 1, totalMs: 8 },
+    redirects: [],
+    url: 'https://api.test/orders',
+    method: 'GET',
+    timestamp: Date.now()
+  })
+  assert.equal(evalResults.length, expects.length)
+  for (const r of evalResults) {
+    assert.equal(r.passed, true, `Generated assertion failed: ${r.rule} (actual=${r.actual})`)
+  }
+  assert.equal(buildGetRequestFromUrl('https://evil.test/\u0000\u001b[31m', 2), null)
+
+  // Block-scoped pre-script presets can be combined without duplicate const SyntaxError
+  const combinedPre = [
+    "{\n  const ts = String(Date.now());\n  req.headers['X-Timestamp'] = ts;\n  req.headers['X-Request-Id'] = crypto.randomUUID();\n}",
+    "{\n  const ts = String(Date.now());\n  req.headers['X-Timestamp'] = ts;\n  req.headers['X-Signature'] = crypto.hmacSha256(env.get('API_SECRET') || 'secret', ts + ':' + req.url);\n}"
+  ].join('\n')
+  const preRes = runPreScript(
+    combinedPre,
+    { method: 'POST', url: 'https://api.test/orders', headers: {}, body: '{}' },
+    { allowScripts: true, vars: { API_SECRET: 'top-secret' } }
+  )
+  assert.equal(preRes.ok, true, `Combined pre-script presets must pass: ${preRes.error}`)
+  assert.ok(preRes.mutatedReq?.headers['X-Request-Id'])
+  assert.ok(preRes.mutatedReq?.headers['X-Signature'])
+
+  // Block-scoped post-script preset can be repeated and ignores null id
+  const captureSnippet =
+    "{\n  const body = res.json();\n  const id = body?.id ?? body?.data?.id;\n  if (id != null) env.set('capturedId', String(id));\n}"
+  const combinedPost = `${captureSnippet}\n${captureSnippet}`
+  const postNull = runPostScript(
+    combinedPost,
+    { method: 'GET', url: 'https://api.test/orders', headers: {}, body: '' },
+    {
+      status: 200,
+      statusText: 'OK',
+      ok: true,
+      url: 'https://api.test/orders',
+      headers: {},
+      body: JSON.stringify({ id: null })
+    },
+    { allowScripts: true, vars: {} }
+  )
+  assert.equal(postNull.ok, true, `Repeated post-script preset must pass: ${postNull.error}`)
+  assert.equal(postNull.mutatedVars.capturedId, undefined, 'null id must not be captured as "null"')
+
+  const postReal = runPostScript(
+    combinedPost,
+    { method: 'GET', url: 'https://api.test/orders', headers: {}, body: '' },
+    {
+      status: 200,
+      statusText: 'OK',
+      ok: true,
+      url: 'https://api.test/orders',
+      headers: {},
+      body: JSON.stringify({ id: 42 })
+    },
+    { allowScripts: true, vars: {} }
+  )
+  assert.equal(postReal.ok, true)
+  assert.equal(postReal.mutatedVars.capturedId, '42')
 })

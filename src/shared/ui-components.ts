@@ -748,6 +748,7 @@ export async function copyWithFeedback(
   if (toastLabel) {
     showToast(toastLabel, 'ok')
   }
+  if (!btn.isConnected) return
 
   const existing = copyFeedbackState.get(btn)
   let origNodes: Node[]
@@ -784,10 +785,8 @@ export async function copyWithFeedback(
   const timer = window.setTimeout(() => {
     copyFeedbackState.delete(btn)
     btn.classList.remove('is-copied', 'btn-copied')
-    if (btn.isConnected) {
-      btn.textContent = ''
-      for (const node of origNodes) btn.append(node)
-    }
+    btn.textContent = ''
+    for (const node of origNodes) btn.append(node)
   }, 1500)
 
   copyFeedbackState.set(btn, { timer, origNodes, hadIconOnly })
@@ -871,6 +870,14 @@ export function renderHttpStatusBadgeWithExplainer(
     return !pop.hidden
   }
 
+  let fallbackKeydown: ((e: KeyboardEvent) => void) | null = null
+  const detachFallbackKeydown = () => {
+    if (fallbackKeydown) {
+      document.removeEventListener('keydown', fallbackKeydown)
+      fallbackKeydown = null
+    }
+  }
+
   const hidePop = () => {
     if (supportsPopover) {
       try {
@@ -881,6 +888,7 @@ export function renderHttpStatusBadgeWithExplainer(
     } else {
       pop.hidden = true
       trigger.setAttribute('aria-expanded', 'false')
+      detachFallbackKeydown()
     }
   }
 
@@ -931,13 +939,6 @@ export function renderHttpStatusBadgeWithExplainer(
       trigger.setAttribute('aria-expanded', String(open))
       if (open) positionFallback()
     })
-  } else {
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && isOpen()) {
-        hidePop()
-        trigger.focus({ preventScroll: true })
-      }
-    })
   }
 
   trigger.addEventListener('click', () => {
@@ -958,6 +959,19 @@ export function renderHttpStatusBadgeWithExplainer(
       pop.hidden = false
       trigger.setAttribute('aria-expanded', 'true')
       positionFallback()
+      if (!fallbackKeydown) {
+        fallbackKeydown = (e: KeyboardEvent) => {
+          if (!pop.isConnected) {
+            detachFallbackKeydown()
+            return
+          }
+          if (e.key === 'Escape' && isOpen()) {
+            hidePop()
+            if (trigger.isConnected) trigger.focus({ preventScroll: true })
+          }
+        }
+        document.addEventListener('keydown', fallbackKeydown)
+      }
     }
   })
 

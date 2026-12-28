@@ -145,16 +145,24 @@ let grpcNeedsFullRender = false
 let launchingSandbox = false
 const mockRouteDebounceTimers = new Map<string, number>()
 
-// Dismissible 5-Step Onboarding Checklist (persisted in localStorage)
+// Dismissible 5-Step Onboarding Checklist (persisted in localStorage, scoped per workspace root)
 const ONBOARDING_STORAGE_KEY = 'api-studio:onboarding-v201'
+const MAX_ONBOARDING_ROOTS = 30
 
 interface OnboardingState {
-  eligible?: boolean
+  eligibleRoots?: Record<string, boolean>
   dismissed?: boolean
   sandboxLaunched?: boolean
   envInspected?: boolean
   streamOrProxyTried?: boolean
   guideOpened?: boolean
+}
+
+function normalizeWorkspaceRootKey(rootPath: string | null | undefined): string | null {
+  if (!rootPath || !rootPath.trim()) return null
+  const unified = rootPath.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  if (!unified) return null
+  return /^[A-Za-z]:/.test(unified) ? unified.toLowerCase() : unified
 }
 
 function loadOnboardingState(): OnboardingState {
@@ -163,7 +171,26 @@ function loadOnboardingState(): OnboardingState {
     if (!raw) return {}
     const parsed: unknown = JSON.parse(raw)
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as OnboardingState
+      const obj = parsed as Record<string, unknown>
+      const out: OnboardingState = {}
+      if (obj.eligibleRoots && typeof obj.eligibleRoots === 'object' && !Array.isArray(obj.eligibleRoots)) {
+        const cleanRoots: Record<string, boolean> = {}
+        const entries = Object.entries(obj.eligibleRoots as Record<string, unknown>).slice(
+          -MAX_ONBOARDING_ROOTS
+        )
+        for (const [k, v] of entries) {
+          if (typeof v === 'boolean') cleanRoots[k] = v
+        }
+        out.eligibleRoots = cleanRoots
+      }
+      if (typeof obj.dismissed === 'boolean') out.dismissed = obj.dismissed
+      if (typeof obj.sandboxLaunched === 'boolean') out.sandboxLaunched = obj.sandboxLaunched
+      if (typeof obj.envInspected === 'boolean') out.envInspected = obj.envInspected
+      if (typeof obj.streamOrProxyTried === 'boolean') {
+        out.streamOrProxyTried = obj.streamOrProxyTried
+      }
+      if (typeof obj.guideOpened === 'boolean') out.guideOpened = obj.guideOpened
+      return out
     }
   } catch {
     // ignore storage errors in restricted frames
@@ -181,14 +208,32 @@ function saveOnboardingState(): void {
   }
 }
 
-function updateOnboardingEligibility(): void {
-  if (!workspace || onboardingState.eligible !== undefined) return
+function updateOnboardingEligibility(): boolean {
+  const rootKey = normalizeWorkspaceRootKey(workspace?.rootPath)
+  if (!workspace || !rootKey) return false
+  if (!onboardingState.eligibleRoots) onboardingState.eligibleRoots = {}
+  const existing = onboardingState.eligibleRoots[rootKey]
+  if (typeof existing === 'boolean') return existing
   const totalFiles =
     workspace.files.length +
     (workspace.graphqlFiles?.length ?? 0) +
     (workspace.protoFiles?.length ?? 0)
-  onboardingState.eligible = totalFiles === 0
+  const isEligible = totalFiles === 0
+  onboardingState.eligibleRoots[rootKey] = isEligible
+  const keys = Object.keys(onboardingState.eligibleRoots)
+  if (keys.length > MAX_ONBOARDING_ROOTS) {
+    for (const oldKey of keys.slice(0, keys.length - MAX_ONBOARDING_ROOTS)) {
+      delete onboardingState.eligibleRoots[oldKey]
+    }
+  }
   saveOnboardingState()
+  return isEligible
+}
+
+function isCurrentWorkspaceOnboardingEligible(): boolean {
+  const rootKey = normalizeWorkspaceRootKey(workspace?.rootPath)
+  if (!rootKey) return false
+  return onboardingState.eligibleRoots?.[rootKey] === true
 }
 
 function markOnboardingFlag(
@@ -711,7 +756,18 @@ async function launchFullSandbox(): Promise<void> {
   try {
     await startDemoMock()
     const existingIds = new Set(webhookStatus.mockRoutes.map((r) => r.id))
-    const missingSandboxRoutes = SANDBOX_EXTRA_MOCK_ROUTES.filter((r) => !existingIds.has(r.id))
+    const existingMethodPaths = new Set(
+      webhookStatus.mockRoutes.map(
+        (r) => `${r.method.toUpperCase()} ${r.pathPattern.trim()}`
+      )
+    )
+    const missingSandboxRoutes = [...DEMO_MOCK_ROUTES, ...SANDBOX_EXTRA_MOCK_ROUTES].filter((r) => {
+      const mpKey = `${r.method.toUpperCase()} ${r.pathPattern.trim()}`
+      if (existingIds.has(r.id) || existingMethodPaths.has(mpKey)) return false
+      existingIds.add(r.id)
+      existingMethodPaths.add(mpKey)
+      return true
+    })
     if (missingSandboxRoutes.length > 0) {
       try {
         webhookStatus = await orca.plugin.request('mock.setRoutes', {
@@ -1282,8 +1338,16 @@ window.addEventListener('keydown', (e) => {
     else panelCommandPalette.open()
   } else if (
     (e.ctrlKey || e.metaKey) &&
+    !e.altKey &&
     (e.key === '?' || (e.shiftKey && e.key === '/'))
   ) {
+    const openGuide = document.querySelector<HTMLDialogElement>('dialog.guide-dialog[open]')
+    if (openGuide) {
+      e.preventDefault()
+      openGuide.close('toggle')
+      return
+    }
+    if (document.querySelector('dialog[open]')) return
     e.preventDefault()
     openPanelGuide()
   }
@@ -1841,8 +1905,8 @@ function resolveDefaultBaseUrl(): string {
 }
 
 function renderOnboardingCard(): HTMLDivElement | null {
-  updateOnboardingEligibility()
-  if (onboardingState.dismissed || onboardingState.eligible !== true) return null
+  const eligible = updateOnboardingEligibility()
+  if (onboardingState.dismissed || !eligible) return null
 
   const steps: Array<{
     id: string
@@ -1914,7 +1978,11 @@ function renderOnboardingCard(): HTMLDivElement | null {
   ]
 
   const doneCount = steps.filter((s) => s.done).length
-  if (doneCount >= steps.length) return null
+  if (doneCount >= steps.length) {
+    onboardingState.dismissed = true
+    saveOnboardingState()
+    return null
+  }
 
   const card = document.createElement('div')
   card.className = 'onboard-card stack-sm'
@@ -4870,7 +4938,7 @@ async function boot(): Promise<void> {
         }
       } else if (
         activeTab === 'files' &&
-        onboardingState.eligible &&
+        isCurrentWorkspaceOnboardingEligible() &&
         !onboardingState.dismissed &&
         !isEditingPanelInput()
       ) {

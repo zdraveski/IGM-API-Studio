@@ -54,6 +54,10 @@ function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n))
 }
 
+function finiteNonNeg(n: number): number {
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
 function formatMsCompact(ms: number): string {
   if (!Number.isFinite(ms)) return '0ms'
   if (ms >= 1000) return `${(ms / 1000).toFixed(2)}s`
@@ -61,6 +65,7 @@ function formatMsCompact(ms: number): string {
 }
 
 function formatDurationShort(seconds: number): string {
+  if (!Number.isFinite(seconds)) return '0s'
   const abs = Math.abs(Math.round(seconds))
   if (abs < 60) return `${abs}s`
   if (abs < 3600) return `${Math.round(abs / 60)}m`
@@ -330,15 +335,15 @@ export function createTimingMiniBar(timing: HttpTimingBreakdown): SVGSVGElement 
   g.append(svgEl('rect', { x: 0, y: 1, width: 48, height: 8, fill: 'var(--as-muted)' }))
 
   const rawSegments: Array<{ ms: number; color: string }> = [
-    { ms: Math.max(0, timing.dnsMs || 0), color: 'var(--as-info)' },
-    { ms: Math.max(0, timing.tcpMs || 0), color: 'var(--as-primary)' },
-    { ms: Math.max(0, timing.tlsMs || 0), color: 'var(--as-violet)' },
-    { ms: Math.max(0, timing.ttfbMs || 0), color: 'var(--as-ok)' },
-    { ms: Math.max(0, timing.downloadMs || 0), color: 'var(--as-warn)' }
+    { ms: finiteNonNeg(timing.dnsMs ?? 0), color: 'var(--as-info)' },
+    { ms: finiteNonNeg(timing.tcpMs ?? 0), color: 'var(--as-primary)' },
+    { ms: finiteNonNeg(timing.tlsMs ?? 0), color: 'var(--as-violet)' },
+    { ms: finiteNonNeg(timing.ttfbMs ?? 0), color: 'var(--as-ok)' },
+    { ms: finiteNonNeg(timing.downloadMs ?? 0), color: 'var(--as-warn)' }
   ]
 
   const sumPositive = rawSegments.reduce((acc, s) => acc + s.ms, 0)
-  const denom = Math.max(1, sumPositive, timing.totalMs || 0)
+  const denom = Math.max(1, sumPositive, finiteNonNeg(timing.totalMs ?? 0))
 
   // Guarantee positive segments stay visible (>= 2px) while preserving exact 48px width
   const positiveCount = rawSegments.filter((s) => s.ms > 0).length
@@ -505,19 +510,30 @@ function deriveHistogramBins(result: BenchmarkVisualData): InternalBin[] {
   }
 
   if (Array.isArray(result.histogram) && result.histogram.length > 0) {
-    return result.histogram.map((b) => ({
-      minMs: b.minMs,
-      maxMs: Math.max(b.maxMs, b.minMs + 0.1),
-      count: Math.max(0, b.count)
-    }))
+    return result.histogram.map((b) => {
+      const minMs = finiteNonNeg(b.minMs)
+      const maxMs = Math.max(finiteNonNeg(b.maxMs), minMs + 0.1)
+      return {
+        minMs,
+        maxMs,
+        count: finiteNonNeg(b.count)
+      }
+    })
   }
 
   // Synthesize a clean 8-bin profile from quantiles when only summary stats are available
-  const min = Math.max(0, result.minMs || 0)
-  const max = Math.max(min + 1, result.maxMs || result.p99Ms || result.avgMs || 1)
-  const total = Math.max(1, result.totalRequests || 1)
-  const p50 = clamp(result.p50Ms || result.avgMs || (min + max) / 2, min, max)
-  const p95 = clamp(result.p95Ms || max, p50, max)
+  const min = finiteNonNeg(result.minMs)
+  const max = Math.max(
+    min + 1,
+    finiteNonNeg(result.maxMs) || finiteNonNeg(result.p99Ms) || finiteNonNeg(result.avgMs) || 1
+  )
+  const total = Math.max(1, finiteNonNeg(result.totalRequests) || 1)
+  const p50 = clamp(
+    finiteNonNeg(result.p50Ms) || finiteNonNeg(result.avgMs) || (min + max) / 2,
+    min,
+    max
+  )
+  const p95 = clamp(finiteNonNeg(result.p95Ms) || max, p50, max)
   const binCount = 8
   const step = (max - min) / binCount
   const sigma = Math.max(step, (p95 - min) / 2.2)
@@ -586,13 +602,19 @@ export function createBenchmarkVisuals(
 
   // 1. Latency Distribution Histogram SVG (viewBox="0 0 360 110")
   const bins = deriveHistogramBins(result)
-  const maxCount = Math.max(1, ...bins.map((b) => b.count))
-  const domainMin = Math.min(result.minMs || 0, bins[0]?.minMs ?? 0)
+  const safeMinMs = finiteNonNeg(result.minMs)
+  const safeMaxMs = finiteNonNeg(result.maxMs)
+  const safeP50Ms = finiteNonNeg(result.p50Ms)
+  const safeP95Ms = finiteNonNeg(result.p95Ms)
+  const safeP99Ms = finiteNonNeg(result.p99Ms)
+  const safeAvgMs = finiteNonNeg(result.avgMs)
+  const maxCount = Math.max(1, ...bins.map((b) => finiteNonNeg(b.count)))
+  const domainMin = Math.min(safeMinMs, finiteNonNeg(bins[0]?.minMs ?? 0))
   const domainMax = Math.max(
     domainMin + 1,
-    result.maxMs || 0,
-    result.p99Ms || 0,
-    bins[bins.length - 1]?.maxMs ?? 1
+    safeMaxMs,
+    safeP99Ms,
+    finiteNonNeg(bins[bins.length - 1]?.maxMs ?? 1)
   )
 
   const histSvg = svgEl('svg', {
@@ -711,25 +733,29 @@ export function createBenchmarkVisuals(
   card.append(histSvg)
 
   // 2. Run-by-Run Sparkline SVG (viewBox="0 0 360 46")
-  const rawSeries =
-    Array.isArray(result.latenciesMs) && result.latenciesMs.length >= 2
+  const rawSamplesInput =
+    Array.isArray(result.latenciesMs) && result.latenciesMs.length > 0
       ? result.latenciesMs
-      : Array.isArray(result.samples) && result.samples.length >= 2
+      : Array.isArray(result.samples) && result.samples.length > 0
         ? result.samples
         : null
+  const cleanSamples = rawSamplesInput
+    ? rawSamplesInput.filter((v) => Number.isFinite(v) && v >= 0)
+    : null
+  const rawSeries = cleanSamples && cleanSamples.length >= 2 ? cleanSamples : null
 
   const series = rawSeries
     ? rawSeries.slice(0, 120)
     : [
-        result.minMs,
-        (result.minMs + result.p50Ms) / 2,
-        result.p50Ms,
-        result.avgMs,
-        (result.p50Ms + result.p95Ms) / 2,
-        result.p95Ms,
-        result.p99Ms,
-        result.maxMs
-      ].map((v) => (Number.isFinite(v) ? Math.max(0, v) : 0))
+        safeMinMs,
+        (safeMinMs + safeP50Ms) / 2,
+        safeP50Ms,
+        safeAvgMs,
+        (safeP50Ms + safeP95Ms) / 2,
+        safeP95Ms,
+        safeP99Ms,
+        safeMaxMs
+      ]
 
   const sparkSvg = svgEl('svg', {
     viewBox: '0 0 360 46',
@@ -750,7 +776,7 @@ export function createBenchmarkVisuals(
   const sMax = Math.max(sMin + 1, ...series)
 
   // P50 horizontal reference
-  const p50Y = sB - clamp((result.p50Ms - sMin) / (sMax - sMin), 0, 1) * sH
+  const p50Y = sB - clamp((safeP50Ms - sMin) / (sMax - sMin), 0, 1) * sH
   sparkSvg.append(
     svgEl('line', {
       x1: sL,
@@ -811,12 +837,14 @@ export function createBenchmarkVisuals(
     { key: 'ERR', count: 0, cls: 'st-err', color: 'var(--as-danger)' }
   ]
   for (const [code, count] of Object.entries(result.statusCounts || {})) {
+    const c = finiteNonNeg(count)
+    if (c <= 0) continue
     const n = Number(code)
-    if (Number.isFinite(n) && n >= 200 && n < 300) buckets[0].count += count
-    else if (Number.isFinite(n) && n >= 300 && n < 400) buckets[1].count += count
-    else if (Number.isFinite(n) && n >= 400 && n < 500) buckets[2].count += count
-    else if (Number.isFinite(n) && n >= 500) buckets[3].count += count
-    else buckets[4].count += count
+    if (Number.isFinite(n) && n >= 200 && n < 300) buckets[0].count += c
+    else if (Number.isFinite(n) && n >= 300 && n < 400) buckets[1].count += c
+    else if (Number.isFinite(n) && n >= 400 && n < 500) buckets[2].count += c
+    else if (Number.isFinite(n) && n >= 500) buckets[3].count += c
+    else buckets[4].count += c
   }
   const activeBuckets = buckets.filter((b) => b.count > 0)
   const totalStatuses = Math.max(
@@ -863,9 +891,9 @@ export function createPassRateDonut(
   failed: number,
   skipped = 0
 ): SVGSVGElement {
-  const p = Math.max(0, Math.round(passed))
-  const f = Math.max(0, Math.round(failed))
-  const s = Math.max(0, Math.round(skipped))
+  const p = Math.round(finiteNonNeg(passed))
+  const f = Math.round(finiteNonNeg(failed))
+  const s = Math.round(finiteNonNeg(skipped))
   const total = p + f + s
   const pct = total > 0 ? Math.round((p / total) * 100) : 0
 
@@ -992,12 +1020,48 @@ export function createDependencyDagSvg(
     (e) => visibleIndices.has(e.from) && visibleIndices.has(e.to) && e.from !== e.to
   )
 
-  // Compute topological columns (cycle-safe)
+  // Identify back-edges via iterative DFS so cycles stay compact without empty left columns
+  const adj = new Map<number, number[]>()
+  for (const e of visibleEdges) {
+    const list = adj.get(e.from)
+    if (list) list.push(e.to)
+    else adj.set(e.from, [e.to])
+  }
+  const visitState = new Map<number, 0 | 1 | 2>()
+  const backEdges = new Set<string>()
+  const dfsVisit = (start: number) => {
+    const stack: Array<{ idx: number; nextEdge: number }> = [{ idx: start, nextEdge: 0 }]
+    visitState.set(start, 1)
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1]
+      const neighbors = adj.get(top.idx) || []
+      if (top.nextEdge < neighbors.length) {
+        const to = neighbors[top.nextEdge]
+        top.nextEdge += 1
+        const st = visitState.get(to) ?? 0
+        if (st === 1) {
+          backEdges.add(`${top.idx}->${to}`)
+        } else if (st === 0) {
+          visitState.set(to, 1)
+          stack.push({ idx: to, nextEdge: 0 })
+        }
+      } else {
+        visitState.set(top.idx, 2)
+        stack.pop()
+      }
+    }
+  }
+  for (const n of visibleNodes) {
+    if ((visitState.get(n.index) ?? 0) === 0) dfsVisit(n.index)
+  }
+  const acyclicEdges = visibleEdges.filter((e) => !backEdges.has(`${e.from}->${e.to}`))
+
+  // Compute topological columns over acyclic edges and densely remap populated columns to 0..K-1
   const colByIdx = new Map<number, number>()
   for (const n of visibleNodes) colByIdx.set(n.index, 0)
   for (let pass = 0; pass < visibleNodes.length; pass++) {
     let changed = false
-    for (const e of visibleEdges) {
+    for (const e of acyclicEdges) {
       const fromCol = colByIdx.get(e.from) ?? 0
       const toCol = colByIdx.get(e.to) ?? 0
       const nextCol = Math.min(visibleNodes.length - 1, fromCol + 1)
@@ -1009,15 +1073,21 @@ export function createDependencyDagSvg(
     if (!changed) break
   }
 
-  const columns = new Map<number, typeof visibleNodes>()
+  const rawColumns = new Map<number, typeof visibleNodes>()
   for (const n of visibleNodes) {
     const c = colByIdx.get(n.index) ?? 0
-    const arr = columns.get(c)
+    const arr = rawColumns.get(c)
     if (arr) arr.push(n)
-    else columns.set(c, [n])
+    else rawColumns.set(c, [n])
   }
 
-  const colCount = Math.max(1, ...Array.from(columns.keys()).map((c) => c + 1))
+  const sortedColKeys = Array.from(rawColumns.keys()).sort((a, b) => a - b)
+  const columns = new Map<number, typeof visibleNodes>()
+  sortedColKeys.forEach((origCol, denseIdx) => {
+    columns.set(denseIdx, rawColumns.get(origCol)!)
+  })
+
+  const colCount = Math.max(1, sortedColKeys.length)
   const maxRows = Math.max(1, ...Array.from(columns.values()).map((arr) => arr.length))
 
   const nodeW = 148
@@ -1259,7 +1329,10 @@ export function createJwtAnatomyCard(
     (typeof decoded.header.alg === 'string' ? decoded.header.alg : undefined) ||
     'JWT'
 
-  let expiresInSec = decoded.expiresInSec
+  let expiresInSec =
+    typeof decoded.expiresInSec === 'number' && Number.isFinite(decoded.expiresInSec)
+      ? decoded.expiresInSec
+      : undefined
   if (
     expiresInSec === undefined &&
     typeof decoded.payload.exp === 'number' &&
@@ -1267,11 +1340,12 @@ export function createJwtAnatomyCard(
   ) {
     expiresInSec = Math.floor(decoded.payload.exp - Date.now() / 1000)
   }
+  const hasFiniteExpiry = typeof expiresInSec === 'number' && Number.isFinite(expiresInSec)
   const expired =
     decoded.expired !== undefined
       ? decoded.expired
-      : expiresInSec !== undefined
-        ? expiresInSec <= 0
+      : hasFiniteExpiry
+        ? expiresInSec! <= 0
         : false
 
   // Top summary bar
@@ -1284,21 +1358,22 @@ export function createJwtAnatomyCard(
   algBadge.textContent = alg
   head.append(algBadge)
 
-  if (expiresInSec !== undefined) {
+  if (hasFiniteExpiry) {
+    const expSec = expiresInSec!
     const expBadge = document.createElement('span')
     expBadge.className = `badge ${
-      expired ? 'st-5xx' : expiresInSec < 300 ? 'st-4xx' : 'st-2xx'
+      expired ? 'st-5xx' : expSec < 300 ? 'st-4xx' : 'st-2xx'
     }`
     expBadge.append(
       createIcon(
-        expired ? 'xCircle' : expiresInSec < 300 ? 'alertTriangle' : 'checkCircle',
+        expired ? 'xCircle' : expSec < 300 ? 'alertTriangle' : 'checkCircle',
         11
       )
     )
     const expTxt = document.createElement('span')
     expTxt.textContent = expired
-      ? `Expired ${formatDurationShort(expiresInSec)} ago`
-      : `Valid · ${formatDurationShort(expiresInSec)} left`
+      ? `Expired ${formatDurationShort(expSec)} ago`
+      : `Valid · ${formatDurationShort(expSec)} left`
     expBadge.append(expTxt)
     head.append(expBadge)
   } else {
@@ -1392,8 +1467,11 @@ export function createJwtAnatomyCard(
     claimsList.push({ k: 'scope', v: scopeVal.map(String).join(' ') })
   }
   if (typeof decoded.payload.exp === 'number' && Number.isFinite(decoded.payload.exp)) {
-    const expIso = new Date(decoded.payload.exp * 1000).toLocaleString()
-    claimsList.push({ k: 'exp', v: formatShortDate(new Date(decoded.payload.exp * 1000).toISOString()), title: expIso })
+    const expDate = new Date(decoded.payload.exp * 1000)
+    if (!Number.isNaN(expDate.getTime())) {
+      const expIso = expDate.toLocaleString()
+      claimsList.push({ k: 'exp', v: formatShortDate(expDate.toISOString()), title: expIso })
+    }
   }
 
   if (claimsList.length > 0) {

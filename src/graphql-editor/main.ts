@@ -1963,7 +1963,10 @@ function renderRightPane(): void {
         .map(([k, v]) => `${k}: ${v}`)
         .join('\n') || '(no headers)'
     bodyWrap.append(pre)
-    const sentWireEl = renderSentWireSection(r)
+    const sentWireEl = renderSentWireSection(r, {
+      headers: gqlDoc.headers,
+      auth: gqlDoc.auth
+    })
     if (sentWireEl) bodyWrap.append(sentWireEl)
   } else if (rightTab === 'timing') {
     bodyWrap.append(renderTimingTab(r))
@@ -2071,6 +2074,18 @@ window.addEventListener('keydown', (e) => {
     e.preventDefault()
     if (gqlCommandPalette.isOpen()) gqlCommandPalette.close()
     else gqlCommandPalette.open()
+    return
+  }
+  if (mod && !e.altKey && (e.key === '?' || (e.shiftKey && e.key === '/'))) {
+    const openGuide = document.querySelector<HTMLDialogElement>('dialog.guide-dialog[open]')
+    if (openGuide) {
+      e.preventDefault()
+      openGuide.close('toggle')
+      return
+    }
+    if (document.querySelector('dialog[open]')) return
+    e.preventDefault()
+    openGraphqlGuide('shortcuts')
     return
   }
   if (document.querySelector('dialog[open]')) return

@@ -118,7 +118,7 @@ export function renderScriptEditorSection(
       label: '+ Capture JSON id',
       target: 'post',
       title: 'Extract JSON id into {{capturedId}} environment variable',
-      code: "const body = res.json();\nconst id = body?.id ?? body?.data?.id;\nif (id !== undefined) env.set('capturedId', String(id));"
+      code: "{\n  const body = res.json();\n  const id = body?.id ?? body?.data?.id;\n  if (id != null) env.set('capturedId', String(id));\n}"
     },
     {
       label: '+ Latency < 300ms',
@@ -136,7 +136,7 @@ export function renderScriptEditorSection(
       label: '+ HMAC Signature',
       target: 'pre',
       title: 'Sign outbound request with HMAC-SHA256 in pre-request script',
-      code: "const ts = String(Date.now());\nreq.headers['X-Timestamp'] = ts;\nreq.headers['X-Signature'] = crypto.hmacSha256(env.get('API_SECRET') || 'secret', ts + ':' + req.url);"
+      code: "{\n  const ts = String(Date.now());\n  req.headers['X-Timestamp'] = ts;\n  req.headers['X-Signature'] = crypto.hmacSha256(env.get('API_SECRET') || 'secret', ts + ':' + req.url);\n}"
     }
   ]
 
@@ -172,7 +172,7 @@ export function renderScriptEditorSection(
   preSnippetBtn.addEventListener('click', () => {
     if (locked) return
     const snippet =
-      "const ts = String(Date.now());\nreq.headers['X-Timestamp'] = ts;\nreq.headers['X-Request-Id'] = crypto.randomUUID();"
+      "{\n  const ts = String(Date.now());\n  req.headers['X-Timestamp'] = ts;\n  req.headers['X-Request-Id'] = crypto.randomUUID();\n}"
     preTa.value = preTa.value.trim() ? `${preTa.value.trimEnd()}\n${snippet}` : snippet
     syncStatusBadge(preTa.value, postTa.value)
     onChange({ preScript: preTa.value, postScript: postTa.value }, 0)

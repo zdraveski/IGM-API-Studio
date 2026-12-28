@@ -661,7 +661,7 @@ select.method-sel.m-OPTIONS { color: var(--as-fg); background: var(--as-bg); }
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -2349,33 +2349,35 @@ iframe.preview-frame {
 }
 
 /* Split-Pane Layout Presets (Horizontal default, Vertical stack, Focus-Response) */
-.ed-workspace.layout-vertical .ed-split,
-.ed-split.layout-vertical {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(170px, 46%) minmax(180px, 1fr);
-}
+@container ed-root (inline-size >= 780px) {
+  .ed-workspace.layout-vertical .ed-split,
+  .ed-split.layout-vertical {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(170px, 46%) minmax(180px, 1fr);
+  }
 
-.ed-workspace.layout-vertical .ed-split > .splitter,
-.ed-split.layout-vertical > .splitter {
-  display: none;
-}
+  .ed-workspace.layout-vertical .ed-split > .splitter,
+  .ed-split.layout-vertical > .splitter {
+    display: none;
+  }
 
-.ed-workspace.layout-vertical .ed-pane-req,
-.ed-split.layout-vertical .ed-pane-req {
-  border-block-end: 1px solid var(--as-border);
-}
+  .ed-workspace.layout-vertical .ed-pane-req,
+  .ed-split.layout-vertical .ed-pane-req {
+    border-block-end: 1px solid var(--as-border);
+  }
 
-.ed-workspace.layout-focus-res .ed-split,
-.ed-split.layout-focus-res {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-}
+  .ed-workspace.layout-focus-res .ed-split,
+  .ed-split.layout-focus-res {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
 
-.ed-workspace.layout-focus-res .ed-pane-req,
-.ed-workspace.layout-focus-res .ed-split > .splitter,
-.ed-split.layout-focus-res .ed-pane-req,
-.ed-split.layout-focus-res > .splitter {
-  display: none;
+  .ed-workspace.layout-focus-res .ed-pane-req,
+  .ed-workspace.layout-focus-res .ed-split > .splitter,
+  .ed-split.layout-focus-res .ed-pane-req,
+  .ed-split.layout-focus-res > .splitter {
+    display: none;
+  }
 }
 
 /* Interactive Collapsible JSON Tree Explorer */

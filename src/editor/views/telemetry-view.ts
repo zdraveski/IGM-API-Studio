@@ -1,7 +1,12 @@
 import { createTimingMiniBar, createTlsTimelineBar } from '../../shared/graphics'
 import { createIcon } from '../../shared/icons'
 import { formatBytes, statusClass } from '../../shared/styles'
-import type { HttpRequestBlock, HttpResponseRecord, TlsCertInfo } from '../../shared/types'
+import type {
+  AuthConfig,
+  EffectiveAuthConfig,
+  HttpResponseRecord,
+  TlsCertInfo
+} from '../../shared/types'
 import {
   copyWithFeedback,
   nextUid,
@@ -355,17 +360,23 @@ export function renderTimingTab(res: HttpResponseRecord): HTMLDivElement {
 
 export const renderTimingAndTlsView = renderTimingTab
 
+export interface SentWireRequestContext {
+  headers?: ReadonlyArray<{ key: string; enabled?: boolean }>
+  auth?: AuthConfig | EffectiveAuthConfig
+}
+
 function classifyWireHeaderOrigin(
   headerName: string,
-  req?: HttpRequestBlock
+  req?: SentWireRequestContext
 ): { label: 'Auth' | 'Cookie' | 'Body'; badgeClass: string } | null {
   const low = headerName.trim().toLowerCase()
   if (req) {
-    const explicitlyAuthored = req.headers.some(
-      (h) => h.enabled && h.key.trim().toLowerCase() === low
+    const explicitlyAuthored = (req.headers || []).some(
+      (h) => h.enabled !== false && h.key.trim().toLowerCase() === low
     )
     if (explicitlyAuthored) return null
     if (
+      req.auth &&
       req.auth.type === 'apikey' &&
       req.auth.in === 'header' &&
       req.auth.key.trim().toLowerCase() === low
@@ -397,7 +408,7 @@ function classifyWireHeaderOrigin(
  */
 export function renderSentWireSection(
   res: HttpResponseRecord,
-  req?: HttpRequestBlock
+  req?: SentWireRequestContext
 ): HTMLElement | null {
   const wire = res.sentWire
   if (!wire) return null

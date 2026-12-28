@@ -10,14 +10,56 @@ export interface JsonPathLeaf {
   displayValue: string
 }
 
-function suggestVarName(pathExpr: string): string {
-  const segs = pathExpr
-    .replace(/^\$\.?/, '')
-    .replace(/\[\d+\]/g, '')
-    .split('.')
-    .filter(Boolean)
-  const raw = segs[segs.length - 1] || 'value'
-  const clean = raw.replace(/[^A-Za-z0-9_]/g, '_')
+export function suggestVarName(pathExpr: string, keyLabel?: string): string {
+  let raw = ''
+  if (keyLabel && keyLabel !== '$' && !/^\[\d+\]$/.test(keyLabel)) {
+    raw = keyLabel
+  } else {
+    let i = pathExpr.startsWith('$') ? 1 : 0
+    let lastNamed = ''
+    while (i < pathExpr.length) {
+      const ch = pathExpr[i]
+      if (ch === '.') {
+        i += 1
+        const start = i
+        while (i < pathExpr.length && pathExpr[i] !== '.' && pathExpr[i] !== '[') i += 1
+        if (i > start) lastNamed = pathExpr.slice(start, i)
+      } else if (ch === '[') {
+        if (pathExpr[i + 1] === '"' || pathExpr[i + 1] === "'") {
+          const quote = pathExpr[i + 1]
+          let j = i + 2
+          while (j < pathExpr.length) {
+            if (pathExpr[j] === '\\' && j + 1 < pathExpr.length) {
+              j += 2
+              continue
+            }
+            if (pathExpr[j] === quote) break
+            j += 1
+          }
+          const inner = pathExpr.slice(i + 1, j + 1)
+          let parsedKey = pathExpr.slice(i + 2, j)
+          if (quote === '"') {
+            try {
+              parsedKey = JSON.parse(inner)
+            } catch {
+              // keep raw slice
+            }
+          }
+          lastNamed = parsedKey
+          const close = pathExpr.indexOf(']', j)
+          i = close >= 0 ? close + 1 : pathExpr.length
+        } else {
+          const close = pathExpr.indexOf(']', i)
+          i = close >= 0 ? close + 1 : pathExpr.length
+        }
+      } else {
+        i += 1
+      }
+    }
+    raw = lastNamed
+  }
+  const clean = raw.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^_+|_+$/g, '')
+  if (!clean) return 'value'
   return /^[A-Za-z_]/.test(clean) ? clean : `v_${clean}`
 }
 

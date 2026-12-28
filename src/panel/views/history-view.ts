@@ -363,16 +363,22 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       return
     }
     statusStrip.style.display = ''
+    let c1xx = 0
     let c2xx = 0
     let c3xx = 0
     let c4xx = 0
     let c5xx = 0
+    let cErr = 0
     for (const item of list) {
       const st = item.response.status
-      if (st >= 200 && st < 300) c2xx += 1
+      if (st === 0) cErr += 1
+      else if (st >= 100 && st < 200) c1xx += 1
+      else if (st >= 200 && st < 300) c2xx += 1
       else if (st >= 300 && st < 400) c3xx += 1
       else if (st >= 400 && st < 500) c4xx += 1
-      else c5xx += 1
+      else if (st >= 500) c5xx += 1
+      else if (item.response.error) cErr += 1
+      else cErr += 1
     }
     statusStrip.append(createIcon('activity', 12))
     const mkPill = (label: string, cls: string) => {
@@ -381,10 +387,12 @@ export function renderHistoryView(opts: HistoryViewOptions): HTMLElement {
       b.textContent = label
       return b
     }
+    if (c1xx > 0) statusStrip.append(mkPill(`1xx: ${c1xx}`, 'm-HEAD'))
     statusStrip.append(mkPill(`2xx: ${c2xx}`, 'st-2xx'))
     if (c3xx > 0) statusStrip.append(mkPill(`3xx: ${c3xx}`, 'st-3xx'))
     statusStrip.append(mkPill(`4xx: ${c4xx}`, 'st-4xx'))
     statusStrip.append(mkPill(`5xx: ${c5xx}`, 'st-5xx'))
+    if (cErr > 0) statusStrip.append(mkPill(`Err: ${cErr}`, 'st-5xx'))
     const totalEl = document.createElement('span')
     totalEl.className = 'mono muted'
     totalEl.style.cssText = 'font-size:0.75rem;margin-inline-start:auto;'

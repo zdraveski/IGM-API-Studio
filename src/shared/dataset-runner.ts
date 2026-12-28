@@ -36,6 +36,7 @@ export interface SuiteRunReport {
   startedAt: string
   durationMs: number
   total: number
+  plannedTotal?: number
   passed: number
   failed: number
   items: RunReportItem[]

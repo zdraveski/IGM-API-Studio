@@ -1,4 +1,5 @@
 import { createIcon } from './icons'
+import { suggestVarName } from './json-highlight'
 import { copyText, formatBytes, showToast } from './styles'
 import { copyWithFeedback, debounce, nextUid, renderTruncationNotice } from './ui-components'
 
@@ -1482,7 +1483,12 @@ export function detectJwtInResponse(
   let visited = 0
   let fallbackHit: DetectedResponseJwt | null = null
 
-  const walk = (node: unknown, curPath: string, depth: number): DetectedResponseJwt | null => {
+  const walk = (
+    node: unknown,
+    curPath: string,
+    depth: number,
+    inPriority: boolean
+  ): DetectedResponseJwt | null => {
     if (depth > MAX_JWT_SCAN_DEPTH || visited >= MAX_JWT_SCAN_VISITED) return null
     visited += 1
     if (typeof node === 'string') {
@@ -1490,7 +1496,9 @@ export function detectJwtInResponse(
         const hit = tryDecodeStrictJwt(node)
         if (hit) {
           const { token, ...decoded } = hit
-          return { token, source: curPath, decoded }
+          const res: DetectedResponseJwt = { token, source: curPath, decoded }
+          if (inPriority) return res
+          if (!fallbackHit) fallbackHit = res
         }
       }
       return null
@@ -1499,7 +1507,7 @@ export function detectJwtInResponse(
       const cap = Math.min(node.length, 20)
       for (let i = 0; i < cap; i++) {
         if (visited >= MAX_JWT_SCAN_VISITED) break
-        const found = walk(node[i], `${curPath}[${i}]`, depth + 1)
+        const found = walk(node[i], `${curPath}[${i}]`, depth + 1, inPriority)
         if (found) return found
       }
       return null
@@ -1521,7 +1529,7 @@ export function detectJwtInResponse(
             return { token, source: nextPath, decoded }
           }
         } else {
-          const found = walk(val, nextPath, depth + 1)
+          const found = walk(val, nextPath, depth + 1, true)
           if (found) return found
         }
       }
@@ -1530,17 +1538,14 @@ export function detectJwtInResponse(
         const nextPath = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)
           ? `${curPath}.${k}`
           : `${curPath}[${JSON.stringify(k)}]`
-        const found = walk(node[k], nextPath, depth + 1)
-        if (found) {
-          if (!fallbackHit) fallbackHit = found
-          return found
-        }
+        const found = walk(node[k], nextPath, depth + 1, inPriority)
+        if (found) return found
       }
     }
     return null
   }
 
-  return walk(parsed, '$', 0) || fallbackHit
+  return walk(parsed, '$', 0, false) || fallbackHit
 }
 
 export interface InteractiveJsonTreeOptions {
@@ -1557,8 +1562,11 @@ const COLOR_HSL_RE =
   /^hsla?\(\s*\d{1,3}(?:deg)?\s*,\s*\d{1,3}%\s*,\s*\d{1,3}%(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i
 const ISO_DATE_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})$/
-const HTTP_URL_RE = /^https?:\/\/[^\s"'<>]+$/i
+const HTTP_URL_RE = /^https?:\/\/[^\s"'<>\x00-\x1f\x7f]+$/i
 const TREE_NODE_CHUNK = 1500
+const MAX_TREE_RENDER_DEPTH = 64
+const MAX_TREE_COUNT_CAP = 5_000
+const MAX_TREE_FILTER_VISITS = 50_000
 
 function isSafeCssColor(val: string): boolean {
   const t = val.trim()
@@ -1610,18 +1618,7 @@ function detectDateDecorator(val: unknown): { short: string; full: string } | nu
   return null
 }
 
-function suggestTreeVarName(jsonPath: string): string {
-  const segs = jsonPath
-    .replace(/^\$\.?/, '')
-    .replace(/\[\d+\]/g, '')
-    .split('.')
-    .filter(Boolean)
-  const raw = segs[segs.length - 1] || 'value'
-  const clean = raw.replace(/[^A-Za-z0-9_]/g, '_')
-  return /^[A-Za-z_]/.test(clean) ? clean : `v_${clean}`
-}
-
-function countJsonNodes(val: unknown, cap = 50_000): { count: number; capped: boolean } {
+function countJsonNodes(val: unknown, cap = MAX_TREE_COUNT_CAP): { count: number; capped: boolean } {
   let count = 0
   let capped = false
   const stack: unknown[] = [val]
@@ -1633,10 +1630,18 @@ function countJsonNodes(val: unknown, cap = 50_000): { count: number; capped: bo
       break
     }
     if (Array.isArray(cur)) {
+      if (cur.length >= cap - count) {
+        count = cap
+        capped = true
+        break
+      }
       for (let i = cur.length - 1; i >= 0; i--) stack.push(cur[i])
     } else if (isPlainRecord(cur)) {
-      const vals = Object.values(cur)
-      for (let i = vals.length - 1; i >= 0; i--) stack.push(vals[i])
+      const keys = Object.keys(cur)
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const k = keys[i]
+        if (!FORBIDDEN_KEYS.has(k)) stack.push(cur[k])
+      }
     }
   }
   return { count, capped }
@@ -1649,41 +1654,127 @@ function formatChildJsonPath(parentPath: string, key: string | number): string {
     : `${parentPath}[${JSON.stringify(key)}]`
 }
 
-function subtreeMatchesFilter(
-  node: unknown,
-  path: string,
-  keyLabel: string,
+interface TreeFilterIndex {
+  matchedPaths: Set<string>
+  matchedSubtrees: Set<string>
+}
+
+function computeTreeFilterIndex(
+  root: unknown,
   queryLow: string,
-  budget: { remaining: number }
-): boolean {
-  if (budget.remaining <= 0) return false
-  budget.remaining -= 1
-  if (
-    path.toLowerCase().includes(queryLow) ||
-    keyLabel.toLowerCase().includes(queryLow)
-  ) {
-    return true
+  maxVisits = MAX_TREE_FILTER_VISITS
+): TreeFilterIndex {
+  const matchedPaths = new Set<string>()
+  const matchedSubtrees = new Set<string>()
+  const checkPath = /[.\[\]"'$]/.test(queryLow)
+
+  // Parallel arrays for O(1) amortized ancestor marking up to MAX_TREE_RENDER_DEPTH
+  const nodePaths: string[] = ['$']
+  const parentOf: number[] = [-1]
+
+  const markAncestors = (idx: number) => {
+    let cur = idx
+    while (cur >= 0) {
+      const p = nodePaths[cur]
+      if (matchedPaths.has(p)) break
+      matchedPaths.add(p)
+      cur = parentOf[cur]
+    }
   }
-  if (node === null || typeof node !== 'object') {
-    return String(node).toLowerCase().includes(queryLow)
+
+  interface Frame {
+    node: unknown
+    keyLabel: string
+    pathIdx: number
+    depth: number
+    tailPath: string
   }
-  if (Array.isArray(node)) {
-    for (let i = 0; i < node.length; i++) {
-      if (budget.remaining <= 0) break
-      if (subtreeMatchesFilter(node[i], `${path}[${i}]`, `[${i}]`, queryLow, budget)) {
-        return true
+
+  const stack: Frame[] = [{ node: root, keyLabel: '$', pathIdx: 0, depth: 0, tailPath: '$' }]
+  let visited = 0
+
+  while (stack.length > 0 && visited < maxVisits) {
+    const frame = stack.pop()!
+    visited += 1
+    const { node, keyLabel, pathIdx, depth, tailPath } = frame
+
+    const keyOrPathHit =
+      keyLabel.toLowerCase().includes(queryLow) ||
+      (checkPath &&
+        (depth <= MAX_TREE_RENDER_DEPTH
+          ? nodePaths[pathIdx].toLowerCase().includes(queryLow)
+          : tailPath.toLowerCase().includes(queryLow)))
+
+    if (keyOrPathHit) {
+      markAncestors(pathIdx)
+      if (depth <= MAX_TREE_RENDER_DEPTH) {
+        matchedSubtrees.add(nodePaths[pathIdx])
+      }
+      continue
+    }
+
+    if (node === null || typeof node !== 'object') {
+      if (String(node).toLowerCase().includes(queryLow)) {
+        markAncestors(pathIdx)
+      }
+      continue
+    }
+
+    const nextDepth = depth + 1
+    if (Array.isArray(node)) {
+      const remainingBudget = maxVisits - visited
+      const lim = Math.min(node.length, remainingBudget)
+      for (let i = lim - 1; i >= 0; i--) {
+        const childLabel = `[${i}]`
+        let childPathIdx = pathIdx
+        let childTail = tailPath
+        if (nextDepth <= MAX_TREE_RENDER_DEPTH) {
+          const nextPath = `${nodePaths[pathIdx]}[${i}]`
+          childPathIdx = nodePaths.length
+          nodePaths.push(nextPath)
+          parentOf.push(pathIdx)
+          childTail = nextPath.length > 256 ? nextPath.slice(-256) : nextPath
+        } else if (checkPath) {
+          const combined = `${tailPath}[${i}]`
+          childTail = combined.length > 256 ? combined.slice(-256) : combined
+        }
+        stack.push({
+          node: node[i],
+          keyLabel: childLabel,
+          pathIdx: childPathIdx,
+          depth: nextDepth,
+          tailPath: childTail
+        })
+      }
+    } else if (isPlainRecord(node)) {
+      const keys = Object.keys(node)
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const k = keys[i]
+        if (FORBIDDEN_KEYS.has(k)) continue
+        let childPathIdx = pathIdx
+        let childTail = tailPath
+        if (nextDepth <= MAX_TREE_RENDER_DEPTH) {
+          const nextPath = formatChildJsonPath(nodePaths[pathIdx], k)
+          childPathIdx = nodePaths.length
+          nodePaths.push(nextPath)
+          parentOf.push(pathIdx)
+          childTail = nextPath.length > 256 ? nextPath.slice(-256) : nextPath
+        } else if (checkPath) {
+          const combined = formatChildJsonPath(tailPath, k)
+          childTail = combined.length > 256 ? combined.slice(-256) : combined
+        }
+        stack.push({
+          node: node[k],
+          keyLabel: k,
+          pathIdx: childPathIdx,
+          depth: nextDepth,
+          tailPath: childTail
+        })
       }
     }
-    return false
   }
-  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-    if (FORBIDDEN_KEYS.has(k)) continue
-    if (budget.remaining <= 0) break
-    if (subtreeMatchesFilter(v, formatChildJsonPath(path, k), k, queryLow, budget)) {
-      return true
-    }
-  }
-  return false
+
+  return { matchedPaths, matchedSubtrees }
 }
 
 /**
@@ -1765,7 +1856,12 @@ export function renderInteractiveJsonTree(
     return depth < defaultExpandDepth
   }
 
-  const buildActionButtons = (jsonPath: string, value: unknown, isLeaf: boolean): HTMLSpanElement => {
+  const buildActionButtons = (
+    jsonPath: string,
+    keyLabel: string,
+    value: unknown,
+    isLeaf: boolean
+  ): HTMLSpanElement => {
     const actions = document.createElement('span')
     actions.className = 'jt-actions'
 
@@ -1794,7 +1890,7 @@ export function renderInteractiveJsonTree(
       setBtn.textContent = '+ Set'
       setBtn.addEventListener('click', (e) => {
         e.stopPropagation()
-        opts.onAddCapture?.(jsonPath, suggestTreeVarName(jsonPath))
+        opts.onAddCapture?.(jsonPath, suggestVarName(jsonPath, keyLabel))
       })
       actions.append(setBtn)
     }
@@ -1816,6 +1912,68 @@ export function renderInteractiveJsonTree(
     return actions
   }
 
+  let cachedFilterQuery = ''
+  let cachedFilterIndex: TreeFilterIndex | null = null
+  const chevronDownTpl = createIcon('chevronDown', 12)
+  const chevronRightTpl = createIcon('chevronRight', 12)
+  const externalLinkTpl = createIcon('externalLink', 11)
+
+  interface TreeRowMeta {
+    path: string
+    keyLabel: string
+    value: unknown
+    isLeaf: boolean
+    expanded?: boolean
+    url?: string
+  }
+  const rowMeta = new WeakMap<HTMLElement, TreeRowMeta>()
+
+  const hydrateRowActions = (row: HTMLElement | null) => {
+    if (!row || row.dataset.actionsBuilt === '1') return
+    const meta = rowMeta.get(row)
+    if (!meta) return
+    row.dataset.actionsBuilt = '1'
+    row.append(buildActionButtons(meta.path, meta.keyLabel, meta.value, meta.isLeaf))
+  }
+
+  const findRowFromEvent = (e: Event): HTMLElement | null => {
+    const target = e.target as HTMLElement | null
+    return target && typeof target.closest === 'function'
+      ? (target.closest('.jt-row') as HTMLElement | null)
+      : null
+  }
+
+  treeHost.addEventListener('mouseover', (e) => {
+    hydrateRowActions(findRowFromEvent(e))
+  })
+  treeHost.addEventListener('focusin', (e) => {
+    hydrateRowActions(findRowFromEvent(e))
+  })
+  treeHost.addEventListener('click', (e) => {
+    const target = e.target as HTMLElement | null
+    if (!target || typeof target.closest !== 'function') return
+    const toggleBtn = target.closest('.jt-toggle') as HTMLButtonElement | null
+    if (toggleBtn && !toggleBtn.disabled) {
+      const row = toggleBtn.closest('.jt-row') as HTMLElement | null
+      const meta = row ? rowMeta.get(row) : undefined
+      if (meta && !meta.isLeaf) {
+        expandedOverrides.set(meta.path, !meta.expanded)
+        renderTree()
+      }
+      return
+    }
+    const urlBtn = target.closest('.jt-url-btn') as HTMLButtonElement | null
+    if (urlBtn) {
+      e.stopPropagation()
+      const row = urlBtn.closest('.jt-row') as HTMLElement | null
+      const meta = row ? rowMeta.get(row) : undefined
+      if (meta?.url) {
+        if (opts?.onOpenUrl) opts.onOpenUrl(meta.url)
+        else void copyText(meta.url).then(() => showToast('URL copied to clipboard', 'ok'))
+      }
+    }
+  })
+
   const renderTree = () => {
     treeHost.textContent = ''
     footerSlot.textContent = ''
@@ -1823,18 +1981,40 @@ export function renderInteractiveJsonTree(
     let renderedCount = 0
     let hitCap = false
     const qLow = filterQuery.trim().toLowerCase()
+    let filterIdx: TreeFilterIndex | null = null
+    if (qLow) {
+      if (qLow !== cachedFilterQuery || !cachedFilterIndex) {
+        cachedFilterQuery = qLow
+        cachedFilterIndex = computeTreeFilterIndex(parsed, qLow)
+      }
+      filterIdx = cachedFilterIndex
+    } else {
+      cachedFilterQuery = ''
+      cachedFilterIndex = null
+    }
 
     const renderNode = (
       node: unknown,
       keyLabel: string,
       path: string,
-      depth: number
+      depth: number,
+      ancestorMatched: boolean
     ) => {
       if (renderedCount >= maxRendered) {
         hitCap = true
         return
       }
-      if (qLow && !subtreeMatchesFilter(node, path, keyLabel, qLow, { remaining: 2500 })) {
+      if (filterIdx && !ancestorMatched && !filterIdx.matchedPaths.has(path)) {
+        return
+      }
+      if (depth >= MAX_TREE_RENDER_DEPTH) {
+        renderedCount += 1
+        const limitRow = document.createElement('div')
+        limitRow.className = 'jt-row muted'
+        limitRow.setAttribute('role', 'treeitem')
+        limitRow.style.paddingInlineStart = `${depth * 16 + 6}px`
+        limitRow.textContent = `Max depth reached (${MAX_TREE_RENDER_DEPTH})`
+        frag.append(limitRow)
         return
       }
 
@@ -1842,30 +2022,33 @@ export function renderInteractiveJsonTree(
       const isArr = Array.isArray(node)
       const isObj = !isArr && isPlainRecord(node)
       const isContainer = isArr || isObj
+      const nextAncestorMatched =
+        ancestorMatched || (filterIdx ? filterIdx.matchedSubtrees.has(path) : false)
 
       const row = document.createElement('div')
       row.className = renderedCount > 60 ? 'jt-row cv-row' : 'jt-row'
       row.setAttribute('role', 'treeitem')
+      row.tabIndex = 0
       row.style.paddingInlineStart = `${depth * 16 + 6}px`
 
       if (isContainer) {
-        const entries: Array<[string | number, unknown]> = isArr
-          ? (node as unknown[]).map((v, i) => [i, v])
-          : Object.entries(node as Record<string, unknown>).filter(([k]) => !FORBIDDEN_KEYS.has(k))
-        const expanded = entries.length > 0 && isExpanded(path, depth)
+        const arrRef = isArr ? (node as unknown[]) : null
+        const objRef = isObj ? (node as Record<string, unknown>) : null
+        const objKeys = objRef
+          ? Object.keys(objRef).filter((k) => !FORBIDDEN_KEYS.has(k))
+          : null
+        const count = arrRef ? arrRef.length : objKeys!.length
+        const expanded = count > 0 && isExpanded(path, depth)
         row.setAttribute('aria-expanded', String(expanded))
+        rowMeta.set(row, { path, keyLabel, value: node, isLeaf: false, expanded })
 
         const toggle = document.createElement('button')
         toggle.type = 'button'
         toggle.className = 'jt-toggle'
         toggle.setAttribute('aria-expanded', String(expanded))
         toggle.setAttribute('aria-label', `${expanded ? 'Collapse' : 'Expand'} ${keyLabel || 'root'}`)
-        toggle.disabled = entries.length === 0
-        toggle.append(createIcon(expanded ? 'chevronDown' : 'chevronRight', 12))
-        toggle.addEventListener('click', () => {
-          expandedOverrides.set(path, !expanded)
-          renderTree()
-        })
+        toggle.disabled = count === 0
+        toggle.append((expanded ? chevronDownTpl : chevronRightTpl).cloneNode(true))
         row.append(toggle)
 
         const keyEl = document.createElement('span')
@@ -1875,21 +2058,35 @@ export function renderInteractiveJsonTree(
 
         const summary = document.createElement('span')
         summary.className = 'jt-summary'
-        summary.textContent = isArr ? `Array(${entries.length})` : `Object(${entries.length})`
+        summary.textContent = isArr ? `Array(${count})` : `Object(${count})`
         row.append(summary)
 
-        row.append(buildActionButtons(path, node, false))
         frag.append(row)
 
         if (expanded) {
-          for (const [childKey, childVal] of entries) {
-            if (renderedCount >= maxRendered) {
-              hitCap = true
-              break
+          if (arrRef) {
+            for (let i = 0; i < arrRef.length; i++) {
+              if (renderedCount >= maxRendered) {
+                hitCap = true
+                break
+              }
+              renderNode(arrRef[i], `[${i}]`, `${path}[${i}]`, depth + 1, nextAncestorMatched)
             }
-            const nextPath = formatChildJsonPath(path, childKey)
-            const childLabel = typeof childKey === 'number' ? `[${childKey}]` : childKey
-            renderNode(childVal, childLabel, nextPath, depth + 1)
+          } else if (objRef && objKeys) {
+            for (let i = 0; i < objKeys.length; i++) {
+              if (renderedCount >= maxRendered) {
+                hitCap = true
+                break
+              }
+              const childKey = objKeys[i]
+              renderNode(
+                objRef[childKey],
+                childKey,
+                formatChildJsonPath(path, childKey),
+                depth + 1,
+                nextAncestorMatched
+              )
+            }
           }
         }
       } else {
@@ -1906,7 +2103,8 @@ export function renderInteractiveJsonTree(
         }
 
         // Smart decorators for leaf values
-        if (typeof node === 'string' && isSafeCssColor(node)) {
+        const isStr = typeof node === 'string'
+        if (isStr && isSafeCssColor(node)) {
           const swatch = document.createElement('span')
           swatch.className = 'jt-swatch'
           swatch.style.backgroundColor = node.trim()
@@ -1915,7 +2113,9 @@ export function renderInteractiveJsonTree(
           row.append(swatch)
         }
 
-        if (typeof node === 'string' && HTTP_URL_RE.test(node)) {
+        let matchedUrl: string | undefined
+        if (isStr && HTTP_URL_RE.test(node)) {
+          matchedUrl = node
           const urlBtn = document.createElement('button')
           urlBtn.type = 'button'
           urlBtn.className = 'jt-url-btn'
@@ -1923,24 +2123,23 @@ export function renderInteractiveJsonTree(
           const urlTxt = document.createElement('span')
           urlTxt.className = 'truncate'
           urlTxt.textContent = JSON.stringify(node)
-          urlBtn.append(urlTxt, createIcon('externalLink', 11))
-          urlBtn.addEventListener('click', (e) => {
-            e.stopPropagation()
-            if (opts?.onOpenUrl) opts.onOpenUrl(node)
-            else void copyText(node).then(() => showToast('URL copied to clipboard', 'ok'))
-          })
+          urlBtn.append(urlTxt, externalLinkTpl.cloneNode(true))
           row.append(urlBtn)
         } else {
           const valEl = document.createElement('span')
-          valEl.className =
-            typeof node === 'string'
-              ? 'jt-val tok-str'
-              : typeof node === 'number'
-                ? 'jt-val tok-num'
-                : typeof node === 'boolean'
-                  ? 'jt-val tok-bool'
-                  : 'jt-val tok-null'
-          const serialized = JSON.stringify(node)
+          valEl.className = isStr
+            ? 'jt-val tok-str'
+            : typeof node === 'number'
+              ? 'jt-val tok-num'
+              : typeof node === 'boolean'
+                ? 'jt-val tok-bool'
+                : 'jt-val tok-null'
+          const serialized =
+            typeof node === 'number' || typeof node === 'boolean'
+              ? String(node)
+              : node === null
+                ? 'null'
+                : JSON.stringify(node)
           valEl.textContent =
             serialized.length > 180 ? `${serialized.slice(0, 178)}…"` : serialized
           if (serialized.length > 180) valEl.title = serialized
@@ -1956,12 +2155,18 @@ export function renderInteractiveJsonTree(
           row.append(datePill)
         }
 
-        row.append(buildActionButtons(path, node, true))
+        rowMeta.set(row, {
+          path,
+          keyLabel,
+          value: node,
+          isLeaf: true,
+          ...(matchedUrl ? { url: matchedUrl } : {})
+        })
         frag.append(row)
       }
     }
 
-    renderNode(parsed, '$', '$', 0)
+    renderNode(parsed, '$', '$', 0, false)
 
     if (renderedCount === 0) {
       const empty = document.createElement('div')

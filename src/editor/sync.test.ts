@@ -1,4 +1,5 @@
 import { assert, mockEditorHost, test } from 'orca/testing'
+import { createCommandPalette } from '../shared/command-palette'
 import {
   classifyEnvTone,
   createBenchmarkVisuals,
@@ -15,8 +16,10 @@ import {
   type EmptyGraphicKind,
   type ProtocolDiagramKind
 } from '../shared/graphics'
+import { openStudioGuideModal } from '../shared/guide-modal'
 import {
   applyPathParams,
+  createEmptyRequest,
   createUndoHistory,
   extractPathParams,
   mergeHttpDocuments,
@@ -33,11 +36,24 @@ import {
   formatShortcut,
   type IconName
 } from '../shared/icons'
+import { suggestVarName } from '../shared/json-highlight'
 import {
   detectJwtInResponse,
   renderInteractiveJsonTree
 } from '../shared/response-preview'
-import { startHttpEditorSession } from './sync'
+import { mountStudioStyles } from '../shared/styles'
+import {
+  copyWithFeedback,
+  renderDiffView,
+  renderHttpStatusBadgeWithExplainer
+} from '../shared/ui-components'
+import {
+  buildCaptureRuleFromJsonPath,
+  buildExpectRuleFromJsonLeaf,
+  buildGetRequestFromUrl,
+  startHttpEditorSession
+} from './sync'
+import { renderSentWireSection } from './views/telemetry-view'
 
 test('decodes .http document, edits request, and flushes valid .http text', async () => {
   const initial = `@baseUrl = http://localhost:3000\n\n### Health\nGET {{baseUrl}}/health\nAccept: application/json\n`
@@ -728,9 +744,20 @@ test('Wave 4 regression: duplicate-name top-insert + URL edit merge routes body 
 interface MinimalMockNode {
   tagName: string
   namespaceURI?: string
+  id: string
+  name: string
+  content: string
   attributes: Record<string, string>
   children: MinimalMockNode[]
   childNodes: MinimalMockNode[]
+  parentNode: MinimalMockNode | null
+  isConnected: boolean
+  open: boolean
+  hidden: boolean
+  returnValue: string
+  tabIndex: number
+  scrollTop: number
+  offsetHeight: number
   style: Record<string, string>
   dataset: Record<string, string>
   className: string
@@ -746,36 +773,116 @@ interface MinimalMockNode {
   value: string
   placeholder: string
   disabled: boolean
+  autofocus: boolean
   setAttribute: (k: string, v: string) => void
   getAttribute: (k: string) => string | null
+  removeAttribute: (k: string) => void
   append: (...nodes: (MinimalMockNode | string)[]) => void
   prepend: (...nodes: (MinimalMockNode | string)[]) => void
-  addEventListener: (_type: string, _fn: unknown) => void
+  remove: () => void
+  cloneNode: (deep?: boolean) => MinimalMockNode
+  addEventListener: (type: string, fn: (ev: unknown) => void) => void
+  removeEventListener: (type: string, fn: (ev: unknown) => void) => void
+  dispatchEvent: (ev: { type: string; [k: string]: unknown }) => boolean
+  click: () => void
+  focus: () => void
+  select: () => void
+  scrollIntoView: () => void
+  getBoundingClientRect: () => {
+    left: number
+    right: number
+    top: number
+    bottom: number
+    width: number
+    height: number
+  }
+  showModal: () => void
+  close: (rv?: string) => void
+  querySelector: (sel: string) => MinimalMockNode | null
+  querySelectorAll: (sel: string) => MinimalMockNode[]
   readonly childElementCount: number
 }
 
-function createMinimalNode(tag: string, ns?: string): MinimalMockNode {
+function matchesSimpleSelector(n: MinimalMockNode, sel: string): boolean {
+  const s = sel.trim()
+  if (!s || n.tagName.startsWith('#')) return false
+  let rest = s
+  const attrChecks: Array<{ name: string; val?: string }> = []
+  rest = rest.replace(/\[([^\]=]+)(?:="([^"]*)")?\]/g, (_m, k: string, v?: string) => {
+    attrChecks.push({ name: k, ...(v !== undefined ? { val: v } : {}) })
+    return ''
+  })
+  const parts = rest.split('.').filter((p, idx) => idx === 0 || p.length > 0)
+  const tagPart = rest.startsWith('.') ? '' : parts[0] || ''
+  const clsParts = rest.startsWith('.') ? parts.filter(Boolean) : parts.slice(1)
+  if (tagPart && n.tagName !== tagPart.toUpperCase()) return false
+  for (const c of clsParts) {
+    if (!n.classList.contains(c)) return false
+  }
+  for (const ac of attrChecks) {
+    if (ac.name === 'open') {
+      if (!n.open) return false
+    } else if (ac.name === 'type') {
+      const actual = n.type || n.getAttribute('type') || ''
+      if (ac.val !== undefined && actual !== ac.val) return false
+    } else if (ac.name === 'name') {
+      const actual = n.name || n.getAttribute('name') || ''
+      if (ac.val !== undefined && actual !== ac.val) return false
+    } else {
+      const actual = n.getAttribute(ac.name)
+      if (actual === null) return false
+      if (ac.val !== undefined && actual !== ac.val) return false
+    }
+  }
+  return true
+}
+
+function createMinimalNode(
+  tag: string,
+  ns?: string,
+  connectedRoots?: Set<MinimalMockNode>
+): MinimalMockNode {
   const attrs: Record<string, string> = {}
   const kids: MinimalMockNode[] = []
+  const listeners = new Map<string, Set<(ev: unknown) => void>>()
   let cls = ''
   let txt = ''
   const syncCls = (next: string) => {
-    cls = next.trim()
+    cls = next.trim().replace(/\s+/g, ' ')
     attrs['class'] = cls
   }
   const node: MinimalMockNode = {
     tagName: tag.toUpperCase(),
     ...(ns ? { namespaceURI: ns } : {}),
+    id: '',
+    name: '',
+    content: '',
     attributes: attrs,
     children: kids,
     childNodes: kids,
+    parentNode: null,
+    get isConnected() {
+      if (!connectedRoots) return false
+      let cur: MinimalMockNode | null = node
+      while (cur) {
+        if (connectedRoots.has(cur)) return true
+        cur = cur.parentNode
+      }
+      return false
+    },
+    open: false,
+    hidden: false,
+    returnValue: '',
+    tabIndex: 0,
+    scrollTop: 0,
+    offsetHeight: 140,
     style: {},
     dataset: {},
     get className() {
       return cls
     },
     set className(v: string) {
-      syncCls(v)
+      syncCls(String(v ?? ''))
     },
     classList: {
       add(...names: string[]) {
@@ -803,6 +910,7 @@ function createMinimalNode(tag: string, ns?: string): MinimalMockNode {
       return txt + kids.map((k) => k.textContent).join('')
     },
     set textContent(v: string) {
+      for (const k of kids) k.parentNode = null
       kids.length = 0
       txt = String(v ?? '')
     },
@@ -811,23 +919,39 @@ function createMinimalNode(tag: string, ns?: string): MinimalMockNode {
     value: '',
     placeholder: '',
     disabled: false,
+    autofocus: false,
     setAttribute(k: string, v: string) {
       attrs[k] = String(v)
       if (k === 'class') cls = String(v)
+      if (k === 'id') node.id = String(v)
+      if (k === 'type') node.type = String(v)
+      if (k === 'name') node.name = String(v)
     },
     getAttribute(k: string) {
+      if (k === 'type' && node.type) return node.type
+      if (k === 'id' && node.id) return node.id
+      if (k === 'name' && node.name) return node.name
       return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null
+    },
+    removeAttribute(k: string) {
+      delete attrs[k]
     },
     append(...nodes: (MinimalMockNode | string)[]) {
       for (const n of nodes) {
         if (typeof n === 'string') {
-          const t = createMinimalNode('#text')
+          const t = createMinimalNode('#text', undefined, connectedRoots)
           t.textContent = n
+          t.parentNode = node
           kids.push(t)
         } else if (n.tagName === '#FRAGMENT') {
-          kids.push(...n.children)
+          for (const child of n.children) {
+            child.parentNode = node
+            kids.push(child)
+          }
           n.children.length = 0
         } else {
+          if (n.parentNode) n.remove()
+          n.parentNode = node
           kids.push(n)
         }
       }
@@ -836,20 +960,105 @@ function createMinimalNode(tag: string, ns?: string): MinimalMockNode {
       const toAdd: MinimalMockNode[] = []
       for (const n of nodes) {
         if (typeof n === 'string') {
-          const t = createMinimalNode('#text')
+          const t = createMinimalNode('#text', undefined, connectedRoots)
           t.textContent = n
+          t.parentNode = node
           toAdd.push(t)
         } else if (n.tagName === '#FRAGMENT') {
-          toAdd.push(...n.children)
+          for (const child of n.children) {
+            child.parentNode = node
+            toAdd.push(child)
+          }
           n.children.length = 0
         } else {
+          if (n.parentNode) n.remove()
+          n.parentNode = node
           toAdd.push(n)
         }
       }
       kids.unshift(...toAdd)
     },
-    addEventListener() {
-      // no-op for headless structural tests
+    remove() {
+      if (!node.parentNode) return
+      const arr = node.parentNode.children
+      const idx = arr.indexOf(node)
+      if (idx >= 0) arr.splice(idx, 1)
+      node.parentNode = null
+    },
+    cloneNode(deep = false) {
+      const copy = createMinimalNode(
+        node.tagName.toLowerCase(),
+        node.namespaceURI,
+        connectedRoots
+      )
+      copy.className = node.className
+      copy.title = node.title
+      copy.type = node.type
+      copy.value = node.value
+      for (const [k, v] of Object.entries(attrs)) copy.setAttribute(k, v)
+      if (kids.length === 0) copy.textContent = txt
+      else if (deep) {
+        for (const c of kids) copy.append(c.cloneNode(true))
+      }
+      return copy
+    },
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      let set = listeners.get(type)
+      if (!set) {
+        set = new Set()
+        listeners.set(type, set)
+      }
+      set.add(fn)
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      listeners.get(type)?.delete(fn)
+    },
+    dispatchEvent(ev: { type: string; [k: string]: unknown }) {
+      const set = listeners.get(ev.type)
+      if (!set) return true
+      for (const fn of Array.from(set)) {
+        fn({
+          target: node,
+          preventDefault() {},
+          stopPropagation() {},
+          ...ev
+        })
+      }
+      return true
+    },
+    click() {
+      if (node.disabled) return
+      node.dispatchEvent({ type: 'click' })
+    },
+    focus() {},
+    select() {},
+    scrollIntoView() {},
+    getBoundingClientRect() {
+      return { left: 20, right: 120, top: 20, bottom: 48, width: 100, height: 28 }
+    },
+    showModal() {
+      node.open = true
+    },
+    close(rv?: string) {
+      if (rv !== undefined) node.returnValue = rv
+      if (!node.open) return
+      node.open = false
+      node.dispatchEvent({ type: 'close' })
+    },
+    querySelector(sel: string) {
+      const hits = node.querySelectorAll(sel)
+      return hits[0] || null
+    },
+    querySelectorAll(sel: string) {
+      const out: MinimalMockNode[] = []
+      const walk = (cur: MinimalMockNode) => {
+        for (const c of cur.children) {
+          if (matchesSimpleSelector(c, sel)) out.push(c)
+          walk(c)
+        }
+      }
+      walk(node)
+      return out
     },
     get childElementCount() {
       return kids.filter((k) => !k.tagName.startsWith('#')).length
@@ -868,24 +1077,149 @@ function collectNodes(root: MinimalMockNode, pred: (n: MinimalMockNode) => boole
   return out
 }
 
-function withMinimalDom<T>(fn: () => T): T {
-  const g = globalThis as unknown as { document?: unknown }
+interface MinimalDomEnv {
+  head: MinimalMockNode
+  body: MinimalMockNode
+  docListeners: Map<string, Set<(ev: unknown) => void>>
+  dispatchDocEvent: (ev: { type: string; [k: string]: unknown }) => void
+  flushTimers: () => void
+  pendingTimerCount: () => number
+  copiedTexts: string[]
+}
+
+function withMinimalDom<T>(fn: (env: MinimalDomEnv) => T): T {
+  const g = globalThis as unknown as {
+    document?: unknown
+    window?: unknown
+    HTMLElement?: unknown
+    SVGSVGElement?: unknown
+    navigator?: unknown
+  }
   const prevDoc = g.document
+  const prevWin = g.window
+  const prevHtmlEl = g.HTMLElement
+  const prevSvgEl = g.SVGSVGElement
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+
+  const connectedRoots = new Set<MinimalMockNode>()
+  const head = createMinimalNode('head', undefined, connectedRoots)
+  const body = createMinimalNode('body', undefined, connectedRoots)
+  connectedRoots.add(head)
+  connectedRoots.add(body)
+
+  const docListeners = new Map<string, Set<(ev: unknown) => void>>()
+  const timers = new Map<number, () => void>()
+  let nextTimerId = 1
+  const copiedTexts: string[] = []
+
+  class MockHTMLElement {}
+  class MockSVGSVGElement {}
+
+  const createTagged = (tag: string, ns?: string) => {
+    const n = createMinimalNode(tag, ns, connectedRoots)
+    if (ns === 'http://www.w3.org/2000/svg' && tag.toLowerCase() === 'svg') {
+      Object.setPrototypeOf(n, MockSVGSVGElement.prototype)
+    }
+    return n
+  }
+
+  g.HTMLElement = MockHTMLElement
+  g.SVGSVGElement = MockSVGSVGElement
   g.document = {
-    createElement: (tag: string) => createMinimalNode(tag),
-    createElementNS: (ns: string, tag: string) => createMinimalNode(tag, ns),
-    createDocumentFragment: () => createMinimalNode('#fragment'),
+    title: '',
+    head,
+    body,
+    activeElement: null,
+    createElement: (tag: string) => createTagged(tag),
+    createElementNS: (ns: string, tag: string) => createTagged(tag, ns),
+    createDocumentFragment: () => createMinimalNode('#fragment', undefined, connectedRoots),
     createTextNode: (text: string) => {
-      const n = createMinimalNode('#text')
+      const n = createMinimalNode('#text', undefined, connectedRoots)
       n.textContent = text
       return n
+    },
+    querySelector: (sel: string) => head.querySelector(sel) || body.querySelector(sel),
+    querySelectorAll: (sel: string) => [...head.querySelectorAll(sel), ...body.querySelectorAll(sel)],
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      let set = docListeners.get(type)
+      if (!set) {
+        set = new Set()
+        docListeners.set(type, set)
+      }
+      set.add(fn)
+    },
+    removeEventListener(type: string, fn: (ev: unknown) => void) {
+      docListeners.get(type)?.delete(fn)
     }
   }
-  try {
-    return fn()
-  } finally {
+  g.window = {
+    innerWidth: 1200,
+    innerHeight: 800,
+    setTimeout(cb: () => void) {
+      const id = nextTimerId++
+      timers.set(id, cb)
+      return id
+    },
+    clearTimeout(id: number) {
+      timers.delete(id)
+    }
+  }
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      platform: 'Win32',
+      userAgent: 'Windows',
+      clipboard: {
+        writeText: async (text: string) => {
+          copiedTexts.push(text)
+        }
+      }
+    }
+  })
+
+  const env: MinimalDomEnv = {
+    head,
+    body,
+    docListeners,
+    dispatchDocEvent(ev) {
+      const set = docListeners.get(ev.type)
+      if (!set) return
+      for (const listener of Array.from(set)) {
+        listener({ preventDefault() {}, stopPropagation() {}, ...ev })
+      }
+    },
+    flushTimers() {
+      const entries = Array.from(timers.entries())
+      timers.clear()
+      for (const [, cb] of entries) cb()
+    },
+    pendingTimerCount: () => timers.size,
+    copiedTexts
+  }
+
+  const restore = () => {
     if (prevDoc === undefined) delete g.document
     else g.document = prevDoc
+    if (prevWin === undefined) delete g.window
+    else g.window = prevWin
+    if (prevHtmlEl === undefined) delete g.HTMLElement
+    else g.HTMLElement = prevHtmlEl
+    if (prevSvgEl === undefined) delete g.SVGSVGElement
+    else g.SVGSVGElement = prevSvgEl
+    if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc)
+    else delete g.navigator
+  }
+
+  try {
+    const res = fn(env)
+    if (res && typeof (res as unknown as Promise<unknown>).then === 'function') {
+      return (res as unknown as Promise<unknown>).finally(restore) as unknown as T
+    }
+    restore()
+    return res
+  } catch (err) {
+    restore()
+    throw err
   }
 }
 
@@ -1190,4 +1524,419 @@ test('v2.0.1 response-preview.ts: detectJwtInResponse and renderInteractiveJsonT
     const badTree = renderInteractiveJsonTree('{invalid json') as unknown as MinimalMockNode
     assert.ok(badTree.textContent.includes('not valid JSON'))
   })
+})
+
+test('v2.0.1 Round 1 regressions: graphics.ts guards out-of-range JWT exp, NaN/Infinity SVG attrs, cyclic DAGs, and narrow CSS guard', () => {
+  withMinimalDom((env) => {
+    // 1. Out-of-range JWT exp and NaN expiresInSec must never throw or render "NaNd"
+    const hugeExpCard = createJwtAnatomyCard({
+      header: { alg: 'HS256', typ: 'JWT' },
+      payload: { sub: 'micro', exp: 1_700_000_000_000_000 }
+    }) as unknown as MinimalMockNode
+    assert.ok(hugeExpCard.textContent.includes('micro'))
+    assert.ok(!hugeExpCard.textContent.includes('NaN'))
+
+    const nanExpCard = createJwtAnatomyCard({
+      header: { alg: 'RS256' },
+      payload: { sub: 'bad-exp' },
+      expiresInSec: Number.NaN
+    }) as unknown as MinimalMockNode
+    assert.ok(nanExpCard.textContent.includes('No exp claim'))
+    assert.ok(!nanExpCard.textContent.includes('NaN'))
+
+    // 2. Non-finite inputs must never emit "NaN" or "Infinity" in SVG attributes
+    const assertNoNaNAttrs = (root: MinimalMockNode, label: string) => {
+      for (const n of collectNodes(root, () => true)) {
+        for (const [k, v] of Object.entries(n.attributes)) {
+          assert.ok(!String(v).includes('NaN'), `${label}: ${n.tagName}.${k}="${v}"`)
+          assert.ok(!String(v).includes('Infinity'), `${label}: ${n.tagName}.${k}="${v}"`)
+        }
+      }
+      assert.ok(!root.textContent.includes('NaN'), `${label}: text contained NaN`)
+    }
+
+    const badTiming = createTimingMiniBar({
+      dnsMs: Number.POSITIVE_INFINITY,
+      tcpMs: Number.NaN,
+      tlsMs: -5,
+      ttfbMs: 25,
+      downloadMs: Number.POSITIVE_INFINITY,
+      totalMs: Number.POSITIVE_INFINITY
+    }) as unknown as MinimalMockNode
+    assertNoNaNAttrs(badTiming, 'createTimingMiniBar')
+
+    const badBench = createBenchmarkVisuals({
+      url: 'https://api.test',
+      method: 'GET',
+      totalRequests: 10,
+      concurrency: 2,
+      okCount: 8,
+      errorCount: 2,
+      durationMs: 100,
+      rps: Number.NaN,
+      minMs: Number.NaN,
+      avgMs: Number.POSITIVE_INFINITY,
+      p50Ms: Number.NaN,
+      p95Ms: Number.POSITIVE_INFINITY,
+      p99Ms: Number.NaN,
+      maxMs: Number.POSITIVE_INFINITY,
+      statusCounts: { '200': 8, '500': Number.NaN },
+      latenciesMs: [10, Number.NaN, 25, Number.POSITIVE_INFINITY, 40],
+      histogram: [
+        { bucketLabel: 'bad', minMs: Number.NaN, maxMs: Number.POSITIVE_INFINITY, count: Number.NaN }
+      ]
+    }) as unknown as MinimalMockNode
+    assertNoNaNAttrs(badBench, 'createBenchmarkVisuals')
+
+    const infDonut = createPassRateDonut(Number.POSITIVE_INFINITY, 0, 0) as unknown as MinimalMockNode
+    assertNoNaNAttrs(infDonut, 'createPassRateDonut(Inf)')
+    assert.ok(infDonut.textContent.includes('—'))
+
+    const nanDonut = createPassRateDonut(5, Number.NaN, 0) as unknown as MinimalMockNode
+    assertNoNaNAttrs(nanDonut, 'createPassRateDonut(5, NaN)')
+    assert.ok(nanDonut.textContent.includes('100%'))
+
+    const skippedDonut = createPassRateDonut(1, 0, 499) as unknown as MinimalMockNode
+    assertNoNaNAttrs(skippedDonut, 'createPassRateDonut(skipped)')
+    assert.ok(skippedDonut.textContent.includes('0%'))
+
+    // 3. Cyclic 10-node DAG places node 0 at padX=14 with zero empty leading columns
+    const cycleNodes = Array.from({ length: 10 }, (_, i) => ({
+      id: `c-${i}`,
+      index: i,
+      name: `Node ${i}`,
+      method: 'GET',
+      status: 'pass' as const
+    }))
+    const cycleEdges = Array.from({ length: 10 }, (_, i) => ({
+      from: i,
+      to: (i + 1) % 10,
+      vars: [`v${i}`]
+    }))
+    const cycleDag = createDependencyDagSvg(cycleNodes, cycleEdges) as unknown as MinimalMockNode
+    const rects = collectNodes(
+      cycleDag,
+      (n) => n.tagName === 'RECT' && n.getAttribute('width') === '148'
+    )
+    assert.equal(rects.length, 10)
+    const minX = Math.min(...rects.map((r) => Number(r.getAttribute('x'))))
+    assert.equal(minX, 14, 'Cyclic DAG must start at padX=14 without empty left columns')
+
+    // 4. Narrow <780px guard wraps vertical & focus-res split layout presets
+    mountStudioStyles('Test Styles')
+    const styleNode = env.head.querySelector('style')!
+    const cssText = styleNode.textContent
+    const guardIdx = cssText.indexOf('@container ed-root (inline-size >= 780px)')
+    assert.ok(guardIdx >= 0, 'Split presets must be wrapped in @container ed-root (inline-size >= 780px)')
+    const afterGuard = cssText.slice(guardIdx)
+    assert.ok(afterGuard.includes('.ed-split.layout-vertical'))
+    assert.ok(afterGuard.includes('.ed-split.layout-focus-res'))
+  })
+})
+
+test('v2.0.1 Round 1 regressions: response-preview.ts priority JWT, suggestVarName, deep/large JSON tree filter & URL guard', () => {
+  // 1. suggestVarName cleanly handles bracket-quoted keys without mangled underscores
+  assert.equal(suggestVarName('$["a.b"]'), 'a_b')
+  assert.equal(suggestVarName('$["user-id"]'), 'user_id')
+  assert.equal(suggestVarName('$["a\'b"]'), 'a_b')
+  assert.equal(suggestVarName('$["a.b"]', 'a.b'), 'a_b')
+  assert.equal(suggestVarName('$.items[0]', '[0]'), 'items')
+  assert.equal(suggestVarName('$["123"]'), 'v_123')
+
+  // 2. detectJwtInResponse prioritizes auth keys over earlier non-auth JWTs
+  const futureExp = Math.floor(Date.now() / 1000) + 3600
+  const traceJwt = makeTestJwt({ alg: 'HS256', typ: 'JWT' }, { sub: 'trace', exp: futureExp })
+  const authJwt = makeTestJwt({ alg: 'HS256', typ: 'JWT' }, { sub: 'auth-user', exp: futureExp })
+  const prioHit = detectJwtInResponse(
+    JSON.stringify({ meta: { trace_jwt: traceJwt }, data: { access_token: authJwt } })
+  )
+  assert.ok(prioHit)
+  assert.equal(prioHit!.source, '$.data.access_token')
+  assert.equal(prioHit!.token, authJwt)
+
+  const fallbackOnly = detectJwtInResponse(JSON.stringify({ meta: { trace_jwt: traceJwt } }))
+  assert.ok(fallbackOnly)
+  assert.equal(fallbackOnly!.source, '$.meta.trace_jwt')
+
+  withMinimalDom((env) => {
+    // 3. Filter finds matches past node 2,500 on a 1,000-object (~6,000-node) array
+    const items = Array.from({ length: 1000 }, (_, i) => ({
+      id: i,
+      name: `item-${i}`,
+      status: i === 999 ? 'NEEDLE_999' : 'active',
+      a: 1,
+      b: 2
+    }))
+    const bigTree = renderInteractiveJsonTree(JSON.stringify(items)) as unknown as MinimalMockNode
+    const filterInp = bigTree.querySelector('input[type="search"]')!
+    assert.ok(filterInp)
+    filterInp.value = 'NEEDLE_999'
+    filterInp.dispatchEvent({ type: 'input' })
+    env.flushTimers()
+    assert.ok(bigTree.textContent.includes('NEEDLE_999'), 'Filter must find matches beyond 2,500 nodes')
+    assert.ok(!bigTree.textContent.includes('No JSON nodes matching'))
+
+    // 4. Deep 1,800-level JSON renders and filters rapidly with depth cap note (no freeze / overflow)
+    let deepObj: Record<string, unknown> = { leaf: 'DEEP_HIT' }
+    for (let d = 0; d < 1800; d++) deepObj = { n: deepObj }
+    const deepJson = JSON.stringify(deepObj)
+    const t0 = performance.now()
+    const deepTree = renderInteractiveJsonTree(deepJson) as unknown as MinimalMockNode
+    const deepFilter = deepTree.querySelector('input[type="search"]')!
+    deepFilter.value = 'DEEP_HIT'
+    deepFilter.dispatchEvent({ type: 'input' })
+    env.flushTimers()
+    const deepElapsed = performance.now() - t0
+    assert.ok(deepElapsed < 500, `Deep JSON tree filter took ${deepElapsed.toFixed(1)}ms`)
+    assert.ok(deepTree.textContent.includes('Max depth reached (64)'))
+
+    // 5. Control-character URLs are rejected from becoming clickable URL buttons
+    const evilUrlTree = renderInteractiveJsonTree(
+      JSON.stringify({
+        okUrl: 'https://api.example.com/v1/ok',
+        badUrl: 'https://evil.test/\u0000\u0007\u001b[31m'
+      }),
+      { onOpenUrl: () => {} }
+    ) as unknown as MinimalMockNode
+    const urlBtns = collectNodes(evilUrlTree, (n) => n.classList.contains('jt-url-btn'))
+    assert.equal(urlBtns.length, 1, 'Control-char URL must not render as clickable URL button')
+    assert.ok(urlBtns[0].textContent.includes('https://api.example.com/v1/ok'))
+  })
+})
+
+test('v2.0.1 Round 1 regressions: guide-modal single-instance/context, copyWithFeedback, status-explainer cleanup, diff hunks, command-palette, sent-wire', async () => {
+  await withMinimalDom(async (env) => {
+    // 1. openStudioGuideModal prevents duplicate stacked dialogs and uses context
+    openStudioGuideModal({ context: 'http-editor', version: '2.0.1' })
+    openStudioGuideModal({ context: 'graphql-editor', version: '2.0.1' })
+    const openGuides = env.body.querySelectorAll('dialog.guide-dialog[open]')
+    assert.equal(openGuides.length, 1, 'Repeated openStudioGuideModal calls must not stack dialogs')
+    assert.equal(openGuides[0].dataset.guideContext, 'graphql-editor')
+    assert.ok(openGuides[0].textContent.includes('GraphQL Studio'))
+    assert.ok(
+      openGuides[0].textContent.includes(
+        '239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5'
+      )
+    )
+    openGuides[0].close('done')
+    assert.equal(env.body.querySelectorAll('dialog.guide-dialog').length, 0)
+
+    // 2. copyWithFeedback skips detached buttons and restores origNodes unconditionally
+    const detachedBtn = document.createElement('button') as unknown as MinimalMockNode
+    detachedBtn.textContent = 'Copy'
+    await copyWithFeedback(detachedBtn as unknown as HTMLButtonElement, 'secret-val')
+    assert.equal(detachedBtn.classList.contains('is-copied'), false)
+    assert.equal(env.pendingTimerCount(), 0)
+
+    const liveBtn = document.createElement('button') as unknown as MinimalMockNode
+    liveBtn.append(createIcon('copy', 12) as unknown as MinimalMockNode, 'Copy')
+    env.body.append(liveBtn)
+    await copyWithFeedback(liveBtn as unknown as HTMLButtonElement, 'hello-copy')
+    assert.equal(liveBtn.classList.contains('is-copied'), true)
+    assert.equal(env.pendingTimerCount(), 1)
+    liveBtn.remove()
+    env.flushTimers()
+    assert.equal(liveBtn.classList.contains('is-copied'), false)
+    assert.equal(liveBtn.textContent, 'Copy')
+
+    // 3. renderHttpStatusBadgeWithExplainer fallback path attaches 0 listeners on render & cleans up on Escape/detach
+    const initialKeydowns = env.docListeners.get('keydown')?.size ?? 0
+    for (let i = 0; i < 5; i++) {
+      renderHttpStatusBadgeWithExplainer(502, 'Bad Gateway')
+    }
+    assert.equal(
+      env.docListeners.get('keydown')?.size ?? 0,
+      initialKeydowns,
+      'Rendering 5 fallback status explainers must leak 0 document keydown listeners'
+    )
+
+    const badgeWrap = renderHttpStatusBadgeWithExplainer(
+      401,
+      'Unauthorized'
+    ) as unknown as MinimalMockNode
+    env.body.append(badgeWrap)
+    const trigger = badgeWrap.querySelector('button')!
+    trigger.click()
+    assert.equal(env.docListeners.get('keydown')?.size ?? 0, initialKeydowns + 1)
+    env.dispatchDocEvent({ type: 'keydown', key: 'Escape' })
+    assert.equal(
+      env.docListeners.get('keydown')?.size ?? 0,
+      initialKeydowns,
+      'Escape must remove fallback document keydown listener'
+    )
+
+    trigger.click()
+    assert.equal(env.docListeners.get('keydown')?.size ?? 0, initialKeydowns + 1)
+    badgeWrap.remove()
+    env.dispatchDocEvent({ type: 'keydown', key: 'a' })
+    assert.equal(env.docListeners.get('keydown')?.size ?? 0, initialKeydowns)
+
+    // 4. renderDiffView hunk bounds cycling & truncation expansion
+    const leftLines = Array.from({ length: 12 }, (_, i) => `line-${i}`).join('\n')
+    const rightLines = Array.from({ length: 12 }, (_, i) =>
+      i === 1 || i === 9 ? `changed-${i}` : `line-${i}`
+    ).join('\n')
+    const diffEl = renderDiffView({
+      leftBody: leftLines,
+      rightBody: rightLines,
+      maxLines: 5
+    }) as unknown as MinimalMockNode
+    const prevHunkBtn = diffEl.querySelector('button[aria-label="Previous change"]')!
+    const nextHunkBtn = diffEl.querySelector('button[aria-label="Next change"]')!
+    assert.ok(prevHunkBtn && nextHunkBtn)
+    nextHunkBtn.click()
+    assert.ok(diffEl.textContent.includes('1 / 2'))
+    assert.equal(diffEl.querySelectorAll('.diff-active-hunk').length, 1)
+    nextHunkBtn.click()
+    assert.ok(diffEl.textContent.includes('2 / 2'))
+    nextHunkBtn.click()
+    assert.ok(diffEl.textContent.includes('1 / 2'))
+    prevHunkBtn.click()
+    assert.ok(diffEl.textContent.includes('2 / 2'))
+
+    // 5. command-palette renders shortcut and env-tone dot
+    const palette = createCommandPalette(() => [
+      {
+        id: 'env-prod',
+        group: 'Environments',
+        label: 'Switch to prod',
+        tone: 'prod',
+        shortcut: 'Mod+K',
+        run: () => {}
+      }
+    ])
+    palette.open()
+    const palDialog = env.body.querySelector('dialog.cmd-palette')!
+    assert.ok(palDialog)
+    assert.equal(palDialog.querySelectorAll('.env-dot-prod').length, 1)
+    const kbd = palDialog.querySelector('kbd.cmd-shortcut')
+    assert.ok(kbd && kbd.textContent === 'Ctrl+K')
+    palette.close()
+
+    // 6. renderSentWireSection respects authored headers & inherited API key auth
+    const wireRes = {
+      status: 200,
+      statusText: 'OK',
+      ok: true,
+      headers: {},
+      body: '{}',
+      bodyTruncated: false,
+      sizeBytes: 2,
+      contentType: 'application/json',
+      timing: { dnsMs: 1, tcpMs: 1, tlsMs: 0, ttfbMs: 5, downloadMs: 1, totalMs: 8 },
+      redirects: [],
+      assertions: [],
+      url: 'https://api.test/graphql',
+      method: 'POST',
+      timestamp: Date.now(),
+      sentWire: {
+        method: 'POST',
+        url: 'https://api.test/graphql',
+        headers: {
+          Authorization: 'Bearer [REDACTED]',
+          'X-Api-Key': '[REDACTED]',
+          'Content-Type': 'application/json'
+        },
+        bodyPreview: '{}',
+        bodyBytes: 20
+      }
+    }
+    const gqlWire = renderSentWireSection(wireRes, {
+      headers: [
+        { key: 'Authorization', enabled: true },
+        { key: 'Content-Type', enabled: true }
+      ],
+      auth: { type: 'none' }
+    }) as unknown as MinimalMockNode
+    assert.equal(
+      collectNodes(gqlWire, (n) => n.classList.contains('badge') && n.textContent === 'Auth').length,
+      0
+    )
+    assert.equal(
+      collectNodes(gqlWire, (n) => n.classList.contains('badge') && n.textContent === 'Body').length,
+      0
+    )
+
+    const effectiveApiKey = resolveEffectiveAuth(
+      { type: 'inherit' },
+      { type: 'apikey', in: 'header', key: 'X-Api-Key', value: 'k' }
+    )
+    const httpWire = renderSentWireSection(wireRes, {
+      headers: [],
+      auth: effectiveApiKey
+    }) as unknown as MinimalMockNode
+    assert.equal(
+      collectNodes(httpWire, (n) => n.classList.contains('badge') && n.textContent === 'Auth').length,
+      2,
+      'Both Authorization and inherited X-Api-Key should receive Auth origin pill'
+    )
+  })
+})
+
+test('v2.0.1 Round 1 regressions: editor/sync.ts JSON Tree .http mutation builders sanitize control chars, quotes, newlines & long strings', () => {
+  const cap = buildCaptureRuleFromJsonPath('$.data["user-id"]\r\n# injected', 'user-id\n')
+  assert.ok(cap)
+  assert.equal(cap!.varName, 'user_id')
+  assert.ok(!/[\r\n]/.test(cap!.raw))
+
+  const simple = buildExpectRuleFromJsonLeaf('$.status', 'healthy')!
+  assert.equal(simple.raw, 'json $.status == healthy')
+  const spaced = buildExpectRuleFromJsonLeaf('$.msg', 'hello world')!
+  assert.equal(spaced.raw, 'json $.msg == "hello world"')
+  assert.equal(spaced.expected, 'hello world')
+
+  for (const unsafeVal of [
+    'hello\nworld',
+    'a\tb',
+    'say "hi"',
+    '"admin"',
+    "it's ok",
+    'ctrl\x00byte',
+    'x'.repeat(201)
+  ]) {
+    const r = buildExpectRuleFromJsonLeaf('$.field', unsafeVal)!
+    assert.equal(
+      r.operator,
+      'exists',
+      `Unsafe string ${JSON.stringify(unsafeVal.slice(0, 20))} must fall back to exists`
+    )
+    assert.equal(r.raw, 'json $.field exists')
+  }
+
+  const doc = {
+    preamble: [],
+    variables: [],
+    requests: [
+      {
+        ...createEmptyRequest(1),
+        name: 'Tree Mutations',
+        url: 'https://api.example.com/v1/items',
+        captures: [cap!],
+        expects: [
+          simple,
+          spaced,
+          buildExpectRuleFromJsonLeaf('$.multiline', 'line1\nline2')!,
+          buildExpectRuleFromJsonLeaf('$.count', 42)!
+        ]
+      }
+    ]
+  }
+  const serialized = serializeHttpDocument(doc)
+  const reparsed = parseHttpDocument(serialized)
+  assert.equal(reparsed.parseWarnings?.length ?? 0, 0)
+  assert.equal(reparsed.requests[0].captures?.length, 1)
+  assert.equal(reparsed.requests[0].expects.length, 4)
+  assert.equal(reparsed.requests[0].expects[1].expected, 'hello world')
+  assert.equal(reparsed.requests[0].expects[2].operator, 'exists')
+
+  assert.equal(buildGetRequestFromUrl('https://evil.test/\u0000\u0007\u001b[31m', 2), null)
+  assert.equal(buildGetRequestFromUrl('https://evil.test/a\r\nX-Hdr: 1', 2), null)
+  assert.equal(buildGetRequestFromUrl('javascript:alert(1)', 2), null)
+  assert.equal(buildGetRequestFromUrl('file:///etc/passwd', 2), null)
+
+  const goodReq = buildGetRequestFromUrl('https://api.example.com/v1/orders?status=open', 2)
+  assert.ok(goodReq)
+  assert.equal(goodReq!.method, 'GET')
+  assert.equal(goodReq!.name, '/v1/orders')
+  assert.equal(goodReq!.url, 'https://api.example.com/v1/orders?status=open')
 })
