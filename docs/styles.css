@@ -2912,6 +2912,19 @@ html.is-theme-transitioning::view-transition-new(root) {
   letter-spacing: 0.04em;
   color: #d0d0c9;
 }
+.footer-author-link,
+.inline-author-link {
+  color: #f3bd87;
+  text-decoration: underline;
+  text-decoration-color: rgba(243, 189, 135, 0.55);
+  text-underline-offset: 3px;
+  transition: color 140ms ease, text-decoration-color 140ms ease;
+}
+.footer-author-link:hover,
+.inline-author-link:hover {
+  color: #ffe2c2;
+  text-decoration-color: #ff9c40;
+}
 .footer-meta {
   font-family: var(--font-code);
   font-size: 12px;
@@ -3234,21 +3247,26 @@ html.is-theme-transitioning::view-transition-new(root) {
   color: #3d4346;
 }
 
-/* Daylight Hero Riveted Switches */
+/* Daylight Hero Riveted Switches (Braun / Dieter Rams Signal Amber + Brushed Silver) */
 :root[data-theme="daylight"] .switch-btn--primary {
-  border-color: #b6753d;
-  background: linear-gradient(180deg, #e9d9c8 0%, #dbc3ab 55%, #cfb194 100%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72), 0 2px 7px rgba(28, 22, 16, 0.16);
+  border-color: #aca89c;
+  background: linear-gradient(180deg, #edeae2 0%, #dedad0 55%, #d2cec2 100%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 2px 6px rgba(24, 28, 30, 0.12);
 }
 :root[data-theme="daylight"] .switch-btn--primary .switch-cap {
-  background: linear-gradient(180deg, #32241b 0%, #241a13 100%);
-  border-color: #d9761c;
-  color: #ffe0bd;
-  box-shadow: 0 0 10px rgba(204, 96, 12, 0.25), inset 0 1px 0 rgba(255, 224, 184, 0.22);
+  background: linear-gradient(180deg, #c04e00 0%, #a43e00 100%);
+  border: 1.5px solid #8a3200;
+  color: #fffaf4;
+  box-shadow:
+    0 2px 8px rgba(164, 62, 0, 0.28),
+    inset 0 1px 0 rgba(255, 232, 206, 0.40),
+    inset 0 -1px 0 rgba(96, 34, 0, 0.35);
 }
 :root[data-theme="daylight"] .switch-btn--primary:hover .switch-cap {
-  border-color: #f08a24;
-  color: #fff2e0;
+  background: linear-gradient(180deg, #b44600 0%, #943600 100%);
+  border-color: #7c2c00;
+  color: #ffffff;
+  box-shadow: 0 3px 12px rgba(164, 62, 0, 0.36), inset 0 1px 0 rgba(255, 236, 214, 0.45);
 }
 :root[data-theme="daylight"] .switch-btn--secondary {
   border-color: #aca89c;
@@ -3345,12 +3363,14 @@ html.is-theme-transitioning::view-transition-new(root) {
   color: #7c3100;
 }
 :root[data-theme="daylight"] .proto-toggle.is-active .toggle-track {
-  border-color: #b56c2b;
-  background: #3d2817;
+  border-color: #c8874e;
+  background: #f0dcc4;
+  box-shadow: inset 0 1px 3px rgba(116, 52, 6, 0.22);
 }
 :root[data-theme="daylight"] .proto-toggle.is-active .toggle-knob {
-  border-color: #ffc589;
-  background: linear-gradient(180deg, #ffcb8a 0%, #eb8a2e 55%, #c7620c 100%);
+  border-color: #9e4000;
+  background: linear-gradient(180deg, #e06a12 0%, #bd4d00 100%);
+  box-shadow: 0 1px 4px rgba(184, 73, 0, 0.38);
 }
 :root[data-theme="daylight"] .keyring-badge {
   background: linear-gradient(180deg, #f3f1ea 0%, #e5e2d8 100%);
@@ -3500,12 +3520,33 @@ html.is-theme-transitioning::view-transition-new(root) {
 }
 :root[data-theme="daylight"] .bench-tab.is-selected,
 :root[data-theme="daylight"] .steel-chip.is-active,
-:root[data-theme="daylight"] .channel-btn.is-selected,
+:root[data-theme="daylight"] .channel-btn.is-selected {
+  background: linear-gradient(180deg, #fff5e9 0%, #f9e1c4 100%);
+  border-color: #c96210;
+  color: #6e2900;
+}
 :root[data-theme="daylight"] .steel-mini-btn--amber,
 :root[data-theme="daylight"] .bench-link-btn--primary {
-  background: linear-gradient(180deg, #33251c 0%, #241a13 100%);
-  border-color: #c8640e;
-  color: #ffdcb6;
+  background: linear-gradient(180deg, #c04e00 0%, #a43e00 100%);
+  border-color: #8a3200;
+  color: #fffaf4;
+  box-shadow: 0 2px 6px rgba(164, 62, 0, 0.24), inset 0 1px 0 rgba(255, 232, 206, 0.35);
+}
+:root[data-theme="daylight"] .steel-mini-btn--amber:hover,
+:root[data-theme="daylight"] .bench-link-btn--primary:hover {
+  background: linear-gradient(180deg, #b44600 0%, #943600 100%);
+  border-color: #7c2c00;
+  color: #ffffff;
+}
+:root[data-theme="daylight"] .footer-author-link,
+:root[data-theme="daylight"] .inline-author-link {
+  color: #a14100;
+  text-decoration-color: rgba(161, 65, 0, 0.45);
+}
+:root[data-theme="daylight"] .footer-author-link:hover,
+:root[data-theme="daylight"] .inline-author-link:hover {
+  color: #7c3000;
+  text-decoration-color: #a14100;
 }
 :root[data-theme="daylight"] .steel-select {
   background: #fbfaf6;
@@ -3530,8 +3571,12 @@ html.is-theme-transitioning::view-transition-new(root) {
   border-color: #a5a195;
 }
 :root[data-theme="daylight"] .mask-switch input:checked + .mask-track {
-  background: #3d2817;
+  background: #f6dfc4;
   border-color: #c96210;
+}
+:root[data-theme="daylight"] .mask-switch input:checked + .mask-track .mask-knob {
+  background: #c95404;
+  box-shadow: 0 1px 4px rgba(184, 73, 0, 0.35);
 }
 :root[data-theme="daylight"] .telemetry-pill--green {
   background: #e1f4e8;
@@ -3667,9 +3712,10 @@ html.is-theme-transitioning::view-transition-new(root) {
   background: #dfdcd3;
 }
 :root[data-theme="daylight"] .bench-toast {
-  background: #2b1f17;
-  border-color: #d97a26;
-  color: #ffe3c4;
+  background: #fff7ed;
+  border-color: #c96210;
+  color: #5c2200;
+  box-shadow: 0 8px 22px rgba(24, 28, 30, 0.16);
 }
 
 /* =========================================================================
