@@ -184,8 +184,14 @@
       </a>
 
       <figure class="r-nixie-tubes nixie-bay">
-        <img class="nixie-plate-img nixie-plate-img--dark" src="assets/plates/nixie-tubes.png" alt="Six illuminated borosilicate Nixie tubes showing 00 runtime dependencies, 06 live protocols, and 14 codegen languages" width="1316" height="344" fetchpriority="high" decoding="async">
-        <img class="nixie-plate-img nixie-plate-img--light" src="assets/plates/nixie-tubes-light.png" alt="Six illuminated borosilicate Nixie tubes in a warm-white ceramic and brushed-silver daylight chamber showing 00 runtime dependencies, 06 live protocols, and 14 codegen languages" width="1316" height="344" loading="lazy" fetchpriority="low" decoding="async">
+        <picture class="nixie-plate-picture nixie-plate-picture--dark">
+          <source srcset="assets/plates/nixie-tubes.webp" type="image/webp">
+          <img class="nixie-plate-img nixie-plate-img--dark" src="assets/plates/nixie-tubes.png" alt="Six illuminated borosilicate Nixie tubes showing 00 runtime dependencies, 06 live protocols, and 14 codegen languages" width="1316" height="344" fetchpriority="high" decoding="async">
+        </picture>
+        <picture class="nixie-plate-picture nixie-plate-picture--light">
+          <source srcset="assets/plates/nixie-tubes-light.webp" type="image/webp">
+          <img class="nixie-plate-img nixie-plate-img--light" src="assets/plates/nixie-tubes-light.png" alt="Six illuminated borosilicate Nixie tubes in a warm-white ceramic and brushed-silver daylight chamber showing 00 runtime dependencies, 06 live protocols, and 14 codegen languages" width="1316" height="344" loading="lazy" fetchpriority="low" decoding="async">
+        </picture>
         <span class="nixie-filament-sheen" aria-hidden="true"></span>
       </figure>
 

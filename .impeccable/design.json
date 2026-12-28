@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-12-28T11:20:00.000Z",
+  "generatedAt": "2026-12-28T18:02:00.000Z",
   "title": "Design System: API Studio — Nixie Bench",
   "extensions": {
     "colorMeta": {
@@ -550,7 +550,7 @@
       {
         "name": "duration-snap",
         "value": "120ms",
-        "purpose": "Tactile switch press depress and leaf button border feedback."
+        "purpose": "Tactile switch press depress (scale 0.975) and leaf button border feedback."
       },
       {
         "name": "duration-control",
@@ -559,33 +559,38 @@
       },
       {
         "name": "duration-detent",
-        "value": "160ms",
-        "purpose": "Protocol hardware toggle knob travel."
+        "value": "220ms",
+        "purpose": "Protocol hardware toggle knob zero-jump slide (translateX 148%)."
       },
       {
         "name": "duration-panel",
-        "value": "180ms",
-        "purpose": "Lightbox open/close fade-scale and screenshot frame hover lift."
+        "value": "200ms / 240ms",
+        "purpose": "Lightbox open/close fade (200ms) and scale (240ms); inner screenshot media hover scale uses 280ms."
       },
       {
         "name": "duration-indicator",
-        "value": "200ms",
+        "value": "240ms",
         "purpose": "CSS Anchor Positioning active tab underline glide."
       },
       {
-        "name": "ease-standard",
-        "value": "ease",
-        "purpose": "Default damped mechanical control transition."
+        "name": "duration-waveform",
+        "value": "360ms",
+        "purpose": "Live oscilloscope carrier waveform morph on protocol switch."
+      },
+      {
+        "name": "duration-theme-reveal",
+        "value": "460ms",
+        "purpose": "Circular clip-path View Transition morph between Blackened Steel and Daylight Aluminum."
       },
       {
         "name": "ease-detent-out",
-        "value": "cubic-bezier(0.22, 1, 0.36, 1)",
-        "purpose": "Crisp deceleration for the anchor-positioned plasma tab bar."
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Exponential ease-out deceleration for mechanical controls, anchor tab bar, and waveform morphs."
       },
       {
         "name": "scroll-reveal",
-        "value": "bay-rise linear both (animation-timeline: view(); animation-range: entry 0% entry 24%)",
-        "purpose": "Progressive full-opacity 14px rise for below-the-fold bays when reduced motion is off."
+        "value": "bay-rise linear both (animation-timeline: view(); animation-range: entry 0% entry 28%)",
+        "purpose": "Progressive full-opacity 20px rise for below-the-fold bays (shot-rise 16px at entry 24% for gallery cards) inside prefers-reduced-motion: no-preference."
       }
     ],
     "breakpoints": [
@@ -595,15 +600,19 @@
       },
       {
         "name": "mobile-rack",
-        "value": "820px"
+        "value": "920px"
       },
       {
         "name": "tablet-collapse",
-        "value": "1020px"
+        "value": "1080px"
       },
       {
         "name": "desktop-comp",
         "value": "1344px"
+      },
+      {
+        "name": "ultrawide-frame",
+        "value": "1680px"
       }
     ]
   },
@@ -683,7 +692,7 @@
   ],
   "narrative": {
     "northStar": "The Nixie Bench",
-    "overview": "API Studio's visual world (`signals-instruments-nixie-laboratory-counter`, Full-Rack Telemetry Span, `seed:3d3d8a25c2f94d17`) is a precision blackened-steel laboratory instrument bolted into a continuous 19-inch bench rack. Rather than wrapping developer proof in cloud-SaaS dark-gradient hero cards, glowing neon blobs, or generic documentation templates, every surface reads as machined gunmetal, recessed phosphor glass, and warm plasma-orange telemetry driven by real zero-dependency code.\n\nPhysical materials stay strictly separated from semantic controls. Only optical hardware that benefits from authentic glass and brushed-metal photography ships as authored rasters: the six-tube borosilicate Nixie bridge (`00 · 06 · 14`) and the tileable blackened brushed-steel chassis grain. Every headline, navigation rail, switch cap, code editor, protocol toggle, diff viewer, dependency DAG, and oscilloscope trace is live semantic HTML, CSS, or runtime 2D canvas powered by API Studio's real `src/shared/` modules.\n\nBelow the blackened-steel first viewport, an opt-in **Daylight Schematic** toggle (`data-theme=\"daylight\"`) lets visitors inspect the working rack bays in warm technical-drafting polarity while keeping the hero Nixie chassis anchored in dark steel.",
+    "overview": "API Studio's visual world (`signals-instruments-nixie-laboratory-counter`, Full-Rack Telemetry Span, `seed:3d3d8a25c2f94d17`) is a precision blackened-steel laboratory instrument bolted into a continuous 19-inch bench rack. Rather than wrapping developer proof in cloud-SaaS dark-gradient hero cards, glowing neon blobs, or generic documentation templates, every surface reads as machined gunmetal, recessed phosphor glass, and warm plasma-orange telemetry driven by real zero-dependency code.\n\nPhysical materials stay strictly separated from semantic controls. Only optical hardware that benefits from authentic glass and brushed-metal photography ships as authored rasters: the six-tube borosilicate Nixie bridge (`00 · 06 · 14`) and the tileable blackened brushed-steel chassis grain. Every headline, navigation rail, switch cap, code editor, protocol toggle, diff viewer, dependency DAG, and oscilloscope trace is live semantic HTML, CSS, or runtime 2D canvas powered by API Studio's real `src/shared/` modules.\n\nAn opt-in **Daylight Schematic** toggle (`data-theme=\"daylight\"`, accessible from the sticky telemetry bar, Section 2 header, and footer) switches the entire console end-to-end—including `.hero-chassis`, continuous slotted stainless bolt rails, brushed anodized aluminum switches/toggles, a dedicated warm-white ceramic & brushed-silver Daylight Nixie plate (`nixie-tubes-light.webp` + `.png` fallback), architectural light-plotter oscilloscope, drafting-paper code inkwells, and `<dialog>` lightbox—into a cohesive Braun/Tektronix brushed-aluminum and warm parchment bench.",
     "keyCharacteristics": [
       "Continuous side-bolted rack rails with slotted screws, corner dome rivets, and engraved PCB navigation traces.",
       "Warm blackened-steel chassis grounds calibrated to green-slate gunmetal rather than cold blue-black SaaS dark mode.",
@@ -704,8 +713,8 @@
         "section": "colors"
       },
       {
-        "name": "The Daylight-Below-the-Fold Rule",
-        "body": "Dark blackened steel is the default polarity (`meta[name=\"color-scheme\"]` defaults to `dark`). When a visitor opts into Daylight Schematic via the footer switch (`localStorage` key `api-studio-theme=daylight`), only the below-the-fold `.chassis-body` switches to `#e7e5de` / `#f4f2ec` drafting tones while `.hero-chassis` stays blackened steel so the illuminated Nixie glass tubes never sit on bright paper.",
+        "name": "The End-to-End Daylight Aluminum Rule",
+        "body": "Dark blackened steel is the default polarity (`meta[name=\"color-scheme\"]` defaults to `dark`). When a visitor opts into Daylight Schematic (`localStorage` key `api-studio-theme=daylight`), the entire console transitions end-to-end (using a circular clip-path View Transition when motion is permitted) into brushed anodized aluminum (`#e4e1d8`–`#f6f4ee`), continuous machined stainless slotted rack bolts, the matched warm-alabaster & silver-socket Daylight Nixie plate (`nixie-tubes-light.webp` + `.png` fallback), Braun-inspired burnt-amber primary action caps (`#c04e00`–`#a43e00` with `#fffaf4` ink, hover `#b44600`–`#943600` with `#ffffff` ink, WCAG AA `>= 4.67:1` across every gradient stop) and warm amber-ivory selected tabs/chips (`#fff5e9`–`#f9e1c4` with `#6e2900` ink), light architectural drafting inkwells (`#fbfaf6` with `#181e21` ink), and a light-grid plotter oscilloscope (`#c95400` copper filament).",
         "section": "colors"
       },
       {
@@ -725,7 +734,7 @@
       },
       {
         "name": "The Mechanical-Detent Rule",
-        "body": "Every interactive transition stays brief (`<= 200ms`), linear or cleanly damped (`cubic-bezier(0.22, 1, 0.36, 1)`), and reversible without bounce or overshoot—controls click into place like physical bench relays rather than springing like playful mobile widgets.",
+        "body": "Every routine control transition stays crisp (`120ms`–`240ms`, `cubic-bezier(0.16, 1, 0.3, 1)`), and reversible without bounce or overshoot—controls click into place like physical bench relays rather than springing like playful mobile widgets (authored full-canvas transitions such as the `360ms` waveform morph and `460ms` circular theme reveal remain cleanly damped).",
         "section": "elevation"
       }
     ],
@@ -741,14 +750,14 @@
       "Don't introduce generic SaaS dark-blue/purple radial gradients, glowing background blobs, or floating drop-shadow cards nested inside riveted instrument bays.",
       "Don't use emoji characters, third-party icon fonts, or external Google Fonts/CDN stylesheets anywhere in the bench.",
       "Don't rasterize interactive controls, buttons, headings, or code snippets into static images.",
-      "Don't invert the blackened-steel `.hero-chassis` into daylight mode—keep `data-theme=\"daylight\"` scoped to `.chassis-body` below the fold so the glowing Nixie tubes remain mounted on dark steel.",
+      "Don't leave Daylight mode half-themed (e.g. dark hero, dark Nixie plate, unbolted rack rails, or black code wells inside warm drafting sheets); both Blackened Steel and Daylight Aluminum modes must stay cohesive end-to-end with matched plates, bolts, inkwells, and oscilloscope traces.",
       "Don't invent eyebrow kickers above section headings, fake customer logos, testimonials, or unverified metrics outside shipped `PRODUCT.md` evidence.",
-      "Don't add bouncy spring animations or transitions longer than `200ms`, and never leave scroll-driven reveals hidden at `opacity: 0` when reduced motion or unsupported timelines apply."
+      "Don't add bouncy spring curves, hover-shifted hit boxes, global `animation-duration: 0.01ms` resets, or scroll reveals that hide content at `opacity: 0` when reduced motion or unsupported timelines apply."
     ]
   },
   "designMdFingerprint": {
     "algorithm": "sha256",
     "normalization": "lf-v1",
-    "digest": "a5b1e7ab1ce09296fa634136b18a9d7d46b762d1d7b60fe82a772fc33225e118"
+    "digest": "eec389d638bd3de83b22a1a9af837f81b28efcf842e380ef84798c49eb35fa23"
   }
 }

@@ -41,7 +41,7 @@ Confirmed v2.0.2 capabilities (no unshipped claims):
 - **Name:** API Studio (API Studio for Orca)
 - **Existing Brand Mark:** Rounded-square `{ ⚡ • }` icon (`images/icon.png` and inline SVG in `src/shared/icons.ts`)
 - **Voice:** Direct, technical, engineering-first, zero hype, proof over adjectives.
-- **Dual-Theme Reality:** API Studio ships full WCAG AA Dark & Light theme parity. The Nixie Bench showcase defaults to blackened steel Dark polarity so the glowing Nixie tubes stay legible under their physical instrument lighting, while providing an opt-in Daylight Schematic toggle in the footer and a full Dark + Light Orca plugin screenshot gallery.
+- **Dual-Theme Reality:** API Studio ships full WCAG AA Dark & Light theme parity. The Nixie Bench showcase defaults to blackened steel Dark polarity and provides an opt-in end-to-end Daylight Aluminum Schematic toggle (accessible from the sticky telemetry bar, Section 2 header, and footer) featuring a matched warm-white ceramic & brushed-silver Daylight Nixie plate, Braun-inspired burnt-amber WCAG AA controls, slotted stainless rack bolts, light drafting-paper code inkwells, and a full Dark + Light Orca plugin screenshot gallery.
 
 ## Evidence on Hand
 
